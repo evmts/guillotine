@@ -1,3 +1,7 @@
+//! Dispatch-schedule preprocessor (`Preprocessor`) for Tier 1 fused execution.
+//!
+//! Compiles analyzed `Bytecode` into a flat stream of `Dispatch.Item` entries
+//! (handler pointers, inline immediates, and basic-block gas/stack metadata).
 const std = @import("std");
 const builtin = @import("builtin");
 const opcode_mod = @import("../opcodes/opcode.zig");
@@ -34,7 +38,16 @@ pub fn Preprocessor(FrameType: type) type {
 
         const Metadata = dispatch_metadata.DispatchMetadata(FrameType);
 
-        const OpcodeHandler = *const fn (frame: *FrameType, cursor: [*]const Item, sp: [*]FrameType.WordType, gas: FrameType.GasType, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
+        const OpcodeHandler = *const fn (
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]FrameType.WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
 
         /// True when a schedule item carries a runtime tag naming what it holds.
         ///
@@ -66,7 +79,10 @@ pub fn Preprocessor(FrameType: type) type {
 
         comptime {
             if (!item_tagged and @sizeOf(Item) != 8) {
-                @compileError(std.fmt.comptimePrint("untagged dispatch Item must be 8 bytes, found {d}", .{@sizeOf(Item)}));
+                @compileError(std.fmt.comptimePrint(
+                    "untagged dispatch Item must be 8 bytes, found {d}",
+                    .{@sizeOf(Item)},
+                ));
             }
         }
 
@@ -157,22 +173,63 @@ pub fn Preprocessor(FrameType: type) type {
                 // Opcodes with PC metadata
                 .PC => {
                     tracerAssert(frame, self.cursor[1] == .pc, "PC opcode: expected .pc metadata");
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // Ensure space for push
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    ); // Ensure space for push
                 },
 
                 // Opcodes with inline push metadata (PUSH1-PUSH8)
                 .PUSH1, .PUSH2, .PUSH3, .PUSH4, .PUSH5, .PUSH6, .PUSH7, .PUSH8 => {
                     tracerAssert(frame, self.cursor[1] == .push_inline, "PUSH opcode: expected .push_inline metadata");
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // Ensure space for push
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    ); // Ensure space for push
                 },
 
                 // Opcodes with multi-limb inline push metadata (PUSH9-PUSH32)
-                .PUSH9, .PUSH10, .PUSH11, .PUSH12, .PUSH13, .PUSH14, .PUSH15, .PUSH16, .PUSH17, .PUSH18, .PUSH19, .PUSH20, .PUSH21, .PUSH22, .PUSH23, .PUSH24, .PUSH25, .PUSH26, .PUSH27, .PUSH28, .PUSH29, .PUSH30, .PUSH31, .PUSH32 => {
-                    const limbs = comptime pushLimbCount(@intCast(@backingInt(opcode) - @backingInt(UnifiedOpcode.PUSH1) + 1));
+                .PUSH9,
+                .PUSH10,
+                .PUSH11,
+                .PUSH12,
+                .PUSH13,
+                .PUSH14,
+                .PUSH15,
+                .PUSH16,
+                .PUSH17,
+                .PUSH18,
+                .PUSH19,
+                .PUSH20,
+                .PUSH21,
+                .PUSH22,
+                .PUSH23,
+                .PUSH24,
+                .PUSH25,
+                .PUSH26,
+                .PUSH27,
+                .PUSH28,
+                .PUSH29,
+                .PUSH30,
+                .PUSH31,
+                .PUSH32,
+                => {
+                    const push_bytes = @backingInt(opcode) - @backingInt(UnifiedOpcode.PUSH1) + 1;
+                    const limbs = comptime pushLimbCount(@intCast(push_bytes));
                     inline for (1..@as(usize, limbs) + 1) |limb| {
-                        tracerAssert(frame, self.cursor[limb] == .push_inline, "PUSH opcode: expected .push_inline limb metadata");
+                        tracerAssert(
+                            frame,
+                            self.cursor[limb] == .push_inline,
+                            "PUSH opcode: expected .push_inline limb metadata",
+                        );
                     }
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // Ensure space for push
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    ); // Ensure space for push
                 },
 
                 // JUMPDEST with gas and stack validation metadata
@@ -192,10 +249,22 @@ pub fn Preprocessor(FrameType: type) type {
                 // Static jump operations with jump_static metadata
                 .JUMP_TO_STATIC_LOCATION, .JUMPI_TO_STATIC_LOCATION => {
                     tracerAssert(frame, self.cursor[1] == .jump_static, "Static jump: expected .jump_static metadata");
-                    tracerAssert(frame, self.cursor[2] == .jump_dest, "Static jump: expected the target block's .jump_dest metadata");
+                    tracerAssert(
+                        frame,
+                        self.cursor[2] == .jump_dest,
+                        "Static jump: expected the target block's .jump_dest metadata",
+                    );
                     if (opcode == .JUMPI_TO_STATIC_LOCATION) {
-                        tracerAssert(frame, self.cursor[3] == .jump_dest, "JUMPI_TO_STATIC: expected the fall-through block's .jump_dest metadata");
-                        tracerAssert(frame, frame.stack.size() >= 1, "JUMPI_TO_STATIC: stack underflow, requires condition");
+                        tracerAssert(
+                            frame,
+                            self.cursor[3] == .jump_dest,
+                            "JUMPI_TO_STATIC: expected the fall-through block's .jump_dest metadata",
+                        );
+                        tracerAssert(
+                            frame,
+                            frame.stack.size() >= 1,
+                            "JUMPI_TO_STATIC: stack underflow, requires condition",
+                        );
                     }
                 },
 
@@ -244,7 +313,11 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, frame.stack.size() >= 2, "Binary op: stack underflow, requires 2 items");
                 },
                 .MSIZE => {
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed");
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    );
                 },
                 .MCOPY => {
                     tracerAssert(frame, frame.stack.size() >= 3, "Ternary op: stack underflow, requires 3 items");
@@ -263,38 +336,74 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, frame.stack.size() >= 1, "Unary op: stack underflow, requires 1 item");
                 },
                 .PUSH0 => {
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed");
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    );
                 },
 
                 // DUP operations
-                .DUP1, .DUP2, .DUP3, .DUP4, .DUP5, .DUP6, .DUP7, .DUP8, .DUP9, .DUP10, .DUP11, .DUP12, .DUP13, .DUP14, .DUP15, .DUP16 => {
+                .DUP1,
+                .DUP2,
+                .DUP3,
+                .DUP4,
+                .DUP5,
+                .DUP6,
+                .DUP7,
+                .DUP8,
+                .DUP9,
+                .DUP10,
+                .DUP11,
+                .DUP12,
+                .DUP13,
+                .DUP14,
+                .DUP15,
+                .DUP16,
+                => {
                     // Stack validation is handled in the handler itself to return proper errors
                     // The handler checks stack.size() >= n and returns Error.StackUnderflow
                     // We don't assert here to avoid crashes on invalid bytecode
                 },
 
                 // SWAP operations
-                .SWAP1, .SWAP2, .SWAP3, .SWAP4, .SWAP5, .SWAP6, .SWAP7, .SWAP8, .SWAP9, .SWAP10, .SWAP11, .SWAP12, .SWAP13, .SWAP14, .SWAP15, .SWAP16 => {
+                .SWAP1,
+                .SWAP2,
+                .SWAP3,
+                .SWAP4,
+                .SWAP5,
+                .SWAP6,
+                .SWAP7,
+                .SWAP8,
+                .SWAP9,
+                .SWAP10,
+                .SWAP11,
+                .SWAP12,
+                .SWAP13,
+                .SWAP14,
+                .SWAP15,
+                .SWAP16,
+                => {
                     // Stack validation is handled in the handler itself to return proper errors
                     // The handler checks stack.size() >= n and returns Error.StackUnderflow
                     // We don't assert here to avoid crashes on invalid bytecode
                 },
 
-                // LOG operations
+                // LOG operations (stack: offset, length, topic1..topicN)
                 .LOG0 => {
-                    tracerAssert(frame, frame.stack.size() >= 2, "Dispatch validation failed"); // offset, length
+                    tracerAssert(frame, frame.stack.size() >= 2, "Dispatch validation failed");
                 },
                 .LOG1 => {
-                    tracerAssert(frame, frame.stack.size() >= 3, "Dispatch validation failed"); // offset, length, topic1
+                    tracerAssert(frame, frame.stack.size() >= 3, "Dispatch validation failed");
                 },
                 .LOG2 => {
-                    tracerAssert(frame, frame.stack.size() >= 4, "Dispatch validation failed"); // offset, length, topic1, topic2
+                    tracerAssert(frame, frame.stack.size() >= 4, "Dispatch validation failed");
                 },
                 .LOG3 => {
-                    tracerAssert(frame, frame.stack.size() >= 5, "Dispatch validation failed"); // offset, length, topic1, topic2, topic3
+                    tracerAssert(frame, frame.stack.size() >= 5, "Dispatch validation failed");
                 },
                 .LOG4 => {
-                    tracerAssert(frame, frame.stack.size() >= 6, "Dispatch validation failed"); // offset, length, topic1, topic2, topic3, topic4
+                    tracerAssert(frame, frame.stack.size() >= 6, "Dispatch validation failed");
                 },
 
                 // EIP-8141 Frame Transaction opcodes
@@ -320,8 +429,30 @@ pub fn Preprocessor(FrameType: type) type {
                 },
 
                 // Context operations that push values
-                .ADDRESS, .ORIGIN, .CALLER, .CALLVALUE, .CALLDATASIZE, .CODESIZE, .GASPRICE, .RETURNDATASIZE, .COINBASE, .TIMESTAMP, .NUMBER, .PREVRANDAO, .GASLIMIT, .CHAINID, .SELFBALANCE, .BASEFEE, .BLOBBASEFEE, .GAS => {
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed");
+                .ADDRESS,
+                .ORIGIN,
+                .CALLER,
+                .CALLVALUE,
+                .CALLDATASIZE,
+                .CODESIZE,
+                .GASPRICE,
+                .RETURNDATASIZE,
+                .COINBASE,
+                .TIMESTAMP,
+                .NUMBER,
+                .PREVRANDAO,
+                .GASLIMIT,
+                .CHAINID,
+                .SELFBALANCE,
+                .BASEFEE,
+                .BLOBBASEFEE,
+                .GAS,
+                => {
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    );
                 },
 
                 // Context operations that require stack items
@@ -361,7 +492,11 @@ pub fn Preprocessor(FrameType: type) type {
                 // Synthetic arithmetic opcodes with inline metadata
                 // PUSH_ADD_INLINE can work with empty stack (just pushes), others require 1 item
                 .PUSH_ADD_INLINE => {
-                    tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for synthetic opcode: expected push_inline");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "Invalid metadata for synthetic opcode: expected push_inline",
+                    );
                     // PUSH_ADD_INLINE handles empty stack case internally
                 },
                 .PUSH_MUL_INLINE,
@@ -373,8 +508,16 @@ pub fn Preprocessor(FrameType: type) type {
                 .PUSH_SHL_INLINE,
                 .PUSH_SHR_INLINE,
                 => {
-                    tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for synthetic opcode: expected push_inline");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic opcode: requires 1 item");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "Invalid metadata for synthetic opcode: expected push_inline",
+                    );
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() >= 1,
+                        "Stack underflow for synthetic opcode: requires 1 item",
+                    );
                 },
                 // PUSH (2^160 - 1) + AND: no metadata, masks the top item in place.
                 .AND_MASK160 => {
@@ -383,14 +526,26 @@ pub fn Preprocessor(FrameType: type) type {
 
                 // Synthetic memory load with inline metadata (no stack requirement)
                 .PUSH_MLOAD_INLINE => {
-                    tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for PUSH_MLOAD_INLINE: expected push_inline");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "Invalid metadata for PUSH_MLOAD_INLINE: expected push_inline",
+                    );
                     // PUSH_MLOAD doesn't require anything on stack - it pushes offset then loads
                 },
 
                 // Synthetic memory store with inline metadata (require 1 stack item for value)
                 .PUSH_MSTORE_INLINE, .PUSH_MSTORE8_INLINE => {
-                    tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for synthetic store opcode: expected push_inline");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic store opcode: requires 1 item");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "Invalid metadata for synthetic store opcode: expected push_inline",
+                    );
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() >= 1,
+                        "Stack underflow for synthetic store opcode: requires 1 item",
+                    );
                 },
 
                 // Terminal: raises OutOfBounds, reads no metadata or stack.
@@ -424,7 +579,11 @@ pub fn Preprocessor(FrameType: type) type {
                 => {
                     const limbs = comptime opcode.toSynthetic().wideLimbCount().?;
                     inline for (1..@as(usize, limbs) + 1) |limb| {
-                        tracerAssert(frame, self.cursor[limb] == .push_inline, "Wide fusion: expected a .push_inline limb");
+                        tracerAssert(
+                            frame,
+                            self.cursor[limb] == .push_inline,
+                            "Wide fusion: expected a .push_inline limb",
+                        );
                     }
                     tracerAssert(frame, frame.stack.size() >= 1, "Wide fusion: stack underflow, requires 1 item");
                 },
@@ -432,15 +591,31 @@ pub fn Preprocessor(FrameType: type) type {
                 // Three-opcode fusions
                 .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI => {
                     tracerAssert(frame, self.cursor[1] == .jump_static, "Fused JUMPI: expected .jump_static metadata");
-                    tracerAssert(frame, self.cursor[2] == .jump_dest, "Fused JUMPI: expected the target block's metadata");
-                    tracerAssert(frame, self.cursor[3] == .jump_dest, "Fused JUMPI: expected the fall-through block's metadata");
+                    tracerAssert(
+                        frame,
+                        self.cursor[2] == .jump_dest,
+                        "Fused JUMPI: expected the target block's metadata",
+                    );
+                    tracerAssert(
+                        frame,
+                        self.cursor[3] == .jump_dest,
+                        "Fused JUMPI: expected the fall-through block's metadata",
+                    );
                     const needed: usize = if (opcode == .ISZERO_JUMPI) 1 else 2;
                     tracerAssert(frame, frame.stack.size() >= needed, "Fused JUMPI: stack underflow");
                 },
                 .PUSH_ADD_DUP1_INLINE => {
-                    tracerAssert(frame, self.cursor[1] == .push_inline, "PUSH_ADD_DUP1_INLINE: expected .push_inline metadata");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "PUSH_ADD_DUP1_INLINE: expected .push_inline metadata",
+                    );
                     tracerAssert(frame, frame.stack.size() >= 1, "Dispatch validation failed"); // Requires 1 for ADD
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // DUP1 needs space
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "Dispatch validation failed",
+                    ); // DUP1 needs space
                 },
                 .BLOCK_BEGIN => {
                     tracerAssert(frame, self.cursor[1] == .jump_dest, "BLOCK_BEGIN: expected .jump_dest metadata");
@@ -498,7 +673,11 @@ pub fn Preprocessor(FrameType: type) type {
         /// bytecode range [instr_pc, next_pc): the item's last instruction ends its basic
         /// block by falling through, more code follows, and that code does not start with
         /// a JUMPDEST (which charges its own block).
-        pub fn blockBeginFollows(bytecode: anytype, instr_pc: usize, next_pc: usize) error{FusionSpansBasicBlocks}!bool {
+        pub fn blockBeginFollows(
+            bytecode: anytype,
+            instr_pc: usize,
+            next_pc: usize,
+        ) error{FusionSpansBasicBlocks}!bool {
             const last_opcode = try lastOpcodeInRange(bytecode, instr_pc, next_pc) orelse return false;
             return @TypeOf(bytecode.*).Iterator.endsBlockWithFallthrough(last_opcode) and
                 next_pc < bytecode.len() and
@@ -606,14 +785,23 @@ pub fn Preprocessor(FrameType: type) type {
                         try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[data.opcode] });
                     },
                     .pc => |data| {
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.PC)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.PC)] },
+                        );
                         try schedule_items.append(allocator, .{ .pc = .{ .value = data.value } });
                     },
                     .jump => {
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMP)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMP)] },
+                        );
                     },
                     .jumpi => {
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMPI)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMPI)] },
+                        );
                     },
                     .push => |data| {
                         try processPushOpcode(&schedule_items, allocator, opcode_handlers, data);
@@ -630,18 +818,34 @@ pub fn Preprocessor(FrameType: type) type {
                             .schedule_index = schedule_items.items.len,
                         });
 
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMPDEST)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMPDEST)] },
+                        );
                         try schedule_items.append(allocator, .{
                             .jump_dest = .init(data.gas_cost, data.min_stack, data.max_stack),
                         });
                     },
                     .stop => {
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] },
+                        );
                     },
                     .invalid => {
-                        try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.INVALID)] });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.INVALID)] },
+                        );
                     },
-                    else => try Self.emitFused(&schedule_items, &unresolved_jumps, allocator, op_data, instr_pc, tracer),
+                    else => try Self.emitFused(
+                        &schedule_items,
+                        &unresolved_jumps,
+                        allocator,
+                        op_data,
+                        instr_pc,
+                        tracer,
+                    ),
                 }
 
                 // A non-taken JUMPI, or a gas-observing instruction (GAS, CALL*, CREATE*,
@@ -673,7 +877,15 @@ pub fn Preprocessor(FrameType: type) type {
                 }
             }
 
-            return finishSchedule(allocator, &schedule_items, jumpdest_entries.items, unresolved_jumps.items, has_first_block, opcode_handlers, tracer);
+            return finishSchedule(
+                allocator,
+                &schedule_items,
+                jumpdest_entries.items,
+                unresolved_jumps.items,
+                has_first_block,
+                opcode_handlers,
+                tracer,
+            );
         }
 
         /// Append the schedule items of one fused instruction. `op_data` is a fusion
@@ -722,11 +934,27 @@ pub fn Preprocessor(FrameType: type) type {
                 },
                 .push_jump_fusion => |data| {
                     if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jump", 2);
-                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, data.value, .JUMP_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
+                    try Self.handleStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        data.value,
+                        .JUMP_TO_STATIC_LOCATION,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
                 },
                 .push_jumpi_fusion => |data| {
                     if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jumpi", 3);
-                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, data.value, .JUMPI_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
+                    try Self.handleStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        data.value,
+                        .JUMPI_TO_STATIC_LOCATION,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
                 },
                 .push_mload_fusion => |data| {
                     try Self.handleMemoryFusion(schedule_items, allocator, data.value, .push_mload);
@@ -740,7 +968,15 @@ pub fn Preprocessor(FrameType: type) type {
                 .iszero_jumpi => |ij| {
                     // The target is a constant, so it resolves at build time exactly
                     // like PUSH+JUMPI.
-                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, ij.target, .ISZERO_JUMPI, tracer, @intCast(instr_pc));
+                    try Self.handleStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        ij.target,
+                        .ISZERO_JUMPI,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
                 },
                 .compare_jumpi => |cj| {
                     // Same build-time target resolution as ISZERO_JUMPI.
@@ -846,7 +1082,11 @@ pub fn Preprocessor(FrameType: type) type {
             const first = Iterator.blockInfoIn(code, 0, 0);
             const has_first_block = first.gas > 0 or first.min_stack > 0 or first.max_stack > 0;
             if (has_first_block) {
-                schedule_items.appendAssumeCapacity(.{ .first_block_gas = .{ .gas = first.gas, .min_stack = first.min_stack, .max_stack = first.max_stack } });
+                schedule_items.appendAssumeCapacity(.{ .first_block_gas = .{
+                    .gas = first.gas,
+                    .min_stack = first.min_stack,
+                    .max_stack = first.max_stack,
+                } });
             }
 
             const plain = comptime plainOpcodes(BytecodeType);
@@ -892,12 +1132,20 @@ pub fn Preprocessor(FrameType: type) type {
                         0x60...0x7F => { // PUSH1-PUSH32
                             const push_size = opcode - 0x5F;
                             try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
-                            try appendLimbs(&schedule_items, allocator, BytecodeType.pushValueIn(code, pc, push_size), pushLimbCount(push_size));
+                            try appendLimbs(
+                                &schedule_items,
+                                allocator,
+                                BytecodeType.pushValueIn(code, pc, push_size),
+                                pushLimbCount(push_size),
+                            );
                             pc = @min(pc + 1 + push_size, code.len);
                         },
                         0x5B => { // JUMPDEST
                             // The pass walks forward, so JUMPDESTs arrive in increasing PC order.
-                            jumpdest_entries.appendAssumeCapacity(.{ .pc = @intCast(pc), .schedule_index = schedule_items.items.len });
+                            jumpdest_entries.appendAssumeCapacity(.{
+                                .pc = @intCast(pc),
+                                .schedule_index = schedule_items.items.len,
+                            });
                             try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
                             try schedule_items.append(allocator, .{ .jump_dest = zero_block });
                             pc += 1;
@@ -930,7 +1178,10 @@ pub fn Preprocessor(FrameType: type) type {
                     .none => {},
                     .folded => try schedule_items.append(allocator, .{ .jump_dest = zero_block }),
                     .fallthrough => if (headless) {
-                        try schedule_items.append(allocator, .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) });
+                        try schedule_items.append(
+                            allocator,
+                            .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) },
+                        );
                         try schedule_items.append(allocator, .{ .jump_dest = zero_block });
                     },
                 }
@@ -939,7 +1190,15 @@ pub fn Preprocessor(FrameType: type) type {
             // Code that ends inside a block ends the block.
             block.close(schedule_items.items);
 
-            return finishSchedule(allocator, &schedule_items, jumpdest_entries.items, unresolved_jumps.items, has_first_block, opcode_handlers, null);
+            return finishSchedule(
+                allocator,
+                &schedule_items,
+                jumpdest_entries.items,
+                unresolved_jumps.items,
+                has_first_block,
+                opcode_handlers,
+                null,
+            );
         }
 
         /// The handlers `emitBlock` gives a dynamic JUMP and JUMPI. A whole schedule
@@ -1180,7 +1439,10 @@ pub fn Preprocessor(FrameType: type) type {
             const invalid_jump_index = schedule_items.items.len;
             {
                 const frame_handlers = @import("../frame/frame_handlers.zig");
-                try schedule_items.append(allocator, .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .INVALID_JUMP_TARGET) });
+                try schedule_items.append(
+                    allocator,
+                    .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .INVALID_JUMP_TARGET) },
+                );
             }
 
             try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
@@ -1360,7 +1622,12 @@ pub fn Preprocessor(FrameType: type) type {
             jump_table: JumpTable,
             allocator: std.mem.Allocator,
 
-            pub fn init(allocator: std.mem.Allocator, bytecode: anytype, opcode_handlers: *const [256]OpcodeHandler, tracer: anytype) !DispatchSchedule {
+            pub fn init(
+                allocator: std.mem.Allocator,
+                bytecode: anytype,
+                opcode_handlers: *const [256]OpcodeHandler,
+                tracer: anytype,
+            ) !DispatchSchedule {
                 return try Self.init(allocator, bytecode, opcode_handlers, tracer);
             }
 
@@ -1502,7 +1769,10 @@ fn expectSameSchedule(comptime FrameType: type, comptime fusions_enabled: bool, 
             .jump_dest => |meta| try testing.expectEqual(@as(u64, @bitCast(meta)), @as(u64, @bitCast(got.jump_dest))),
             .push_inline => |meta| try testing.expectEqual(meta.value, got.push_inline.value),
             .pc => |meta| try testing.expectEqual(meta.value, got.pc.value),
-            .first_block_gas => |meta| try testing.expectEqual(@as(u64, @bitCast(meta)), @as(u64, @bitCast(got.first_block_gas))),
+            .first_block_gas => |meta| try testing.expectEqual(
+                @as(u64, @bitCast(meta)),
+                @as(u64, @bitCast(got.first_block_gas)),
+            ),
             // A static jump points into its own schedule: compare the item index.
             .jump_static => |meta| try testing.expectEqual(
                 @intFromPtr(meta.dispatch) - @intFromPtr(expected.items.ptr),
@@ -1514,7 +1784,10 @@ fn expectSameSchedule(comptime FrameType: type, comptime fusions_enabled: bool, 
     try testing.expectEqual(expected.jump_table.count(), actual.jump_table.count());
     var pc: usize = 0;
     while (pc <= code.len) : (pc += 1) {
-        try testing.expectEqual(expected.jump_table.findOffset(@intCast(pc)), actual.jump_table.findOffset(@intCast(pc)));
+        try testing.expectEqual(
+            expected.jump_table.findOffset(@intCast(pc)),
+            actual.jump_table.findOffset(@intCast(pc)),
+        );
     }
 }
 

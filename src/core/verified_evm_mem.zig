@@ -428,6 +428,9 @@ test "verified_evm_mem: stepMemory (MSTORE/MLOAD/MSTORE8/MCOPY/RETURN/REVERT) an
     stack[1] = 2;
     stack[2] = 64;
     regs[reg_sp] = 3;
-    try testing.expectEqual(Status.out_of_bounds, stepDataOps(0x3e, &regs, &stack, &mem, &code, &calldata, &returndata));
+    try testing.expectEqual(
+        Status.out_of_bounds,
+        stepDataOps(0x3e, &regs, &stack, &mem, &code, &calldata, &returndata),
+    );
     try testing.expectEqual(@as(u64, 0), regs[reg_gas]);
 }

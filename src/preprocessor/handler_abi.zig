@@ -459,7 +459,10 @@ test "top-of-stack limbs round-trip for every word width" {
     try std.testing.expectEqual(@as(u64, 0x8796a5b4c3d2e1f0), limbs[0]);
     try std.testing.expectEqual(@as(u64, 0x0123456789abcdef), limbs[3]);
     try std.testing.expectEqual(value, fromLimbs(u256, limbs[0], limbs[1], limbs[2], limbs[3]));
-    try std.testing.expectEqual(std.math.maxInt(u256), fromLimbs(u256, ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0)));
+    try std.testing.expectEqual(
+        std.math.maxInt(u256),
+        fromLimbs(u256, ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0)),
+    );
 
     var slot: u256 = 0;
     spill(u256, &slot, value);

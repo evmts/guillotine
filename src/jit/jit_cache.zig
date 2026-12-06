@@ -386,10 +386,17 @@ pub fn Cache(comptime Backend: type) type {
             const pool: ?*async_compiler.AsyncCompiler = if (comptime Backend == NativeBackend and Backend.available and !builtin.single_threaded and builtin.target.os.tag != .freestanding) blk: {
                 if (config.bg_workers == 0) break :blk null;
                 const bg_alloc = config.bg_allocator orelse allocator;
-                break :blk async_compiler.AsyncCompiler.init(bg_alloc, config.bg_workers, config.bg_queue_capacity) catch |err| switch (err) {
+                break :blk async_compiler.AsyncCompiler.init(
+                    bg_alloc,
+                    config.bg_workers,
+                    config.bg_queue_capacity,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
-                        log.warn("async JIT pool init failed ({s}); falling back to synchronous compilation", .{@errorName(err)});
+                        log.warn(
+                            "async JIT pool init failed ({s}); falling back to synchronous compilation",
+                            .{@errorName(err)},
+                        );
                         async_init_failures = 1;
                         break :blk null;
                     },
@@ -671,7 +678,11 @@ pub fn Cache(comptime Backend: type) type {
                 self.ticks_per_byte_q8 = @max((self.ticks_per_byte_q8 + raw_q8) >> 1, 1);
             } else {
                 // Clamp extreme single-sample spikes (e.g. OS preemption) once calibrated.
-                const sample_q8 = std.math.clamp(raw_q8, @max(self.ticks_per_byte_q8 >> 1, 1), self.ticks_per_byte_q8 << 1);
+                const sample_q8 = std.math.clamp(
+                    raw_q8,
+                    @max(self.ticks_per_byte_q8 >> 1, 1),
+                    self.ticks_per_byte_q8 << 1,
+                );
                 self.ticks_per_byte_q8 = @max((self.ticks_per_byte_q8 * 7 + sample_q8) >> 3, 1);
             }
             self.cal_samples +|= 1;
@@ -1128,7 +1139,12 @@ pub fn Cache(comptime Backend: type) type {
                                 res.deinit(bg_alloc);
                                 return;
                             }
-                            var widened = compiler.mapProgram(native.code, native.built, res.options, &self.exec_pool) catch |err| {
+                            var widened = compiler.mapProgram(
+                                native.code,
+                                native.built,
+                                res.options,
+                                &self.exec_pool,
+                            ) catch |err| {
                                 self.async_compile_failures += 1;
                                 log.warn("async JIT template mapProgram failed: {s}", .{@errorName(err)});
                                 res.deinit(bg_alloc);
@@ -1174,7 +1190,12 @@ pub fn Cache(comptime Backend: type) type {
                             self.admission_rejects += 1;
                             return;
                         }
-                        var program = compiler.mapProgram(native.code, native.built, res.options, &self.exec_pool) catch |err| {
+                        var program = compiler.mapProgram(
+                            native.code,
+                            native.built,
+                            res.options,
+                            &self.exec_pool,
+                        ) catch |err| {
                             self.async_compile_failures += 1;
                             log.warn("async JIT template mapProgram failed: {s}", .{@errorName(err)});
                             res.deinit(bg_alloc);
@@ -1203,7 +1224,19 @@ pub fn Cache(comptime Backend: type) type {
                         }
                         const body_len = res.code_copy.len;
                         res.deinit(bg_alloc);
-                        self.commitEntry(idx, tpl_tag, tpl_hash, res.options_bits, res.hot_tag, res.hits, res.work_per_hit, program, &.{}, body_len, true);
+                        self.commitEntry(
+                            idx,
+                            tpl_tag,
+                            tpl_hash,
+                            res.options_bits,
+                            res.hot_tag,
+                            res.hits,
+                            res.work_per_hit,
+                            program,
+                            &.{},
+                            body_len,
+                            true,
+                        );
                         fam.entry_idx = idx;
                         fam.entry_gen = self.entry_gens[idx];
                         fam.param_mask = res.param_mask;
@@ -1308,7 +1341,19 @@ pub fn Cache(comptime Backend: type) type {
                 slot.hits = 0;
                 slot.calls = 0;
             }
-            self.commitEntry(idx, res.tag, res.hash, res.options_bits, res.hot_tag, res.hits, res.work_per_hit, program, owned_code, code_len, false);
+            self.commitEntry(
+                idx,
+                res.tag,
+                res.hash,
+                res.options_bits,
+                res.hot_tag,
+                res.hits,
+                res.work_per_hit,
+                program,
+                owned_code,
+                code_len,
+                false,
+            );
             self.async_completions += 1;
         }
 
@@ -1407,7 +1452,16 @@ pub fn Cache(comptime Backend: type) type {
                 .none => return null,
                 .bind_existing => |b| {
                     if (b.entry_idx >= self.count or !self.entries[b.entry_idx].live) return null;
-                    if (tpl.bindAlias(tag, hash, options_bits, code.len, b.entry_idx, b.entry_gen, b.family_idx, self.entry_gens)) |aidx| {
+                    if (tpl.bindAlias(
+                        tag,
+                        hash,
+                        options_bits,
+                        code.len,
+                        b.entry_idx,
+                        b.entry_gen,
+                        b.family_idx,
+                        self.entry_gens,
+                    )) |aidx| {
                         self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.promoteRecencyOnly(b.entry_idx);
@@ -1455,7 +1509,12 @@ pub fn Cache(comptime Backend: type) type {
                     self.compile_attempts += 1;
                     const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
                     const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
-                    var widened_prog = (try self.compileTemplate(fam.ref_body, options, options_bits, &w.new_mask)) orelse {
+                    var widened_prog = (try self.compileTemplate(
+                        fam.ref_body,
+                        options,
+                        options_bits,
+                        &w.new_mask,
+                    )) orelse {
                         fam.ineligible = true;
                         return null;
                     };
@@ -1486,7 +1545,16 @@ pub fn Cache(comptime Backend: type) type {
                     fam.pending_widen = false;
                     self.compiles += 1;
                     self.template_widens += 1;
-                    if (tpl.bindAlias(tag, hash, options_bits, code.len, w.entry_idx, w.entry_gen, w.family_idx, self.entry_gens)) |aidx| {
+                    if (tpl.bindAlias(
+                        tag,
+                        hash,
+                        options_bits,
+                        code.len,
+                        w.entry_idx,
+                        w.entry_gen,
+                        w.family_idx,
+                        self.entry_gens,
+                    )) |aidx| {
                         self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.promoteRecencyOnly(w.entry_idx);
@@ -1506,7 +1574,10 @@ pub fn Cache(comptime Backend: type) type {
                         return null;
                     }
                     const est_bytes = estimateCodeBytes(fam.ref_body.len);
-                    if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(@min(est_bytes, self.config.max_code_bytes), r.pooled_hits)) {
+                    if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(
+                        @min(est_bytes, self.config.max_code_bytes),
+                        r.pooled_hits,
+                    )) {
                         self.admission_rejects += 1;
                         return null;
                     }
@@ -1569,11 +1640,32 @@ pub fn Cache(comptime Backend: type) type {
                     }
                     const tpl_hash = makeTemplateHash(fam.key, options_bits);
                     const tpl_tag = makeTag(&tpl_hash, options_bits);
-                    self.commitEntry(idx, tpl_tag, tpl_hash, options_bits, htag, r.pooled_hits, work_per_hit, program, &.{}, fam.ref_body.len, true);
+                    self.commitEntry(
+                        idx,
+                        tpl_tag,
+                        tpl_hash,
+                        options_bits,
+                        htag,
+                        r.pooled_hits,
+                        work_per_hit,
+                        program,
+                        &.{},
+                        fam.ref_body.len,
+                        true,
+                    );
                     fam.entry_idx = idx;
                     fam.entry_gen = self.entry_gens[idx];
                     fam.pending_widen = false;
-                    if (tpl.bindAlias(tag, hash, options_bits, code.len, idx, fam.entry_gen, r.family_idx, self.entry_gens)) |aidx| {
+                    if (tpl.bindAlias(
+                        tag,
+                        hash,
+                        options_bits,
+                        code.len,
+                        idx,
+                        fam.entry_gen,
+                        r.family_idx,
+                        self.entry_gens,
+                    )) |aidx| {
                         self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.template_compiles += 1;
@@ -1904,7 +1996,12 @@ pub fn Cache(comptime Backend: type) type {
             const use_default = options_bits == self.default_options_bits;
             if (comptime !Backend.scratch_compiles) {
                 if (comptime Backend == AssemblyBackend) {
-                    if (use_default) return compiler.assembleWithKinds(self.allocator, code, options, &self.default_kinds);
+                    if (use_default) return compiler.assembleWithKinds(
+                        self.allocator,
+                        code,
+                        options,
+                        &self.default_kinds,
+                    );
                 }
                 return Backend.compile(self.allocator, code, options);
             }

@@ -209,7 +209,10 @@ fn executeArbSysView(
         return Result.ok(try abi.encodeBool(allocator, aliased), GAS_SIMPLE_VIEW);
     }
     if (std.mem.eql(u8, &sel, &SEL_MY_CALLERS_ADDR_WITHOUT_ALIAS)) {
-        const parent = frame.parent_caller orelse return Result.ok(try abi.encodeAddress(allocator, Address.fromU256(0)), GAS_SIMPLE_VIEW);
+        const parent = frame.parent_caller orelse return Result.ok(
+            try abi.encodeAddress(allocator, Address.fromU256(0)),
+            GAS_SIMPLE_VIEW,
+        );
         const resolved = if (frame.depth <= 1 and isTopLevel(frame) and arbos.tx_caller_aliased)
             chain_config.undoL1ToL2Alias(parent)
         else

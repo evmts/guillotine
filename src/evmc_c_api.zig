@@ -49,7 +49,12 @@ const GuillotineEvmcInstance = struct {
         destroy: *const fn (*anyopaque) void,
     };
 
-    fn acquire(self: *GuillotineEvmcInstance, comptime Vm: type, comptime fork: evm.Hardfork, comptime fusion: bool) !*Vm.DispatchCache {
+    fn acquire(
+        self: *GuillotineEvmcInstance,
+        comptime Vm: type,
+        comptime fork: evm.Hardfork,
+        comptime fusion: bool,
+    ) !*Vm.DispatchCache {
         if (self.cache) |cached| {
             if (cached.fork == fork and cached.fusion == fusion) return @ptrCast(@alignCast(cached.data));
             cached.destroy(cached.data);

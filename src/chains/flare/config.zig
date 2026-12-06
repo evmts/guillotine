@@ -1,3 +1,4 @@
+//! Flare network execution configuration (`FlareConfig`) resolved by block timestamp.
 const std = @import("std");
 const spec = @import("../chain_spec.zig");
 const forks = @import("hardforks.zig");

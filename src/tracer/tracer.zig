@@ -1,3 +1,7 @@
+//! Differential execution tracer synchronizing `Frame` with the reference `MinimalEvm`.
+//!
+//! Steps `MinimalEvm` alongside the dispatch schedule (expanding synthetic fusions into N steps)
+//! to catch stack, gas, memory, or state divergences immediately.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -558,7 +562,11 @@ pub const Tracer = struct {
         }
 
         if (next_cursor[0] != .opcode_handler or next_cursor[0].opcode_handler != next_handler) {
-            self.failKind(.schedule_mismatch, "[SCHEDULE] Next handler mismatch at sched_idx={d}", .{self.schedule_index});
+            self.failKind(
+                .schedule_mismatch,
+                "[SCHEDULE] Next handler mismatch at sched_idx={d}",
+                .{self.schedule_index},
+            );
         }
 
         if (self.config.enable_debug_logging) {

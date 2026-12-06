@@ -369,7 +369,12 @@ test "Authorization processor - basic delegation" {
     };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try processor.processAuthorization(auth, eoa_address);
 
     const updated = (try db.get_account(eoa_address.bytes)).?;
@@ -389,10 +394,22 @@ test "Authorization processor - EMPTY_CODE_HASH authority is accepted" {
     eoa_account.nonce = 3;
     try db.set_account(eoa_address.bytes, eoa_account);
 
-    const auth = Authorization{ .chain_id = 0, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 3, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 0,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 3,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try processor.processAuthorization(auth, eoa_address);
 
     const updated = (try db.get_account(eoa_address.bytes)).?;
@@ -406,10 +423,22 @@ test "Authorization processor - missing authority is materialized with nonce 1" 
     defer db.deinit();
 
     const missing = try Address.fromHex("0x1111111111111111111111111111111111111111");
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 0, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 0,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try processor.processAuthorization(auth, missing);
 
     const created = (try db.get_account(missing.bytes)).?;
@@ -424,10 +453,22 @@ test "Authorization processor - missing authority with nonzero tuple nonce is sk
     defer db.deinit();
 
     const missing = try Address.fromHex("0x1111111111111111111111111111111111111111");
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 5, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 5,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try testing.expectError(AuthorizationError.NonceMismatch, processor.processAuthorization(auth, missing));
     try testing.expect((try db.get_account(missing.bytes)) == null);
 }
@@ -442,10 +483,22 @@ test "Authorization processor - wrong nonce rejected" {
     eoa_account.nonce = 5;
     try db.set_account(eoa_address.bytes, eoa_account);
 
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 10, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 10,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try testing.expectError(AuthorizationError.NonceMismatch, processor.processAuthorization(auth, eoa_address));
     try testing.expectEqual(@as(u64, 5), (try db.get_account(eoa_address.bytes)).?.nonce);
 }
@@ -462,10 +515,22 @@ test "Authorization processor - max nonce tuple is skipped without overflow" {
     eoa_account.set_delegation(delegate_addr);
     try db.set_account(eoa_address.bytes, eoa_account);
 
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x3333333333333333333333333333333333333333"), .nonce = std.math.maxInt(u64), .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x3333333333333333333333333333333333333333"),
+        .nonce = std.math.maxInt(u64),
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try testing.expectError(AuthorizationError.NonceOverflow, processor.processAuthorization(auth, eoa_address));
 
     const after = (try db.get_account(eoa_address.bytes)).?;
@@ -484,10 +549,22 @@ test "Authorization processor - zero address clears delegation and increments no
     eoa_account.set_delegation(try Address.fromHex("0x2222222222222222222222222222222222222222"));
     try db.set_account(eoa_address.bytes, eoa_account);
 
-    const auth = Authorization{ .chain_id = 1, .address = Address.ZERO, .nonce = 5, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = Address.ZERO,
+        .nonce = 5,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try processor.processAuthorization(auth, eoa_address);
 
     const after = (try db.get_account(eoa_address.bytes)).?;
@@ -511,9 +588,15 @@ test "Authorization processor - delegation designator format" {
     try testing.expectEqual(delegate_address, try AuthorizationProcessor.parseDelegationDesignator(designator));
 
     const short = [_]u8{ 0xef, 0x01, 0x00, 0x12, 0x34 };
-    try testing.expectError(AuthorizationError.InvalidSignature, AuthorizationProcessor.parseDelegationDesignator(&short));
+    try testing.expectError(
+        AuthorizationError.InvalidSignature,
+        AuthorizationProcessor.parseDelegationDesignator(&short),
+    );
     const bad_prefix = [_]u8{ 0xff, 0x01, 0x00 } ++ @as([20]u8, @splat(0x12));
-    try testing.expectError(AuthorizationError.InvalidSignature, AuthorizationProcessor.parseDelegationDesignator(&bad_prefix));
+    try testing.expectError(
+        AuthorizationError.InvalidSignature,
+        AuthorizationProcessor.parseDelegationDesignator(&bad_prefix),
+    );
 }
 
 test "Authorization processor - wrong chain ID rejected, zero chain ID accepted" {
@@ -527,9 +610,21 @@ test "Authorization processor - wrong chain ID rejected, zero chain ID accepted"
     try db.set_account(eoa_address.bytes, eoa_account);
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
 
-    const wrong = Authorization{ .chain_id = 999, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 5, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const wrong = Authorization{
+        .chain_id = 999,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 5,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
     try testing.expectError(AuthorizationError.InvalidChainId, processor.processAuthorization(wrong, eoa_address));
 
     var any_chain = wrong;
@@ -549,10 +644,22 @@ test "Authorization processor - contract account rejected" {
     contract_account.code_hash = try db.set_code(&[_]u8{ 0x60, 0x00, 0x00 });
     try db.set_account(contract_address.bytes, contract_account);
 
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 5, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 5,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try testing.expectError(AuthorizationError.NotEOA, processor.processAuthorization(auth, contract_address));
     try testing.expectEqual(@as(u64, 5), (try db.get_account(contract_address.bytes)).?.nonce);
 }
@@ -571,10 +678,22 @@ test "Authorization processor - raw designator code is accepted and normalized" 
     try db.set_account(eoa_address.bytes, eoa_account);
 
     const new_target = try Address.fromHex("0x3333333333333333333333333333333333333333");
-    const auth = Authorization{ .chain_id = 1, .address = new_target, .nonce = 2, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = new_target,
+        .nonce = 2,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try processor.processAuthorization(auth, eoa_address);
 
     const after = (try db.get_account(eoa_address.bytes)).?;
@@ -595,10 +714,22 @@ test "Authorization processor - missing code for a code hash propagates" {
     eoa_account.code_hash = @as([32]u8, @splat(0x42)); // no code stored under this hash
     try db.set_account(eoa_address.bytes, eoa_account);
 
-    const auth = Authorization{ .chain_id = 1, .address = try Address.fromHex("0x2222222222222222222222222222222222222222"), .nonce = 0, .v = 0, .r = @as([32]u8, @splat(0x12)), .s = @as([32]u8, @splat(0x34)) };
+    const auth = Authorization{
+        .chain_id = 1,
+        .address = try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        .nonce = 0,
+        .v = 0,
+        .r = @as([32]u8, @splat(0x12)),
+        .s = @as([32]u8, @splat(0x34)),
+    };
 
     var gas_remaining: i64 = 100_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     try testing.expectError(AuthorizationError.CodeNotFound, processor.processAuthorization(auth, eoa_address));
 }
 
@@ -678,7 +809,12 @@ test "Authorization processor - signature range checks" {
 
     const list = [_]Authorization{ zero_r, high_s, r_at_n };
     var gas_remaining: i64 = 1_000_000;
-    var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+    var processor = AuthorizationProcessor{
+        .db = &db,
+        .chain_id = 1,
+        .gas_remaining = &gas_remaining,
+        .eips = Eips{ .hardfork = .PRAGUE },
+    };
     var result = try processor.processAuthorizationListWithResults(testing.allocator, &list);
     defer result.deinit(testing.allocator);
 
@@ -696,7 +832,13 @@ test "Authorization processor - insufficient intrinsic gas changes nothing" {
 
     const key: crypto.PrivateKey = @as([32]u8, @splat(0x42));
     const authority = (try crypto.unaudited_getPublicKey(key)).toAddress();
-    var auth = try primitives.Authorization.createAuthorization(testing.allocator, 1, try Address.fromHex("0x2222222222222222222222222222222222222222"), 0, key);
+    var auth = try primitives.Authorization.createAuthorization(
+        testing.allocator,
+        1,
+        try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        0,
+        key,
+    );
     auth.v -= 27;
     const list = [_]Authorization{auth};
 
@@ -704,7 +846,10 @@ test "Authorization processor - insufficient intrinsic gas changes nothing" {
     var gas_remaining: i64 = eips.eip_7702_per_empty_account_cost() - 1;
     var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = eips };
 
-    try testing.expectError(AuthorizationError.OutOfGas, processor.processAuthorizationListWithResults(testing.allocator, &list));
+    try testing.expectError(
+        AuthorizationError.OutOfGas,
+        processor.processAuthorizationListWithResults(testing.allocator, &list),
+    );
     try testing.expectError(AuthorizationError.OutOfGas, processor.processAuthorizationList(&list));
     try testing.expectEqual(eips.eip_7702_per_empty_account_cost() - 1, gas_remaining);
     try testing.expect((try db.get_account(authority.bytes)) == null);
@@ -743,7 +888,13 @@ test "Authorization processor - no leak on any allocation failure" {
     const crypto = @import("crypto").Crypto;
 
     const key: crypto.PrivateKey = @as([32]u8, @splat(0x42));
-    var auth = try primitives.Authorization.createAuthorization(testing.allocator, 1, try Address.fromHex("0x2222222222222222222222222222222222222222"), 0, key);
+    var auth = try primitives.Authorization.createAuthorization(
+        testing.allocator,
+        1,
+        try Address.fromHex("0x2222222222222222222222222222222222222222"),
+        0,
+        key,
+    );
     auth.v -= 27;
     const list = [_]Authorization{ auth, auth };
 
@@ -756,7 +907,12 @@ test "Authorization processor - no leak on any allocation failure" {
         defer db.deinit();
 
         var gas_remaining: i64 = 1_000_000;
-        var processor = AuthorizationProcessor{ .db = &db, .chain_id = 1, .gas_remaining = &gas_remaining, .eips = Eips{ .hardfork = .PRAGUE } };
+        var processor = AuthorizationProcessor{
+            .db = &db,
+            .chain_id = 1,
+            .gas_remaining = &gas_remaining,
+            .eips = Eips{ .hardfork = .PRAGUE },
+        };
         if (processor.processAuthorizationListWithResults(allocator, &list)) |result_value| {
             var result = result_value;
             result.deinit(allocator);

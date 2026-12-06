@@ -39,7 +39,10 @@ pub fn rewardPayload(beneficiary: Address) [196]u8 {
 }
 
 fn words(output: []const u8, head: usize) ![]const u8 {
-    const offset = std.math.cast(usize, std.mem.readInt(u256, output[head..][0..32], .big)) orelse return error.InvalidRewardOutput;
+    const offset = std.math.cast(
+        usize,
+        std.mem.readInt(u256, output[head..][0..32], .big),
+    ) orelse return error.InvalidRewardOutput;
     if (offset < 64 or offset % 32 != 0 or offset > output.len - 32) return error.InvalidRewardOutput;
     const count = std.mem.readInt(u256, output[offset..][0..32], .big);
     const tail = output[offset + 32 ..];

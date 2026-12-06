@@ -789,7 +789,11 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
     if (dividend == .const_u256 and divisor == .const_u256) {
         _ = try cg.popVal();
         _ = try cg.popVal();
-        const folded = lower.fold(instr.op, dividend.const_u256, divisor.const_u256) orelse return error.UnsupportedOpcode;
+        const folded = lower.fold(
+            instr.op,
+            dividend.const_u256,
+            divisor.const_u256,
+        ) orelse return error.UnsupportedOpcode;
         return vs.pushConst(folded);
     }
     if (divisor == .const_u256) {
@@ -817,7 +821,9 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
 
     _ = try cg.popVal();
     _ = try cg.popVal();
-    const pos_const_div: ?u64 = if (divisor == .const_u256 and divisor.const_u256 >= 2 and divisor.const_u256 <= std.math.maxInt(i64))
+    const pos_const_div: ?u64 = if (divisor == .const_u256 and
+        divisor.const_u256 >= 2 and
+        divisor.const_u256 <= std.math.maxInt(i64))
         @intCast(divisor.const_u256)
     else
         null;
@@ -828,7 +834,8 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const done = try cg.newLabel();
     _ = try checkSigned64(cg, dividend, a, slow);
     if (d_regs) |d| _ = try checkSigned64(cg, divisor, d, slow);
-    const can_overflow_min = dividend != .const_u256 and (divisor != .const_u256 or divisor.const_u256 == std.math.maxInt(u256));
+    const can_overflow_min = dividend != .const_u256 and
+        (divisor != .const_u256 or divisor.const_u256 == std.math.maxInt(u256));
     if (can_overflow_min) {
         // INT64_MIN / -1 overflows `sdiv`: negating INT64_MIN sets V.
         try e.subs(T.a, zr, a[0]);

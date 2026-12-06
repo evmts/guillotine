@@ -342,7 +342,12 @@ pub fn assembleX86_64WithKinds(
 }
 
 /// Maps finished machine code and wraps it as a `Program`.
-pub fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*jit_mem.ExecPool) CompileError!Program {
+pub fn mapProgram(
+    machine_code: []const u8,
+    built: Built,
+    options: Options,
+    pool: ?*jit_mem.ExecPool,
+) CompileError!Program {
     var mem = if (pool) |p| try p.create(machine_code) else try jit_mem.ExecMemory.create(machine_code);
     errdefer mem.deinit();
     return .{
@@ -479,7 +484,12 @@ pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options)
 }
 
 /// Compiles `code` and places its executable machine code into `pool` when provided.
-pub fn compileInPool(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
+pub fn compileInPool(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    pool: ?*jit_mem.ExecPool,
+) CompileError!?Program {
     const kinds = analysis.kindTable(options);
     return compileInPoolWithKinds(allocator, code, options, &kinds, pool);
 }
@@ -594,7 +604,12 @@ test "parameterized template compiles once and executes multiple clones with liv
     clone_a[0] = 0x7F;
     std.mem.writeInt(u256, clone_a[1..33], 0x0102030405060708_1112131415161718_2122232425262728_3132333435363738, .big);
     clone_a[33] = 0x7F;
-    std.mem.writeInt(u256, clone_a[34..66], 0x0000000000000000_0000000000000000_0000000000000000_0000000000001000, .big);
+    std.mem.writeInt(
+        u256,
+        clone_a[34..66],
+        0x0000000000000000_0000000000000000_0000000000000000_0000000000001000,
+        .big,
+    );
     @memcpy(clone_a[66..], &tail);
 
     // Clone B has a different imm0 AND 3 extra unreachable padding bytes (different CODESIZE = 80).

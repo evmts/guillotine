@@ -1,3 +1,4 @@
+//! Fast conversions between 20-byte `Address` values and 256-bit EVM stack words.
 const std = @import("std");
 const Address = @import("voltaire").Address;
 

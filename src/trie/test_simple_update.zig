@@ -1,3 +1,4 @@
+//! Basic insert/update unit tests for `MerkleTrie`.
 const std = @import("std");
 const MerkleTrie = @import("merkle_trie.zig").MerkleTrie;
 const Allocator = std.mem.Allocator;

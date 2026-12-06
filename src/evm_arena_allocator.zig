@@ -1,3 +1,6 @@
+//! Bounded, reusable arena allocator (`GrowingArenaAllocator`) for EVM call trees.
+//!
+//! Enforces a hard `MAX_ABSOLUTE_CAPACITY` cap and trims oversized buffers on reset.
 const std = @import("std");
 const log = @import("log.zig");
 const verified_ops = @import("core/verified_ops.zig");
@@ -328,7 +331,10 @@ const CountingBacking = struct {
     frees: usize = 0,
 
     fn allocator(self: *CountingBacking) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = countAlloc, .resize = countResize, .remap = countRemap, .free = countFree } };
+        return .{
+            .ptr = self,
+            .vtable = &.{ .alloc = countAlloc, .resize = countResize, .remap = countRemap, .free = countFree },
+        };
     }
 
     fn countAlloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
@@ -337,13 +343,25 @@ const CountingBacking = struct {
         return self.child.rawAlloc(len, alignment, return_address);
     }
 
-    fn countResize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+    fn countResize(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        return_address: usize,
+    ) bool {
         const self: *CountingBacking = @ptrCast(@alignCast(context));
         self.resizes += 1;
         return self.child.rawResize(memory, alignment, new_len, return_address);
     }
 
-    fn countRemap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+    fn countRemap(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        new_len: usize,
+        return_address: usize,
+    ) ?[*]u8 {
         const self: *CountingBacking = @ptrCast(@alignCast(context));
         self.resizes += 1;
         return self.child.rawRemap(memory, alignment, new_len, return_address);

@@ -246,7 +246,10 @@ test "E2E OP Mainnet: PUSH0 halts on Regolith and runs on Canyon" {
         });
         try testing.expectEqual(fork == .CANYON, receipt.success);
         // Bedrock formula: (41 * 16 + 188) * 30e9 * 684_000 / 1e6.
-        try testing.expectEqual(@as(u256, (41 * 16 + 188) * 30_000_000_000 * 684_000 / 1_000_000), receipt.settlement.l1_fee_vault);
+        try testing.expectEqual(
+            @as(u256, (41 * 16 + 188) * 30_000_000_000 * 684_000 / 1_000_000),
+            receipt.settlement.l1_fee_vault,
+        );
         try testing.expectEqual(@as(u256, 0), receipt.settlement.operator_fee_vault);
     }
 }
@@ -296,7 +299,10 @@ test "E2E OP Mainnet: host refuses a block of another fork and every Karst block
     try testing.expectError(error.BeforeGenesis, Jovian.init(testing.allocator, &db, early));
     // Regolith is active from the Bedrock block, so no block runs the Bedrock spec.
     const Bedrock = OpMainnetHost(.mainnet, .BEDROCK, .optimized);
-    try testing.expectError(error.ForkMismatch, Bedrock.init(testing.allocator, &db, try blockAt(.mainnet, s.genesis_time)));
+    try testing.expectError(
+        error.ForkMismatch,
+        Bedrock.init(testing.allocator, &db, try blockAt(.mainnet, s.genesis_time)),
+    );
 
     var host = try Jovian.init(testing.allocator, &db, JOVIAN_BLOCK);
     defer host.deinit();

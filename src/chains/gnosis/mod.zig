@@ -1,3 +1,4 @@
+//! Gnosis Chain fork schedule, configuration, and chain-specific execution exports.
 const std = @import("std");
 const spec = @import("../chain_spec.zig");
 const Address = spec.Address;
@@ -113,6 +114,12 @@ test "Gnosis fork boundaries and network-specific collectors" {
         try std.testing.expectEqual(.OSAKA, try s.forkAt(s.merge, s.osaka));
     }
     try std.testing.expectError(error.PreLondonBlock, MAINNET.forkAt(19_039_999, 1_636_753_580));
-    try std.testing.expectEqual(Address.fromU256(0x6bbe78ee9e474842dbd4ab4987b3cefe88426a92), MAINNET_SPEC.base_fee_sink.collector);
-    try std.testing.expectEqual(Address.fromU256(0x1559000000000000000000000000000000000000), CHIADO_SPEC.base_fee_sink.collector);
+    try std.testing.expectEqual(
+        Address.fromU256(0x6bbe78ee9e474842dbd4ab4987b3cefe88426a92),
+        MAINNET_SPEC.base_fee_sink.collector,
+    );
+    try std.testing.expectEqual(
+        Address.fromU256(0x1559000000000000000000000000000000000000),
+        CHIADO_SPEC.base_fee_sink.collector,
+    );
 }

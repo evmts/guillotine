@@ -1,3 +1,6 @@
+//! Call execution result (`CallResult`), logs, access records, and optional execution traces.
+//!
+//! Manages ownership, cloning, and deallocation for arena-to-caller result handoff.
 pub fn CallResult(config: anytype) type {
     // We can add config-specific customizations here in the future
     _ = config; // Currently unused but reserved for future enhancements
@@ -168,13 +171,22 @@ pub fn CallResult(config: anytype) type {
             const logs_copy = try cloneLogs(allocator, self.logs);
             errdefer freeLogs(allocator, logs_copy);
 
-            const selfdestructs_copy = if (self.selfdestructs.len == 0) &.{} else try allocator.dupe(SelfDestructRecord, self.selfdestructs);
+            const selfdestructs_copy = if (self.selfdestructs.len == 0)
+                &.{}
+            else
+                try allocator.dupe(SelfDestructRecord, self.selfdestructs);
             errdefer allocator.free(selfdestructs_copy);
 
-            const accessed_addresses_copy = if (self.accessed_addresses.len == 0) &.{} else try allocator.dupe(Address, self.accessed_addresses);
+            const accessed_addresses_copy = if (self.accessed_addresses.len == 0)
+                &.{}
+            else
+                try allocator.dupe(Address, self.accessed_addresses);
             errdefer allocator.free(accessed_addresses_copy);
 
-            const accessed_storage_copy = if (self.accessed_storage.len == 0) &.{} else try allocator.dupe(StorageAccess, self.accessed_storage);
+            const accessed_storage_copy = if (self.accessed_storage.len == 0)
+                &.{}
+            else
+                try allocator.dupe(StorageAccess, self.accessed_storage);
             errdefer allocator.free(accessed_storage_copy);
 
             const error_info_copy: ?[]const u8 = if (self.error_info) |info| try allocator.dupe(u8, info) else null;
@@ -721,10 +733,22 @@ test "call result with self destructs" {
     result.selfdestructs = &selfdestructs;
 
     try std.testing.expectEqual(@as(usize, 2), result.selfdestructs.len);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) }, result.selfdestructs[0].contract);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) }, result.selfdestructs[0].beneficiary);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x33} ++ @as([19]u8, @splat(0)) }, result.selfdestructs[1].contract);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) }, result.selfdestructs[1].beneficiary);
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) },
+        result.selfdestructs[0].contract,
+    );
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) },
+        result.selfdestructs[0].beneficiary,
+    );
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x33} ++ @as([19]u8, @splat(0)) },
+        result.selfdestructs[1].contract,
+    );
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) },
+        result.selfdestructs[1].beneficiary,
+    );
 }
 
 test "call result with accessed addresses" {
@@ -738,9 +762,18 @@ test "call result with accessed addresses" {
     result.accessed_addresses = &accessed_addresses;
 
     try std.testing.expectEqual(@as(usize, 3), result.accessed_addresses.len);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0xAA} ++ @as([19]u8, @splat(0)) }, result.accessed_addresses[0]);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0xBB} ++ @as([19]u8, @splat(0)) }, result.accessed_addresses[1]);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0xCC} ++ @as([19]u8, @splat(0)) }, result.accessed_addresses[2]);
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0xAA} ++ @as([19]u8, @splat(0)) },
+        result.accessed_addresses[0],
+    );
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0xBB} ++ @as([19]u8, @splat(0)) },
+        result.accessed_addresses[1],
+    );
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0xCC} ++ @as([19]u8, @splat(0)) },
+        result.accessed_addresses[2],
+    );
 }
 
 test "call result with accessed storage" {
@@ -759,9 +792,15 @@ test "call result with accessed storage" {
     result.accessed_storage = &accessed_storage;
 
     try std.testing.expectEqual(@as(usize, 2), result.accessed_storage.len);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) }, result.accessed_storage[0].address);
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) },
+        result.accessed_storage[0].address,
+    );
     try std.testing.expectEqual(@as(u256, 0x1234), result.accessed_storage[0].slot);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) }, result.accessed_storage[1].address);
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) },
+        result.accessed_storage[1].address,
+    );
     try std.testing.expectEqual(@as(u256, 0xABCDEF), result.accessed_storage[1].slot);
 }
 
@@ -795,7 +834,12 @@ test "trace step memory management" {
     var reads = try allocator.alloc(TraceStep.StorageRead, 1);
     reads[0] = TraceStep.StorageRead{ .address = ZERO_ADDRESS, .slot = 0x100, .value = 0x200 };
     var writes = try allocator.alloc(TraceStep.StorageWrite, 1);
-    writes[0] = TraceStep.StorageWrite{ .address = .{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) }, .slot = 0x300, .old_value = 0x400, .new_value = 0x500 };
+    writes[0] = TraceStep.StorageWrite{
+        .address = .{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) },
+        .slot = 0x300,
+        .old_value = 0x400,
+        .new_value = 0x500,
+    };
     step.storage_reads = reads;
     step.storage_writes = writes;
 
@@ -817,7 +861,10 @@ test "trace step memory management" {
     try std.testing.expectEqual(@as(u256, 0x200), step.storage_reads[0].value);
 
     try std.testing.expectEqual(@as(usize, 1), step.storage_writes.len);
-    try std.testing.expectEqual(Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) }, step.storage_writes[0].address);
+    try std.testing.expectEqual(
+        Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) },
+        step.storage_writes[0].address,
+    );
     try std.testing.expectEqual(@as(u256, 0x300), step.storage_writes[0].slot);
     try std.testing.expectEqual(@as(u256, 0x400), step.storage_writes[0].old_value);
     try std.testing.expectEqual(@as(u256, 0x500), step.storage_writes[0].new_value);
@@ -876,7 +923,10 @@ test "log struct comprehensive" {
     const allocator = std.testing.allocator;
 
     // Test log with maximum topics (typically 4 in EVM)
-    const topics = try allocator.dupe(u256, &[_]u256{ 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444 });
+    const topics = try allocator.dupe(
+        u256,
+        &[_]u256{ 0x1111111111111111, 0x2222222222222222, 0x3333333333333333, 0x4444444444444444 },
+    );
     defer allocator.free(topics);
 
     const data = try allocator.dupe(u8, "This is a comprehensive test of log data with various characters: !@#$%^&*()");
@@ -1091,7 +1141,12 @@ fn sweepFixture(trace_allocator: std.mem.Allocator) !DefaultCallResult {
                 .stack = &[_]u256{ 1, 2 },
                 .memory = "mem",
                 .storage_reads = &[_]TraceStep.StorageRead{.{ .address = ZERO_ADDRESS, .slot = 1, .value = 2 }},
-                .storage_writes = &[_]TraceStep.StorageWrite{.{ .address = ZERO_ADDRESS, .slot = 1, .old_value = 2, .new_value = 3 }},
+                .storage_writes = &[_]TraceStep.StorageWrite{.{
+                    .address = ZERO_ADDRESS,
+                    .slot = 1,
+                    .old_value = 2,
+                    .new_value = 3,
+                }},
             },
             .{
                 .pc = 2,
@@ -1101,7 +1156,12 @@ fn sweepFixture(trace_allocator: std.mem.Allocator) !DefaultCallResult {
                 .stack = &[_]u256{9},
                 .memory = "more memory",
                 .storage_reads = &.{},
-                .storage_writes = &[_]TraceStep.StorageWrite{.{ .address = ZERO_ADDRESS, .slot = 4, .old_value = 0, .new_value = 1 }},
+                .storage_writes = &[_]TraceStep.StorageWrite{.{
+                    .address = ZERO_ADDRESS,
+                    .slot = 4,
+                    .old_value = 0,
+                    .new_value = 1,
+                }},
             },
         };
     };

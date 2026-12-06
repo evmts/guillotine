@@ -507,7 +507,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const src_off = sp[1];
             const len = sp[2];
             if (strict_bounds) {
-                if (src_off > source.len or len > source.len or @as(usize, @intCast(src_off)) + @as(usize, @intCast(len)) > source.len) {
+                const out_of_bounds = src_off > source.len or
+                    len > source.len or
+                    @as(usize, @intCast(src_off)) + @as(usize, @intCast(len)) > source.len;
+                if (out_of_bounds) {
                     return runOp(ctx, op, true);
                 }
             }
@@ -1461,7 +1464,15 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
-                const outcome = evm.executeNestedStaticCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                const outcome = evm.executeNestedStaticCode(
+                    frame.contract_address,
+                    addr,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                );
                 syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[5] = @intFromBool(outcome.success);
@@ -1524,7 +1535,15 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
-                const outcome = evm.executeNestedCallCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                const outcome = evm.executeNestedCallCode(
+                    frame.contract_address,
+                    addr,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                );
                 syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[6] = @intFromBool(outcome.success);
@@ -1995,9 +2014,18 @@ test "evm_bridge: Tier 2 JIT direct trampolines match Tier 1 on storage, memory,
     for ([_]*Database{ &db_jit, &db_ref }) |db| {
         const mh = try db.set_code(main_code.items);
         const sh = try db.set_code(&sub_code);
-        try db.set_account(main_addr.bytes, .{ .balance = 7_777, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
-        try db.set_account(sub_addr.bytes, .{ .balance = 3_333, .nonce = 1, .code_hash = sh, .storage_root = @splat(0) });
-        try db.set_account(caller.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+        try db.set_account(
+            main_addr.bytes,
+            .{ .balance = 7_777, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) },
+        );
+        try db.set_account(
+            sub_addr.bytes,
+            .{ .balance = 3_333, .nonce = 1, .code_hash = sh, .storage_root = @splat(0) },
+        );
+        try db.set_account(
+            caller.bytes,
+            .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+        );
     }
 
     var vm_jit = try JitEvm.init(allocator, &db_jit, block_info, tx_ctx, 0, caller);
@@ -2007,9 +2035,21 @@ test "evm_bridge: Tier 2 JIT direct trampolines match Tier 1 on storage, memory,
 
     // Call twice so the second call is guaranteed hot on Tier 2 JIT even if threshold/compile warms on call 1.
     for (0..2) |_| {
-        var r_jit = vm_jit.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 500_000 } });
+        var r_jit = vm_jit.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 0,
+            .input = &.{},
+            .gas = 500_000,
+        } });
         defer r_jit.deinit(allocator);
-        var r_ref = vm_ref.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 500_000 } });
+        var r_ref = vm_ref.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 0,
+            .input = &.{},
+            .gas = 500_000,
+        } });
         defer r_ref.deinit(allocator);
 
         try testing.expect(r_ref.success);

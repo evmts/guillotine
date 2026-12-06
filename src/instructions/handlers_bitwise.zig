@@ -1,3 +1,4 @@
+//! Bitwise and shift opcode handlers (AND, OR, XOR, NOT, BYTE, SHL, SHR, SAR, CLZ).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");

@@ -1,3 +1,4 @@
+//! Inline metadata item types embedded in the dispatch schedule (jump targets, block gas, immediates).
 const std = @import("std");
 const verified_ops = @import("../core/verified_ops.zig");
 

@@ -1,3 +1,4 @@
+//! Transaction, call, and contract lifecycle trace event definitions.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

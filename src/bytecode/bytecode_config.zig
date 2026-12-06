@@ -1,3 +1,4 @@
+//! Comptime configuration (`BytecodeConfig`) controlling bytecode size limits, safety counters, and fusion profiles.
 const std = @import("std");
 const builtin = @import("builtin");
 const SafetyCounter = @import("../internal/safety_counter.zig").SafetyCounter;
@@ -125,7 +126,10 @@ test "bytecode config pc type covers initcode" {
     comptime big_initcode.validate();
 
     // The headroom sum is computed wide: the largest sizes do not wrap it.
-    const max_config = comptime BytecodeConfig{ .max_bytecode_size = std.math.maxInt(u32), .max_initcode_size = std.math.maxInt(u32) };
+    const max_config = comptime BytecodeConfig{
+        .max_bytecode_size = std.math.maxInt(u32),
+        .max_initcode_size = std.math.maxInt(u32),
+    };
     try std.testing.expectEqual(u32, max_config.PcType());
     comptime max_config.validate();
 }

@@ -191,7 +191,12 @@ test "op-geth TestCalcBaseFeeOptimismHolocene vectors" {
         var buf: [JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
         const extra = encodeExtraData(&buf, .{ .denominator = case.denominator, .elasticity = case.elasticity });
         try testing.expectEqual(HOLOCENE_EXTRA_DATA_LEN, extra.len);
-        const parent = Parent{ .gas_limit = 30_000_000, .gas_used = case.used, .base_fee = 10_000_000, .extra_data = extra };
+        const parent = Parent{
+            .gas_limit = 30_000_000,
+            .gas_used = case.used,
+            .base_fee = 10_000_000,
+            .extra_data = extra,
+        };
         try testing.expectEqual(case.expected, try nextBaseFee(op_constants, .HOLOCENE, .HOLOCENE, parent));
         try testing.expectEqual(case.expected, try nextBaseFee(op_constants, .ISTHMUS, .JOVIAN, parent));
     }
@@ -202,21 +207,65 @@ test "op-geth TestCalcBaseFeeJovian vectors" {
     const cases = [_]struct { base: u256, used: u64, blob: u64, jovian: bool, min: u64, expected: u256 }{
         .{ .base = 1, .used = target - 1_000_000, .blob = 0, .jovian = false, .min = 1_000_000_000, .expected = 1 },
         .{ .base = 1, .used = target, .blob = 0, .jovian = true, .min = 1_000_000_000, .expected = 1_000_000_000 },
-        .{ .base = 1, .used = target + 1_000_000, .blob = 0, .jovian = true, .min = 1_000_000_000, .expected = 1_000_000_000 },
-        .{ .base = 2_000_000_000, .used = target + 10_000_000, .blob = 0, .jovian = true, .min = 1_000_000_000, .expected = 2_040_000_000 },
-        .{ .base = 1, .used = target - 1_000_000, .blob = 0, .jovian = true, .min = 1_000_000_000, .expected = 1_000_000_000 },
-        .{ .base = 2_097_152, .used = target - 1_000_000, .blob = 0, .jovian = true, .min = 2_000_000, .expected = 2_092_958 },
+        .{
+            .base = 1,
+            .used = target + 1_000_000,
+            .blob = 0,
+            .jovian = true,
+            .min = 1_000_000_000,
+            .expected = 1_000_000_000,
+        },
+        .{
+            .base = 2_000_000_000,
+            .used = target + 10_000_000,
+            .blob = 0,
+            .jovian = true,
+            .min = 1_000_000_000,
+            .expected = 2_040_000_000,
+        },
+        .{
+            .base = 1,
+            .used = target - 1_000_000,
+            .blob = 0,
+            .jovian = true,
+            .min = 1_000_000_000,
+            .expected = 1_000_000_000,
+        },
+        .{
+            .base = 2_097_152,
+            .used = target - 1_000_000,
+            .blob = 0,
+            .jovian = true,
+            .min = 2_000_000,
+            .expected = 2_092_958,
+        },
         .{ .base = 10_000, .used = target - 1, .blob = 0, .jovian = true, .min = 10_000, .expected = 10_000 },
         .{ .base = 10_000, .used = target + 1, .blob = 0, .jovian = true, .min = 10_000, .expected = 10_001 },
         .{ .base = 10_000, .used = target, .blob = 30_000_000, .jovian = false, .min = 1_000_000, .expected = 10_000 },
         .{ .base = 10_000, .used = target, .blob = target + 1, .jovian = true, .min = 10_000, .expected = 10_001 },
-        .{ .base = 2_000_000_000, .used = target, .blob = target + 10_000_000, .jovian = true, .min = 1_000_000_000, .expected = 2_040_000_000 },
+        .{
+            .base = 2_000_000_000,
+            .used = target,
+            .blob = target + 10_000_000,
+            .jovian = true,
+            .min = 1_000_000_000,
+            .expected = 2_040_000_000,
+        },
     };
     for (cases) |case| {
         var buf: [JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
         // A pre-Jovian (Isthmus) parent carries Holocene extraData without a minimum.
-        const extra = encodeExtraData(&buf, .{ .denominator = 50, .elasticity = 3, .min_base_fee = if (case.jovian) case.min else null });
-        const parent = Parent{ .gas_limit = 30_000_000, .gas_used = case.used, .blob_gas_used = case.blob, .base_fee = case.base, .extra_data = extra };
+        const extra = encodeExtraData(
+            &buf,
+            .{ .denominator = 50, .elasticity = 3, .min_base_fee = if (case.jovian) case.min else null },
+        );
+        const parent = Parent{
+            .gas_limit = 30_000_000,
+            .gas_used = case.used,
+            .blob_gas_used = case.blob,
+            .base_fee = case.base,
+            .extra_data = extra,
+        };
         const parent_spec: OpSpecId = if (case.jovian) .JOVIAN else .ISTHMUS;
         try testing.expectEqual(case.expected, try nextBaseFee(op_constants, parent_spec, .JOVIAN, parent));
     }
@@ -258,7 +307,12 @@ test "Jovian extraData: version 1, 17 bytes, big-endian min base fee" {
 test "nextBaseFee fails closed on malformed parents" {
     const holocene = Parent{ .gas_limit = 30_000_000, .gas_used = 1, .base_fee = 1, .extra_data = &.{} };
     try testing.expectError(error.InvalidExtraDataLength, nextBaseFee(op_constants, .HOLOCENE, .HOLOCENE, holocene));
-    const jovian = Parent{ .gas_limit = 30_000_000, .gas_used = 1, .base_fee = 1, .extra_data = &.{ 1, 0, 0, 0, 50, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    const jovian = Parent{
+        .gas_limit = 30_000_000,
+        .gas_used = 1,
+        .base_fee = 1,
+        .extra_data = &.{ 1, 0, 0, 0, 50, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
     try testing.expectError(error.MissingBlobGasUsed, nextBaseFee(op_constants, .JOVIAN, .JOVIAN, jovian));
     const tiny = Parent{ .gas_limit = 5, .gas_used = 1, .base_fee = 1 };
     try testing.expectError(error.ZeroGasTarget, nextBaseFee(op_constants, .CANYON, .CANYON, tiny));

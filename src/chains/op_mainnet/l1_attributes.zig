@@ -259,7 +259,12 @@ pub fn apply(db: anytype, decoded: Decoded) !void {
 
 /// The L1 attributes deposit of a block at `fork`: from the depositor account to
 /// `L1Block`, no mint, no value. `source_hash` comes from the derivation pipeline.
-pub fn depositTransaction(fork: OpFork, calldata: []const u8, source_hash: [32]u8, base_fee: u256) executor.Transaction {
+pub fn depositTransaction(
+    fork: OpFork,
+    calldata: []const u8,
+    source_hash: [32]u8,
+    base_fee: u256,
+) executor.Transaction {
     const system = fork.isBefore(.REGOLITH);
     return .{
         .sender = op.system_contracts.DEPOSITOR_ACCOUNT,

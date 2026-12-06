@@ -1,3 +1,4 @@
+//! Human-readable formatting and debug visualization for compiled dispatch schedules.
 const std = @import("std");
 const Opcode = @import("../opcodes/opcode_data.zig").Opcode;
 const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic;
@@ -173,7 +174,11 @@ pub fn pretty_print(
 
     // Header
     try output.print(allocator, "{s}=== EVM Dispatch Instruction Stream ==={s}\n", .{ Colors.bold, Colors.reset });
-    try output.print(allocator, "{s}Original bytecode: {} bytes, Dispatch items: {}{s}\n\n", .{ Colors.dim, actual_bytecode.runtime_code.len, schedule.len, Colors.reset });
+    try output.print(
+        allocator,
+        "{s}Original bytecode: {} bytes, Dispatch items: {}{s}\n\n",
+        .{ Colors.dim, actual_bytecode.runtime_code.len, schedule.len, Colors.reset },
+    );
 
     // Display validation errors if any
     if (debug_info.validation_errors.items.len > 0) {
@@ -199,7 +204,11 @@ pub fn pretty_print(
             const opcode_byte = runtime_code[bytecode_pc];
 
             // Show PC and hex
-            try output.print(allocator, "{s}0x{x:0>4}:{s} {s}{x:0>2}{s}", .{ Colors.cyan, bytecode_pc, Colors.reset, Colors.dim, opcode_byte, Colors.reset });
+            try output.print(
+                allocator,
+                "{s}0x{x:0>4}:{s} {s}{x:0>2}{s}",
+                .{ Colors.cyan, bytecode_pc, Colors.reset, Colors.dim, opcode_byte, Colors.reset },
+            );
 
             // Try to interpret the opcode
             if (std.enums.fromInt(Opcode, opcode_byte)) |opcode| {
@@ -218,7 +227,11 @@ pub fn pretty_print(
                             value = (value << 8) | runtime_code[i];
                             try output.print(allocator, "{x:0>2}", .{runtime_code[i]});
                         }
-                        try output.print(allocator, "{s} {s}(0x{x}){s}", .{ Colors.reset, Colors.dim, value, Colors.reset });
+                        try output.print(
+                            allocator,
+                            "{s} {s}(0x{x}){s}",
+                            .{ Colors.reset, Colors.dim, value, Colors.reset },
+                        );
 
                         bytecode_pc = end_pc;
                         continue;
@@ -265,7 +278,11 @@ pub fn pretty_print(
                     try output.print(allocator, "{s}FIRST_BLOCK_GAS{s}", .{ Colors.bright_cyan, Colors.reset });
                     if (entry.metadata) |meta| {
                         if (meta == .first_block_gas) {
-                            try output.print(allocator, " {s}gas={}{s}", .{ Colors.dim, meta.first_block_gas.gas, Colors.reset });
+                            try output.print(
+                                allocator,
+                                " {s}gas={}{s}",
+                                .{ Colors.dim, meta.first_block_gas.gas, Colors.reset },
+                            );
                         }
                     }
                 },
@@ -276,9 +293,17 @@ pub fn pretty_print(
                             const target_pc = meta.jump_dest.target_pc orelse 0;
                             if (target_pc > 0) {
                                 if (debug_info.pc_to_schedule_map.get(target_pc)) |target_idx| {
-                                    try output.print(allocator, " {s}→ PC=0x{x:0>4} (Schedule[{}]){s}", .{ Colors.dim, target_pc, target_idx, Colors.reset });
+                                    try output.print(
+                                        allocator,
+                                        " {s}→ PC=0x{x:0>4} (Schedule[{}]){s}",
+                                        .{ Colors.dim, target_pc, target_idx, Colors.reset },
+                                    );
                                 } else {
-                                    try output.print(allocator, " {s}→ PC=0x{x:0>4}{s}", .{ Colors.dim, target_pc, Colors.reset });
+                                    try output.print(
+                                        allocator,
+                                        " {s}→ PC=0x{x:0>4}{s}",
+                                        .{ Colors.dim, target_pc, Colors.reset },
+                                    );
                                 }
                             }
                         }
@@ -288,7 +313,11 @@ pub fn pretty_print(
                     try output.print(allocator, "{s}PUSH_INLINE{s}", .{ Colors.green, Colors.reset });
                     if (entry.metadata) |meta| {
                         if (meta == .push_inline) {
-                            try output.print(allocator, " {s}value=0x{x}{s}", .{ Colors.dim, meta.push_inline.value, Colors.reset });
+                            try output.print(
+                                allocator,
+                                " {s}value=0x{x}{s}",
+                                .{ Colors.dim, meta.push_inline.value, Colors.reset },
+                            );
                         }
                     }
                 },
@@ -304,7 +333,11 @@ pub fn pretty_print(
                         if (meta == .jump_static) {
                             const target_pc = meta.jump_static.target_pc orelse 0;
                             if (target_pc > 0) {
-                                try output.print(allocator, " {s}→ PC=0x{x:0>4}{s}", .{ Colors.dim, target_pc, Colors.reset });
+                                try output.print(
+                                    allocator,
+                                    " {s}→ PC=0x{x:0>4}{s}",
+                                    .{ Colors.dim, target_pc, Colors.reset },
+                                );
                             }
                         }
                     }
@@ -327,7 +360,11 @@ pub fn pretty_print(
         // Fallback to simple display if no debug entries
         var i: usize = 0;
         while (i < schedule.len) {
-            try output.print(allocator, "{s}[{d:3}]:{s} {s}@{*}{s} ", .{ Colors.dim, i, Colors.reset, Colors.cyan, &schedule[i], Colors.reset });
+            try output.print(
+                allocator,
+                "{s}[{d:3}]:{s} {s}@{*}{s} ",
+                .{ Colors.dim, i, Colors.reset, Colors.cyan, &schedule[i], Colors.reset },
+            );
             try output.print(allocator, "{s}ITEM{s}\n", .{ Colors.blue, Colors.reset });
             i += 1;
         }
@@ -339,7 +376,11 @@ pub fn pretty_print(
     const total_items = schedule.len;
 
     try output.print(allocator, "{s}Total dispatch items: {}{s}\n", .{ Colors.dim, total_items, Colors.reset });
-    try output.print(allocator, "{s}Compression ratio: {d:.2}x (bytecode:{} -> dispatch:{}){s}\n", .{ Colors.dim, if (schedule.len > 0) @as(f64, @floatFromInt(actual_bytecode.runtime_code.len)) / @as(f64, @floatFromInt(schedule.len)) else 0.0, actual_bytecode.runtime_code.len, schedule.len, Colors.reset });
+    try output.print(
+        allocator,
+        "{s}Compression ratio: {d:.2}x (bytecode:{} -> dispatch:{}){s}\n",
+        .{ Colors.dim, if (schedule.len > 0) @as(f64, @floatFromInt(actual_bytecode.runtime_code.len)) / @as(f64, @floatFromInt(schedule.len)) else 0.0, actual_bytecode.runtime_code.len, schedule.len, Colors.reset },
+    );
 
     return output.toOwnedSlice(allocator);
 }
@@ -430,7 +471,12 @@ pub fn getDebugInfo(
 
     const DebugInfo = DispatchDebugInfo(FrameType);
     var debug_info = DebugInfo{
-        .handler_map = std.hash_map.HashMap(*const anyopaque, DebugInfo.OpcodeInfo, std.hash_map.AutoContext(*const anyopaque), 80).init(allocator),
+        .handler_map = std.hash_map.HashMap(
+            *const anyopaque,
+            DebugInfo.OpcodeInfo,
+            std.hash_map.AutoContext(*const anyopaque),
+            80,
+        ).init(allocator),
         .schedule_entries = &.{},
         .validation_errors = std.ArrayList(DebugInfo.ValidationError).empty,
         .pc_to_schedule_map = std.hash_map.HashMap(u32, usize, std.hash_map.AutoContext(u32), 80).init(allocator),
@@ -482,7 +528,11 @@ pub fn getDebugInfo(
     const first_block = FrameType.Dispatch.calculateFirstBlockInfo(bytecode);
     const expects_first_block = first_block.gas > 0 or first_block.min_stack > 0 or first_block.max_stack > 0;
     if (schedule_idx < schedule_items.len) {
-        if (kindOf(Item, schedule_items[schedule_idx], if (expects_first_block) .first_block_gas else .opcode_handler) == .first_block_gas) {
+        if (kindOf(
+            Item,
+            schedule_items[schedule_idx],
+            if (expects_first_block) .first_block_gas else .opcode_handler,
+        ) == .first_block_gas) {
             const gas_value = schedule_items[schedule_idx].first_block_gas.gas;
             try entries.append(allocator, .{
                 .schedule_index = schedule_idx,
@@ -511,13 +561,27 @@ pub fn getDebugInfo(
         switch (op_data) {
             .regular => |data| {
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "opcode handler", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "opcode handler",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 const item = schedule_items[schedule_idx];
                 if (kindOf(Item, item, .opcode_handler) != .opcode_handler) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected opcode handler", "opcode_handler", @tagName(kindOf(Item, item, .opcode_handler)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected opcode handler",
+                        "opcode_handler",
+                        @tagName(kindOf(Item, item, .opcode_handler)),
+                    );
                     try entries.append(allocator, .{
                         .schedule_index = schedule_idx,
                         .pc = @intCast(bytecode_pc),
@@ -538,7 +602,14 @@ pub fn getDebugInfo(
                     if (handler_info) |info| {
                         if (info.opcode != expected_opcode) {
                             validation_status = .handler_mismatch;
-                            try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Handler mismatch", @tagName(expected_opcode), info.name);
+                            try addValidationError(
+                                &debug_info,
+                                schedule_idx,
+                                bytecode_pc,
+                                "Handler mismatch",
+                                @tagName(expected_opcode),
+                                info.name,
+                            );
                         }
                     }
 
@@ -584,14 +655,28 @@ pub fn getDebugInfo(
 
             .push => |data| {
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "push handler", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "push handler",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 // Expect push handler
                 const handler_item = schedule_items[schedule_idx];
                 if (kindOf(Item, handler_item, .opcode_handler) != .opcode_handler) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected push handler", "opcode_handler", @tagName(kindOf(Item, handler_item, .opcode_handler)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected push handler",
+                        "opcode_handler",
+                        @tagName(kindOf(Item, handler_item, .opcode_handler)),
+                    );
                 } else {
                     const handler_ptr = @as(*const anyopaque, @ptrCast(handler_item.opcode_handler));
                     const handler_info = debug_info.handler_map.get(handler_ptr);
@@ -619,14 +704,28 @@ pub fn getDebugInfo(
                 var limb: u8 = 0;
                 while (limb < limbs) : (limb += 1) {
                     if (schedule_idx >= schedule_items.len) {
-                        try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "push metadata", "end of schedule");
+                        try addValidationError(
+                            &debug_info,
+                            schedule_idx,
+                            bytecode_pc,
+                            "Schedule underrun",
+                            "push metadata",
+                            "end of schedule",
+                        );
                         break;
                     }
 
                     const metadata_item = schedule_items[schedule_idx];
                     const kind = kindOf(Item, metadata_item, .push_inline);
                     if (kind != .push_inline) {
-                        try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected push metadata", "push_inline", @tagName(kind));
+                        try addValidationError(
+                            &debug_info,
+                            schedule_idx,
+                            bytecode_pc,
+                            "Expected push metadata",
+                            "push_inline",
+                            @tagName(kind),
+                        );
                     } else {
                         const meta = metadata_item.push_inline;
                         const shift: u8 = @intCast(@as(u16, limb) * 64);
@@ -642,7 +741,15 @@ pub fn getDebugInfo(
                             .validation_status = if (meta.value == expected_limb) .valid else .metadata_mismatch,
                         });
                         if (meta.value != expected_limb) {
-                            try addFormattedValidationError(&debug_info, schedule_idx, bytecode_pc, "Push value mismatch", "0x{x}", expected_limb, meta.value);
+                            try addFormattedValidationError(
+                                &debug_info,
+                                schedule_idx,
+                                bytecode_pc,
+                                "Push value mismatch",
+                                "0x{x}",
+                                expected_limb,
+                                meta.value,
+                            );
                         }
                     }
                     schedule_idx += 1;
@@ -654,14 +761,28 @@ pub fn getDebugInfo(
                 try debug_info.jumpdest_map.put(@intCast(bytecode_pc), schedule_idx);
 
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "jumpdest handler", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "jumpdest handler",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 // Expect jumpdest handler
                 const handler_item = schedule_items[schedule_idx];
                 if (kindOf(Item, handler_item, .opcode_handler) != .opcode_handler) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected jumpdest handler", "opcode_handler", @tagName(kindOf(Item, handler_item, .opcode_handler)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected jumpdest handler",
+                        "opcode_handler",
+                        @tagName(kindOf(Item, handler_item, .opcode_handler)),
+                    );
                 } else {
                     const handler_ptr = @as(*const anyopaque, @ptrCast(handler_item.opcode_handler));
                     const handler_info = debug_info.handler_map.get(handler_ptr);
@@ -684,13 +805,27 @@ pub fn getDebugInfo(
 
                 // Expect jump_dest metadata
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "jump_dest metadata", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "jump_dest metadata",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 const metadata_item = schedule_items[schedule_idx];
                 if (kindOf(Item, metadata_item, .jump_dest) != .jump_dest) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected jump_dest metadata", "jump_dest", @tagName(kindOf(Item, metadata_item, .jump_dest)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected jump_dest metadata",
+                        "jump_dest",
+                        @tagName(kindOf(Item, metadata_item, .jump_dest)),
+                    );
                 } else {
                     const meta = metadata_item.jump_dest;
                     try entries.append(allocator, .{
@@ -717,13 +852,27 @@ pub fn getDebugInfo(
 
             .push_jump_fusion, .push_jumpi_fusion => {
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "fusion handler", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "fusion handler",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 const handler_item = schedule_items[schedule_idx];
                 if (kindOf(Item, handler_item, .opcode_handler) != .opcode_handler) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected fusion handler", "opcode_handler", @tagName(kindOf(Item, handler_item, .opcode_handler)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected fusion handler",
+                        "opcode_handler",
+                        @tagName(kindOf(Item, handler_item, .opcode_handler)),
+                    );
                 } else {
                     const handler_ptr = @as(*const anyopaque, @ptrCast(handler_item.opcode_handler));
                     const handler_info = debug_info.handler_map.get(handler_ptr);
@@ -750,13 +899,27 @@ pub fn getDebugInfo(
 
                 // Expect jump_static metadata
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "jump_static metadata", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "jump_static metadata",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 const metadata_item = schedule_items[schedule_idx];
                 if (kindOf(Item, metadata_item, .jump_static) != .jump_static) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected jump_static metadata", "jump_static", @tagName(kindOf(Item, metadata_item, .jump_static)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected jump_static metadata",
+                        "jump_static",
+                        @tagName(kindOf(Item, metadata_item, .jump_static)),
+                    );
                 } else {
                     const meta = metadata_item.jump_static;
                     // Try to find target schedule index from dispatch pointer
@@ -806,7 +969,15 @@ pub fn getDebugInfo(
                     });
 
                     if (target_pc != expected_target) {
-                        try addFormattedValidationError(&debug_info, schedule_idx, bytecode_pc, "Jump target mismatch", "PC=0x{x}", pushed_target, target_pc orelse 0);
+                        try addFormattedValidationError(
+                            &debug_info,
+                            schedule_idx,
+                            bytecode_pc,
+                            "Jump target mismatch",
+                            "PC=0x{x}",
+                            pushed_target,
+                            target_pc orelse 0,
+                        );
                     }
                 }
                 // The target cursor, the target block's metadata and, for JUMPI,
@@ -830,13 +1001,27 @@ pub fn getDebugInfo(
             .push_add_dup1,
             => {
                 if (schedule_idx >= schedule_items.len) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "fusion handler", "end of schedule");
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Schedule underrun",
+                        "fusion handler",
+                        "end of schedule",
+                    );
                     break;
                 }
 
                 const handler_item = schedule_items[schedule_idx];
                 if (kindOf(Item, handler_item, .opcode_handler) != .opcode_handler) {
-                    try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected fusion handler", "opcode_handler", @tagName(kindOf(Item, handler_item, .opcode_handler)));
+                    try addValidationError(
+                        &debug_info,
+                        schedule_idx,
+                        bytecode_pc,
+                        "Expected fusion handler",
+                        "opcode_handler",
+                        @tagName(kindOf(Item, handler_item, .opcode_handler)),
+                    );
                     try entries.append(allocator, .{
                         .schedule_index = schedule_idx,
                         .pc = @intCast(bytecode_pc),
@@ -950,7 +1135,11 @@ pub fn getDebugInfo(
         // A static conditional jump enters its fall-through block itself.
         const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi or
             op_data == .compare_jumpi;
-        if (!enters_own_successor and try FrameType.Dispatch.blockBeginFollows(bytecode_iter.bytecode, bytecode_pc, bytecode_iter.pc)) {
+        if (!enters_own_successor and try FrameType.Dispatch.blockBeginFollows(
+            bytecode_iter.bytecode,
+            bytecode_pc,
+            bytecode_iter.pc,
+        )) {
             if (schedule_idx + 1 < schedule_items.len) {
                 const handler_item = schedule_items[schedule_idx];
                 if (kindOf(Item, handler_item, .opcode_handler) == .opcode_handler) {
@@ -1026,14 +1215,25 @@ pub fn getDebugInfo(
 
     debug_info.schedule_entries = try entries.toOwnedSlice(allocator);
 
-    log.debug("getDebugInfo: Completed analysis. Found {} entries, {} errors", .{ debug_info.schedule_entries.len, debug_info.validation_errors.items.len });
+    log.debug(
+        "getDebugInfo: Completed analysis. Found {} entries, {} errors",
+        .{ debug_info.schedule_entries.len, debug_info.validation_errors.items.len },
+    );
 
     return debug_info;
 }
 
 /// Record a validation error whose `expected` and `actual` texts are formatted here
 /// with `fmt` and owned by `debug_info` (freed in `DebugInfo.deinit`).
-fn addFormattedValidationError(debug_info: anytype, schedule_idx: usize, pc: anytype, message: []const u8, comptime fmt: []const u8, expected: anytype, actual: anytype) !void {
+fn addFormattedValidationError(
+    debug_info: anytype,
+    schedule_idx: usize,
+    pc: anytype,
+    message: []const u8,
+    comptime fmt: []const u8,
+    expected: anytype,
+    actual: anytype,
+) !void {
     const allocator = debug_info.allocator;
     const expected_text = try std.fmt.allocPrint(allocator, fmt, .{expected});
     errdefer allocator.free(expected_text);
@@ -1049,7 +1249,14 @@ fn addFormattedValidationError(debug_info: anytype, schedule_idx: usize, pc: any
     });
 }
 
-fn addValidationError(debug_info: anytype, schedule_idx: usize, pc: anytype, message: []const u8, expected: []const u8, actual: []const u8) !void {
+fn addValidationError(
+    debug_info: anytype,
+    schedule_idx: usize,
+    pc: anytype,
+    message: []const u8,
+    expected: []const u8,
+    actual: []const u8,
+) !void {
     try debug_info.validation_errors.append(debug_info.allocator, .{
         .schedule_index = schedule_idx,
         .pc = if (@TypeOf(pc) == u32) pc else @as(u32, @intCast(pc)),

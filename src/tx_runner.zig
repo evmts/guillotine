@@ -434,7 +434,11 @@ fn settlePostExecution(
     if (!tx.disable_balance_check) {
         if (effective_price > 0 and tx.gas_limit > gas_used) {
             var payer_acc = (db.get_account(payer.bytes) catch return error.HostFailure) orelse Account.zero();
-            payer_acc.balance = std.math.add(u256, payer_acc.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
+            payer_acc.balance = std.math.add(
+                u256,
+                payer_acc.balance,
+                @as(u256, tx.gas_limit - gas_used) * effective_price,
+            ) catch return error.HostFailure;
             db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
         }
 
@@ -661,7 +665,11 @@ pub fn executeFrameTx(
     const next_nonce = std.math.add(u64, current_nonce, 1) catch return error.NonceOverflow;
 
     const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), max_price) catch return error.InsufficientBalance;
-    const actual_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch return error.InsufficientBalance;
+    const actual_gas_cost = std.math.mul(
+        u256,
+        @as(u256, tx.gas_limit),
+        effective_price,
+    ) catch return error.InsufficientBalance;
 
     const depth = db.snapshot_depth();
     _ = db.create_snapshot() catch return error.HostFailure;
@@ -1213,7 +1221,10 @@ test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, a
     const validator_b = Address{ .bytes = [_]u8{0xbb} ++ @as([19]u8, @splat(0)) };
     const zero_target = Address{ .bytes = [_]u8{0xcc} ++ @as([19]u8, @splat(0)) };
 
-    try db.set_account(validator_a.bytes, .{ .balance = 1_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try db.set_account(
+        validator_a.bytes,
+        .{ .balance = 1_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+    );
     try applyWithdrawals(&db, &[_]Withdrawal{
         .{ .address = zero_target, .amount_wei = 0 },
         .{ .address = validator_a, .amount_wei = 500 },
@@ -1224,7 +1235,10 @@ test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, a
     try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
 
     // Checked u256 addition must return error.HostFailure instead of panicking on overflow.
-    try db.set_account(validator_a.bytes, .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try db.set_account(
+        validator_a.bytes,
+        .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+    );
     try testing.expectError(error.HostFailure, applyWithdrawals(&db, &[_]Withdrawal{
         .{ .address = validator_a, .amount_wei = 10 },
     }));
@@ -1247,16 +1261,25 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
 
     var db = Database.init(allocator);
     defer db.deinit();
-    try db.set_account(alice.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try db.set_account(
+        alice.bytes,
+        .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+    );
 
     // Contract that stores calldata word 0 into slot 0 and stops.
     const store_code = [_]u8{ 0x5f, 0x35, 0x5f, 0x55, 0x00 };
     const store_hash = try db.set_code(&store_code);
-    try db.set_account(sstore_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = store_hash, .storage_root = @splat(0) });
+    try db.set_account(
+        sstore_contract.bytes,
+        .{ .balance = 0, .nonce = 1, .code_hash = store_hash, .storage_root = @splat(0) },
+    );
     // System contract writes 0xCAFE to slot 7 when called by SYSTEM_ADDRESS.
     const sys_code = [_]u8{ 0x61, 0xca, 0xfe, 0x60, 0x07, 0x55, 0x00 };
     const sys_hash = try db.set_code(&sys_code);
-    try db.set_account(sys_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = sys_hash, .storage_root = @splat(0) });
+    try db.set_account(
+        sys_contract.bytes,
+        .{ .balance = 0, .nonce = 1, .code_hash = sys_hash, .storage_root = @splat(0) },
+    );
 
     const block_info = BlockInfo{
         .chain_id = 1,

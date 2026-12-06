@@ -1,3 +1,4 @@
+//! Build-graph helper wiring Guillotine's Zig modules (`evm`, `voltaire`, `trie`, `provider`, etc.).
 const std = @import("std");
 
 pub const ModuleSet = struct {

@@ -1,3 +1,4 @@
+//! Synthetic fused control-flow opcode handlers (PUSH+JUMP, PUSH+JUMPI, static jump targets).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -37,7 +38,14 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             const s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .JUMP_TO_STATIC_LOCATION, cursor, s, gas);
-            return Jump.takeStaticJump(self, .JUMP_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, gas);
+            return Jump.takeStaticJump(
+                self,
+                .JUMP_TO_STATIC_LOCATION,
+                staticTarget(cursor[1]),
+                cursor[2].jump_dest,
+                s,
+                gas,
+            );
         }
 
         /// Conditionally jump to a statically known location without a jump table
@@ -59,7 +67,14 @@ pub fn Handlers(FrameType: type) type {
             N.before(self, .JUMPI_TO_STATIC_LOCATION, cursor, s, gas);
             const condition = s.pop_unsafe();
             if (condition != 0) {
-                return Jump.takeStaticJump(self, .JUMPI_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, gas);
+                return Jump.takeStaticJump(
+                    self,
+                    .JUMPI_TO_STATIC_LOCATION,
+                    staticTarget(cursor[1]),
+                    cursor[2].jump_dest,
+                    s,
+                    gas,
+                );
             }
             return Jump.fallThroughStaticJump(self, .JUMPI_TO_STATIC_LOCATION, cursor, cursor[3].jump_dest, s, gas);
         }

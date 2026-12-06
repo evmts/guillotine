@@ -1,3 +1,4 @@
+//! Comptime bitmask (`FusionMask`) and profile presets selecting enabled synthetic superinstructions.
 const std = @import("std");
 const OpcodeSynthetic = @import("opcode_synthetic.zig").OpcodeSynthetic;
 

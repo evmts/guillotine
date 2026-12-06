@@ -1,3 +1,4 @@
+//! Tagged union aggregating all structured EVM execution trace events.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

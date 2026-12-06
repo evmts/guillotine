@@ -1,3 +1,4 @@
+//! JSON-RPC 2.0 request serialization and response deserialization helpers.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 

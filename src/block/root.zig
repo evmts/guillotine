@@ -1,3 +1,4 @@
+//! Public exports and test root for deterministic Block-STM parallel execution.
 pub const mv_memory = @import("mv_memory.zig");
 pub const MVMemory = mv_memory.MVMemory;
 pub const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
@@ -84,7 +85,22 @@ test "Block-STM EVM block matches serial receipts and post-state for 1, 2, 4 and
         auth: []const primitives.Authorization.Authorization,
 
         pub fn initWorker(_: *@This(), alloc: std.mem.Allocator, db: *SpeculativeDb, _: usize) !Worker {
-            return Worker.init(alloc, db, .{ .number = 1, .timestamp = 0, .difficulty = 0, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 0, .prev_randao = @splat(0) }, .{ .gas_limit = gas, .coinbase = coinbase, .chain_id = 1 }, price, alice);
+            return Worker.init(
+                alloc,
+                db,
+                .{
+                    .number = 1,
+                    .timestamp = 0,
+                    .difficulty = 0,
+                    .gas_limit = 30_000_000,
+                    .coinbase = coinbase,
+                    .base_fee = 0,
+                    .prev_randao = @splat(0),
+                },
+                .{ .gas_limit = gas, .coinbase = coinbase, .chain_id = 1 },
+                price,
+                alice,
+            );
         }
 
         pub fn execute(self: *@This(), vm: anytype, _: anytype, idx: u32) !ParallelExecutor.Receipt {
@@ -135,7 +151,22 @@ test "Block-STM EVM block matches serial receipts and post-state for 1, 2, 4 and
             try db.set_account(contract[0].bytes, account);
         }
         if (threads == 0) {
-            var vm = try Serial.init(allocator, db, .{ .number = 1, .timestamp = 0, .difficulty = 0, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 0, .prev_randao = @splat(0) }, .{ .gas_limit = gas, .coinbase = coinbase, .chain_id = 1 }, price, alice);
+            var vm = try Serial.init(
+                allocator,
+                db,
+                .{
+                    .number = 1,
+                    .timestamp = 0,
+                    .difficulty = 0,
+                    .gas_limit = 30_000_000,
+                    .coinbase = coinbase,
+                    .base_fee = 0,
+                    .prev_randao = @splat(0),
+                },
+                .{ .gas_limit = gas, .coinbase = coinbase, .chain_id = 1 },
+                price,
+                alice,
+            );
             defer vm.deinit();
             for (&expected, 0..) |*receipt, idx| {
                 receipt.* = try context.execute(&vm, db, @intCast(idx));
@@ -163,16 +194,26 @@ test "Block-STM EVM block matches serial receipts and post-state for 1, 2, 4 and
         try std.testing.expectEqual(oracle.accounts.count(), db.accounts.count());
         var accounts = oracle.accounts.iterator();
         while (accounts.next()) |entry| {
-            try std.testing.expectEqual(entry.value_ptr.*, (try db.get_account(entry.key_ptr.*)) orelse return error.MissingAccount);
+            try std.testing.expectEqual(
+                entry.value_ptr.*,
+                (try db.get_account(entry.key_ptr.*)) orelse return error.MissingAccount,
+            );
         }
         try std.testing.expectEqual(oracle.storage.count(), db.storage.count());
         var slots = oracle.storage.iterator();
         while (slots.next()) |entry| {
-            try std.testing.expectEqual(entry.value_ptr.*, db.storage.get(entry.key_ptr.*) orelse return error.MissingSlot);
+            try std.testing.expectEqual(
+                entry.value_ptr.*,
+                db.storage.get(entry.key_ptr.*) orelse return error.MissingSlot,
+            );
         }
         try std.testing.expectEqual(oracle.code_storage.count(), db.code_storage.count());
         var codes = oracle.code_storage.iterator();
-        while (codes.next()) |entry| try std.testing.expectEqualSlices(u8, entry.value_ptr.*, try db.get_code(entry.key_ptr.*));
+        while (codes.next()) |entry| try std.testing.expectEqualSlices(
+            u8,
+            entry.value_ptr.*,
+            try db.get_code(entry.key_ptr.*),
+        );
     }
 }
 
@@ -194,7 +235,10 @@ test "Block-STM reexecution withdraws a stale conditional write" {
             switch (idx) {
                 0 => {
                     // Force the second transaction's initial read to see base state.
-                    try self.read.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+                    try self.read.waitTimeout(
+                        std.testing.io,
+                        .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+                    );
                     try db.set_storage(addr, 0, 1);
                 },
                 1 => {
@@ -221,7 +265,15 @@ test "Block-STM reexecution withdraws a stale conditional write" {
     defer db.deinit();
     var ctx = Context{};
     var receipts: [3]ParallelExecutor.Receipt = undefined;
-    const stats = try ParallelExecutor.run(std.testing.allocator, std.testing.io, 2, &db, @splat(0xc0), &receipts, &ctx);
+    const stats = try ParallelExecutor.run(
+        std.testing.allocator,
+        std.testing.io,
+        2,
+        &db,
+        @splat(0xc0),
+        &receipts,
+        &ctx,
+    );
     defer for (&receipts) |*result| result.deinit(std.testing.allocator);
     try std.testing.expect(stats.reexecutions > 0);
     try std.testing.expectEqual(@as(usize, 1), receipts[1].logs.len);

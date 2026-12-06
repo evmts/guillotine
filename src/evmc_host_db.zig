@@ -476,7 +476,12 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
             self.storage_queries += 1;
             return u256ToBytes32(self.storage.get(bytes32ToU256(key.*)) orelse 0);
         }
-        fn setStorage(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32, val: *const EvmcBytes32) callconv(.c) types.EvmcStorageStatus {
+        fn setStorage(
+            ctx: ?*EvmcHostContext,
+            _: *const EvmcAddress,
+            key: *const EvmcBytes32,
+            val: *const EvmcBytes32,
+        ) callconv(.c) types.EvmcStorageStatus {
             const self = fromCtx(ctx);
             self.set_storage_calls += 1;
             self.storage.put(bytes32ToU256(key.*), bytes32ToU256(val.*)) catch {};
@@ -491,7 +496,13 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
         fn getCodeHash(_: ?*EvmcHostContext, _: *const EvmcAddress) callconv(.c) EvmcBytes32 {
             return .{ .bytes = @splat(0) };
         }
-        fn copyCode(_: ?*EvmcHostContext, addr: *const EvmcAddress, off: usize, out: [*]u8, size: usize) callconv(.c) usize {
+        fn copyCode(
+            _: ?*EvmcHostContext,
+            addr: *const EvmcAddress,
+            off: usize,
+            out: [*]u8,
+            size: usize,
+        ) callconv(.c) usize {
             if (addr.bytes[19] != 0xAA) return 0;
             const code = [_]u8{ 0x60, 0x01, 0x00 };
             if (off >= code.len) return 0;
@@ -519,18 +530,38 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
         fn getBlockHash(_: ?*EvmcHostContext, _: i64) callconv(.c) EvmcBytes32 {
             return .{ .bytes = @splat(0) };
         }
-        fn emitLog(_: ?*EvmcHostContext, _: *const EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const EvmcBytes32, _: usize) callconv(.c) void {}
+        fn emitLog(
+            _: ?*EvmcHostContext,
+            _: *const EvmcAddress,
+            _: ?[*]const u8,
+            _: usize,
+            _: ?[*]const EvmcBytes32,
+            _: usize,
+        ) callconv(.c) void {}
         fn accessAccount(_: ?*EvmcHostContext, _: *const EvmcAddress) callconv(.c) types.EvmcAccessStatus {
             return .warm;
         }
-        fn accessStorage(_: ?*EvmcHostContext, _: *const EvmcAddress, _: *const EvmcBytes32) callconv(.c) types.EvmcAccessStatus {
+        fn accessStorage(
+            _: ?*EvmcHostContext,
+            _: *const EvmcAddress,
+            _: *const EvmcBytes32,
+        ) callconv(.c) types.EvmcAccessStatus {
             return .warm;
         }
-        fn getTransient(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32) callconv(.c) EvmcBytes32 {
+        fn getTransient(
+            ctx: ?*EvmcHostContext,
+            _: *const EvmcAddress,
+            key: *const EvmcBytes32,
+        ) callconv(.c) EvmcBytes32 {
             const self = fromCtx(ctx);
             return u256ToBytes32(self.transient.get(bytes32ToU256(key.*)) orelse 0);
         }
-        fn setTransient(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32, val: *const EvmcBytes32) callconv(.c) void {
+        fn setTransient(
+            ctx: ?*EvmcHostContext,
+            _: *const EvmcAddress,
+            key: *const EvmcBytes32,
+            val: *const EvmcBytes32,
+        ) callconv(.c) void {
             const self = fromCtx(ctx);
             self.set_transient_calls += 1;
             self.transient.put(bytes32ToU256(key.*), bytes32ToU256(val.*)) catch {};

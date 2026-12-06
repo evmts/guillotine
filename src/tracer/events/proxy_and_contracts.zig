@@ -1,3 +1,4 @@
+//! Proxy-pattern detection (EIP-1967, EIP-2535 Diamond, minimal clones) trace events.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

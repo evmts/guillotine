@@ -1,3 +1,4 @@
+//! Standalone microbenchmark harness for bytecode analysis throughput.
 const std = @import("std");
 const log = @import("../log.zig");
 const Bytecode = @import("bytecode.zig").Bytecode;

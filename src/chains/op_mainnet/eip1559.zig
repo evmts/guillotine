@@ -112,8 +112,14 @@ test "Jovian floors the base fee at the parent minBaseFee and meters the DA foot
 
 test "nextBaseFeeAt fails closed outside the modeled schedule" {
     const s = OpChain.mainnet.schedule();
-    try testing.expectError(error.BeforeGenesis, nextBaseFeeAt(.mainnet, s.genesis_time - 2, s.genesis_time, REAL_PARENT));
-    try testing.expectError(error.UnmodeledOpUpgrade, nextBaseFeeAt(.mainnet, s.karst.? - 1, s.karst.? + 1, REAL_PARENT));
+    try testing.expectError(
+        error.BeforeGenesis,
+        nextBaseFeeAt(.mainnet, s.genesis_time - 2, s.genesis_time, REAL_PARENT),
+    );
+    try testing.expectError(
+        error.UnmodeledOpUpgrade,
+        nextBaseFeeAt(.mainnet, s.karst.? - 1, s.karst.? + 1, REAL_PARENT),
+    );
     try testing.expectError(error.ZeroElasticity, gasTarget(40_000_000, 0));
     try testing.expectError(error.InvalidExtraDataLength, nextBaseFee(.mainnet, .HOLOCENE, .HOLOCENE, REAL_PARENT));
 }

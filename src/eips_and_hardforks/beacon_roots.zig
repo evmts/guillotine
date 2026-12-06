@@ -212,7 +212,10 @@ test "beacon roots prologue is a no-op without a parent beacon root" {
 
     try BeaconRootsContract.processBeaconRootUpdate(&database, &block_info);
     try testing.expectEqual(@as(u256, 0), try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000));
-    try testing.expectEqual(@as(u256, 0), try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000 + HISTORY_BUFFER_LENGTH));
+    try testing.expectEqual(
+        @as(u256, 0),
+        try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000 + HISTORY_BUFFER_LENGTH),
+    );
 }
 
 test "beacon roots prologue writes nothing when the contract has no code" {
@@ -228,7 +231,10 @@ test "beacon roots prologue writes nothing when the contract has no code" {
 
     try BeaconRootsContract.processBeaconRootUpdate(&database, &block_info);
     try testing.expectEqual(@as(u256, 0), try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000));
-    try testing.expectEqual(@as(u256, 0), try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000 + HISTORY_BUFFER_LENGTH));
+    try testing.expectEqual(
+        @as(u256, 0),
+        try database.get_storage(BEACON_ROOTS_ADDRESS.bytes, 1000 + HISTORY_BUFFER_LENGTH),
+    );
 }
 
 test "beacon roots prologue rejects non-canonical contract code" {

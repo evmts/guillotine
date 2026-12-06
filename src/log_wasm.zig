@@ -1,3 +1,4 @@
+//! WASM logger adapter forwarding `std.log` calls to JS `console_log`/`console_warn`/`console_error`.
 const std = @import("std");
 
 extern fn console_log(ptr: [*]const u8, len: usize) void;

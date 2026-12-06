@@ -1,3 +1,18 @@
+//! Core Guillotine EVM execution engine, state orchestration, and call-tree management.
+//!
+//! `Evm(config)` is parameterized at comptime by `EvmConfig` and coordinates transaction
+//! initialization, frame execution, gas accounting, precompiles, journaled state, and tracing.
+//!
+//! File layout:
+//! - Types, caches, and `Evm(config)` state fields
+//! - Lifecycle & pooling (`init`, `initInPlace`, `beginBlock`, `deinit`)
+//! - Simulation & state dumps (`simulate`, `StateDump`)
+//! - Top-level transaction execution (`call`, preflight, fee settlement)
+//! - Nested calls & contract creation (`inner_call`, `plainTransfer`, `CALL*`, `CREATE*`)
+//! - Bytecode analysis & dispatch cache (`Analysis`, `DispatchCache`)
+//! - Frame execution engine (`execute_frame`, Tier 0 / Tier 1 / JIT dispatch)
+//! - Host interface & state accessors (`get_balance`, `get_storage`, `set_storage`, refunds)
+//! - Inline unit tests
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
@@ -37,19 +52,38 @@ const handler_abi = @import("preprocessor/handler_abi.zig");
 pub fn Evm(config: EvmConfig) type {
     return struct {
         const Self = @This();
+        /// Number of slots in the direct-mapped warm storage slot cache (must be a power of two).
         pub const warm_slots_len = 64;
+
+        /// Entry in the per-EVM direct-mapped cache of warm storage slots (used by `SLOAD`/`SSTORE`).
+        ///
+        /// Entries are validated in O(1) against the live `journal.version`, `access_list.version`,
+        /// `database.storage_epoch`, and database pointer so rollbacks or map rehashes never require
+        /// clearing the cache table.
         pub const WarmSlotEntry = struct {
+            /// Journal version when this entry was populated (invalidated on revert/new tx).
             journal_ver: u64 = 0,
+            /// Access-list version when this entry was populated (invalidated on frame revert).
             access_ver: u64 = 0,
+            /// Database `storage_epoch` when `slot_ptr` was captured (invalidated on slot-store rehash).
             db_epoch: u64 = 0,
+            /// Pointer identity of the backing database that owns `slot_ptr`.
             db_ptr: usize = 0,
+            /// Precomputed slot hash of `(address, slot)`.
             hash: u64 = 0,
+            /// Contract address owning this storage slot.
             address: [20]u8 = @splat(0),
+            /// True if `original_value` holds the transaction-start value for EIP-2200/3529 gas rules.
             has_original: bool = false,
+            /// True if this slot's original value has already been recorded in the journal.
             original_recorded: bool = false,
+            /// Database undo-snapshot version when this slot was last logged for rollback dedup.
             undo_snapshot_ver: u64 = 0,
+            /// 256-bit storage slot key.
             slot: u256 = 0,
+            /// Transaction-start value of the slot (valid when `has_original` is true).
             original_value: u256 = 0,
+            /// Direct pointer into `Database` storage cell, or `null` for an unallocated zero slot.
             slot_ptr: ?*u256 = null,
         };
         pub const Db = config.DatabaseType;
@@ -58,7 +92,9 @@ pub fn Evm(config: EvmConfig) type {
 
         comptime {
             if (config.max_call_depth >= std.math.maxInt(u11)) {
-                @compileError("max_call_depth must be below 2047 so that depth (max_call_depth + 1 active frames) fits u11");
+                @compileError(
+                    "max_call_depth must be below 2047 so that depth (max_call_depth + 1 active frames) fits u11",
+                );
             }
         }
 
@@ -328,6 +364,10 @@ pub fn Evm(config: EvmConfig) type {
         /// `error.TrustedSetupNotLoaded` instead of silently reloading it.
         kzg_deinit_gen: u64 = 0,
 
+        // ====================================================================
+        // Lifecycle & Pooling
+        // ====================================================================
+
         /// Initialize a new EVM instance.
         ///
         /// Sets up the execution environment with state storage, block context,
@@ -340,7 +380,14 @@ pub fn Evm(config: EvmConfig) type {
         /// From Cancun on, with precompiles enabled, `init` loads the process-wide KZG
         /// trusted setup that the point evaluation precompile (0x0A) needs. The load
         /// runs once per process and is thread-safe; a failure is returned.
-        pub fn init(allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {
+        pub fn init(
+            allocator: std.mem.Allocator,
+            database: ?*Db,
+            block_info: BlockInfo,
+            context: TransactionContext,
+            gas_price: ?u256,
+            origin: primitives.Address,
+        ) !Self {
             var self: Self = undefined;
             try self.initInPlace(allocator, database, block_info, context, gas_price, origin);
             return self;
@@ -348,7 +395,15 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Initialize an EVM directly into caller-owned storage without copying
         /// the ~72 KiB struct (most of which is the uninitialized `call_stack`).
-        pub fn initInPlace(self: *Self, allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !void {
+        pub fn initInPlace(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            database: ?*Db,
+            block_info: BlockInfo,
+            context: TransactionContext,
+            gas_price: ?u256,
+            origin: primitives.Address,
+        ) !void {
             const db = database orelse return error.DatabaseRequired;
             const effective_gas_price = gas_price orelse config.eips.effective_gas_price(
                 block_info.base_fee,
@@ -641,12 +696,24 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         // A refused resize or remap is not a failure: the caller allocates instead.
-        fn callResize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
+        fn callResize(
+            context: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            new_len: usize,
+            return_address: usize,
+        ) bool {
             const self: *Self = @ptrCast(@alignCast(context));
             return self.call_arena.allocator().rawResize(memory, alignment, new_len, return_address);
         }
 
-        fn callRemap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
+        fn callRemap(
+            context: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            new_len: usize,
+            return_address: usize,
+        ) ?[*]u8 {
             const self: *Self = @ptrCast(@alignCast(context));
             return self.call_arena.allocator().rawRemap(memory, alignment, new_len, return_address);
         }
@@ -738,7 +805,13 @@ pub fn Evm(config: EvmConfig) type {
         /// With `disable_balance_checks` an underfunded sender is debited down to zero
         /// and the recipient is still credited `value`: the debit saturates, so it can
         /// neither wrap nor trap.
-        fn transferWithBalanceChecks(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, snapshot_id: Journal.SnapshotIdType) !void {
+        fn transferWithBalanceChecks(
+            self: *Self,
+            from: primitives.Address,
+            to: primitives.Address,
+            value: u256,
+            snapshot_id: Journal.SnapshotIdType,
+        ) !void {
             var from_account = try self.database.get_account(from.bytes) orelse Account.zero();
             const bypass = config.disable_balance_checks or self.skip_balance_checks;
             if (!bypass) {
@@ -789,7 +862,10 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Attach or detach the comptime-configured execution inspector.
-        pub fn setInspector(self: *Self, inspector: if (config.InspectorType == void) void else ?*config.InspectorType) void {
+        pub fn setInspector(
+            self: *Self,
+            inspector: if (config.InspectorType == void) void else ?*config.InspectorType,
+        ) void {
             self.inspector = inspector;
         }
 
@@ -824,6 +900,10 @@ pub fn Evm(config: EvmConfig) type {
             }
             self.call_arena.resetRetainCapacity();
         }
+
+        // ====================================================================
+        // Simulation & State Inspection
+        // ====================================================================
 
         /// Simulate an EVM operation without committing state changes.
         ///
@@ -1037,6 +1117,10 @@ pub fn Evm(config: EvmConfig) type {
             });
         }
 
+        // ====================================================================
+        // Top-Level Transaction Execution
+        // ====================================================================
+
         /// Execute an EVM operation.
         ///
         /// This is the main entry point that routes to specific handlers based
@@ -1220,7 +1304,11 @@ pub fn Evm(config: EvmConfig) type {
         fn hostFailureResult(self: *Self, err: anyerror) CallResult {
             self.failHost(err);
             var result = CallResult.failed(0);
-            result.error_info = std.fmt.allocPrint(self.allocator, "host failure: {s}", .{@errorName(self.host_failure.?)}) catch |format_err| {
+            result.error_info = std.fmt.allocPrint(
+                self.allocator,
+                "host failure: {s}",
+                .{@errorName(self.host_failure.?)},
+            ) catch |format_err| {
                 // `host_failure` already reports the failure; only the text is lost.
                 log.warn("Cannot describe the host failure: {s}", .{@errorName(format_err)});
                 return result;
@@ -1413,7 +1501,11 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime fast_access_list) return 0;
             const keys = self.access_list.addresses.keys();
             if (warm_precompiles.len == 0 or keys.len < warm_precompiles.len) return 0;
-            if (!std.mem.eql(u8, std.mem.sliceAsBytes(warm_precompiles), std.mem.sliceAsBytes(keys[0..warm_precompiles.len]))) return 0;
+            if (!std.mem.eql(
+                u8,
+                std.mem.sliceAsBytes(warm_precompiles),
+                std.mem.sliceAsBytes(keys[0..warm_precompiles.len]),
+            )) return 0;
             return warm_precompiles.len;
         }
 
@@ -1526,7 +1618,11 @@ pub fn Evm(config: EvmConfig) type {
             // 2,400 per access list address, 1,900 per storage key (EIP-2930) and
             // 25,000 per authorization tuple (EIP-7702). The sums saturate: a
             // saturated cost is above every gas limit.
-            const list_gas_cost: u64 = if (access_list.len == 0 and authorization_list.len == 0) 0 else config.eips.access_list_gas_cost(access_list.len, access_list_keys) +| config.eips.authorization_list_gas_cost(authorization_list.len);
+            const list_gas_cost: u64 = if (access_list.len == 0 and authorization_list.len == 0)
+                0
+            else
+                config.eips.access_list_gas_cost(access_list.len, access_list_keys) +|
+                    config.eips.authorization_list_gas_cost(authorization_list.len);
             const initial_gas_cost = intrinsic_gas_cost +| calldata_gas_cost +| list_gas_cost;
 
             if (gas_limit < initial_gas_cost) {
@@ -1541,7 +1637,9 @@ pub fn Evm(config: EvmConfig) type {
                 config.eips.validate_transaction_gas_limit(gas_limit) catch |err| {
                     @branchHint(.cold);
                     log.debug("Transaction gas limit refused: {s}", .{@errorName(err)});
-                    return .{ .early_exit = self.rejectTransaction("gas limit exceeds the EIP-7825 transaction gas cap") };
+                    return .{
+                        .early_exit = self.rejectTransaction("gas limit exceeds the EIP-7825 transaction gas cap"),
+                    };
                 };
             }
             const execution_gas_limit = gas_limit - initial_gas_cost;
@@ -1553,13 +1651,23 @@ pub fn Evm(config: EvmConfig) type {
             // cannot be paid. Only a simulation may opt out, and only explicitly.
             if (comptime !config.disable_gas_checks) {
                 if (self.context.max_fee_per_gas) |max_fee_per_gas| {
-                    config.eips.validate_fee_caps(self.block_info.base_fee, max_fee_per_gas, self.context.max_priority_fee_per_gas) catch |err| switch (err) {
-                        error.MaxFeeBelowBaseFee => return .{ .early_exit = self.rejectTransaction("max fee per gas is below the block base fee (EIP-1559)") },
-                        error.PriorityFeeAboveMaxFee => return .{ .early_exit = self.rejectTransaction("max priority fee per gas exceeds max fee per gas (EIP-1559)") },
+                    config.eips.validate_fee_caps(
+                        self.block_info.base_fee,
+                        max_fee_per_gas,
+                        self.context.max_priority_fee_per_gas,
+                    ) catch |err| switch (err) {
+                        error.MaxFeeBelowBaseFee => return .{
+                            .early_exit = self.rejectTransaction("max fee per gas is below the block base fee (EIP-1559)"),
+                        },
+                        error.PriorityFeeAboveMaxFee => return .{
+                            .early_exit = self.rejectTransaction("max priority fee per gas exceeds max fee per gas (EIP-1559)"),
+                        },
                     };
                 } else if (!self.context.allow_gas_price_below_base_fee) {
                     config.eips.validate_gas_price(self.block_info.base_fee, self.gas_price) catch |err| switch (err) {
-                        error.GasPriceBelowBaseFee => return .{ .early_exit = self.rejectTransaction("gas price is below the block base fee (EIP-1559)") },
+                        error.GasPriceBelowBaseFee => return .{
+                            .early_exit = self.rejectTransaction("gas price is below the block base fee (EIP-1559)"),
+                        },
                     };
                 }
             }
@@ -1595,11 +1703,15 @@ pub fn Evm(config: EvmConfig) type {
             const max_blob_gas_cost: u256 = if (blob_count == 0) 0 else config.eips.max_blob_gas_cost(
                 self.context.max_fee_per_blob_gas,
                 blob_count,
-            ) orelse return .{ .early_exit = self.rejectTransaction("blob gas times max fee per blob gas overflows (EIP-4844)") };
+            ) orelse return .{
+                .early_exit = self.rejectTransaction("blob gas times max fee per blob gas overflows (EIP-4844)"),
+            };
             const blob_gas_cost: u256 = if (blob_count == 0) 0 else config.eips.blob_gas_cost(
                 self.block_info.blob_base_fee,
                 blob_count,
-            ) orelse return .{ .early_exit = self.rejectTransaction("blob gas times blob base fee overflows (EIP-4844)") };
+            ) orelse return .{
+                .early_exit = self.rejectTransaction("blob gas times blob base fee overflows (EIP-4844)"),
+            };
             const gas_cost = @mulWithOverflow(@as(u256, gas_limit), self.gas_price);
             const upfront_cost = @addWithOverflow(gas_cost[0], blob_gas_cost);
             if (gas_cost[1] != 0 or upfront_cost[1] != 0) {
@@ -1616,12 +1728,22 @@ pub fn Evm(config: EvmConfig) type {
             if (!config.disable_balance_checks) {
                 const gas_fee_cap = self.context.max_fee_per_gas orelse self.gas_price;
                 const max_exec = @mulWithOverflow(@as(u256, gas_limit), gas_fee_cap);
-                if (max_exec[1] != 0) return .{ .early_exit = self.rejectTransaction("gas limit times max fee per gas overflows") };
+                if (max_exec[1] != 0) {
+                    return .{
+                        .early_exit = self.rejectTransaction("gas limit times max fee per gas overflows"),
+                    };
+                }
                 const exec_val = @addWithOverflow(max_exec[0], params.getValue());
-                if (exec_val[1] != 0) return .{ .early_exit = self.rejectTransaction("gas cost plus value overflows") };
+                if (exec_val[1] != 0) {
+                    return .{ .early_exit = self.rejectTransaction("gas cost plus value overflows") };
+                }
                 const required = @addWithOverflow(exec_val[0], max_blob_gas_cost);
                 if (required[1] != 0 or origin_before.balance < required[0]) {
-                    return .{ .early_exit = self.rejectTransaction("sender balance is below gas limit times max fee per gas plus value") };
+                    return .{
+                        .early_exit = self.rejectTransaction(
+                            "sender balance is below gas limit times max fee per gas plus value",
+                        ),
+                    };
                 }
                 if (origin_before.balance < upfront_cost[0]) {
                     return .{ .early_exit = self.rejectTransaction("sender balance is below the up-front gas cost") };
@@ -1634,8 +1756,16 @@ pub fn Evm(config: EvmConfig) type {
             // A transaction is valid only at the sender's current nonce. A context
             // without a nonce is a caller that does not track nonces.
             if (self.context.tx_nonce) |tx_nonce| {
-                if (tx_nonce < origin_before.nonce) return .{ .early_exit = self.rejectTransaction("transaction nonce is below the sender nonce") };
-                if (tx_nonce > origin_before.nonce) return .{ .early_exit = self.rejectTransaction("transaction nonce is above the sender nonce") };
+                if (tx_nonce < origin_before.nonce) {
+                    return .{
+                        .early_exit = self.rejectTransaction("transaction nonce is below the sender nonce"),
+                    };
+                }
+                if (tx_nonce > origin_before.nonce) {
+                    return .{
+                        .early_exit = self.rejectTransaction("transaction nonce is above the sender nonce"),
+                    };
+                }
             }
             // EIP-3607: an account with code cannot originate a transaction.
             if (senderHasCode(origin_before)) {
@@ -1690,7 +1820,11 @@ pub fn Evm(config: EvmConfig) type {
             // Apply the refund counter under the EIP-3529 cap. A call that failed left
             // only what the counter held before it started: the EIP-7702 authorization
             // refund, or nothing.
-            result.gas_left = config.eips.eip_3529_apply_gas_refund(gas_limit, result.gas_left, self.gas_refund_counter);
+            result.gas_left = config.eips.eip_3529_apply_gas_refund(
+                gas_limit,
+                result.gas_left,
+                self.gas_refund_counter,
+            );
             self.gas_refund_counter = 0;
             var gas_consumed = gas_limit - result.gas_left;
             if (gas_consumed < preflight.floor_gas_cost) {
@@ -1819,7 +1953,10 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             if (comptime state_dump_enabled) {
-                const accessed_addresses = self.allocator.dupe(primitives.Address, self.access_list.addresses.keys()) catch |err| {
+                const accessed_addresses = self.allocator.dupe(
+                    primitives.Address,
+                    self.access_list.addresses.keys(),
+                ) catch |err| {
                     @branchHint(.cold);
                     result.deinit(self.allocator);
                     return self.abortTransaction(preflight.tx_snapshot_depth, err);
@@ -1828,7 +1965,10 @@ pub fn Evm(config: EvmConfig) type {
                 result.accessed_addresses = accessed_addresses;
 
                 const storage_keys = self.access_list.storage_slots.keys();
-                const storage_access = self.allocator.alloc(call_result_module.StorageAccess, storage_keys.len) catch |err| {
+                const storage_access = self.allocator.alloc(
+                    call_result_module.StorageAccess,
+                    storage_keys.len,
+                ) catch |err| {
                     @branchHint(.cold);
                     result.deinit(self.allocator);
                     return self.abortTransaction(preflight.tx_snapshot_depth, err);
@@ -1923,7 +2063,10 @@ pub fn Evm(config: EvmConfig) type {
             const gas_limit = params.getGas();
             if (gas_limit > max_frame_gas) {
                 @branchHint(.cold);
-                log.warn("Call gas {d} exceeds the configured frame gas capacity {d} (raise EvmConfig.block_gas_limit)", .{ gas_limit, max_frame_gas });
+                log.warn(
+                    "Call gas {d} exceeds the configured frame gas capacity {d} (raise EvmConfig.block_gas_limit)",
+                    .{ gas_limit, max_frame_gas },
+                );
                 return self.rejectTransaction("gas limit exceeds the configured frame gas capacity");
             }
 
@@ -2068,39 +2211,77 @@ pub fn Evm(config: EvmConfig) type {
             return switch (params) {
                 .call => |p| blk: {
                     @branchHint(.likely);
-                    break :blk self.executeCall(.{ .caller = p.caller, .to = p.to, .value = p.value, .input = p.input, .gas = execution_gas }) catch |err| {
+                    break :blk self.executeCall(.{
+                        .caller = p.caller,
+                        .to = p.to,
+                        .value = p.value,
+                        .input = p.input,
+                        .gas = execution_gas,
+                    }) catch |err| {
                         self.noteHostFailure(err);
                         break :blk CallResult.failed(0);
                     };
                 },
                 .staticcall => |p| blk: {
                     @branchHint(.likely);
-                    break :blk self.executeStaticcall(.{ .caller = p.caller, .to = p.to, .input = p.input, .gas = execution_gas }) catch |err| {
+                    break :blk self.executeStaticcall(.{
+                        .caller = p.caller,
+                        .to = p.to,
+                        .input = p.input,
+                        .gas = execution_gas,
+                    }) catch |err| {
                         self.noteHostFailure(err);
                         break :blk CallResult.failed(0);
                     };
                 },
-                .delegatecall => |p| self.executeDelegatecall(.{ .caller = p.caller, .context_address = p.context_address orelse p.caller, .to = p.to, .input = p.input, .gas = execution_gas }) catch |err| {
+                .delegatecall => |p| self.executeDelegatecall(.{
+                    .caller = p.caller,
+                    .context_address = p.context_address orelse p.caller,
+                    .to = p.to,
+                    .input = p.input,
+                    .gas = execution_gas,
+                }) catch |err| {
                     self.noteHostFailure(err);
                     return CallResult.failed(0);
                 },
-                .create => |p| self.executeCreate(.{ .caller = p.caller, .value = p.value, .init_code = p.init_code, .gas = execution_gas }) catch |err| {
+                .create => |p| self.executeCreate(.{
+                    .caller = p.caller,
+                    .value = p.value,
+                    .init_code = p.init_code,
+                    .gas = execution_gas,
+                }) catch |err| {
                     self.noteHostFailure(err);
                     return CallResult.failed(0);
                 },
-                .create2 => |p| self.executeCreate2(.{ .caller = p.caller, .value = p.value, .init_code = p.init_code, .salt = p.salt, .gas = execution_gas }) catch |err| {
+                .create2 => |p| self.executeCreate2(.{
+                    .caller = p.caller,
+                    .value = p.value,
+                    .init_code = p.init_code,
+                    .salt = p.salt,
+                    .gas = execution_gas,
+                }) catch |err| {
                     self.noteHostFailure(err);
                     return CallResult.failed(0);
                 },
                 .callcode => |p| blk: {
                     @branchHint(.cold);
-                    break :blk self.executeCallcode(.{ .caller = p.caller, .to = p.to, .value = p.value, .input = p.input, .gas = execution_gas }) catch |err| {
+                    break :blk self.executeCallcode(.{
+                        .caller = p.caller,
+                        .to = p.to,
+                        .value = p.value,
+                        .input = p.input,
+                        .gas = execution_gas,
+                    }) catch |err| {
                         self.noteHostFailure(err);
                         break :blk CallResult.failed(0);
                     };
                 },
             };
         }
+
+        // ====================================================================
+        // Nested Calls & Contract Creation
+        // ====================================================================
 
         /// Execute a nested EVM call - used for calls from within the EVM.
         pub fn inner_call(self: *Self, params: CallParams) CallResult {
@@ -2213,14 +2394,27 @@ pub fn Evm(config: EvmConfig) type {
         /// `EvmConfig.precompile_overrides` when `address` names one. Runtime overrides
         /// take precedence over comptime overrides, which take precedence over the fork's
         /// standard precompiles (e.g. Hardhat console.log, Foundry cheatcodes, L2 P256VERIFY).
-        fn executePrecompileOverride(self: *Self, address: primitives.Address, input: []const u8, gas: u64) ?CallResult {
+        fn executePrecompileOverride(
+            self: *Self,
+            address: primitives.Address,
+            input: []const u8,
+            gas: u64,
+        ) ?CallResult {
             if (comptime !config.enable_precompiles) return null;
             if (self.runtime_precompile_overrides.len > 0) {
                 @branchHint(.cold);
                 for (self.runtime_precompile_overrides) |override| {
                     if (address.equals(override.address)) {
-                        const output = override.execute(override.context, self.getCallArenaAllocator(), input, gas) catch |err| {
-                            log.debug("Runtime precompile override at {x} failed: {s}", .{ address.bytes, @errorName(err) });
+                        const output = override.execute(
+                            override.context,
+                            self.getCallArenaAllocator(),
+                            input,
+                            gas,
+                        ) catch |err| {
+                            log.debug(
+                                "Runtime precompile override at {x} failed: {s}",
+                                .{ address.bytes, @errorName(err) },
+                            );
                             self.noteHostFailure(err);
                             return CallResult.failed(0);
                         };
@@ -2291,7 +2485,12 @@ pub fn Evm(config: EvmConfig) type {
                     try evm_self.touchForPruning(address);
                     return true;
                 }
-                fn emitLog(ctx: *anyopaque, address: primitives.Address, topics: []const u256, data: []const u8) anyerror!void {
+                fn emitLog(
+                    ctx: *anyopaque,
+                    address: primitives.Address,
+                    topics: []const u256,
+                    data: []const u8,
+                ) anyerror!void {
                     const evm_self: *Self = @ptrCast(@alignCast(ctx));
                     try evm_self.emit_log(address, topics, data);
                 }
@@ -2395,7 +2594,16 @@ pub fn Evm(config: EvmConfig) type {
             snapshot_id: Journal.SnapshotIdType,
         ) ?CallResult {
             if (comptime !config.enable_precompiles) return null;
-            if (self.executeStatefulPrecompile(kind, code_address, caller, value, input, gas, is_static, delegated)) |r| {
+            if (self.executeStatefulPrecompile(
+                kind,
+                code_address,
+                caller,
+                value,
+                input,
+                gas,
+                is_static,
+                delegated,
+            )) |r| {
                 return r;
             }
             if (delegated) return null;
@@ -2427,7 +2635,17 @@ pub fn Evm(config: EvmConfig) type {
         ) !PreflightResult {
             if (comptime Db == @import("storage/database.zig").Database) {
                 if (self.database.cachedCode(to.bytes)) |hit| {
-                    if (self.executePrecompileAt(kind, to, caller, value, false, input, gas, is_static, snapshot_id)) |result| {
+                    if (self.executePrecompileAt(
+                        kind,
+                        to,
+                        caller,
+                        value,
+                        false,
+                        input,
+                        gas,
+                        is_static,
+                        snapshot_id,
+                    )) |result| {
                         return .{ .precompile_result = result };
                     }
                     return .{ .execute_with_code = .{ .hash = hit.hash, .bytes = hit.bytes } };
@@ -2444,7 +2662,17 @@ pub fn Evm(config: EvmConfig) type {
                 to;
             const delegated = !code_address.equals(to);
 
-            if (self.executePrecompileAt(kind, code_address, caller, value, delegated, input, gas, is_static, snapshot_id)) |result| {
+            if (self.executePrecompileAt(
+                kind,
+                code_address,
+                caller,
+                value,
+                delegated,
+                input,
+                gas,
+                is_static,
+                snapshot_id,
+            )) |result| {
                 return PreflightResult{ .precompile_result = result };
             }
 
@@ -2469,7 +2697,9 @@ pub fn Evm(config: EvmConfig) type {
         fn directPrecompileCall(self: *Self, to: primitives.Address, input: []const u8, gas: u64) !?CallResult {
             if (comptime !config.enable_precompiles or !fast_access_list) return null;
             if (!self.canSkipStaticSnapshot()) return null;
-            const hi = std.mem.readInt(u128, to.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, to.bytes[16..18], .big));
+            // All built-in precompiles have upper 18 address bytes equal to zero.
+            const hi = std.mem.readInt(u128, to.bytes[0..16], .big) |
+                @as(u128, std.mem.readInt(u16, to.bytes[16..18], .big));
             if (hi != 0) return null;
             if (!isBuiltinPrecompileActive(to)) return null;
             if (try self.database.get_account(to.bytes)) |acc| {
@@ -2489,9 +2719,20 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Execute the message portion of a plain transfer. The envelope runner
         /// owns nonce, fee settlement, gas floors, and end-of-transaction pruning.
-        pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult {
+        pub fn plainTransfer(
+            self: *Self,
+            from: primitives.Address,
+            to: primitives.Address,
+            value: u256,
+            gas: u64,
+        ) !?CallResult {
             if (comptime !eip161_active or tracing_enabled or config.InspectorType != void) return null;
-            if (self.depth != 0 or self.runtime_precompile_overrides.len != 0 or self.stateful_precompile_dispatcher != null) return null;
+            if (self.depth != 0 or
+                self.runtime_precompile_overrides.len != 0 or
+                self.stateful_precompile_dispatcher != null)
+            {
+                return null;
+            }
             inline for (config.precompile_overrides) |override| if (to.equals(override.address)) return null;
             if (comptime Db == @import("storage/database.zig").Database) {
                 if (self.database.cachedCode(to.bytes) != null) return null;
@@ -2503,7 +2744,8 @@ pub fn Evm(config: EvmConfig) type {
             errdefer self.revertTouches(touched, false);
             if (value != 0) {
                 var sender = (try self.database.get_account(from.bytes)) orelse Account.zero();
-                if (!(config.disable_balance_checks or self.skip_balance_checks) and sender.balance < value) return CallResult.failed(gas);
+                const check_balance = !(config.disable_balance_checks or self.skip_balance_checks);
+                if (check_balance and sender.balance < value) return CallResult.failed(gas);
                 if (!from.equals(to)) {
                     recipient.balance = std.math.add(u256, recipient.balance, value) catch return CallResult.failed(0);
                     sender.balance -|= value;
@@ -2560,7 +2802,16 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
 
-            const preflight = self.performCallPreflight(.call, params.to, params.caller, params.value, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
+            const preflight = self.performCallPreflight(
+                .call,
+                params.to,
+                params.caller,
+                params.value,
+                params.input,
+                params.gas,
+                self.is_static_context(),
+                snapshot_id,
+            ) catch |err| {
                 self.tracer.onCallPreflight("CALL", @errorName(err));
                 self.noteHostFailure(err);
                 self.journal.revert_to_snapshot(snapshot_id);
@@ -2658,7 +2909,17 @@ pub fn Evm(config: EvmConfig) type {
             else
                 params.to;
             const delegated = !code_address.equals(params.to);
-            if (self.executePrecompileAt(.callcode, code_address, params.caller, params.value, delegated, params.input, params.gas, self.is_static_context(), snapshot_id)) |result| {
+            if (self.executePrecompileAt(
+                .callcode,
+                code_address,
+                params.caller,
+                params.value,
+                delegated,
+                params.input,
+                params.gas,
+                self.is_static_context(),
+                snapshot_id,
+            )) |result| {
                 if (!result.success) {
                     self.journal.revert_to_snapshot(snapshot_id);
                     try self.database.revert_to_snapshot(db_snapshot_id);
@@ -2708,7 +2969,16 @@ pub fn Evm(config: EvmConfig) type {
             const snapshot_id = try self.journal.create_snapshot();
             const db_snapshot_id = try self.database.create_snapshot();
 
-            const preflight = self.performCallPreflight(.delegatecall, params.to, params.caller, 0, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
+            const preflight = self.performCallPreflight(
+                .delegatecall,
+                params.to,
+                params.caller,
+                0,
+                params.input,
+                params.gas,
+                self.is_static_context(),
+                snapshot_id,
+            ) catch |err| {
                 @branchHint(.cold);
                 log.debug("Delegatecall preflight failed: {}", .{err});
                 self.noteHostFailure(err);
@@ -2730,7 +3000,10 @@ pub fn Evm(config: EvmConfig) type {
                     return CallResult.succeeded_empty(gas);
                 },
                 .execute_with_code => |code| {
-                    const current_value = if (self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0;
+                    const current_value = if (self.depth > 0)
+                        (if (self.callStackAt(self.depth - 1)) |e| e.value else 0)
+                    else
+                        0;
                     const result = self.execute_frame(
                         code,
                         params.input,
@@ -2758,9 +3031,15 @@ pub fn Evm(config: EvmConfig) type {
             }
         }
 
+        /// Returns true when a static/read-only call can safely omit creating a
+        /// database snapshot (no tracing, inspector, or custom/stateful precompiles).
         pub fn canSkipStaticSnapshot(self: *const Self) bool {
-            return !tracing_enabled and eip161_active and config.InspectorType == void and config.precompile_overrides.len == 0 and
-                self.runtime_precompile_overrides.len == 0 and self.stateful_precompile_dispatcher == null;
+            return !tracing_enabled and
+                eip161_active and
+                config.InspectorType == void and
+                config.precompile_overrides.len == 0 and
+                self.runtime_precompile_overrides.len == 0 and
+                self.stateful_precompile_dispatcher == null;
         }
 
         fn innerReadonly(self: *Self, params: CallParams) CallResult {
@@ -2793,7 +3072,10 @@ pub fn Evm(config: EvmConfig) type {
                 .callcode => caller,
                 else => to,
             };
-            const value = if (params == .delegatecall and self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0;
+            const value = if (params == .delegatecall and self.depth > 0)
+                (if (self.callStackAt(self.depth - 1)) |e| e.value else 0)
+            else
+                0;
             const call_kind: StatefulCallKind = switch (params) {
                 .staticcall => .staticcall,
                 .delegatecall => .delegatecall,
@@ -2801,7 +3083,16 @@ pub fn Evm(config: EvmConfig) type {
                 else => .call,
             };
             const should_touch = params == .staticcall or params == .call;
-            return switch (try self.performCallPreflight(call_kind, to, caller, value, params.getInput(), params.getGas(), true, self.current_snapshot_id)) {
+            return switch (try self.performCallPreflight(
+                call_kind,
+                to,
+                caller,
+                value,
+                params.getInput(),
+                params.getGas(),
+                true,
+                self.current_snapshot_id,
+            )) {
                 .precompile_result => |result| blk: {
                     if (should_touch) try self.touchForPruning(to);
                     break :blk result;
@@ -2812,15 +3103,42 @@ pub fn Evm(config: EvmConfig) type {
                 },
                 // Non-empty deployed code executed in a readonly frame cannot become empty
                 // for EIP-161 pruning, so skipping `touchForPruning` preserves exact state.
-                .execute_with_code => |code| try self.execute_frame(code, params.getInput(), params.getGas(), address, caller, value, true, self.current_snapshot_id),
+                .execute_with_code => |code| try self.execute_frame(
+                    code,
+                    params.getInput(),
+                    params.getGas(),
+                    address,
+                    caller,
+                    value,
+                    true,
+                    self.current_snapshot_id,
+                ),
             };
         }
 
-        fn runStaticCode(self: *Self, to: primitives.Address, address: primitives.Address, caller: primitives.Address, value: u256, input: []const u8, gas: u64, snapshot: Journal.SnapshotIdType) !CallResult {
+        fn runStaticCode(
+            self: *Self,
+            to: primitives.Address,
+            address: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            input: []const u8,
+            gas: u64,
+            snapshot: Journal.SnapshotIdType,
+        ) !CallResult {
             return switch (try self.performCallPreflight(.staticcall, to, caller, value, input, gas, true, snapshot)) {
                 .precompile_result => |result| result,
                 .empty_account => |remaining| CallResult.succeeded_empty(remaining),
-                .execute_with_code => |code| try self.execute_frame(code, input, gas, address, caller, value, true, snapshot),
+                .execute_with_code => |code| try self.execute_frame(
+                    code,
+                    input,
+                    gas,
+                    address,
+                    caller,
+                    value,
+                    true,
+                    snapshot,
+                ),
             };
         }
 
@@ -2850,7 +3168,8 @@ pub fn Evm(config: EvmConfig) type {
         /// `generic_create`). Returns the nonce that derives the CREATE address, or null
         /// when the creation fails before touching state (insufficient balance, or nonce
         /// at the EIP-2681 limit). `disable_balance_checks` waives the balance condition
-        /// here exactly as it does for a value CALL; the endowment transfer then saturates. The increment is recorded in the caller's snapshot, so
+        /// here exactly as it does for a value CALL; the endowment transfer then saturates. The increment is
+        /// recorded in the caller's snapshot, so
         /// it survives a failed or colliding creation and is undone only if the caller
         /// itself reverts. A creation transaction uses the nonce before `call()`'s
         /// increment and is not incremented again.
@@ -2929,7 +3248,11 @@ pub fn Evm(config: EvmConfig) type {
             const creator = (try self.database.get_account(params.caller.bytes)) orelse Account.zero();
             if (is_transaction and creator.nonce == 0) return error.TransactionNonceNotIncremented;
             const creation_nonce = if (is_transaction) creator.nonce - 1 else creator.nonce;
-            const contract_address = try primitives.Address.getContractAddress(self.getCallArenaAllocator(), params.caller, creation_nonce);
+            const contract_address = try primitives.Address.getContractAddress(
+                self.getCallArenaAllocator(),
+                params.caller,
+                creation_nonce,
+            );
             // execution-specs generic_create: a creation refused for the depth limit, balance
             // or nonce limit returns the gas it would have forwarded; the CREATE charge
             // stays spent.
@@ -3097,7 +3420,12 @@ pub fn Evm(config: EvmConfig) type {
                 try self.database.set_account(args.contract_address.bytes, created);
             }
             if (args.value > 0) {
-                self.transferWithBalanceChecks(args.caller, args.contract_address, args.value, args.snapshot_id) catch |err| {
+                self.transferWithBalanceChecks(
+                    args.caller,
+                    args.contract_address,
+                    args.value,
+                    args.snapshot_id,
+                ) catch |err| {
                     self.noteHostFailure(err);
                     self.journal.revert_to_snapshot(args.snapshot_id);
                     try self.database.revert_to_snapshot(args.db_snapshot_id);
@@ -3177,7 +3505,11 @@ pub fn Evm(config: EvmConfig) type {
                         try self.database.revert_to_snapshot(args.db_snapshot_id);
                         return failedWithTrace(result.trace);
                     };
-                    try self.journal.record_code_change(args.snapshot_id, args.contract_address, contract_account.code_hash);
+                    try self.journal.record_code_change(
+                        args.snapshot_id,
+                        args.contract_address,
+                        contract_account.code_hash,
+                    );
                     contract_account.code_hash = stored_hash;
                 } else if (comptime config.eips.is_eip_active(2)) {
                     self.journal.revert_to_snapshot(args.snapshot_id);
@@ -3215,7 +3547,10 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Convert tracer data to ExecutionTrace format
-        fn convertTracerToExecutionTrace(allocator: std.mem.Allocator, tracer: anytype) !@import("frame/call_result.zig").ExecutionTrace {
+        fn convertTracerToExecutionTrace(
+            allocator: std.mem.Allocator,
+            tracer: anytype,
+        ) !@import("frame/call_result.zig").ExecutionTrace {
             const call_result = @import("frame/call_result.zig");
 
             if (!@hasField(@TypeOf(tracer.*), "steps")) {
@@ -3310,14 +3645,22 @@ pub fn Evm(config: EvmConfig) type {
                 // Without a tracer to report to, the schedule is built from the raw
                 // code in one pass: no validation pass and no per-byte bitmap.
                 if (comptime @TypeOf(tracer) == @TypeOf(null)) {
-                    const schedule = Frame.Dispatch.initFromCode(Bytecode, allocator, code, &Frame.opcode_handlers) catch |err| {
+                    const schedule = Frame.Dispatch.initFromCode(
+                        Bytecode,
+                        allocator,
+                        code,
+                        &Frame.opcode_handlers,
+                    ) catch |err| {
                         return switch (err) {
                             // Code too long for the configured program counter fails
                             // its call; it is not a failure of the host.
                             error.CodeTooLarge => error.CodeTooLarge,
                             error.OutOfMemory => error.AllocationError,
                             else => invariant: {
-                                log.warn("Dispatch.initFromCode failed: {s} (code_len={}, fusion={})", .{ @errorName(err), code.len, config.enable_fusion });
+                                log.warn(
+                                    "Dispatch.initFromCode failed: {s} (code_len={}, fusion={})",
+                                    .{ @errorName(err), code.len, config.enable_fusion },
+                                );
                                 break :invariant error.AnalysisInvariant;
                             },
                         };
@@ -3337,8 +3680,16 @@ pub fn Evm(config: EvmConfig) type {
                 };
                 defer bytecode.deinit();
 
-                const schedule = Frame.Dispatch.DispatchSchedule.init(allocator, bytecode, &Frame.opcode_handlers, tracer) catch |err| {
-                    log.warn("DispatchSchedule.init failed: {s} (code_len={}, fusion={})", .{ @errorName(err), code.len, config.enable_fusion });
+                const schedule = Frame.Dispatch.DispatchSchedule.init(
+                    allocator,
+                    bytecode,
+                    &Frame.opcode_handlers,
+                    tracer,
+                ) catch |err| {
+                    log.warn(
+                        "DispatchSchedule.init failed: {s} (code_len={}, fusion={})",
+                        .{ @errorName(err), code.len, config.enable_fusion },
+                    );
                     return switch (err) {
                         error.OutOfMemory => error.AllocationError,
                         // Every other failure is a broken invariant of the analysis
@@ -3808,7 +4159,13 @@ pub fn Evm(config: EvmConfig) type {
             /// Cache an empty block schedule for code of `code_len` bytes in `slot`,
             /// pinned once. The schedule holds no blocks yet: the frames that run
             /// the code publish them. Takes ownership of `entry`.
-            fn admitBlocks(self: *DispatchCache, entry: *Entry, hash: [32]u8, code_len: usize, slot: usize) AnalysisError!?*Entry {
+            fn admitBlocks(
+                self: *DispatchCache,
+                entry: *Entry,
+                hash: [32]u8,
+                code_len: usize,
+                slot: usize,
+            ) AnalysisError!?*Entry {
                 const block_alloc = if (comptime use_slab_pool) self.slab_pool.allocator() else self.allocator;
                 var blocks = Baseline.Blocks.init(block_alloc, code_len) catch |err| return switch (err) {
                     error.AllocationError => error.AllocationError,
@@ -3959,9 +4316,23 @@ pub fn Evm(config: EvmConfig) type {
         fn handleFrameHalt(self: *Self, err: anyerror, code_len: usize, gas: u64) !CallResult {
             @branchHint(.cold);
             switch (err) {
-                error.InvalidOpcode, error.InvalidJump, error.OutOfGas, error.OutOfBounds, error.StackUnderflow, error.StackOverflow, error.ReturnDataNotAvailable, error.WriteProtection => log.debug("Frame execution halted: {s} (code_len={}, gas={}, depth={})", .{ @errorName(err), code_len, gas, self.depth }),
+                error.InvalidOpcode,
+                error.InvalidJump,
+                error.OutOfGas,
+                error.OutOfBounds,
+                error.StackUnderflow,
+                error.StackOverflow,
+                error.ReturnDataNotAvailable,
+                error.WriteProtection,
+                => log.debug(
+                    "Frame execution halted: {s} (code_len={}, gas={}, depth={})",
+                    .{ @errorName(err), code_len, gas, self.depth },
+                ),
                 else => {
-                    log.warn("Frame execution failed with error: {s} (code_len={}, gas={}, depth={})", .{ @errorName(err), code_len, gas, self.depth });
+                    log.warn(
+                        "Frame execution failed with error: {s} (code_len={}, gas={}, depth={})",
+                        .{ @errorName(err), code_len, gas, self.depth },
+                    );
                     if (isHostFailure(err)) {
                         self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
                     } else {
@@ -3996,7 +4367,16 @@ pub fn Evm(config: EvmConfig) type {
             is_static: bool,
             initial_depth: u11,
         ) CallResult {
-            return self.executePreFundedCode(.{ .bytes = code_bytes, .hash = null }, input, gas, address, caller, value, is_static, initial_depth);
+            return self.executePreFundedCode(
+                .{ .bytes = code_bytes, .hash = null },
+                input,
+                gas,
+                address,
+                caller,
+                value,
+                is_static,
+                initial_depth,
+            );
         }
 
         /// Execute code whose optional hash the caller obtained from the same bytes.
@@ -4152,6 +4532,10 @@ pub fn Evm(config: EvmConfig) type {
             wf.saved = false;
         }
 
+        // ====================================================================
+        // Frame Execution Engine (Tier 0 / Tier 1 / Native JIT)
+        // ====================================================================
+
         fn execute_frame(
             self: *Self,
             code: Code,
@@ -4163,7 +4547,10 @@ pub fn Evm(config: EvmConfig) type {
             is_static: bool,
             snapshot_id: Journal.SnapshotIdType,
         ) !CallResult {
-            log.debug("EVM.execute_frame: Starting frame, code_len={}, gas={}, depth={}", .{ code.bytes.len, gas, self.depth });
+            log.debug(
+                "EVM.execute_frame: Starting frame, code_len={}, gas={}, depth={}",
+                .{ code.bytes.len, gas, self.depth },
+            );
             const prev_snapshot = self.current_snapshot_id;
             self.current_snapshot_id = snapshot_id;
             defer self.current_snapshot_id = prev_snapshot;
@@ -4172,7 +4559,10 @@ pub fn Evm(config: EvmConfig) type {
             defer if (self.depth > 0) {
                 self.depth -= 1;
             };
-            try self.setCallStackAt(self.depth - 1, CallStackEntry{ .caller = caller, .value = value, .is_static = is_static });
+            try self.setCallStackAt(
+                self.depth - 1,
+                CallStackEntry{ .caller = caller, .value = value, .is_static = is_static },
+            );
             self.clear_return_data();
 
             const gas_cast = std.math.cast(Frame.GasType, gas) orelse return error.GasExceedsFrameCapacity;
@@ -4196,7 +4586,13 @@ pub fn Evm(config: EvmConfig) type {
             if (self.depth == 1) try config.eips.warm_contract_for_execution(&self.access_list, address);
 
             const audit_tok: usize = if (comptime config.enable_jit_audit)
-                (if (self.jit_audit) |rec| rec.beginFrame(if (code.bytes.len == 0) null else code.hash, code.bytes.len, address.bytes, gas, @intCast(self.depth)) else 0)
+                (if (self.jit_audit) |rec| rec.beginFrame(
+                    if (code.bytes.len == 0) null else code.hash,
+                    code.bytes.len,
+                    address.bytes,
+                    gas,
+                    @intCast(self.depth),
+                ) else 0)
             else
                 0;
             var audit_closed: bool = false;
@@ -4234,7 +4630,10 @@ pub fn Evm(config: EvmConfig) type {
                                 error.Stop, error.SelfDestruct, error.Return => {
                                     const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
                                     const output = try self.copyFrameOutput(raw);
-                                    var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
+                                    var native = CallResult.success_adopting(
+                                        @intCast(@max(frame.gas_remaining, 0)),
+                                        output,
+                                    );
                                     native.trace = try self.topLevelTrace();
                                     return native;
                                 },
@@ -4251,7 +4650,10 @@ pub fn Evm(config: EvmConfig) type {
                                 error.Stop, error.SelfDestruct, error.Return => {
                                     const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
                                     const output = try self.copyFrameOutput(raw);
-                                    var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
+                                    var native = CallResult.success_adopting(
+                                        @intCast(@max(frame.gas_remaining, 0)),
+                                        output,
+                                    );
                                     native.trace = try self.topLevelTrace();
                                     return native;
                                 },
@@ -4325,7 +4727,14 @@ pub fn Evm(config: EvmConfig) type {
                         const code_exit = handler_abi.enter(Frame, &frame, head);
                         if (entry.blocks.takeExit()) |left| {
                             @branchHint(.cold);
-                            switch (Baseline.executeFrom(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator, left)) {
+                            switch (Baseline.executeFrom(
+                                &frame,
+                                code.bytes,
+                                &entry.blocks,
+                                &self.block_scratch,
+                                arena_allocator,
+                                left,
+                            )) {
                                 .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                                 .fault => |err| return err,
                             }
@@ -4335,7 +4744,13 @@ pub fn Evm(config: EvmConfig) type {
                     if (comptime DispatchCache.tier1_admit_calls > 0) {
                         if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
                             entry.tier0_calls += 1;
-                            switch (Baseline.executeColdWithSchedule(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator)) {
+                            switch (Baseline.executeColdWithSchedule(
+                                &frame,
+                                code.bytes,
+                                &entry.blocks,
+                                &self.block_scratch,
+                                arena_allocator,
+                            )) {
                                 .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                                 .fault => |err| return err,
                             }
@@ -4503,7 +4918,13 @@ pub fn Evm(config: EvmConfig) type {
                 return self.nestedStaticFallback(caller, to, input, gas, out_buf, false);
             }
             const audit_tok: usize = if (comptime config.enable_jit_audit)
-                (if (self.jit_audit) |rec| rec.beginFrame(code_hash, code_bytes.len, to.bytes, gas, @intCast(self.depth + 1)) else 0)
+                (if (self.jit_audit) |rec| rec.beginFrame(
+                    code_hash,
+                    code_bytes.len,
+                    to.bytes,
+                    gas,
+                    @intCast(self.depth + 1),
+                ) else 0)
             else
                 0;
             var audit_closed: bool = false;
@@ -4573,7 +4994,15 @@ pub fn Evm(config: EvmConfig) type {
             defer self.frame_stacks.release();
             var inline_backing: Frame.Memory.InlineBacking = undefined;
             var frame: Frame = undefined;
-            frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, 0, input, @ptrCast(self)) catch |err| {
+            frame.initBorrowedInPlace(
+                stack_buffer,
+                &inline_backing,
+                gas_cast,
+                caller,
+                0,
+                input,
+                @ptrCast(self),
+            ) catch |err| {
                 self.failHost(err);
                 return .{ .gas_left = 0, .success = false };
             };
@@ -4596,7 +5025,14 @@ pub fn Evm(config: EvmConfig) type {
                     const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
                     if (entry.blocks.takeExit()) |left| {
                         @branchHint(.cold);
-                        switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                        switch (Baseline.executeFrom(
+                            &frame,
+                            code_bytes,
+                            &entry.blocks,
+                            &self.block_scratch,
+                            self.getCallArenaAllocator(),
+                            left,
+                        )) {
                             .exit => |exit| break :exec exit,
                             .fault => |err| {
                                 self.noteHostFailure(err);
@@ -4726,7 +5162,13 @@ pub fn Evm(config: EvmConfig) type {
             };
             const params: CallParams = switch (kind) {
                 .call => .{ .call = .{ .caller = caller, .to = code_addr, .value = 0, .input = input, .gas = gas } },
-                .delegatecall => .{ .delegatecall = .{ .caller = caller, .to = code_addr, .input = input, .gas = gas, .context_address = exec_addr } },
+                .delegatecall => .{ .delegatecall = .{
+                    .caller = caller,
+                    .to = code_addr,
+                    .input = input,
+                    .gas = gas,
+                    .context_address = exec_addr,
+                } },
             };
             var res = self.inner_call(params);
             defer if (res.trace) |*trace| trace.deinit();
@@ -4753,7 +5195,13 @@ pub fn Evm(config: EvmConfig) type {
                 return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, false);
             }
             const audit_tok: usize = if (comptime config.enable_jit_audit)
-                (if (self.jit_audit) |rec| rec.beginFrame(code_hash, code_bytes.len, code_addr.bytes, gas, @intCast(self.depth + 1)) else 0)
+                (if (self.jit_audit) |rec| rec.beginFrame(
+                    code_hash,
+                    code_bytes.len,
+                    code_addr.bytes,
+                    gas,
+                    @intCast(self.depth + 1),
+                ) else 0)
             else
                 0;
             var audit_closed: bool = false;
@@ -4794,7 +5242,16 @@ pub fn Evm(config: EvmConfig) type {
                             if (self.jit_audit) |rec| rec.abortFrame(audit_tok);
                             audit_closed = true;
                         }
-                        return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, true);
+                        return self.nestedMutableFallback(
+                            kind,
+                            caller,
+                            exec_addr,
+                            code_addr,
+                            input,
+                            gas,
+                            out_buf,
+                            true,
+                        );
                     }
                 }
                 break :blk entry;
@@ -4815,7 +5272,10 @@ pub fn Evm(config: EvmConfig) type {
                 defer if (self.depth > 0) {
                     self.depth -= 1;
                 };
-                self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = true }) catch |err| {
+                self.setCallStackAt(
+                    self.depth - 1,
+                    .{ .caller = caller, .value = value, .is_static = true },
+                ) catch |err| {
                     self.failHost(err);
                     return .{ .gas_left = 0, .success = false };
                 };
@@ -4827,7 +5287,15 @@ pub fn Evm(config: EvmConfig) type {
                 defer self.frame_stacks.release();
                 var inline_backing: Frame.Memory.InlineBacking = undefined;
                 var frame: Frame = undefined;
-                frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
+                frame.initBorrowedInPlace(
+                    stack_buffer,
+                    &inline_backing,
+                    gas_cast,
+                    caller,
+                    value,
+                    input,
+                    @ptrCast(self),
+                ) catch |err| {
                     self.failHost(err);
                     return .{ .gas_left = 0, .success = false };
                 };
@@ -4850,7 +5318,14 @@ pub fn Evm(config: EvmConfig) type {
                         const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
                         if (entry.blocks.takeExit()) |left| {
                             @branchHint(.cold);
-                            switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                            switch (Baseline.executeFrom(
+                                &frame,
+                                code_bytes,
+                                &entry.blocks,
+                                &self.block_scratch,
+                                self.getCallArenaAllocator(),
+                                left,
+                            )) {
                                 .exit => |exit| break :exec exit,
                                 .fault => |err| {
                                     self.noteHostFailure(err);
@@ -4875,7 +5350,15 @@ pub fn Evm(config: EvmConfig) type {
                         const rev = exit_code == .revert;
                         const halted = !(exit_code == .@"return" or exit_code == .stop or exit_code == .self_destruct or rev);
                         const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                        rec.endFrame(audit_tok, gleft, jit_prog != null, my_compile_event, rev, halted, .nested_mutable);
+                        rec.endFrame(
+                            audit_tok,
+                            gleft,
+                            jit_prog != null,
+                            my_compile_event,
+                            rev,
+                            halted,
+                            .nested_mutable,
+                        );
                         audit_closed = true;
                     }
                 }
@@ -4923,7 +5406,15 @@ pub fn Evm(config: EvmConfig) type {
             defer self.frame_stacks.release();
             var inline_backing: Frame.Memory.InlineBacking = undefined;
             var frame: Frame = undefined;
-            frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
+            frame.initBorrowedInPlace(
+                stack_buffer,
+                &inline_backing,
+                gas_cast,
+                caller,
+                value,
+                input,
+                @ptrCast(self),
+            ) catch |err| {
                 self.failHost(err);
                 self.revertNestedMutable(cp);
                 return .{ .gas_left = 0, .success = false };
@@ -4947,7 +5438,14 @@ pub fn Evm(config: EvmConfig) type {
                     const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
                     if (entry.blocks.takeExit()) |left| {
                         @branchHint(.cold);
-                        switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                        switch (Baseline.executeFrom(
+                            &frame,
+                            code_bytes,
+                            &entry.blocks,
+                            &self.block_scratch,
+                            self.getCallArenaAllocator(),
+                            left,
+                        )) {
                             .exit => |exit| break :exec exit,
                             .fault => |err| {
                                 self.noteHostFailure(err);
@@ -5058,7 +5556,18 @@ pub fn Evm(config: EvmConfig) type {
             gas: u64,
             out_buf: []u8,
         ) NestedCallOutcome {
-            return self.executeNestedMutableCode(.delegatecall, caller, context_address, to, value, code_hash, code_bytes, input, gas, out_buf);
+            return self.executeNestedMutableCode(
+                .delegatecall,
+                caller,
+                context_address,
+                to,
+                value,
+                code_hash,
+                code_bytes,
+                input,
+                gas,
+                out_buf,
+            );
         }
 
         fn execute_init_code(
@@ -5114,7 +5623,14 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Execute a precompile call (inlined)
-        fn executePrecompileInline(self: *Self, address: primitives.Address, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) !CallResult {
+        fn executePrecompileInline(
+            self: *Self,
+            address: primitives.Address,
+            input: []const u8,
+            gas: u64,
+            is_static: bool,
+            snapshot_id: Journal.SnapshotIdType,
+        ) !CallResult {
             const audit_t0: u64 = if (comptime config.enable_jit_audit)
                 (if (self.jit_audit != null) jit_audit_mod.nowNs() else 0)
             else
@@ -5146,7 +5662,14 @@ pub fn Evm(config: EvmConfig) type {
             return res;
         }
 
-        fn executePrecompileInlineInner(self: *Self, address: primitives.Address, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) !CallResult {
+        fn executePrecompileInlineInner(
+            self: *Self,
+            address: primitives.Address,
+            input: []const u8,
+            gas: u64,
+            is_static: bool,
+            snapshot_id: Journal.SnapshotIdType,
+        ) !CallResult {
             _ = snapshot_id;
             _ = is_static;
             if (!isBuiltinPrecompileActive(address)) return CallResult.failed(0);
@@ -5220,7 +5743,13 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
 
-            const result = precompiles.execute(self.getCallArenaAllocator(), address, input, gas, config.eips.hardfork) catch |err| {
+            const result = precompiles.execute(
+                self.getCallArenaAllocator(),
+                address,
+                input,
+                gas,
+                config.eips.hardfork,
+            ) catch |err| {
                 if (precompileHostFailure(err)) |failure| return failure;
                 // Every other error is the precompile rejecting its input or its
                 // gas: the call fails and consumes all of its gas.
@@ -5238,6 +5767,10 @@ pub fn Evm(config: EvmConfig) type {
                 .output = result.output,
             };
         }
+
+        // ====================================================================
+        // Host Interface & State Accessors
+        // ====================================================================
 
         /// Get account balance
         pub fn get_balance(self: *Self, address: primitives.Address) u256 {
@@ -5300,11 +5833,21 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Emit log event
-        pub fn emit_log(self: *Self, contract_address: primitives.Address, topics: []const u256, data: []const u8) error{OutOfMemory}!void {
+        pub fn emit_log(
+            self: *Self,
+            contract_address: primitives.Address,
+            topics: []const u256,
+            data: []const u8,
+        ) error{OutOfMemory}!void {
             return self.noting(self.emitLogUnnoted(contract_address, topics, data));
         }
 
-        fn emitLogUnnoted(self: *Self, contract_address: primitives.Address, topics: []const u256, data: []const u8) error{OutOfMemory}!void {
+        fn emitLogUnnoted(
+            self: *Self,
+            contract_address: primitives.Address,
+            topics: []const u256,
+            data: []const u8,
+        ) error{OutOfMemory}!void {
             // EIP-214: Prevent log emission in static context
             if (!eips.Eips.is_log_emission_allowed(self.is_static_context())) return;
 
@@ -5435,16 +5978,39 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Record a storage change in the journal
         pub fn record_storage_change(self: *Self, address: primitives.Address, slot: u256, original_value: u256) !void {
-            return self.record_storage_change_hashed(address, slot, slot_hash.hash(address.bytes, slot), original_value);
+            return self.record_storage_change_hashed(
+                address,
+                slot,
+                slot_hash.hash(address.bytes, slot),
+                original_value,
+            );
         }
 
         /// `record_storage_change` for a caller that already has the slot's `slot_hash`.
-        pub fn record_storage_change_hashed(self: *Self, address: primitives.Address, slot: u256, hash: u64, original_value: u256) !void {
+        pub fn record_storage_change_hashed(
+            self: *Self,
+            address: primitives.Address,
+            slot: u256,
+            hash: u64,
+            original_value: u256,
+        ) !void {
             return self.noting(self.recordStorageChangeUnnoted(address, slot, hash, original_value));
         }
 
-        fn recordStorageChangeUnnoted(self: *Self, address: primitives.Address, slot: u256, hash: u64, original_value: u256) !void {
-            try self.journal.record_storage_change_hashed(self.current_snapshot_id, address, slot, hash, original_value);
+        fn recordStorageChangeUnnoted(
+            self: *Self,
+            address: primitives.Address,
+            slot: u256,
+            hash: u64,
+            original_value: u256,
+        ) !void {
+            try self.journal.record_storage_change_hashed(
+                self.current_snapshot_id,
+                address,
+                slot,
+                hash,
+                original_value,
+            );
             // Track address and slot for state dump
             try self.touchAddress(address);
             try self.touchStorageSlot(address, slot);
@@ -5515,11 +6081,20 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Access a storage slot and return the gas cost (EIP-2929)
         pub fn access_storage_slot(self: *Self, contract_address: primitives.Address, slot: u256) !u64 {
-            return self.access_storage_slot_hashed(contract_address, slot, slot_hash.hash(contract_address.bytes, slot));
+            return self.access_storage_slot_hashed(
+                contract_address,
+                slot,
+                slot_hash.hash(contract_address.bytes, slot),
+            );
         }
 
         /// `access_storage_slot` for a caller that already has the slot's `slot_hash`.
-        pub fn access_storage_slot_hashed(self: *Self, contract_address: primitives.Address, slot: u256, hash: u64) !u64 {
+        pub fn access_storage_slot_hashed(
+            self: *Self,
+            contract_address: primitives.Address,
+            slot: u256,
+            hash: u64,
+        ) !u64 {
             return self.noting(self.accessStorageSlotUnnoted(contract_address, slot, hash));
         }
 
@@ -5549,11 +6124,19 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Mark a contract for destruction
-        pub fn mark_for_destruction(self: *Self, contract_address: primitives.Address, recipient: primitives.Address) !void {
+        pub fn mark_for_destruction(
+            self: *Self,
+            contract_address: primitives.Address,
+            recipient: primitives.Address,
+        ) !void {
             return self.noting(self.markForDestructionUnnoted(contract_address, recipient));
         }
 
-        fn markForDestructionUnnoted(self: *Self, contract_address: primitives.Address, recipient: primitives.Address) !void {
+        fn markForDestructionUnnoted(
+            self: *Self,
+            contract_address: primitives.Address,
+            recipient: primitives.Address,
+        ) !void {
             // EIP-214: Prevent self-destruction in static context
             if (self.is_static_context()) return error.StaticCallViolation;
 
@@ -5781,6 +6364,10 @@ pub fn Evm(config: EvmConfig) type {
     };
 }
 
+// ============================================================================
+// Inline Unit Tests
+// ============================================================================
+
 // All tests should use explicit Evm(.{}) for clarity
 test "CallParams and CallResult structures" {
     const TestEvm = Evm(.{});
@@ -5858,7 +6445,13 @@ test "outermost frame stack lives in the Evm and follows it when it moves" {
     try db.set_account(target.bytes, account);
 
     var first = try BerlinEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
-    var first_result = first.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
+    var first_result = first.call(.{ .call = .{
+        .caller = origin,
+        .to = target,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+    } });
     defer first_result.deinit(allocator);
     try std.testing.expect(first_result.success);
     // One frame ran: its stack came from the native-stack root buffer, so no heap stack was allocated.
@@ -5868,7 +6461,13 @@ test "outermost frame stack lives in the Evm and follows it when it moves" {
     // An idle Evm may move and continue running cleanly without allocating a heap stack.
     var moved = first;
     defer moved.deinit();
-    var moved_result = moved.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
+    var moved_result = moved.call(.{ .call = .{
+        .caller = origin,
+        .to = target,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+    } });
     defer moved_result.deinit(allocator);
     try std.testing.expect(moved_result.success);
     try std.testing.expectEqual(first_result.gas_left, moved_result.gas_left);
@@ -5979,13 +6578,27 @@ test "Evm init derives effective gas price only when requested" {
     const LondonEvm = Evm(.{ .eips = eips.Eips{ .hardfork = .LONDON } });
 
     {
-        var derived = try LondonEvm.init(std.testing.allocator, &db, block_info, context, null, primitives.ZERO_ADDRESS);
+        var derived = try LondonEvm.init(
+            std.testing.allocator,
+            &db,
+            block_info,
+            context,
+            null,
+            primitives.ZERO_ADDRESS,
+        );
         defer derived.deinit();
         try std.testing.expectEqual(@as(u256, 150), derived.gas_price);
     }
 
     {
-        var explicit_zero = try LondonEvm.init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+        var explicit_zero = try LondonEvm.init(
+            std.testing.allocator,
+            &db,
+            block_info,
+            context,
+            0,
+            primitives.ZERO_ADDRESS,
+        );
         defer explicit_zero.deinit();
         try std.testing.expectEqual(@as(u256, 0), explicit_zero.gas_price);
     }
@@ -5993,7 +6606,10 @@ test "Evm init derives effective gas price only when requested" {
     {
         var legacy_context = context;
         legacy_context.max_fee_per_gas = null;
-        try std.testing.expectError(error.GasPriceRequired, LondonEvm.init(std.testing.allocator, &db, block_info, legacy_context, null, primitives.ZERO_ADDRESS));
+        try std.testing.expectError(
+            error.GasPriceRequired,
+            LondonEvm.init(std.testing.allocator, &db, block_info, legacy_context, null, primitives.ZERO_ADDRESS),
+        );
     }
 }
 
@@ -8984,11 +9600,21 @@ test "SSTORE gas and refund - every transition on every metering scheme" {
                 .{ .original = 1, .writes = &.{ 1, 0 }, .gas = 6 + 2200 + 6 + 2900, .refund = 4800 }, // warm clear
                 .{ .original = 0, .writes = &.{ 0, 1 }, .gas = 6 + 2200 + 6 + 20000, .refund = 0 }, // warm set
                 .{ .original = 0, .writes = &.{ 1, 2 }, .gas = 6 + 22100 + 6 + 100, .refund = 0 }, // dirty
-                .{ .original = 0, .writes = &.{ 1, 0 }, .gas = 6 + 22100 + 6 + 100, .refund = 19900 }, // dirty, restore 0
+                .{
+                    .original = 0,
+                    .writes = &.{ 1, 0 },
+                    .gas = 6 + 22100 + 6 + 100,
+                    .refund = 19900,
+                }, // dirty, restore 0
                 .{ .original = 1, .writes = &.{ 2, 1 }, .gas = 6 + 5000 + 6 + 100, .refund = 2800 }, // dirty, restore 1
                 .{ .original = 1, .writes = &.{ 2, 0 }, .gas = 6 + 5000 + 6 + 100, .refund = 4800 }, // dirty, clear
                 .{ .original = 1, .writes = &.{ 0, 2 }, .gas = 6 + 5000 + 6 + 100, .refund = 0 }, // clear undone
-                .{ .original = 1, .writes = &.{ 0, 1 }, .gas = 6 + 5000 + 6 + 100, .refund = 2800 }, // clear undone, restored
+                .{
+                    .original = 1,
+                    .writes = &.{ 0, 1 },
+                    .gas = 6 + 5000 + 6 + 100,
+                    .refund = 2800,
+                }, // clear undone, restored
                 .{ .original = 1, .writes = &.{ 0, 2, 0 }, .gas = 6 + 5000 + 2 * (6 + 100), .refund = 4800 },
             },
         },
@@ -9044,7 +9670,14 @@ test "SSTORE gas and refund - every transition on every metering scheme" {
         for (fork.cases) |case| {
             var db = Database.init(std.testing.allocator);
             defer db.deinit();
-            var evm = try E.init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+            var evm = try E.init(
+                std.testing.allocator,
+                &db,
+                regression_block_info,
+                regression_context,
+                0,
+                regression_sender,
+            );
             defer evm.deinit();
 
             var code: [5 * 4]u8 = undefined;
@@ -9055,14 +9688,26 @@ test "SSTORE gas and refund - every transition on every metering scheme" {
                 code_len += write.len;
             }
             const code_hash = try db.set_code(code[0..code_len]);
-            try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+            try db.set_account(
+                regression_contract.bytes,
+                Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+            );
             if (case.original != 0) try db.set_storage(regression_contract.bytes, 0, case.original);
 
-            const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+            const result = evm.inner_call(.{ .call = .{
+                .caller = regression_sender,
+                .to = regression_contract,
+                .value = 0,
+                .input = &.{},
+                .gas = 100000,
+            } });
             try std.testing.expect(result.success);
             try std.testing.expectEqual(case.gas, 100000 - result.gas_left);
             try std.testing.expectEqual(case.refund, evm.gas_refund_counter);
-            try std.testing.expectEqual(@as(u256, case.writes[case.writes.len - 1]), try db.get_storage(regression_contract.bytes, 0));
+            try std.testing.expectEqual(
+                @as(u256, case.writes[case.writes.len - 1]),
+                try db.get_storage(regression_contract.bytes, 0),
+            );
         }
     }
 }
@@ -9082,12 +9727,28 @@ test "SSTORE sentry - EIP-2200 sees the exact gas left, not gas minus later inst
     for (outcomes) |outcome| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(&code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = outcome.gas } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = outcome.gas,
+        } });
         try std.testing.expectEqual(outcome.success, result.success);
         try std.testing.expectEqual(outcome.gas_used, outcome.gas - result.gas_left);
     }
@@ -9104,15 +9765,34 @@ test "SSTORE and TSTORE in a static context halt the callee" {
     for (callees) |callee_code| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const caller_hash = try db.set_code(&caller_code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
         try db.set_storage(regression_contract.bytes, 1, 5);
         const callee_hash = try db.set_code(callee_code);
-        try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_callee.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 200000,
+        } });
         try std.testing.expect(result.success);
         // The static call failed, so the flag written to slot 1 is 0.
         try std.testing.expectEqual(@as(u256, 0), try db.get_storage(regression_contract.bytes, 1));
@@ -9142,12 +9822,28 @@ test "State-access opcodes use each fork's flat price before Berlin" {
         for (programs) |program| {
             var db = Database.init(std.testing.allocator);
             defer db.deinit();
-            var evm = try E.init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+            var evm = try E.init(
+                std.testing.allocator,
+                &db,
+                regression_block_info,
+                regression_context,
+                0,
+                regression_sender,
+            );
             defer evm.deinit();
             const code_hash = try db.set_code(program.code);
-            try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+            try db.set_account(
+                regression_contract.bytes,
+                Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+            );
 
-            const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+            const result = evm.inner_call(.{ .call = .{
+                .caller = regression_sender,
+                .to = regression_contract,
+                .value = 0,
+                .input = &.{},
+                .gas = 100000,
+            } });
             try std.testing.expect(result.success);
             try std.testing.expectEqual(program.gas, 100000 - result.gas_left);
         }
@@ -9171,12 +9867,28 @@ test "Warm access is not charged on top of cold access" {
     for (programs) |program| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(program.code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 100000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(program.gas, 100000 - result.gas_left);
     }
@@ -9199,18 +9911,42 @@ test "CALL gas - cold and warm target, value transfer, stipend and refused calls
     for (cases) |case| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
 
         const one_call = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, case.value, 0x60, 0x44, 0x61, 0xc3, 0x50, 0xf1 };
         const code = one_call ++ one_call;
         const code_slice: []const u8 = if (case.second_call) &code else &one_call;
         const caller_hash = try db.set_code(code_slice);
-        try db.set_account(regression_contract.bytes, Account{ .balance = case.caller_balance, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{
+                .balance = case.caller_balance,
+                .nonce = 1,
+                .code_hash = caller_hash,
+                .storage_root = @as([32]u8, @splat(0)),
+            },
+        );
         const callee_hash = try db.set_code(&[_]u8{0x00});
-        try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_callee.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 200000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(case.gas, 200000 - result.gas_left);
     }
@@ -9221,17 +9957,39 @@ test "CALL with zero gas to an account without code succeeds" {
     const code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x77, 0x60, 0x00, 0xf1, 0x60, 0x01, 0x55 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 200000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 1), try db.get_storage(regression_contract.bytes, 1));
 
     // The same holds for a zero-gas call made directly.
-    const direct = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x78} }, .value = 0, .input = &.{}, .gas = 0 } });
+    const direct = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x78} },
+        .value = 0,
+        .input = &.{},
+        .gas = 0,
+    } });
     try std.testing.expect(direct.success);
 }
 
@@ -9242,14 +10000,33 @@ test "CALL copies revert data to memory and to the return data buffer" {
     const caller_code = [_]u8{ 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x5a, 0xf1, 0x50, 0x3d, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00, 0xf3 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const caller_hash = try db.set_code(&caller_code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
     const callee_hash = try db.set_code(&callee_code);
-    try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_callee.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 200000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 64), result.output.len);
     try std.testing.expectEqual(@as(u8, 0x2a), result.output[31]); // revert data in memory
@@ -9262,14 +10039,33 @@ test "DELEGATECALL runs the callee's code against the caller's storage" {
     const caller_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x5a, 0xf4 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const caller_hash = try db.set_code(&caller_code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
     const callee_hash = try db.set_code(&callee_code);
-    try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_callee.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 200000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 7), try db.get_storage(regression_contract.bytes, 0));
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(regression_callee.bytes, 0));
@@ -9286,15 +10082,34 @@ test "Refunds earned by a reverted callee are discarded" {
     for (callees) |callee| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const caller_hash = try db.set_code(&caller_code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
         const callee_hash = try db.set_code(callee.code);
-        try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_callee.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
         try db.set_storage(regression_callee.bytes, 0, 1);
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 200000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(callee.refund, evm.gas_refund_counter);
         try std.testing.expectEqual(callee.slot, try db.get_storage(regression_callee.bytes, 0));
@@ -9306,12 +10121,28 @@ test "Call depth limit - frames run at depths 0 through max_call_depth" {
     const code = [_]u8{ 0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x30, 0x5a, 0xf1 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .max_call_depth = 3, .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .max_call_depth = 3, .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 1000000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 1000000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 4), try db.get_storage(regression_contract.bytes, 0));
 }
@@ -9326,12 +10157,28 @@ test "Truncated PUSH at the end of code executes as a zero-padded push" {
     for (programs) |program| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(program.code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 100000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(program.gas, 100000 - result.gas_left);
     }
@@ -9343,12 +10190,28 @@ test "Code that looks like trailing compiler metadata is executable" {
     const code = [_]u8{ 0x60, 0x0b, 0x56, 0xa2, 0x64, 0x69, 0x70, 0x66, 0x73, 0x00, 0x00, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00, 0x00, 0x0f };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 1), try db.get_storage(regression_contract.bytes, 0));
 }
@@ -9371,7 +10234,14 @@ test "EIP-3860 - CREATE and CREATE2 with oversized init code halt the creating f
         const E = Evm(.{ .eips = .{ .hardfork = case.hardfork } });
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try E.init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try E.init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
 
         const size_bytes = [_]u8{ @intCast(case.size >> 16), @intCast((case.size >> 8) & 0xff), @intCast(case.size & 0xff) };
@@ -9379,9 +10249,18 @@ test "EIP-3860 - CREATE and CREATE2 with oversized init code halt the creating f
         const create2_code = [_]u8{ 0x60, 0x00, 0x62 } ++ size_bytes ++ [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xf5, 0x60, 0x01, 0x60, 0x00, 0x55 };
         const code: []const u8 = if (case.create2) &create2_code else &create_code;
         const code_hash = try db.set_code(code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 1000000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 1000000,
+        } });
         try std.testing.expectEqual(case.success, result.success);
         const creator = (try db.get_account(regression_contract.bytes)).?;
         if (case.success) {
@@ -9406,12 +10285,28 @@ test "CREATE that cannot pay its charge halts instead of pushing zero" {
     for (outcomes) |outcome| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(&code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = outcome.gas } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = outcome.gas,
+        } });
         try std.testing.expectEqual(outcome.success, result.success);
         if (!outcome.success) try std.testing.expectEqual(@as(u64, 0), result.gas_left);
     }
@@ -9423,15 +10318,34 @@ test "CREATE in a static context halts the callee" {
     const caller_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x61, 0xc3, 0x50, 0xfa, 0x60, 0x01, 0x55 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const caller_hash = try db.set_code(&caller_code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = caller_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
     try db.set_storage(regression_contract.bytes, 1, 5);
     const callee_hash = try db.set_code(&callee_code);
-    try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_callee.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = callee_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 500000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 500000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(regression_contract.bytes, 1));
     try std.testing.expectEqual(@as(u64, 1), (try db.get_account(regression_callee.bytes)).?.nonce);
@@ -9443,12 +10357,28 @@ test "Gas segments - GAS observes exactly the gas left after its own cost" {
     const code = [_]u8{ 0x60, 0x01, 0x5a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 32), result.output.len);
     var observed: u256 = 0;
@@ -9466,12 +10396,28 @@ test "Gas segments - a JUMPI charges only the branch that runs" {
     for (branches) |branch| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(&code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = branch.input, .gas = 100000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = branch.input,
+            .gas = 100000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(branch.gas, 100000 - result.gas_left);
 
@@ -9479,14 +10425,36 @@ test "Gas segments - a JUMPI charges only the branch that runs" {
         // branch's gas is never required.
         var db_exact = Database.init(std.testing.allocator);
         defer db_exact.deinit();
-        var evm_exact = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db_exact, regression_block_info, regression_context, 0, regression_sender);
+        var evm_exact = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db_exact,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm_exact.deinit();
         const exact_hash = try db_exact.set_code(&code);
-        try db_exact.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = exact_hash, .storage_root = @as([32]u8, @splat(0)) });
-        const exact = evm_exact.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = branch.input, .gas = branch.gas } });
+        try db_exact.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = exact_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
+        const exact = evm_exact.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = branch.input,
+            .gas = branch.gas,
+        } });
         try std.testing.expect(exact.success);
         try std.testing.expectEqual(@as(u64, 0), exact.gas_left);
-        const short = evm_exact.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = branch.input, .gas = branch.gas - 1 } });
+        const short = evm_exact.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = branch.input,
+            .gas = branch.gas - 1,
+        } });
         try std.testing.expect(!short.success);
     }
 }
@@ -9505,12 +10473,28 @@ test "Gas segments - entry block and JUMPDEST block charge the same gas for the 
     for (programs) |program| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(program.code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 100000,
+        } });
         try std.testing.expect(result.success);
         try std.testing.expectEqual(program.gas, 100000 - result.gas_left);
     }
@@ -9521,12 +10505,28 @@ test "Fused PUSH+MSTORE with an unpayable offset halts instead of being skipped"
     const code = [_]u8{ 0x60, 0x01, 0x7f } ++ @as([32]u8, @splat(0xff)) ++ [_]u8{ 0x52, 0x60, 0x01, 0x60, 0x00, 0x55 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 1000000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 1000000,
+    } });
     try std.testing.expect(!result.success);
     try std.testing.expectEqual(@as(u64, 0), result.gas_left);
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(regression_contract.bytes, 0));
@@ -9545,12 +10545,28 @@ test "Fused PUSH+ADD keeps the unfused stack-overflow check" {
     for (programs) |program| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
         const code_hash = try db.set_code(program.code);
-        try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_contract.bytes,
+            Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+        );
 
-        const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 1000000 } });
+        const result = evm.inner_call(.{ .call = .{
+            .caller = regression_sender,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = 1000000,
+        } });
         try std.testing.expectEqual(program.success, result.success);
         if (!program.success) try std.testing.expectEqual(@as(u64, 0), result.gas_left);
     }
@@ -9562,14 +10578,39 @@ test "EIP-7702 - EXTCODESIZE sees the designator and a self-delegating EOA halts
     const code = [_]u8{ 0x60, 0x44, 0x3b, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x61, 0x27, 0x10, 0xf1, 0x60, 0x01, 0x55, 0x00 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .PRAGUE } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .PRAGUE } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
-    try db.set_account(regression_callee.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .delegated_address = regression_callee });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
+    try db.set_account(
+        regression_callee.bytes,
+        Account{
+            .balance = 0,
+            .nonce = 1,
+            .code_hash = @as([32]u8, @splat(0)),
+            .storage_root = @as([32]u8, @splat(0)),
+            .delegated_address = regression_callee,
+        },
+    );
     try db.set_storage(regression_contract.bytes, 1, 7);
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 200000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 200000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u256, 23), try db.get_storage(regression_contract.bytes, 0));
     // The designator's 0xEF byte is an invalid opcode, so the inner CALL fails.
@@ -9589,11 +10630,31 @@ test "Created contract nonce starts at 1 before init code runs from Spurious Dra
     inline for (cases) |case| {
         var db = Database.init(std.testing.allocator);
         defer db.deinit();
-        var evm = try Evm(.{ .eips = .{ .hardfork = case.fork } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+        var evm = try Evm(.{ .eips = .{ .hardfork = case.fork } }).init(
+            std.testing.allocator,
+            &db,
+            regression_block_info,
+            regression_context,
+            0,
+            regression_sender,
+        );
         defer evm.deinit();
-        try db.set_account(regression_sender.bytes, Account{ .balance = 1000000, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(
+            regression_sender.bytes,
+            Account{
+                .balance = 1000000,
+                .nonce = 0,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+            },
+        );
 
-        const result = evm.inner_call(.{ .create = .{ .caller = regression_sender, .value = 0, .init_code = &init_code, .gas = 500000 } });
+        const result = evm.inner_call(.{ .create = .{
+            .caller = regression_sender,
+            .value = 0,
+            .init_code = &init_code,
+            .gas = 500000,
+        } });
         try std.testing.expect(result.success);
         const created = result.created_address orelse return error.TestExpectedCreatedAddress;
         const account = (try db.get_account(created.bytes)) orelse return error.TestExpectedCreatedAccount;
@@ -9607,13 +10668,33 @@ test "Transaction creation does not pay CreateGas or EIP-3860 initcode words aga
     const init_code = @as([33]u8, @splat(0x00));
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .SHANGHAI } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .SHANGHAI } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     // The transaction already incremented the sender nonce from 0 to 1.
-    try db.set_account(regression_sender.bytes, Account{ .balance = 1000000, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_sender.bytes,
+        Account{
+            .balance = 1000000,
+            .nonce = 1,
+            .code_hash = @as([32]u8, @splat(0)),
+            .storage_root = @as([32]u8, @splat(0)),
+        },
+    );
     evm.tx_sender_nonce_incremented = true;
 
-    const result = evm.inner_call(.{ .create = .{ .caller = regression_sender, .value = 0, .init_code = &init_code, .gas = 100000 } });
+    const result = evm.inner_call(.{ .create = .{
+        .caller = regression_sender,
+        .value = 0,
+        .init_code = &init_code,
+        .gas = 100000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(u64, 100000), result.gas_left);
     try std.testing.expectEqual(@as(u64, 1), (try db.get_account(regression_sender.bytes)).?.nonce);
@@ -9625,12 +10706,28 @@ test "Logs left by inner_call are arena-owned and freed once by deinit" {
     const code = [_]u8{ 0x60, 0xff, 0x60, 0x00, 0x52, 0x60, 0x07, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x00 };
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+    var evm = try Evm(.{ .eips = .{ .hardfork = .CANCUN } }).init(
+        std.testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
     defer evm.deinit();
     const code_hash = try db.set_code(&code);
-    try db.set_account(regression_contract.bytes, Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(
+        regression_contract.bytes,
+        Account{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @as([32]u8, @splat(0)) },
+    );
 
-    const result = evm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+    const result = evm.inner_call(.{ .call = .{
+        .caller = regression_sender,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 1), evm.logs.items.len);
     try std.testing.expectEqualSlices(u256, &.{7}, evm.logs.items[0].topics);

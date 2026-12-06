@@ -111,7 +111,10 @@ test "Cronos collector receives the base fee and tip with Ethermint minimum bill
     const proposer = host.Address.fromU256(0xa3);
     const initial = 100_000_000_000_000_000;
     const base = 375_000_000_000;
-    try db.set_account(sender.bytes, .{ .balance = initial, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = initial, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+    );
     var instance = try Host.init(allocator, &db, .{
         .number = cronos.hardforks.MAINNET.v1_5,
         .timestamp = 0,

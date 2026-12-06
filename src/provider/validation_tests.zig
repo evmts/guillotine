@@ -68,11 +68,17 @@ test "validation - reject short address" {
 }
 
 test "validation - reject long address" {
-    try std.testing.expectError(validation.ValidationError.InvalidAddress, validation.validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44e00"));
+    try std.testing.expectError(
+        validation.ValidationError.InvalidAddress,
+        validation.validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44e00"),
+    );
 }
 
 test "validation - reject address with non-hex characters" {
-    try std.testing.expectError(validation.ValidationError.InvalidAddress, validation.validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44g"));
+    try std.testing.expectError(
+        validation.ValidationError.InvalidAddress,
+        validation.validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44g"),
+    );
 }
 
 test "validation - transaction hash with 0x prefix" {
@@ -87,17 +93,26 @@ test "validation - transaction hash without 0x prefix" {
 
 test "validation - reject short transaction hash" {
     const hash = "0x" ++ &@as([63]u8, @splat('a'));
-    try std.testing.expectError(validation.ValidationError.InvalidTransactionHash, validation.validateTransactionHash(hash));
+    try std.testing.expectError(
+        validation.ValidationError.InvalidTransactionHash,
+        validation.validateTransactionHash(hash),
+    );
 }
 
 test "validation - reject long transaction hash" {
     const hash = "0x" ++ &@as([65]u8, @splat('a'));
-    try std.testing.expectError(validation.ValidationError.InvalidTransactionHash, validation.validateTransactionHash(hash));
+    try std.testing.expectError(
+        validation.ValidationError.InvalidTransactionHash,
+        validation.validateTransactionHash(hash),
+    );
 }
 
 test "validation - reject transaction hash with non-hex" {
     const hash = "0x" ++ &@as([64]u8, @splat('g'));
-    try std.testing.expectError(validation.ValidationError.InvalidTransactionHash, validation.validateTransactionHash(hash));
+    try std.testing.expectError(
+        validation.ValidationError.InvalidTransactionHash,
+        validation.validateTransactionHash(hash),
+    );
 }
 
 test "validation - parseHexU64 with quotes" {
@@ -192,7 +207,10 @@ test "validation - reject missing JSON field" {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_str, .{});
     defer parsed.deinit();
 
-    try std.testing.expectError(validation.ValidationError.MissingField, validation.validateJsonField(parsed.value, "error"));
+    try std.testing.expectError(
+        validation.ValidationError.MissingField,
+        validation.validateJsonField(parsed.value, "error"),
+    );
 }
 
 test "validation - reject wrong JSON type for string" {

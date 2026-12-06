@@ -1,3 +1,4 @@
+//! Compact bitmask-indexed Merkle Patricia Trie branch node layout.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const trie = @import("trie.zig");

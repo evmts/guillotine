@@ -51,7 +51,12 @@ test "snailtracer bytecode JUMP to 0x2e0 validation" {
     const allocator = std.testing.allocator;
 
     // Read the snailtracer bytecode
-    const bytecode_hex = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "fixtures/snailtracer/bytecode.txt", allocator, .limited(1024 * 1024));
+    const bytecode_hex = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "fixtures/snailtracer/bytecode.txt",
+        allocator,
+        .limited(1024 * 1024),
+    );
     defer allocator.free(bytecode_hex);
 
     // Count valid hex characters
@@ -1714,7 +1719,10 @@ test "Bytecode edge cases - metadata parsing" {
     defer code_with_metadata.deinit(allocator);
 
     // Add some regular bytecode
-    try code_with_metadata.appendSlice(allocator, &[_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 }); // PUSH1 1 PUSH1 2 ADD STOP
+    try code_with_metadata.appendSlice(
+        allocator,
+        &[_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 },
+    ); // PUSH1 1 PUSH1 2 ADD STOP
 
     // Add metadata marker and key "ipfs"
     try code_with_metadata.appendSlice(allocator, &[_]u8{ 0xa2, 0x64 });

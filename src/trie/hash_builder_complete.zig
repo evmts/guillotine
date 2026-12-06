@@ -1,3 +1,4 @@
+//! Incremental RLP/Keccak Merkle Patricia Trie root hash builder.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const trie = @import("trie.zig");
@@ -320,7 +321,12 @@ pub const HashBuilder = struct {
     }
 
     /// Iteratively insert a key-value pair (descent + bottom-up rebuild, zero recursion).
-    fn insert_node(self: *HashBuilder, start_node: TrieNode, start_nibbles: []const u8, value: []const u8) HashBuilderError!TrieNode {
+    fn insert_node(
+        self: *HashBuilder,
+        start_node: TrieNode,
+        start_nibbles: []const u8,
+        value: []const u8,
+    ) HashBuilderError!TrieNode {
         var frames = std.ArrayList(TraversalFrame).empty;
         errdefer self.deinitFrames(&frames);
 
@@ -411,7 +417,11 @@ pub const HashBuilder = struct {
                     const child_node = rebuilt.?;
                     rebuilt = null;
                     const updated_hash = try self.store_node(child_node);
-                    const new_ext = try ExtensionNode.init(self.allocator, path_copy, HashValue{ .Hash = updated_hash });
+                    const new_ext = try ExtensionNode.init(
+                        self.allocator,
+                        path_copy,
+                        HashValue{ .Hash = updated_hash },
+                    );
                     rebuilt = TrieNode{ .Extension = new_ext };
                 },
                 .branch => |b| {
@@ -465,7 +475,12 @@ pub const HashBuilder = struct {
         return TrieNode{ .Branch = new_branch.* };
     }
 
-    fn split_leaf(self: *HashBuilder, leaf: LeafNode, nibbles: []const u8, value: []const u8) HashBuilderError!TrieNode {
+    fn split_leaf(
+        self: *HashBuilder,
+        leaf: LeafNode,
+        nibbles: []const u8,
+        value: []const u8,
+    ) HashBuilderError!TrieNode {
         const common_len = common_prefix_length(leaf.nibbles, nibbles);
         var branch_opt: ?BranchNode = BranchNode.init();
         errdefer if (branch_opt) |*b| b.deinit(self.allocator);
@@ -567,7 +582,11 @@ pub const HashBuilder = struct {
     }
 
     /// Iteratively look up a key in the trie (zero recursion, zero heap allocations).
-    fn get_value(self: *const HashBuilder, start_node: TrieNode, start_nibbles: []const u8) HashBuilderError!?[]const u8 {
+    fn get_value(
+        self: *const HashBuilder,
+        start_node: TrieNode,
+        start_nibbles: []const u8,
+    ) HashBuilderError!?[]const u8 {
         var cur_node = start_node;
         var remaining = start_nibbles;
         const max_steps: usize = start_nibbles.len + 2;
@@ -728,7 +747,11 @@ pub const HashBuilder = struct {
         return current;
     }
 
-    fn unwind_delete_extension(self: *HashBuilder, ext_nibbles: []const u8, child: *?TrieNode) HashBuilderError!?TrieNode {
+    fn unwind_delete_extension(
+        self: *HashBuilder,
+        ext_nibbles: []const u8,
+        child: *?TrieNode,
+    ) HashBuilderError!?TrieNode {
         const new_next = child.* orelse return null;
         return switch (new_next) {
             .Leaf => |child_leaf| {
@@ -754,12 +777,21 @@ pub const HashBuilder = struct {
                 errdefer self.allocator.free(path_copy);
                 child.* = null;
                 const new_hash = try self.store_node(new_next);
-                return TrieNode{ .Extension = try ExtensionNode.init(self.allocator, path_copy, HashValue{ .Hash = new_hash }) };
+                return TrieNode{ .Extension = try ExtensionNode.init(
+                    self.allocator,
+                    path_copy,
+                    HashValue{ .Hash = new_hash },
+                ) };
             },
         };
     }
 
-    fn unwind_delete_branch(self: *HashBuilder, branch: *?BranchNode, key: u8, child: *?TrieNode) HashBuilderError!?TrieNode {
+    fn unwind_delete_branch(
+        self: *HashBuilder,
+        branch: *?BranchNode,
+        key: u8,
+        child: *?TrieNode,
+    ) HashBuilderError!?TrieNode {
         if (child.*) |new_next| {
             if (new_next == .Leaf and new_next.Leaf.nibbles.len == 0 and new_next.Leaf.value == .Raw) {
                 const inline_value = HashValue{ .Raw = try self.allocator.dupe(u8, new_next.Leaf.value.Raw) };
@@ -856,7 +888,11 @@ pub const HashBuilder = struct {
                                 const path = try self.allocator.alloc(u8, 1);
                                 errdefer self.allocator.free(path);
                                 path[0] = only_nibble;
-                                const ext = try ExtensionNode.init(self.allocator, path, HashValue{ .Hash = child_hash });
+                                const ext = try ExtensionNode.init(
+                                    self.allocator,
+                                    path,
+                                    HashValue{ .Hash = child_hash },
+                                );
                                 branch.deinit(self.allocator);
                                 branch_slot.* = null;
                                 return TrieNode{ .Extension = ext };

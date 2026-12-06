@@ -1,3 +1,4 @@
+//! Mutable Ethereum Merkle Patricia Trie (`MerkleTrie`) with insert, delete, and proof generation.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const trie = @import("trie.zig");

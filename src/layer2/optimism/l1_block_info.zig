@@ -466,7 +466,11 @@ test "tryFetch Ecotone unpacks scalars" {
     const addr = constants.L1_BLOCK_ADDRESS.bytes;
     try db.setStorage(addr, constants.L1_BASE_FEE_SLOT, 47_036_678_951);
     try db.setStorage(addr, constants.ECOTONE_L1_BLOB_BASE_FEE_SLOT, 57_422_457_042);
-    try db.setStorage(addr, constants.ECOTONE_L1_FEE_SCALARS_SLOT, 0x00000000_00000000_00000000_00000000_00000558_000C5FC5_00000000_00000000);
+    try db.setStorage(
+        addr,
+        constants.ECOTONE_L1_FEE_SCALARS_SLOT,
+        0x00000000_00000000_00000000_00000000_00000558_000C5FC5_00000000_00000000,
+    );
     try db.setStorage(addr, constants.L1_OVERHEAD_SLOT, 999);
 
     const info = try L1BlockInfo.tryFetch(MockDatabase, &db, 118024092, .ECOTONE);
@@ -497,9 +501,17 @@ test "tryFetch Isthmus reads u32 scalar and u64 constant" {
     var db = MockDatabase.init(testing.allocator);
     defer db.deinit();
     const addr = constants.L1_BLOCK_ADDRESS.bytes;
-    try db.setStorage(addr, constants.ECOTONE_L1_FEE_SCALARS_SLOT, 0x00000000_00000000_00000000_00000000_00001000_00002000_00000000_00000000);
+    try db.setStorage(
+        addr,
+        constants.ECOTONE_L1_FEE_SCALARS_SLOT,
+        0x00000000_00000000_00000000_00000000_00001000_00002000_00000000_00000000,
+    );
     // scalar 5000 at [20..24), constant 0x0102030405060708 at [24..32).
-    try db.setStorage(addr, constants.OPERATOR_FEE_SCALARS_SLOT, 0x00000000_00000000_00000000_00000000_00000000_00001388_01020304_05060708);
+    try db.setStorage(
+        addr,
+        constants.OPERATOR_FEE_SCALARS_SLOT,
+        0x00000000_00000000_00000000_00000000_00000000_00001388_01020304_05060708,
+    );
 
     const info = try L1BlockInfo.tryFetch(MockDatabase, &db, 200, .ISTHMUS);
     try testing.expectEqual(@as(u256, 5000), info.operator_fee_scalar.?);
@@ -512,7 +524,11 @@ test "tryFetch Jovian reads DA footprint gas scalar from slot 8 offset 18" {
     defer db.deinit();
     const addr = constants.L1_BLOCK_ADDRESS.bytes;
     // da scalar 400 (0x0190) at [18..20), operator scalar 7 at [20..24), constant 9 at [24..32).
-    try db.setStorage(addr, constants.OPERATOR_FEE_SCALARS_SLOT, 0x00000000_00000000_00000000_00000000_00000190_00000007_00000000_00000009);
+    try db.setStorage(
+        addr,
+        constants.OPERATOR_FEE_SCALARS_SLOT,
+        0x00000000_00000000_00000000_00000000_00000190_00000007_00000000_00000009,
+    );
 
     const info = try L1BlockInfo.tryFetch(MockDatabase, &db, 300, .JOVIAN);
     try testing.expectEqual(@as(u16, 400), info.da_footprint_gas_scalar.?);

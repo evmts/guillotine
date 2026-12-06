@@ -885,7 +885,11 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
             .reg256 => |l| l[0],
             else => null,
         };
-        const dst_r = try st.allocOverAvoiding(cand, if (top == .mem) top.mem else null, if (second == .mem) second.mem else null);
+        const dst_r = try st.allocOverAvoiding(
+            cand,
+            if (top == .mem) top.mem else null,
+            if (second == .mem) second.mem else null,
+        );
         try loadLimb(e, dst_r, other, 0);
         if (mask != std.math.maxInt(u64)) {
             if (simm32(mask)) |imm| {
@@ -905,7 +909,11 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
     // Fast bitwise AND/OR/XOR of two narrow operands -> .reg64!
     if ((op == 0x16 or op == 0x17 or op == 0x18) and top.isNarrow() and second.isNarrow()) {
         const cand: ?Reg = if (second == .reg64) second.reg64 else if (top == .reg64) top.reg64 else null;
-        const dst_r = try st.allocOverAvoiding(cand, if (top == .mem) top.mem else null, if (second == .mem) second.mem else null);
+        const dst_r = try st.allocOverAvoiding(
+            cand,
+            if (top == .mem) top.mem else null,
+            if (second == .mem) second.mem else null,
+        );
         if (second == .reg64 and dst_r == second.reg64) {
             try aluLimb(e, chain[0], dst_r, top, 0);
         } else if (top == .reg64 and dst_r == top.reg64) {
@@ -2376,7 +2384,10 @@ pub fn divMod(cg: *Codegen, instr: Instr) Error!void {
     if (top.isNarrow() and second.isNarrow()) {
         const zero_lbl = try cg.newLabel();
         const done = try cg.newLabel();
-        const out = try st.allocRegAvoiding(if (top == .mem) top.mem else null, if (second == .mem) second.mem else null);
+        const out = try st.allocRegAvoiding(
+            if (top == .mem) top.mem else null,
+            if (second == .mem) second.mem else null,
+        );
         try loadLimb(e, .rcx, second, 0);
         try e.testRR(.rcx, .rcx);
         try cg.jcc(.e, zero_lbl);
@@ -3488,21 +3499,39 @@ pub fn mcopy(cg: *Codegen, helper: u16) Error!void {
         dest_op.constant <= std.math.maxInt(u32) and src_op.constant <= std.math.maxInt(u32);
     if (!all_checked) {
         if (both_const) {
-            try boundRange(cg, .{ .constant = @max(dest_op.constant, src_op.constant) }, bytes, slow.?, ctxOffset("memory_len"));
+            try boundRange(
+                cg,
+                .{ .constant = @max(dest_op.constant, src_op.constant) },
+                bytes,
+                slow.?,
+                ctxOffset("memory_len"),
+            );
         } else {
             if (!dest_checked) try boundRange(cg, dest_op, bytes, slow.?, ctxOffset("memory_len"));
             if (!src_checked) try boundRange(cg, src_op, bytes, slow.?, ctxOffset("memory_len"));
         }
     }
     try cg.chargeGas(3 * ((bytes + 31) / 32));
-    const src_disp = try addressForMem(cg, src_op, bytes, ctxOffset("memory_ptr"), !src_checked and src_op != .constant);
+    const src_disp = try addressForMem(
+        cg,
+        src_op,
+        bytes,
+        ctxOffset("memory_ptr"),
+        !src_checked and src_op != .constant,
+    );
     const share_ptr = both_const and
         std.math.cast(i32, src_op.constant + bytes) != null and
         std.math.cast(i32, dest_op.constant + bytes) != null;
     if (bytes < 16) {
         try e.load(.rcx, .rax, src_disp);
         if (bytes > 8) try e.load(.rdx, .rax, src_disp + @as(i32, @intCast(bytes - 8)));
-        const dest_disp: i32 = if (share_ptr) @intCast(dest_op.constant) else try addressForMem(cg, dest_op, bytes, ctxOffset("memory_ptr"), false);
+        const dest_disp: i32 = if (share_ptr) @intCast(dest_op.constant) else try addressForMem(
+            cg,
+            dest_op,
+            bytes,
+            ctxOffset("memory_ptr"),
+            false,
+        );
         try e.store(.rax, dest_disp, .rcx);
         if (bytes > 8) try e.store(.rax, dest_disp + @as(i32, @intCast(bytes - 8)), .rdx);
     } else {
@@ -3510,7 +3539,13 @@ pub fn mcopy(cg: *Codegen, helper: u16) Error!void {
         const tail = (bytes % 16) != 0;
         for (0..chunks) |k| try e.movdquLoad(@intCast(k), .rax, src_disp + @as(i32, @intCast(16 * k)));
         if (tail) try e.movdquLoad(@intCast(chunks), .rax, src_disp + @as(i32, @intCast(bytes - 16)));
-        const dest_disp: i32 = if (share_ptr) @intCast(dest_op.constant) else try addressForMem(cg, dest_op, bytes, ctxOffset("memory_ptr"), false);
+        const dest_disp: i32 = if (share_ptr) @intCast(dest_op.constant) else try addressForMem(
+            cg,
+            dest_op,
+            bytes,
+            ctxOffset("memory_ptr"),
+            false,
+        );
         for (0..chunks) |k| try e.movdquStore(.rax, dest_disp + @as(i32, @intCast(16 * k)), @intCast(k));
         if (tail) try e.movdquStore(.rax, dest_disp + @as(i32, @intCast(bytes - 16)), @intCast(chunks));
     }

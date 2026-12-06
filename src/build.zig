@@ -1,3 +1,4 @@
+//! Build helper constructing the main Guillotine executable target.
 const std = @import("std");
 
 pub fn createExecutable(

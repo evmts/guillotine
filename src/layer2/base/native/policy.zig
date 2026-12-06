@@ -84,23 +84,131 @@ const Function = struct {
 };
 
 pub const FUNCTIONS = [_]Function{
-    .{ .tag = .create_policy, .selector = .{ 0xca, 0x5d, 0x55, 0xf6 }, .parameters = "(address,uint8)", .kinds = &.{ .address, .enumeration }, .mutating = true },
-    .{ .tag = .create_policy_with_accounts, .selector = .{ 0xa2, 0xd3, 0x04, 0x4f }, .parameters = "(address,uint8,address[])", .kinds = &.{ .address, .enumeration, .address_array }, .mutating = true },
-    .{ .tag = .stage_update_admin, .selector = .{ 0x1d, 0x7a, 0xe6, 0x95 }, .parameters = "(uint64,address)", .kinds = &.{ .uint64, .address }, .mutating = true },
-    .{ .tag = .finalize_update_admin, .selector = .{ 0x33, 0x03, 0x1a, 0x9c }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = true },
-    .{ .tag = .renounce_admin, .selector = .{ 0xef, 0xdb, 0x7f, 0xa3 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = true },
-    .{ .tag = .update_allowlist, .selector = .{ 0x33, 0x88, 0xfb, 0x5b }, .parameters = "(uint64,bool,address[])", .kinds = &.{ .uint64, .bool, .address_array }, .mutating = true },
-    .{ .tag = .update_blocklist, .selector = .{ 0x5c, 0x4e, 0x51, 0xb8 }, .parameters = "(uint64,bool,address[])", .kinds = &.{ .uint64, .bool, .address_array }, .mutating = true },
-    .{ .tag = .is_authorized, .selector = .{ 0x55, 0xa1, 0x17, 0x9e }, .parameters = "(uint64,address)", .kinds = &.{ .uint64, .address }, .mutating = false },
-    .{ .tag = .policy_exists, .selector = .{ 0x33, 0x0f, 0x56, 0x37 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = false },
-    .{ .tag = .policy_admin, .selector = .{ 0x09, 0xdd, 0x0a, 0x47 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = false },
-    .{ .tag = .pending_policy_admin, .selector = .{ 0x01, 0x75, 0x48, 0xb7 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = false },
-    .{ .tag = .create_composite_policy, .selector = .{ 0x6f, 0xdd, 0x14, 0x91 }, .parameters = "(address,uint8,uint64[])", .kinds = &.{ .address, .enumeration, .uint64_array }, .mutating = true, .since = .v2 },
-    .{ .tag = .update_composite, .selector = .{ 0xbf, 0xe1, 0x42, 0xc0 }, .parameters = "(uint64,uint64[])", .kinds = &.{ .uint64, .uint64_array }, .mutating = true, .since = .v2 },
-    .{ .tag = .min_composite_child_policies, .selector = .{ 0xb3, 0xae, 0x29, 0xf7 }, .parameters = "()", .kinds = &.{}, .mutating = false, .since = .v2 },
-    .{ .tag = .max_composite_child_policies, .selector = .{ 0x54, 0x30, 0x98, 0x70 }, .parameters = "()", .kinds = &.{}, .mutating = false, .since = .v2 },
-    .{ .tag = .composite_policy_child_ids, .selector = .{ 0x7c, 0x40, 0xdf, 0x74 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = false, .since = .v2 },
-    .{ .tag = .inverted_policy_id, .selector = .{ 0x6b, 0x46, 0x89, 0x33 }, .parameters = "(uint64)", .kinds = &.{.uint64}, .mutating = false, .since = .v3 },
+    .{
+        .tag = .create_policy,
+        .selector = .{ 0xca, 0x5d, 0x55, 0xf6 },
+        .parameters = "(address,uint8)",
+        .kinds = &.{ .address, .enumeration },
+        .mutating = true,
+    },
+    .{
+        .tag = .create_policy_with_accounts,
+        .selector = .{ 0xa2, 0xd3, 0x04, 0x4f },
+        .parameters = "(address,uint8,address[])",
+        .kinds = &.{ .address, .enumeration, .address_array },
+        .mutating = true,
+    },
+    .{
+        .tag = .stage_update_admin,
+        .selector = .{ 0x1d, 0x7a, 0xe6, 0x95 },
+        .parameters = "(uint64,address)",
+        .kinds = &.{ .uint64, .address },
+        .mutating = true,
+    },
+    .{
+        .tag = .finalize_update_admin,
+        .selector = .{ 0x33, 0x03, 0x1a, 0x9c },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = true,
+    },
+    .{
+        .tag = .renounce_admin,
+        .selector = .{ 0xef, 0xdb, 0x7f, 0xa3 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = true,
+    },
+    .{
+        .tag = .update_allowlist,
+        .selector = .{ 0x33, 0x88, 0xfb, 0x5b },
+        .parameters = "(uint64,bool,address[])",
+        .kinds = &.{ .uint64, .bool, .address_array },
+        .mutating = true,
+    },
+    .{
+        .tag = .update_blocklist,
+        .selector = .{ 0x5c, 0x4e, 0x51, 0xb8 },
+        .parameters = "(uint64,bool,address[])",
+        .kinds = &.{ .uint64, .bool, .address_array },
+        .mutating = true,
+    },
+    .{
+        .tag = .is_authorized,
+        .selector = .{ 0x55, 0xa1, 0x17, 0x9e },
+        .parameters = "(uint64,address)",
+        .kinds = &.{ .uint64, .address },
+        .mutating = false,
+    },
+    .{
+        .tag = .policy_exists,
+        .selector = .{ 0x33, 0x0f, 0x56, 0x37 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = false,
+    },
+    .{
+        .tag = .policy_admin,
+        .selector = .{ 0x09, 0xdd, 0x0a, 0x47 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = false,
+    },
+    .{
+        .tag = .pending_policy_admin,
+        .selector = .{ 0x01, 0x75, 0x48, 0xb7 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = false,
+    },
+    .{
+        .tag = .create_composite_policy,
+        .selector = .{ 0x6f, 0xdd, 0x14, 0x91 },
+        .parameters = "(address,uint8,uint64[])",
+        .kinds = &.{ .address, .enumeration, .uint64_array },
+        .mutating = true,
+        .since = .v2,
+    },
+    .{
+        .tag = .update_composite,
+        .selector = .{ 0xbf, 0xe1, 0x42, 0xc0 },
+        .parameters = "(uint64,uint64[])",
+        .kinds = &.{ .uint64, .uint64_array },
+        .mutating = true,
+        .since = .v2,
+    },
+    .{
+        .tag = .min_composite_child_policies,
+        .selector = .{ 0xb3, 0xae, 0x29, 0xf7 },
+        .parameters = "()",
+        .kinds = &.{},
+        .mutating = false,
+        .since = .v2,
+    },
+    .{
+        .tag = .max_composite_child_policies,
+        .selector = .{ 0x54, 0x30, 0x98, 0x70 },
+        .parameters = "()",
+        .kinds = &.{},
+        .mutating = false,
+        .since = .v2,
+    },
+    .{
+        .tag = .composite_policy_child_ids,
+        .selector = .{ 0x7c, 0x40, 0xdf, 0x74 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = false,
+        .since = .v2,
+    },
+    .{
+        .tag = .inverted_policy_id,
+        .selector = .{ 0x6b, 0x46, 0x89, 0x33 },
+        .parameters = "(uint64)",
+        .kinds = &.{.uint64},
+        .mutating = false,
+        .since = .v3,
+    },
 };
 
 pub const ERROR_UNAUTHORIZED = [4]u8{ 0x82, 0xb4, 0x29, 0x00 };
@@ -249,7 +357,10 @@ fn writeChildren(context: *Context, id: u64, children: Array) Error!void {
     if (context.is_static) return context.revert(&.{});
     const length_slot = childrenLengthSlot(id);
     const old_length = try context.sloadAt(ADDRESS, length_slot);
-    if (old_length > std.math.maxInt(u32)) return context.revertWord(ctx_mod.ERROR_PANIC, ctx_mod.u256Word(PANIC_OVERFLOW));
+    if (old_length > std.math.maxInt(u32)) return context.revertWord(
+        ctx_mod.ERROR_PANIC,
+        ctx_mod.u256Word(PANIC_OVERFLOW),
+    );
     try context.sstore(length_slot, children.count());
     var word: u256 = 0;
     for (0..children.count()) |index| {

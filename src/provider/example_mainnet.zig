@@ -1,3 +1,4 @@
+//! Example executable querying Ethereum mainnet via `Provider`.
 const std = @import("std");
 const Provider = @import("provider.zig").Provider;
 const Address = @import("voltaire").Address;

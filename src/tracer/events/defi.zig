@@ -1,3 +1,4 @@
+//! Structured DeFi protocol trace event types (swaps, liquidity, lending).
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

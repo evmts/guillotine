@@ -1,3 +1,6 @@
+//! Comptime configuration (`FrameConfig`) for `Frame(config)`.
+//!
+//! Controls stack/memory bounds, hardfork rules, loop safety counters, tracing, and fusions.
 const std = @import("std");
 const builtin = @import("builtin");
 const SafetyCounter = @import("../internal/safety_counter.zig").SafetyCounter;
@@ -101,7 +104,10 @@ pub const FrameConfig = struct {
             @compileError("GasType must be a signed integer of 32 to 64 bits");
         }
         if (self.block_gas_limit > std.math.maxInt(Gas)) {
-            @compileError(std.fmt.comptimePrint("block_gas_limit ({d}) must fit in GasType ({s})", .{ self.block_gas_limit, @typeName(Gas) }));
+            @compileError(std.fmt.comptimePrint(
+                "block_gas_limit ({d}) must fit in GasType ({s})",
+                .{ self.block_gas_limit, @typeName(Gas) },
+            ));
         }
 
         self.validateMemory(Gas);

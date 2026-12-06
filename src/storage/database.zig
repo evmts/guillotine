@@ -326,6 +326,10 @@ pub const Database = struct {
         self.hot_code[codeIndex(address)] = .{ .address = address, .hash = hash, .bytes = bytes };
     }
 
+    // =========================================================================
+    // Lifecycle & Ephemeral Overlay Views
+    // =========================================================================
+
     pub fn init(allocator: std.mem.Allocator) Database {
         const load = std.hash_map.default_max_load_percentage;
         return Database{
@@ -586,7 +590,12 @@ pub const Database = struct {
         const should_record = if (self.snapshots.items.len == 0)
             false
         else
-            !self.undo_log.isTopLiveSlot(self.snapshots.items[self.snapshots.items.len - 1].undo_len, .storage, layer, key);
+            !self.undo_log.isTopLiveSlot(
+                self.snapshots.items[self.snapshots.items.len - 1].undo_len,
+                .storage,
+                layer,
+                key,
+            );
         if (should_record) try self.undo_log.reserve(self.allocator, .storage);
         if (layer == .overlay) self.overlay_dirty.storage = true;
         const previous = try store.putHashed(key, hash, value);
@@ -594,11 +603,23 @@ pub const Database = struct {
         if (should_record) self.undo_log.pushSlot(.storage, layer, key, previous);
     }
 
-    fn writeSlotPtr(self: *Database, store: *SlotStore, layer: Layer, key: StorageKey, hash: u64, value: u256) Error!*u256 {
+    fn writeSlotPtr(
+        self: *Database,
+        store: *SlotStore,
+        layer: Layer,
+        key: StorageKey,
+        hash: u64,
+        value: u256,
+    ) Error!*u256 {
         const should_record = if (self.snapshots.items.len == 0)
             false
         else
-            !self.undo_log.isTopLiveSlot(self.snapshots.items[self.snapshots.items.len - 1].undo_len, .storage, layer, key);
+            !self.undo_log.isTopLiveSlot(
+                self.snapshots.items[self.snapshots.items.len - 1].undo_len,
+                .storage,
+                layer,
+                key,
+            );
         if (should_record) try self.undo_log.reserve(self.allocator, .storage);
         if (layer == .overlay) self.overlay_dirty.storage = true;
         const put = try store.putHashedWithPtr(key, hash, value);
@@ -687,7 +708,12 @@ pub const Database = struct {
             const should_record = if (self.snapshots.items.len == 0)
                 false
             else
-                !self.undo_log.isTopLiveSlot(self.snapshots.items[self.snapshots.items.len - 1].undo_len, .transient, layer, key);
+                !self.undo_log.isTopLiveSlot(
+                    self.snapshots.items[self.snapshots.items.len - 1].undo_len,
+                    .transient,
+                    layer,
+                    key,
+                );
             if (should_record) try self.undo_log.reserve(self.allocator, .transient);
             switch (layer) {
                 .base => self.transient_dirty = true,
@@ -832,6 +858,10 @@ pub const Database = struct {
         return normalized;
     }
 
+    // =========================================================================
+    // Account State Operations
+    // =========================================================================
+
     /// Set account data for the given address. The account is stored in its
     /// normalized EIP-7702 form (see `normalizeDelegation`).
     pub fn set_account(self: *Database, address: [20]u8, value: Account) Error!void {
@@ -929,6 +959,10 @@ pub const Database = struct {
     inline fn contractKey(self: *const Database, key: u256) u256 {
         return if (self.partition_storage) key & ~asset_bit else key;
     }
+
+    // =========================================================================
+    // Persistent & Transient Storage Operations
+    // =========================================================================
 
     /// Get storage value for the given address and key
     pub fn get_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
@@ -1317,7 +1351,9 @@ pub const Database = struct {
         return true;
     }
 
-    // Code operations
+    // =========================================================================
+    // Contract Code Storage
+    // =========================================================================
 
     /// Get contract code by hash
     pub fn get_code(self: *Database, code_hash: [32]u8) Error![]const u8 {
@@ -1493,6 +1529,10 @@ pub const Database = struct {
         }
         return null;
     }
+
+    // =========================================================================
+    // Snapshots, EIP-7702 Delegations & Transactions
+    // =========================================================================
 
     /// Number of open snapshots.
     pub fn snapshot_depth(self: *const Database) usize {
@@ -1869,7 +1909,12 @@ test "Database snapshot operations" {
     const storage_key: u256 = 42;
 
     // Initial state
-    const account1 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr1, account1);
     try db.set_storage(addr1, storage_key, 999);
 
@@ -1877,7 +1922,12 @@ test "Database snapshot operations" {
     const snapshot_id = try db.create_snapshot();
 
     // Make changes
-    const account2 = Account{ .balance = 200, .nonce = 2, .code_hash = @as([32]u8, @splat(1)), .storage_root = @as([32]u8, @splat(1)) };
+    const account2 = Account{
+        .balance = 200,
+        .nonce = 2,
+        .code_hash = @as([32]u8, @splat(1)),
+        .storage_root = @as([32]u8, @splat(1)),
+    };
     try db.set_account(addr1, account2);
     try db.set_account(addr2, account2);
     try db.set_storage(addr1, storage_key, 777);
@@ -1918,17 +1968,32 @@ test "Database multiple snapshots" {
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
 
     // Initial state
-    const initial_account = Account{ .balance = 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const initial_account = Account{
+        .balance = 100,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, initial_account);
 
     // First snapshot
     const snapshot1 = try db.create_snapshot();
-    const account1 = Account{ .balance = 200, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 200,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account1);
 
     // Second snapshot
     const snapshot2 = try db.create_snapshot();
-    const account2 = Account{ .balance = 300, .nonce = 2, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account2 = Account{
+        .balance = 300,
+        .nonce = 2,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account2);
 
     // Verify final state
@@ -1951,12 +2016,22 @@ test "Database commit snapshot" {
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
 
     // Initial state
-    const account = Account{ .balance = 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account = Account{
+        .balance = 100,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account);
 
     // Create snapshot and make changes
     const snapshot_id = try db.create_snapshot();
-    const new_account = Account{ .balance = 200, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const new_account = Account{
+        .balance = 200,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, new_account);
 
     // Commit snapshot (discard it)
@@ -2026,9 +2101,24 @@ test "Database state root operations - multiple accounts" {
     const addr2 = [_]u8{0x02} ++ @as([19]u8, @splat(0));
     const addr3 = [_]u8{0x03} ++ @as([19]u8, @splat(0));
 
-    const account1 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0xAA)), .storage_root = @as([32]u8, @splat(0xBB)) };
-    const account2 = Account{ .balance = 200, .nonce = 2, .code_hash = @as([32]u8, @splat(0xCC)), .storage_root = @as([32]u8, @splat(0xDD)) };
-    const account3 = Account{ .balance = 300, .nonce = 3, .code_hash = @as([32]u8, @splat(0xEE)), .storage_root = @as([32]u8, @splat(0xFF)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0xAA)),
+        .storage_root = @as([32]u8, @splat(0xBB)),
+    };
+    const account2 = Account{
+        .balance = 200,
+        .nonce = 2,
+        .code_hash = @as([32]u8, @splat(0xCC)),
+        .storage_root = @as([32]u8, @splat(0xDD)),
+    };
+    const account3 = Account{
+        .balance = 300,
+        .nonce = 3,
+        .code_hash = @as([32]u8, @splat(0xEE)),
+        .storage_root = @as([32]u8, @splat(0xFF)),
+    };
 
     try db.set_account(addr1, account1);
     try db.set_account(addr2, account2);
@@ -2050,8 +2140,18 @@ test "Database state root operations - deterministic" {
     // Add same accounts in different order
     const addr1 = [_]u8{0x01} ++ @as([19]u8, @splat(0));
     const addr2 = [_]u8{0x02} ++ @as([19]u8, @splat(0));
-    const account1 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
-    const account2 = Account{ .balance = 200, .nonce = 2, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
+    const account2 = Account{
+        .balance = 200,
+        .nonce = 2,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
 
     // DB1: Insert addr1, then addr2
     try db1.set_account(addr1, account1);
@@ -2073,14 +2173,24 @@ test "Database state root operations - state changes" {
     defer db.deinit();
 
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
-    const account1 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
 
     // Initial state
     try db.set_account(addr, account1);
     const root1 = try db.get_state_root();
 
     // Modify account
-    const account2 = Account{ .balance = 200, .nonce = 2, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account2 = Account{
+        .balance = 200,
+        .nonce = 2,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account2);
     const root2 = try db.get_state_root();
 
@@ -2101,7 +2211,12 @@ test "Database state root - account with storage" {
     defer db.deinit();
 
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
-    var account = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    var account = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account);
     const empty_storage = try db.get_state_root();
 
@@ -2131,17 +2246,32 @@ test "Database state root - balance changes" {
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
 
     // Zero balance
-    const account1 = Account{ .balance = 0, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 0,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account1);
     const root1 = try db.get_state_root();
 
     // Small balance
-    const account2 = Account{ .balance = 1, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account2 = Account{
+        .balance = 1,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account2);
     const root2 = try db.get_state_root();
 
     // Large balance
-    const account3 = Account{ .balance = std.math.maxInt(u256), .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account3 = Account{
+        .balance = std.math.maxInt(u256),
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account3);
     const root3 = try db.get_state_root();
 
@@ -2159,17 +2289,32 @@ test "Database state root - nonce changes" {
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
 
     // Nonce 0
-    const account1 = Account{ .balance = 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account1);
     const root1 = try db.get_state_root();
 
     // Nonce 1
-    const account2 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account2 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account2);
     const root2 = try db.get_state_root();
 
     // Nonce max
-    const account3 = Account{ .balance = 100, .nonce = std.math.maxInt(u64), .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account3 = Account{
+        .balance = 100,
+        .nonce = std.math.maxInt(u64),
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account3);
     const root3 = try db.get_state_root();
 
@@ -2187,17 +2332,32 @@ test "Database state root - code hash changes" {
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
 
     // Empty code hash
-    const account1 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account1 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account1);
     const root1 = try db.get_state_root();
 
     // Code hash 1
-    const account2 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0xAA)), .storage_root = @as([32]u8, @splat(0)) };
+    const account2 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0xAA)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account2);
     const root2 = try db.get_state_root();
 
     // Code hash 2
-    const account3 = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0xBB)), .storage_root = @as([32]u8, @splat(0)) };
+    const account3 = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0xBB)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
     try db.set_account(addr, account3);
     const root3 = try db.get_state_root();
 
@@ -2213,7 +2373,12 @@ test "Database state root - account deletion" {
     defer db.deinit();
 
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
-    const account = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
 
     // Initial empty state
     const EMPTY_TRIE_ROOT = [_]u8{
@@ -2279,7 +2444,12 @@ test "Database state root - commit_changes" {
     defer db.deinit();
 
     const addr = [_]u8{0x01} ++ @as([19]u8, @splat(0));
-    const account = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
 
     try db.set_account(addr, account);
 
@@ -2298,7 +2468,12 @@ test "Database state root - address collision" {
     const addr1 = [_]u8{0x01} ++ @as([19]u8, @splat(0));
     const addr2 = [_]u8{0x02} ++ @as([19]u8, @splat(0));
 
-    const account = Account{ .balance = 100, .nonce = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) };
+    const account = Account{
+        .balance = 100,
+        .nonce = 1,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    };
 
     // Add both accounts
     try db.set_account(addr1, account);

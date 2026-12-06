@@ -1,3 +1,4 @@
+//! Input validation helpers for RPC addresses, hex strings, block numbers, and block tags.
 const std = @import("std");
 const Address = @import("voltaire").Address;
 
@@ -156,7 +157,10 @@ test "validateAddress - valid addresses" {
 test "validateAddress - invalid addresses" {
     try std.testing.expectError(ValidationError.EmptyString, validateAddress(""));
     try std.testing.expectError(ValidationError.InvalidAddress, validateAddress("0x123"));
-    try std.testing.expectError(ValidationError.InvalidAddress, validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44g"));
+    try std.testing.expectError(
+        ValidationError.InvalidAddress,
+        validateAddress("0x742d35Cc6634C0532925a3b844Bc454e4438f44g"),
+    );
     try std.testing.expectError(ValidationError.InvalidAddress, validateAddress("not_hex"));
 }
 
@@ -203,8 +207,14 @@ test "validateTransactionHash - valid hashes" {
 test "validateTransactionHash - invalid hashes" {
     try std.testing.expectError(ValidationError.EmptyString, validateTransactionHash(""));
     try std.testing.expectError(ValidationError.InvalidTransactionHash, validateTransactionHash("0x123"));
-    try std.testing.expectError(ValidationError.InvalidTransactionHash, validateTransactionHash("0x" ++ &@as([63]u8, @splat('a'))));
-    try std.testing.expectError(ValidationError.InvalidTransactionHash, validateTransactionHash("0x" ++ &@as([64]u8, @splat('g'))));
+    try std.testing.expectError(
+        ValidationError.InvalidTransactionHash,
+        validateTransactionHash("0x" ++ &@as([63]u8, @splat('a'))),
+    );
+    try std.testing.expectError(
+        ValidationError.InvalidTransactionHash,
+        validateTransactionHash("0x" ++ &@as([64]u8, @splat('g'))),
+    );
 }
 
 test "validateBlockNumber - valid block numbers" {

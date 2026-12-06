@@ -1,3 +1,6 @@
+//! Comptime and runtime configuration types (`EvmConfig`) for `Evm(config)`.
+//!
+//! Declares precompile override hooks (stateless and stateful) and safety/tracing/fusion options.
 pub const FusionProfile = @import("opcodes/fusion_profile.zig").FusionProfile;
 pub const FusionMask = @import("opcodes/fusion_profile.zig").FusionMask;
 const std = @import("std");

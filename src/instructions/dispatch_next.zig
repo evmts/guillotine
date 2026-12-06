@@ -1,3 +1,4 @@
+//! Shared instruction-handler tail-call advancement and tracer synchronization helpers.
 const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
 
 /// Advance to the next opcode instruction with tracking.

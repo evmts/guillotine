@@ -22,7 +22,13 @@ pub const Method = struct {
 
 fn method(comptime signature: []const u8, inputs: []const abi.Kind, output: Output, gas: u64) Method {
     const end = comptime std.mem.indexOfScalar(u8, signature, '(').?;
-    return .{ .name = signature[0..end], .selector = abi.selector(signature), .inputs = inputs, .output = output, .gas = gas };
+    return .{
+        .name = signature[0..end],
+        .selector = abi.selector(signature),
+        .inputs = inputs,
+        .output = output,
+        .gas = gas,
+    };
 }
 
 fn relay(comptime name: []const u8, gas: u64) Method {

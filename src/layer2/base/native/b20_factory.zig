@@ -52,10 +52,25 @@ const Function = struct {
 };
 
 pub const FUNCTIONS = [_]Function{
-    .{ .tag = .create_b20, .selector = .{ 0x62, 0x97, 0x5e, 0x6a }, .parameters = "(uint8,bytes32,bytes,bytes[])", .kinds = &.{ .enumeration, .bytes32, .bytes, .bytes_array } },
-    .{ .tag = .get_b20_address, .selector = .{ 0x8c, 0x30, 0x26, 0x0f }, .parameters = "(uint8,address,bytes32)", .kinds = &.{ .enumeration, .address, .bytes32 } },
+    .{
+        .tag = .create_b20,
+        .selector = .{ 0x62, 0x97, 0x5e, 0x6a },
+        .parameters = "(uint8,bytes32,bytes,bytes[])",
+        .kinds = &.{ .enumeration, .bytes32, .bytes, .bytes_array },
+    },
+    .{
+        .tag = .get_b20_address,
+        .selector = .{ 0x8c, 0x30, 0x26, 0x0f },
+        .parameters = "(uint8,address,bytes32)",
+        .kinds = &.{ .enumeration, .address, .bytes32 },
+    },
     .{ .tag = .is_b20, .selector = .{ 0xfa, 0x19, 0xb9, 0x27 }, .parameters = "(address)", .kinds = &.{.address} },
-    .{ .tag = .is_b20_initialized, .selector = .{ 0x6a, 0x45, 0xba, 0x98 }, .parameters = "(address)", .kinds = &.{.address} },
+    .{
+        .tag = .is_b20_initialized,
+        .selector = .{ 0x6a, 0x45, 0xba, 0x98 },
+        .parameters = "(address)",
+        .kinds = &.{.address},
+    },
 };
 
 pub fn selectorOf(tag: Tag) [4]u8 {
@@ -165,7 +180,11 @@ fn create(context: *Context, args: *const Arguments) Error![20]u8 {
     try ensureActivated(context, feature);
     const params = try decodeParams(context, variant, args.bytes(2));
     if (params.version != PARAMS_VERSION) {
-        return b20.revertWords(context, ERROR_UNSUPPORTED_VERSION, &.{ word(params.version), word(@backingInt(variant)) });
+        return b20.revertWords(
+            context,
+            ERROR_UNSUPPORTED_VERSION,
+            &.{ word(params.version), word(@backingInt(variant)) },
+        );
     }
     if (params.decimals < token_mod.DECIMALS_MIN or params.decimals > token_mod.DECIMALS_MAX) {
         return context.revertWord(ERROR_INVALID_DECIMALS, word(params.decimals));
@@ -316,5 +335,9 @@ test "b20_factory: deterministic address derivation and selectors" {
     try testing.expectEqual(ctx_mod.B20Variant.stablecoin, ctx_mod.b20Variant(stable_addr).?);
     try testing.expectEqualSlices(u8, asset_addr[11..20], stable_addr[11..20]);
     try testing.expectEqualSlices(u8, ctx_mod.keccak256("isB20(address)")[0..4], &selectorOf(.is_b20));
-    try testing.expectEqualSlices(u8, ctx_mod.keccak256("isB20Initialized(address)")[0..4], &selectorOf(.is_b20_initialized));
+    try testing.expectEqualSlices(
+        u8,
+        ctx_mod.keccak256("isB20Initialized(address)")[0..4],
+        &selectorOf(.is_b20_initialized),
+    );
 }

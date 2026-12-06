@@ -1,3 +1,4 @@
+//! ERC-20/ERC-721/ERC-1155 token event signatures and decoded transfer trace events.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

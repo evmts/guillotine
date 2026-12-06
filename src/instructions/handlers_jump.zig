@@ -1,3 +1,4 @@
+//! Control-flow opcode handlers (JUMP, JUMPI, PC, JUMPDEST).
 const std = @import("std");
 const builtin = @import("builtin");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -43,7 +44,10 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .JUMP, cursor, s, gas);
-            if (comptime N.traced) (&self.getEvm().tracer).assert(s.size(self) >= 1, "JUMP: block entry must have validated one stack item");
+            if (comptime N.traced) (&self.getEvm().tracer).assert(
+                s.size(self) >= 1,
+                "JUMP: block entry must have validated one stack item",
+            );
             const dest = s.pop_unsafe();
             const target = resolve(self, dest) orelse return N.exit(self, .JUMP, s, gas, .invalid_jump);
             return N.jump(self, .JUMP, target, s, gas);
@@ -65,7 +69,10 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .JUMPI, cursor, s, gas);
-            if (comptime N.traced) (&self.getEvm().tracer).assert(s.size(self) >= 2, "JUMPI: block entry must have validated two stack items");
+            if (comptime N.traced) (&self.getEvm().tracer).assert(
+                s.size(self) >= 2,
+                "JUMPI: block entry must have validated two stack items",
+            );
             const dest = s.pop_unsafe();
             const condition = s.pop_unsafe();
             if (condition == 0) return N.next(self, .JUMPI, cursor, s, gas);
@@ -212,7 +219,13 @@ pub fn Handlers(FrameType: type) type {
                 (&self.getEvm().tracer).before_instruction(self, .BLOCK_BEGIN, cursor + count - 2);
             }
             const gas = switch (checkBlock(self, meta, s, gas_before)) {
-                .halt => |halt| return N.exit(self, if (comptime N.traced) .BLOCK_BEGIN else opcode, s, halt.gas, halt.code),
+                .halt => |halt| return N.exit(
+                    self,
+                    if (comptime N.traced) .BLOCK_BEGIN else opcode,
+                    s,
+                    halt.gas,
+                    halt.code,
+                ),
                 .ok => |gas| gas,
             };
             if (comptime N.traced) {
@@ -220,7 +233,11 @@ pub fn Handlers(FrameType: type) type {
                 self.afterInstruction(.BLOCK_BEGIN, next_handler, next_cursor);
             }
             const tos = handler_abi.toLimbs(WordType, s.tos);
-            return @call(handler_abi.tail_mod, next_handler, .{ self, next_cursor, s.sp, gas, tos[0], tos[1], tos[2], tos[3] });
+            return @call(
+                handler_abi.tail_mod,
+                next_handler,
+                .{ self, next_cursor, s.sp, gas, tos[0], tos[1], tos[2], tos[3] },
+            );
         }
 
         /// JUMPDEST opcode (0x5b) - Mark valid jump destination.

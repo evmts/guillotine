@@ -1,3 +1,4 @@
+//! Open-addressed hash table mapping bytecode JUMPDEST PCs to dispatch schedule offsets.
 const std = @import("std");
 
 /// Jump table functionality for dispatch operations
@@ -75,7 +76,11 @@ pub fn JumpTable(comptime FrameType: type, comptime DispatchType: type) type {
         }
 
         /// Allocate a table for `jumpdest_count` JUMPDESTs.
-        pub fn create(allocator: std.mem.Allocator, jumpdest_count: usize, schedule_base: CursorPtr) std.mem.Allocator.Error!Table {
+        pub fn create(
+            allocator: std.mem.Allocator,
+            jumpdest_count: usize,
+            schedule_base: CursorPtr,
+        ) std.mem.Allocator.Error!Table {
             const cap = try bucketCapacityChecked(jumpdest_count);
             const buckets = try allocator.alloc(Bucket, cap);
             return init(buckets, schedule_base);

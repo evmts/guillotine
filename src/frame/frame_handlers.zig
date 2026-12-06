@@ -1,3 +1,6 @@
+//! Comptime opcode-to-handler dispatch table for standard and synthetic EVM opcodes.
+//!
+//! Binds every `Opcode` and `OpcodeSynthetic` variant to its `handler_abi.handler_cc` handler.
 const std = @import("std");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const fork_gas = @import("fork_gas.zig");

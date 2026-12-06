@@ -1,3 +1,4 @@
+//! Persistent and transient storage opcode handlers (SLOAD, SSTORE, TLOAD, TSTORE).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -77,7 +78,11 @@ pub fn Handlers(FrameType: type) type {
                             return N.next(self, .SLOAD, cursor, s, gas);
                         }
                     }
-                    return @call(handler_abi.tail_mod, N.outlined(sload_miss), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                    return @call(
+                        handler_abi.tail_mod,
+                        N.outlined(sload_miss),
+                        .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                    );
                 }
                 const slot = s.peek_unsafe();
                 const contract_addr = self.contract_address;
@@ -108,7 +113,11 @@ pub fn Handlers(FrameType: type) type {
                 } else loaded);
                 return N.next(self, .SLOAD, cursor, s, gas_after);
             }
-            return @call(handler_abi.tail_mod, N.outlined(sload_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(
+                handler_abi.tail_mod,
+                N.outlined(sload_general_handler),
+                .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+            );
         }
 
         fn sload_miss(
@@ -192,7 +201,11 @@ pub fn Handlers(FrameType: type) type {
                 if (comptime !FrameType.gas_checks_disabled) {
                     if (gas <= @as(FrameType.GasType, @intCast(fork_gas.sstore_sentry_gas))) {
                         @branchHint(.cold);
-                        return @call(handler_abi.tail_mod, N.outlined(sstore_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                        return @call(
+                            handler_abi.tail_mod,
+                            N.outlined(sstore_general_handler),
+                            .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                        );
                     }
                 }
                 var s = N.StackView.init(sp, t0, t1, t2, t3);
@@ -254,11 +267,19 @@ pub fn Handlers(FrameType: type) type {
                             }
                         }
                     }
-                    return @call(handler_abi.tail_mod, N.outlined(sstore_miss), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                    return @call(
+                        handler_abi.tail_mod,
+                        N.outlined(sstore_miss),
+                        .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                    );
                 }
                 return @call(handler_abi.tail_mod, N.outlined(sstore_miss), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
             }
-            return @call(handler_abi.tail_mod, N.outlined(sstore_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(
+                handler_abi.tail_mod,
+                N.outlined(sstore_general_handler),
+                .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+            );
         }
 
         fn sstore_miss(
@@ -771,7 +792,13 @@ pub fn Handlers(FrameType: type) type {
                 @branchHint(.cold);
                 s.sp += 2;
                 s.tos = s.sp[0];
-                return N.exit(self, .TSTORE, s, gas, if (err == error.WriteProtection) .write_protection else .allocation_error);
+                return N.exit(
+                    self,
+                    .TSTORE,
+                    s,
+                    gas,
+                    if (err == error.WriteProtection) .write_protection else .allocation_error,
+                );
             };
             s.sp += 2;
             s.tos = s.sp[0];

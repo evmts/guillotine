@@ -1,3 +1,4 @@
+//! Gas accounting, refund, and execution-step trace event definitions.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

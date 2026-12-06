@@ -1,3 +1,4 @@
+//! Mantle L2 data-availability fee pricing across Limb and Arsia upgrades.
 const std = @import("std");
 
 test "Mantle rounds after conversion before Arsia, before conversion at Arsia" {

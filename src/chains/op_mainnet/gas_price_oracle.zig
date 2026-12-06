@@ -128,7 +128,10 @@ test "Fjord getL1Fee adds 68 bytes to the FastLZ size of the unsigned transactio
     try testing.expectEqual(expected, getL1Fee(info, flags, &data));
     // The consensus fee over the same bytes has no signature allowance.
     try testing.expect(getL1Fee(info, flags, &data) > fees.l1DataFee(info, .JOVIAN, &data));
-    try testing.expectEqual(@as(u256, ((fastlz + 68) * 836_500 - 42_585_600) * 16 / 1_000_000), getL1GasUsed(info, flags, &data));
+    try testing.expectEqual(
+        @as(u256, ((fastlz + 68) * 836_500 - 42_585_600) * 16 / 1_000_000),
+        getL1GasUsed(info, flags, &data),
+    );
     // Small inputs sit on the 100-byte floor: 100e6 * feeScaled / 1e12.
     try testing.expectEqual(@as(u256, 1_519_968_229), getL1Fee(info, flags, &.{ 0x02, 0x01 }));
     try testing.expectEqual(@as(u256, 1_600), getL1GasUsed(info, flags, &.{ 0x02, 0x01 }));

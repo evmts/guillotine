@@ -1,3 +1,4 @@
+//! Allocation helpers and cleanup for dispatch schedule buffers and inline constant pools.
 const std = @import("std");
 const ArrayList = std.ArrayListAligned;
 

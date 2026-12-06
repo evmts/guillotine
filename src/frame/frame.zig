@@ -1,3 +1,6 @@
+//! EVM execution frame state (`Frame(config)`), dispatch-schedule runner, and host bridge.
+//!
+//! Holds the operand stack, linear memory, gas remaining, and dispatch schedule cursor.
 const std = @import("std");
 const builtin = @import("builtin");
 const memory_mod = @import("../memory/memory.zig");
@@ -59,16 +62,27 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             SafetyLimitExceeded,
             ReturnDataNotAvailable,
             // Success termination cases (not actually errors)
-            // We treat every exit as errors in the low level interpreter while evm.zig catches them and returns them as success
+            // We treat every exit as errors in the low level interpreter while evm.zig catches them and
+            // returns them as success
             // This is a perf optimization
             Stop,
             Return,
             SelfDestruct,
         };
 
-        /// Opcode handlers are expected to recursively dispatch the next opcode if they themselves don't error or return
+        /// Opcode handlers are expected to recursively dispatch the next opcode if they themselves don't
+        /// error or return
         /// Takes cursor pointer with jump table available through dispatch metadata when needed
-        pub const OpcodeHandler = *const fn (frame: *Self, cursor: [*]const Dispatch.Item, sp: [*]WordType, gas: GasType, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
+        pub const OpcodeHandler = *const fn (
+            frame: *Self,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
 
         /// The struct in charge of efficiently dispatching opcode handlers and providing them metadata
         pub const Dispatch = dispatch_mod.Preprocessor(Self);
@@ -261,7 +275,14 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         /// Errors:
         ///   AllocationError: Failed to allocate stack or memory
         ///   InvalidAmount: Gas value out of range
-        pub fn init(allocator: std.mem.Allocator, gas_remaining: GasType, caller: Address, value: WordType, calldata_input: []const u8, evm_ptr: *anyopaque) Error!Self {
+        pub fn init(
+            allocator: std.mem.Allocator,
+            gas_remaining: GasType,
+            caller: Address,
+            value: WordType,
+            calldata_input: []const u8,
+            evm_ptr: *anyopaque,
+        ) Error!Self {
             var stack = Stack.init(allocator, null) catch return Error.AllocationError;
             errdefer stack.deinit(allocator);
             return initWithStack(stack, allocator, gas_remaining, caller, value, calldata_input, evm_ptr);
@@ -408,7 +429,11 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
 
         /// Clean up a frame made by `initBorrowedInPlace`: adopts any upgraded
         /// reservation from `inline_backing` into the pool, or returns pooled memory.
-        pub fn deinitBorrowedInPlace(self: *Self, inline_backing: *Memory.InlineBacking, allocator: std.mem.Allocator) void {
+        pub fn deinitBorrowedInPlace(
+            self: *Self,
+            inline_backing: *Memory.InlineBacking,
+            allocator: std.mem.Allocator,
+        ) void {
             if (self.memory.inline_small) return;
             const evm = self.getEvm();
             if (comptime pooled_memory) {
@@ -445,7 +470,12 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         ///   StackUnderflow: Stack has fewer items than required
         ///   StackOverflow: Stack would exceed capacity
         ///   All other execution errors from handlers
-        pub fn interpret(self: *Self, dispatch_schedule: *const Dispatch.DispatchSchedule, jump_table: *const Dispatch.JumpTable, bytecode_raw: []const u8) Error!void {
+        pub fn interpret(
+            self: *Self,
+            dispatch_schedule: *const Dispatch.DispatchSchedule,
+            jump_table: *const Dispatch.JumpTable,
+            bytecode_raw: []const u8,
+        ) Error!void {
             @branchHint(.likely);
             const evm = self.getEvm();
             // Set the database pointer now that we have proper EVM context
@@ -476,7 +506,10 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             // The full structural walk is O(schedule length) and reads item tags, so it
             // runs only in Debug and ReleaseSafe builds, never per frame in ReleaseFast.
             if (comptime (builtin.mode == .debug or builtin.mode == .safe)) {
-                (&self.getEvm().tracer).assert(dispatch_schedule.validate(), "Frame.interpret: Invalid dispatch schedule structure");
+                (&self.getEvm().tracer).assert(
+                    dispatch_schedule.validate(),
+                    "Frame.interpret: Invalid dispatch schedule structure",
+                );
             }
 
             // The schedule starts with first-block metadata unless the first block
@@ -491,14 +524,25 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
                 const current_stack_size: u32 = @intCast(self.stack.size());
                 const min_u16: u16 = if (meta.min_stack > 0) @intCast(meta.min_stack) else 0;
                 const max_u16: u16 = if (meta.max_stack > 0) @intCast(meta.max_stack) else 0;
-                switch (verified_ops.blockStackGuardFast(current_stack_size, min_u16, max_u16, @TypeOf(self.stack).stack_capacity)) {
+                switch (verified_ops.blockStackGuardFast(
+                    current_stack_size,
+                    min_u16,
+                    max_u16,
+                    @TypeOf(self.stack).stack_capacity,
+                )) {
                     .ok => {},
                     .underflow => {
-                        (&self.getEvm().tracer).debug("First block: Stack underflow - required min={}, current={}", .{ meta.min_stack, current_stack_size });
+                        (&self.getEvm().tracer).debug(
+                            "First block: Stack underflow - required min={}, current={}",
+                            .{ meta.min_stack, current_stack_size },
+                        );
                         return Error.StackUnderflow;
                     },
                     .overflow => {
-                        (&self.getEvm().tracer).debug("First block: Stack overflow - current={}, max_change={}, capacity={}", .{ current_stack_size, meta.max_stack, @TypeOf(self.stack).stack_capacity });
+                        (&self.getEvm().tracer).debug(
+                            "First block: Stack overflow - current={}, max_change={}, capacity={}",
+                            .{ current_stack_size, meta.max_stack, @TypeOf(self.stack).stack_capacity },
+                        );
                         return Error.StackOverflow;
                     },
                 }
@@ -521,8 +565,14 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         /// Create a deep copy of the frame.
         /// This is used by DebugPlan to create a sidecar frame for validation.
         pub fn copy(self: *const Self, allocator: std.mem.Allocator) Error!Self {
-            (&self.getEvm().tracer).debug("Frame.copy: Creating deep copy, stack_size={}, memory_size={}", .{ self.stack.get_slice().len, self.memory.size() });
-            var new_stack = Stack.init(allocator, @as(?*anyopaque, @ptrCast(&self.getEvm().tracer))) catch return Error.AllocationError;
+            (&self.getEvm().tracer).debug(
+                "Frame.copy: Creating deep copy, stack_size={}, memory_size={}",
+                .{ self.stack.get_slice().len, self.memory.size() },
+            );
+            var new_stack = Stack.init(
+                allocator,
+                @as(?*anyopaque, @ptrCast(&self.getEvm().tracer)),
+            ) catch return Error.AllocationError;
             errdefer new_stack.deinit(allocator);
             const src_stack_slice = self.stack.get_slice();
             if (src_stack_slice.len > 0) {
@@ -567,7 +617,10 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             if (comptime gas_checks_disabled) return;
 
             if (!self.chargeDynamicGas(amount)) {
-                (&self.getEvm().tracer).debug("Frame.consumeGasChecked: Out of gas, required={}, remaining={}", .{ amount, self.gas_remaining });
+                (&self.getEvm().tracer).debug(
+                    "Frame.consumeGasChecked: Out of gas, required={}, remaining={}",
+                    .{ amount, self.gas_remaining },
+                );
                 return Error.OutOfGas;
             }
         }

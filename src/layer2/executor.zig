@@ -308,7 +308,14 @@ test "executor fee conservation across all forks and reverted frames" {
             var info = fees.L1BlockInfo.empty();
             info.operator_fee_scalar = 1;
             info.operator_fee_constant = 7;
-            const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
+            const tx = Transaction{
+                .sender = Address.fromU256(1),
+                .envelope = &.{1},
+                .gas_limit = 100,
+                .fee = .{ .legacy = 3 },
+                .base_fee = 2,
+                .to = Address.fromU256(2),
+            };
             _ = try execute(&host, info, spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
             try std.testing.expectEqual(@as(u256, 1_000_000), host.state.balance + host.vaults);
             try std.testing.expectEqual(spec, host.configured.?);
@@ -319,7 +326,14 @@ test "executor fee conservation across all forks and reverted frames" {
 test "executor failed deposit preserves mint and nonce without vault charges" {
     var host = TestHost{};
     host.result = .{ .outcome = .halt, .gas_used = 21 };
-    const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{0x7e}, .gas_limit = 100, .base_fee = 2, .to = Address.fromU256(2), .deposit = transaction.DepositTransactionParts.deposit(@as([32]u8, @splat(1)), 50, false) };
+    const tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{0x7e},
+        .gas_limit = 100,
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+        .deposit = transaction.DepositTransactionParts.deposit(@as([32]u8, @splat(1)), 50, false),
+    };
     const result = try execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
     try std.testing.expectEqual(@as(u64, 100), result.gas_used);
     try std.testing.expectEqual(@as(u256, 1_000_050), host.state.balance);
@@ -329,30 +343,69 @@ test "executor failed deposit preserves mint and nonce without vault charges" {
 
 test "executor errors restore state and reject invalid admission" {
     var host = TestHost{};
-    var tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
+    var tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{1},
+        .gas_limit = 100,
+        .fee = .{ .legacy = 3 },
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+    };
     host.fail = true;
-    try std.testing.expectError(error.HostFailure, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.HostFailure,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(@as(u256, 1_000_000), host.state.balance);
     tx.value = 1_000_000;
-    try std.testing.expectError(error.InsufficientBalance, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.InsufficientBalance,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.envelope = &.{2};
-    try std.testing.expectError(error.FeeTypeMismatch, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.FeeTypeMismatch,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.envelope = &.{4};
-    try std.testing.expectError(error.TxTypeNotSupported, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
-    try std.testing.expectError(error.FeeTypeMismatch, execute(&host, fees.L1BlockInfo.empty(), .ISTHMUS, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.TxTypeNotSupported,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
+    try std.testing.expectError(
+        error.FeeTypeMismatch,
+        execute(&host, fees.L1BlockInfo.empty(), .ISTHMUS, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.envelope = &.{3};
-    try std.testing.expectError(error.TxTypeNotSupported, execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.TxTypeNotSupported,
+        execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(OpSpecId.FJORD, host.configured.?);
     tx.envelope = &.{0x7e};
-    try std.testing.expectError(error.DepositTypeMismatch, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.DepositTypeMismatch,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
 }
 
 test "executor EIP-1559 reserves gas_limit * max_fee but charges the effective price" {
     const dynamic = Fee{ .dynamic = .{ .max_fee_per_gas = 10, .max_priority_fee_per_gas = 1 } };
-    const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{2}, .gas_limit = 100, .fee = dynamic, .base_fee = 2, .value = 5, .to = Address.fromU256(2) };
+    const tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{2},
+        .gas_limit = 100,
+        .fee = dynamic,
+        .base_fee = 2,
+        .value = 5,
+        .to = Address.fromU256(2),
+    };
     try std.testing.expectEqual(@as(u256, 3), try gasPrice(tx));
     var poor = TestHost{ .state = .{ .balance = 100 * 10 + 5 - 1, .nonce = 0 } };
-    try std.testing.expectError(error.InsufficientBalance, execute(&poor, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.InsufficientBalance,
+        execute(&poor, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(@as(u256, 1004), poor.state.balance);
     try std.testing.expectEqual(@as(u64, 0), poor.state.nonce);
     var host = TestHost{ .state = .{ .balance = 100 * 10 + 5, .nonce = 0 } };
@@ -364,25 +417,58 @@ test "executor EIP-1559 reserves gas_limit * max_fee but charges the effective p
 
 test "executor rejects dynamic fee fields that op-revm rejects" {
     var host = TestHost{};
-    var tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{2}, .gas_limit = 100, .fee = .{ .dynamic = .{ .max_fee_per_gas = 5, .max_priority_fee_per_gas = 6 } }, .base_fee = 2, .to = Address.fromU256(2) };
-    try std.testing.expectError(error.PriorityFeeGreaterThanMaxFee, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    var tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{2},
+        .gas_limit = 100,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 5, .max_priority_fee_per_gas = 6 } },
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+    };
+    try std.testing.expectError(
+        error.PriorityFeeGreaterThanMaxFee,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.fee = .{ .dynamic = .{ .max_fee_per_gas = 1, .max_priority_fee_per_gas = 0 } };
-    try std.testing.expectError(error.GasPriceBelowBaseFee, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.GasPriceBelowBaseFee,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.fee = .{ .legacy = 1 };
     tx.envelope = &.{1};
-    try std.testing.expectError(error.GasPriceBelowBaseFee, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.GasPriceBelowBaseFee,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     // A tip above (max_fee - base_fee) is capped by max_fee.
-    tx.fee = .{ .dynamic = .{ .max_fee_per_gas = std.math.maxInt(u256), .max_priority_fee_per_gas = std.math.maxInt(u256) } };
+    tx.fee = .{ .dynamic = .{
+        .max_fee_per_gas = std.math.maxInt(u256),
+        .max_priority_fee_per_gas = std.math.maxInt(u256),
+    } };
     try std.testing.expectEqual(@as(u256, std.math.maxInt(u256)), try tx.fee.effectiveGasPrice(2));
     try std.testing.expectEqual(@as(u256, 1_000_000), host.state.balance);
 }
 
 test "executor validates the sender nonce and EIP-2681 overflow" {
     var host = TestHost{ .state = .{ .balance = 1_000_000, .nonce = 5 } };
-    var tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .nonce = 4, .to = Address.fromU256(2) };
-    try std.testing.expectError(error.NonceTooLow, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    var tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{1},
+        .gas_limit = 100,
+        .fee = .{ .legacy = 3 },
+        .base_fee = 2,
+        .nonce = 4,
+        .to = Address.fromU256(2),
+    };
+    try std.testing.expectError(
+        error.NonceTooLow,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.nonce = 6;
-    try std.testing.expectError(error.NonceTooHigh, execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.NonceTooHigh,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(@as(u256, 1_000_000), host.state.balance);
     tx.nonce = 5;
     _ = try execute(&host, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
@@ -390,13 +476,23 @@ test "executor validates the sender nonce and EIP-2681 overflow" {
 
     var full = TestHost{ .state = .{ .balance = 1_000_000, .nonce = std.math.maxInt(u64) } };
     tx.nonce = std.math.maxInt(u64);
-    try std.testing.expectError(error.NonceOverflow, execute(&full, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.NonceOverflow,
+        execute(&full, fees.L1BlockInfo.empty(), .FJORD, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(@as(u256, 1_000_000), full.state.balance);
 }
 
 test "executor includes a post-Regolith system deposit as a failed deposit" {
     const parts = transaction.DepositTransactionParts.deposit(@as([32]u8, @splat(3)), 50, true);
-    const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{0x7e}, .gas_limit = 1_000, .base_fee = 2, .to = Address.fromU256(2), .deposit = parts };
+    const tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{0x7e},
+        .gas_limit = 1_000,
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+        .deposit = parts,
+    };
     for (OpSpecId.ALL[1..]) |spec| {
         // A failing frame proves no execution happens.
         var host = TestHost{ .fail = true };
@@ -422,8 +518,21 @@ test "executor includes a deposit the host reports invalid as a failed deposit o
             var host = TestHost{};
             host.result = .{ .outcome = .halt, .gas_used = 1_000, .invalid = true };
             const parts = transaction.DepositTransactionParts.deposit(@as([32]u8, @splat(4)), 50, system);
-            const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{0x7e}, .gas_limit = 1_000, .base_fee = 2, .is_call = false, .deposit = parts };
-            const result = try execute(&host, fees.L1BlockInfo.empty(), spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+            const tx = Transaction{
+                .sender = Address.fromU256(1),
+                .envelope = &.{0x7e},
+                .gas_limit = 1_000,
+                .base_fee = 2,
+                .is_call = false,
+                .deposit = parts,
+            };
+            const result = try execute(
+                &host,
+                fees.L1BlockInfo.empty(),
+                spec,
+                tx,
+                constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            );
             try std.testing.expectEqual(deposits.Outcome.halt, result.outcome);
             // A Bedrock system deposit that fails is free; any other uses its gas limit.
             try std.testing.expectEqual(@as(u64, if (system) 0 else 1_000), result.gas_used);
@@ -435,29 +544,65 @@ test "executor includes a deposit the host reports invalid as a failed deposit o
     // A host must report an invalid user transaction as an error.
     var host = TestHost{};
     host.result = .{ .outcome = .halt, .gas_used = 21, .invalid = true };
-    const user = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
-    try std.testing.expectError(error.InvalidUserTransactionResult, execute(&host, fees.L1BlockInfo.empty(), .FJORD, user, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    const user = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{1},
+        .gas_limit = 100,
+        .fee = .{ .legacy = 3 },
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+    };
+    try std.testing.expectError(
+        error.InvalidUserTransactionResult,
+        execute(&host, fees.L1BlockInfo.empty(), .FJORD, user, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expectEqual(@as(u256, 1_000_000), host.state.balance);
     try std.testing.expectEqual(@as(u64, 0), host.state.nonce);
 }
 
 test "executor requires a call target exactly for calls" {
     var host = TestHost{};
-    var tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2 };
-    try std.testing.expectError(error.CallTargetMismatch, execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    var tx = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{1},
+        .gas_limit = 100,
+        .fee = .{ .legacy = 3 },
+        .base_fee = 2,
+    };
+    try std.testing.expectError(
+        error.CallTargetMismatch,
+        execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.is_call = false;
     tx.to = Address.fromU256(2);
-    try std.testing.expectError(error.CallTargetMismatch, execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.CallTargetMismatch,
+        execute(&host, fees.L1BlockInfo.empty(), .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expect(host.configured == null);
 }
 
 test "executor validates access and authorization lists against the transaction type" {
     const keys = [_]u256{7};
     const entries = [_]AccessListEntry{.{ .address = Address.fromU256(9), .storage_keys = &keys }};
-    const auth = Authorization{ .chain_id = 0, .address = Address.fromU256(5), .nonce = 0, .v = 0, .r = @as([32]u8, @splat(1)), .s = @as([32]u8, @splat(1)) };
+    const auth = Authorization{
+        .chain_id = 0,
+        .address = Address.fromU256(5),
+        .nonce = 0,
+        .v = 0,
+        .r = @as([32]u8, @splat(1)),
+        .s = @as([32]u8, @splat(1)),
+    };
     const auths = [_]Authorization{auth};
     const dynamic = Fee{ .dynamic = .{ .max_fee_per_gas = 3, .max_priority_fee_per_gas = 0 } };
-    const base = Transaction{ .sender = Address.fromU256(1), .envelope = &.{0}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
+    const base = Transaction{
+        .sender = Address.fromU256(1),
+        .envelope = &.{0},
+        .gas_limit = 100,
+        .fee = .{ .legacy = 3 },
+        .base_fee = 2,
+        .to = Address.fromU256(2),
+    };
     var info = fees.L1BlockInfo.empty();
     info.operator_fee_scalar = 0;
     info.operator_fee_constant = 0;
@@ -466,14 +611,23 @@ test "executor validates access and authorization lists against the transaction 
     var tx = base;
     tx.access_list = &entries;
     var host = TestHost{};
-    try std.testing.expectError(error.AccessListUnsupported, execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.AccessListUnsupported,
+        execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.envelope = &.{0x7e};
     tx.fee = .{ .legacy = 0 };
     tx.deposit = transaction.DepositTransactionParts.deposit(@as([32]u8, @splat(1)), 0, false);
-    try std.testing.expectError(error.AccessListUnsupported, execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.AccessListUnsupported,
+        execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     tx.access_list = &.{};
     tx.authorization_list = &auths;
-    try std.testing.expectError(error.AuthorizationListUnsupported, execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try std.testing.expectError(
+        error.AuthorizationListUnsupported,
+        execute(&host, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try std.testing.expect(host.configured == null);
 
     // Types 0x01 and 0x02 carry an access list but no authorization list.
@@ -485,7 +639,10 @@ test "executor validates access and authorization lists against the transaction 
         var ok = TestHost{};
         _ = try execute(&ok, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
         tx.authorization_list = &auths;
-        try std.testing.expectError(error.AuthorizationListUnsupported, execute(&ok, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.AuthorizationListUnsupported,
+            execute(&ok, info, .JOVIAN, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
     }
 
     // Type 0x04: Isthmus and later, dynamic fee, non-empty list, never a creation.
@@ -495,7 +652,10 @@ test "executor validates access and authorization lists against the transaction 
     tx.authorization_list = &auths;
     tx.access_list = &entries;
     for ([_]OpSpecId{ .BEDROCK, .REGOLITH, .CANYON, .ECOTONE, .FJORD, .GRANITE, .HOLOCENE }) |spec| {
-        try std.testing.expectError(error.TxTypeNotSupported, execute(&host, info, spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.TxTypeNotSupported,
+            execute(&host, info, spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
     }
     for ([_]OpSpecId{ .ISTHMUS, .JOVIAN }) |spec| {
         var ok = TestHost{};
@@ -503,14 +663,23 @@ test "executor validates access and authorization lists against the transaction 
         try std.testing.expectEqual(spec, ok.configured.?);
         var empty = tx;
         empty.authorization_list = &.{};
-        try std.testing.expectError(error.EmptyAuthorizationList, execute(&ok, info, spec, empty, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.EmptyAuthorizationList,
+            execute(&ok, info, spec, empty, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
         var create = tx;
         create.to = null;
         create.is_call = false;
-        try std.testing.expectError(error.AuthorizationListCreate, execute(&ok, info, spec, create, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.AuthorizationListCreate,
+            execute(&ok, info, spec, create, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
         var legacy = tx;
         legacy.fee = .{ .legacy = 3 };
-        try std.testing.expectError(error.FeeTypeMismatch, execute(&ok, info, spec, legacy, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.FeeTypeMismatch,
+            execute(&ok, info, spec, legacy, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
     }
 }
 
@@ -529,18 +698,45 @@ test "executor Base chain resolution covers both networks and fails closed" {
         var info = fees.L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
         info.operator_fee_constant = 0;
-        const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
+        const tx = Transaction{
+            .sender = Address.fromU256(1),
+            .envelope = &.{1},
+            .gas_limit = 100,
+            .fee = .{ .legacy = 3 },
+            .base_fee = 2,
+            .to = Address.fromU256(2),
+        };
         _ = try executeBase(&host, info, chain_id, chain.schedule().jovian, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
         try std.testing.expectEqual(OpSpecId.JOVIAN, host.configured.?);
         var azul_tx = tx;
         azul_tx.nonce = 1;
-        _ = try executeBase(&host, info, chain_id, chain.schedule().azul.?, azul_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        _ = try executeBase(
+            &host,
+            info,
+            chain_id,
+            chain.schedule().azul.?,
+            azul_tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try std.testing.expectEqual(OpSpecId.AZUL, host.configured.?);
         var denim_tx = tx;
         denim_tx.nonce = 2;
-        _ = try executeBase(&host, info, chain_id, chain.schedule().denim.?, denim_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        _ = try executeBase(
+            &host,
+            info,
+            chain_id,
+            chain.schedule().denim.?,
+            denim_tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try std.testing.expectEqual(OpSpecId.DENIM, host.configured.?);
-        try std.testing.expectError(error.BeforeGenesis, executeBase(&host, info, chain_id, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
-        try std.testing.expectError(error.UnsupportedChain, executeBase(&host, info, 1, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try std.testing.expectError(
+            error.BeforeGenesis,
+            executeBase(&host, info, chain_id, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
+        try std.testing.expectError(
+            error.UnsupportedChain,
+            executeBase(&host, info, 1, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+        );
     }
 }

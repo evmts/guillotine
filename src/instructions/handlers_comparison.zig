@@ -1,3 +1,4 @@
+//! Comparison opcode handlers (LT, GT, SLT, SGT, EQ, ISZERO).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");

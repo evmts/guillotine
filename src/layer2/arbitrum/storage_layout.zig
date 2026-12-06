@@ -53,9 +53,18 @@ pub fn constraintSlot(comptime multi: bool, index: ?u64, offset: u8) u256 {
 
 test "Robinhood Chain single and multi-gas constraint vectors use the persisted Nitro keys" {
     const expect = std.testing.expectEqual;
-    try expect(@as(u256, 0x52232757544c763eb1c1511dc67b97f352c88a089b72a204b89e1c66fc278300), constraintSlot(false, null, 0));
-    try expect(@as(u256, 0x8f7aed2cb8940fe010e349f7f79e53dbe1135ed2431e82b0c90a85943c425700), constraintSlot(true, null, 0));
-    try expect(@as(u256, 0xb030e80be1d37b800ea9902aab7481a1eea35835f84698282506b483b7472102), constraintSlot(false, 1, 2));
+    try expect(
+        @as(u256, 0x52232757544c763eb1c1511dc67b97f352c88a089b72a204b89e1c66fc278300),
+        constraintSlot(false, null, 0),
+    );
+    try expect(
+        @as(u256, 0x8f7aed2cb8940fe010e349f7f79e53dbe1135ed2431e82b0c90a85943c425700),
+        constraintSlot(true, null, 0),
+    );
+    try expect(
+        @as(u256, 0xb030e80be1d37b800ea9902aab7481a1eea35835f84698282506b483b7472102),
+        constraintSlot(false, 1, 2),
+    );
 }
 
 test "Robinhood Chain ArbOS raw storage keys match the mainnet RPC" {

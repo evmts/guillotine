@@ -182,7 +182,10 @@ test "historical block hashes prologue writes parent hash at (number - 1) % 8191
     try testing.expectEqual(std.mem.readInt(u256, &parent_hash, .big), stored);
     try testing.expectEqual(@as(u256, 0xCD), stored & 0xff);
     // No reverse-mapping slot exists in the real contract.
-    try testing.expectEqual(@as(u256, 0), try database.get_storage(HISTORY_CONTRACT_ADDRESS.bytes, 5 + HISTORY_SERVE_WINDOW));
+    try testing.expectEqual(
+        @as(u256, 0),
+        try database.get_storage(HISTORY_CONTRACT_ADDRESS.bytes, 5 + HISTORY_SERVE_WINDOW),
+    );
     try testing.expectEqual(@as(u256, 0), try database.get_storage(HISTORY_CONTRACT_ADDRESS.bytes, (8196 % 8192)));
 }
 
@@ -292,6 +295,10 @@ test "historical block hashes ring wrap: block n + 8191 overwrites block n" {
 
     // Block 1000 is now outside the window, so get reverts.
     try testing.expect((try HistoricalBlockHashesContract.getBlockHash(&database, 1000, block_info.number)) == null);
-    const newest = (try HistoricalBlockHashesContract.getBlockHash(&database, 1000 + HISTORY_SERVE_WINDOW, block_info.number)).?;
+    const newest = (try HistoricalBlockHashesContract.getBlockHash(
+        &database,
+        1000 + HISTORY_SERVE_WINDOW,
+        block_info.number,
+    )).?;
     try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0x22)), &newest);
 }

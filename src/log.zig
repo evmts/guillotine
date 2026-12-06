@@ -1,14 +1,13 @@
+//! Isomorphic EVM logger across native, WASI, and WASM targets.
+//!
+//! Uses `std_options.logFn` for platform adaptation and provides `[EVM2]`-prefixed
+//! `debug`, `warn`, `err`, and instruction-execution trace logging. Debug logs
+//! compile out in release builds.
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Professional isomorphic logger for the EVM2 that works across all target architectures
-/// including native platforms, WASI, and WASM environments. Uses the std_options.logFn
-/// system for automatic platform adaptation.
-///
-/// Provides debug, error, and warning logging with EVM2-specific prefixing.
-/// Debug logs are optimized away in release builds for performance.
-/// Debug log for development and troubleshooting
-/// Disabled by default to keep output clean
+/// Debug log for development and troubleshooting.
+/// Disabled by default to keep output clean and compiled out in release builds.
 pub fn debug(comptime format: []const u8, args: anytype) void {
     // Debug logging is disabled to prevent terminal flooding
     // Enable only when explicitly needed for debugging
@@ -265,7 +264,28 @@ pub fn before_instruction(frame: anytype, comptime opcode: @import("opcodes/opco
             // Log with appropriate details based on opcode type
             switch (opcode) {
                 // Binary arithmetic operations - log top 2 stack items
-                .ADD, .MUL, .SUB, .DIV, .MOD, .SDIV, .SMOD, .LT, .GT, .SLT, .SGT, .EQ, .AND, .OR, .XOR, .EXP, .SIGNEXTEND, .BYTE, .SHL, .SHR, .SAR => {
+                .ADD,
+                .MUL,
+                .SUB,
+                .DIV,
+                .MOD,
+                .SDIV,
+                .SMOD,
+                .LT,
+                .GT,
+                .SLT,
+                .SGT,
+                .EQ,
+                .AND,
+                .OR,
+                .XOR,
+                .EXP,
+                .SIGNEXTEND,
+                .BYTE,
+                .SHL,
+                .SHR,
+                .SAR,
+                => {
                     if (stack_size >= 2) {
                         // Stack items accessed via stack_ptr: [0] is top, [1] is second
                         const top = stack_ptr[0];
@@ -329,7 +349,23 @@ pub fn before_instruction(frame: anytype, comptime opcode: @import("opcodes/opco
                 },
 
                 // DUP operations - show which item is being duplicated
-                .DUP1, .DUP2, .DUP3, .DUP4, .DUP5, .DUP6, .DUP7, .DUP8, .DUP9, .DUP10, .DUP11, .DUP12, .DUP13, .DUP14, .DUP15, .DUP16 => {
+                .DUP1,
+                .DUP2,
+                .DUP3,
+                .DUP4,
+                .DUP5,
+                .DUP6,
+                .DUP7,
+                .DUP8,
+                .DUP9,
+                .DUP10,
+                .DUP11,
+                .DUP12,
+                .DUP13,
+                .DUP14,
+                .DUP15,
+                .DUP16,
+                => {
                     const dup_pos = comptime switch (opcode) {
                         .DUP1 => 1,
                         .DUP2 => 2,
@@ -368,7 +404,23 @@ pub fn before_instruction(frame: anytype, comptime opcode: @import("opcodes/opco
                 },
 
                 // SWAP operations - show the two positions being swapped
-                .SWAP1, .SWAP2, .SWAP3, .SWAP4, .SWAP5, .SWAP6, .SWAP7, .SWAP8, .SWAP9, .SWAP10, .SWAP11, .SWAP12, .SWAP13, .SWAP14, .SWAP15, .SWAP16 => {
+                .SWAP1,
+                .SWAP2,
+                .SWAP3,
+                .SWAP4,
+                .SWAP5,
+                .SWAP6,
+                .SWAP7,
+                .SWAP8,
+                .SWAP9,
+                .SWAP10,
+                .SWAP11,
+                .SWAP12,
+                .SWAP13,
+                .SWAP14,
+                .SWAP15,
+                .SWAP16,
+                => {
                     const swap_pos = comptime switch (opcode) {
                         .SWAP1 => 1,
                         .SWAP2 => 2,
@@ -533,7 +585,40 @@ pub fn before_instruction(frame: anytype, comptime opcode: @import("opcodes/opco
                 },
 
                 // PUSH operations - just log that we're pushing
-                .PUSH0, .PUSH1, .PUSH2, .PUSH3, .PUSH4, .PUSH5, .PUSH6, .PUSH7, .PUSH8, .PUSH9, .PUSH10, .PUSH11, .PUSH12, .PUSH13, .PUSH14, .PUSH15, .PUSH16, .PUSH17, .PUSH18, .PUSH19, .PUSH20, .PUSH21, .PUSH22, .PUSH23, .PUSH24, .PUSH25, .PUSH26, .PUSH27, .PUSH28, .PUSH29, .PUSH30, .PUSH31, .PUSH32 => {
+                .PUSH0,
+                .PUSH1,
+                .PUSH2,
+                .PUSH3,
+                .PUSH4,
+                .PUSH5,
+                .PUSH6,
+                .PUSH7,
+                .PUSH8,
+                .PUSH9,
+                .PUSH10,
+                .PUSH11,
+                .PUSH12,
+                .PUSH13,
+                .PUSH14,
+                .PUSH15,
+                .PUSH16,
+                .PUSH17,
+                .PUSH18,
+                .PUSH19,
+                .PUSH20,
+                .PUSH21,
+                .PUSH22,
+                .PUSH23,
+                .PUSH24,
+                .PUSH25,
+                .PUSH26,
+                .PUSH27,
+                .PUSH28,
+                .PUSH29,
+                .PUSH30,
+                .PUSH31,
+                .PUSH32,
+                => {
                     std.log.debug("[EVM2] EXEC: {s} | stack={d} gas={d}", .{
                         opcode_name,
                         stack_size,
@@ -542,7 +627,30 @@ pub fn before_instruction(frame: anytype, comptime opcode: @import("opcodes/opco
                 },
 
                 // Simple context operations
-                .PC, .GAS, .JUMPDEST, .ADDRESS, .ORIGIN, .CALLER, .COINBASE, .BALANCE, .SELFBALANCE, .CALLVALUE, .GASPRICE, .BASEFEE, .BLOBBASEFEE, .CALLDATASIZE, .CODESIZE, .RETURNDATASIZE, .TIMESTAMP, .NUMBER, .PREVRANDAO, .GASLIMIT, .CHAINID, .STOP, .INVALID => {
+                .PC,
+                .GAS,
+                .JUMPDEST,
+                .ADDRESS,
+                .ORIGIN,
+                .CALLER,
+                .COINBASE,
+                .BALANCE,
+                .SELFBALANCE,
+                .CALLVALUE,
+                .GASPRICE,
+                .BASEFEE,
+                .BLOBBASEFEE,
+                .CALLDATASIZE,
+                .CODESIZE,
+                .RETURNDATASIZE,
+                .TIMESTAMP,
+                .NUMBER,
+                .PREVRANDAO,
+                .GASLIMIT,
+                .CHAINID,
+                .STOP,
+                .INVALID,
+                => {
                     std.log.debug("[EVM2] EXEC: {s} | stack={d} gas={d}", .{
                         opcode_name,
                         stack_size,

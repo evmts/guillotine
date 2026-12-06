@@ -579,7 +579,12 @@ test "JournalEntry - entry size and memory layout" {
         Entry.nonce_change(3, Address{ .bytes = @as([20]u8, @splat(0)) }, 3),
         Entry.code_change(4, Address{ .bytes = @as([20]u8, @splat(0)) }, @as([32]u8, @splat(0))),
         Entry.account_created(5, Address{ .bytes = @as([20]u8, @splat(0)) }),
-        Entry.account_destroyed(6, Address{ .bytes = @as([20]u8, @splat(0)) }, Address{ .bytes = @as([20]u8, @splat(1)) }, 6),
+        Entry.account_destroyed(
+            6,
+            Address{ .bytes = @as([20]u8, @splat(0)) },
+            Address{ .bytes = @as([20]u8, @splat(1)) },
+            6,
+        ),
     };
 
     // Verify all entries were created successfully

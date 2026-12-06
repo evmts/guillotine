@@ -32,7 +32,12 @@ pub fn Journal(comptime config: JournalConfig) type {
         prefix_max: std.ArrayList(SnapshotIdType),
         /// First recorded value of each storage slot since the last `clear`, with the
         /// index of the entry that recorded it. Answers `get_original_storage` in O(1).
-        original_storage: std.HashMapUnmanaged(SlotKey, OriginalValue, SlotKeyContext, std.hash_map.default_max_load_percentage),
+        original_storage: std.HashMapUnmanaged(
+            SlotKey,
+            OriginalValue,
+            SlotKeyContext,
+            std.hash_map.default_max_load_percentage,
+        ),
         /// True once `original_storage` has gained an entry since it was last
         /// cleared. `clear` runs for every transaction; clearing a hash map rewrites
         /// its metadata, so a transaction that wrote no storage skips it.
@@ -214,7 +219,13 @@ pub fn Journal(comptime config: JournalConfig) type {
             key: WordType,
             original_value: WordType,
         ) !void {
-            return self.record_storage_change_hashed(snapshot_id, address, key, slot_hash.hash(address.bytes, key), original_value);
+            return self.record_storage_change_hashed(
+                snapshot_id,
+                address,
+                key,
+                slot_hash.hash(address.bytes, key),
+                original_value,
+            );
         }
 
         /// `record_storage_change` for a caller that already has the slot's `slot_hash`.
@@ -319,7 +330,10 @@ pub fn Journal(comptime config: JournalConfig) type {
         pub fn get_original_storage_hashed(self: *const Self, address: Address, slot: WordType, hash: u64) ?WordType {
             if (self.prefixMaxIsCurrent()) {
                 const lookup_key = SlotKey.init(address.bytes, slot);
-                const original = self.original_storage.getAdapted(lookup_key, PrehashedSlotKey{ .value = hash }) orelse return null;
+                const original = self.original_storage.getAdapted(
+                    lookup_key,
+                    PrehashedSlotKey{ .value = hash },
+                ) orelse return null;
                 return original.value;
             }
             // Entries appended directly to `entries` are not indexed: scan them.

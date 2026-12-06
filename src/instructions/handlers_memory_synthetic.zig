@@ -1,3 +1,4 @@
+//! Synthetic fused memory opcode handlers (PUSH+MLOAD, PUSH+MSTORE, PUSH+MSTORE8).
 const std = @import("std");
 const verified_ops = @import("../core/verified_ops.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -155,7 +156,12 @@ pub fn Handlers(FrameType: type) type {
 
         // Dispatch charges the original opcodes' static gas. Expansion depends
         // on memory reached at runtime and must be charged before any access.
-        fn charge_memory_expansion(self: *FrameType, comptime opcode: Dispatch.UnifiedOpcode, offset: usize, size: u8) Error!void {
+        fn charge_memory_expansion(
+            self: *FrameType,
+            comptime opcode: Dispatch.UnifiedOpcode,
+            offset: usize,
+            size: u8,
+        ) Error!void {
             if (offset > MEMORY_LIMIT - size) {
                 self.afterComplete(opcode);
                 return Error.OutOfBounds;
@@ -171,7 +177,10 @@ pub fn Handlers(FrameType: type) type {
         /// PUSH_MLOAD_INLINE - Fused PUSH+MLOAD with inline offset (≤8 bytes).
         /// Pushes an offset and immediately loads from that memory location.
         /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mload_inline_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn push_mload_inline_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.PUSH_MLOAD_INLINE, cursor);
             const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
             const op_data = dispatch_opcode_data.getOpData(.PUSH_MLOAD_INLINE, Dispatch, Dispatch.Item, cursor);
@@ -195,7 +204,10 @@ pub fn Handlers(FrameType: type) type {
                 self.afterComplete(.PUSH_MLOAD_INLINE);
                 return Error.OutOfBounds;
             };
-            const value_u256 = self.memory.get_u256_evm(self.getEvm().getCallArenaAllocator(), offset_u32) catch |err| switch (err) {
+            const value_u256 = self.memory.get_u256_evm(
+                self.getEvm().getCallArenaAllocator(),
+                offset_u32,
+            ) catch |err| switch (err) {
                 memory_mod.MemoryError.OutOfBounds => {
                     self.afterComplete(.PUSH_MLOAD_INLINE);
                     return Error.OutOfBounds;
@@ -212,7 +224,10 @@ pub fn Handlers(FrameType: type) type {
 
             const value = @as(WordType, @truncate(value_u256));
             {
-                (&self.getEvm().tracer).assert(self.stack.size() < @TypeOf(self.stack).stack_capacity, "PUSH_MLOAD requires stack space");
+                (&self.getEvm().tracer).assert(
+                    self.stack.size() < @TypeOf(self.stack).stack_capacity,
+                    "PUSH_MLOAD requires stack space",
+                );
             }
             self.stack.push_unsafe(value);
 
@@ -223,7 +238,10 @@ pub fn Handlers(FrameType: type) type {
         /// PUSH_MSTORE_INLINE - Fused PUSH+MSTORE with inline offset (≤8 bytes).
         /// Pushes an offset, then pops a value and stores it at that offset.
         /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mstore_inline_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn push_mstore_inline_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.PUSH_MSTORE_INLINE, cursor);
             const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
             const op_data = dispatch_opcode_data.getOpData(.PUSH_MSTORE_INLINE, Dispatch, Dispatch.Item, cursor);
@@ -254,7 +272,11 @@ pub fn Handlers(FrameType: type) type {
                 self.afterComplete(.PUSH_MSTORE_INLINE);
                 return Error.OutOfBounds;
             };
-            self.memory.set_u256_evm(self.getEvm().getCallArenaAllocator(), offset_u32, value_u256) catch |err| switch (err) {
+            self.memory.set_u256_evm(
+                self.getEvm().getCallArenaAllocator(),
+                offset_u32,
+                value_u256,
+            ) catch |err| switch (err) {
                 memory_mod.MemoryError.OutOfBounds => {
                     self.afterComplete(.PUSH_MSTORE_INLINE);
                     return Error.OutOfBounds;
@@ -276,7 +298,10 @@ pub fn Handlers(FrameType: type) type {
         /// PUSH_MSTORE8_INLINE - Fused PUSH+MSTORE8 with inline offset (≤8 bytes).
         /// Pushes an offset, then pops a value and stores the least significant byte.
         /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mstore8_inline_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn push_mstore8_inline_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.PUSH_MSTORE8_INLINE, cursor);
             const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
             const op_data = dispatch_opcode_data.getOpData(.PUSH_MSTORE8_INLINE, Dispatch, Dispatch.Item, cursor);
@@ -308,7 +333,11 @@ pub fn Handlers(FrameType: type) type {
 
             // Store the least significant byte
             const byte_value = @as(u8, @truncate(value));
-            self.memory.set_byte_evm(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(offset_usize)), byte_value) catch |err| switch (err) {
+            self.memory.set_byte_evm(
+                self.getEvm().getCallArenaAllocator(),
+                @as(u32, @intCast(offset_usize)),
+                byte_value,
+            ) catch |err| switch (err) {
                 memory_mod.MemoryError.OutOfBounds => {
                     self.afterComplete(.PUSH_MSTORE8_INLINE);
                     return Error.OutOfBounds;

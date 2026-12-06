@@ -169,9 +169,15 @@ test "Base next base fee: Canyon constants differ between mainnet and Sepolia" {
     try testing.expectEqual(@as(u256, 1_009_333_333), try BaseChain.sepolia.nextBaseFee(sepolia, sepolia + 2, parent));
     // Pre-Canyon child: denominator 50 (1e9 * 5M / 5M / 50 = 20,000,000).
     const regolith = hardforks.MAINNET.regolith;
-    try testing.expectEqual(@as(u256, 1_020_000_000), try BaseChain.mainnet.nextBaseFee(regolith, regolith + 2, parent));
+    try testing.expectEqual(
+        @as(u256, 1_020_000_000),
+        try BaseChain.mainnet.nextBaseFee(regolith, regolith + 2, parent),
+    );
     // The first Canyon child of a Regolith parent already uses the Canyon denominator.
-    try testing.expectEqual(@as(u256, 1_004_000_000), try BaseChain.mainnet.nextBaseFee(hardforks.MAINNET.canyon - 2, hardforks.MAINNET.canyon, parent));
+    try testing.expectEqual(
+        @as(u256, 1_004_000_000),
+        try BaseChain.mainnet.nextBaseFee(hardforks.MAINNET.canyon - 2, hardforks.MAINNET.canyon, parent),
+    );
 }
 
 test "Base next base fee: Holocene and Jovian read the parent extraData" {
@@ -179,14 +185,25 @@ test "Base next base fee: Holocene and Jovian read the parent extraData" {
         const s = chain.schedule();
         // Holocene parent: denominator 250, elasticity 2 from extraData, not the chain constants.
         const holocene_extra = [_]u8{ 0, 0, 0, 0, 250, 0, 0, 0, 2 };
-        const holocene = eip1559.Parent{ .gas_limit = 30_000_000, .gas_used = 25_000_000, .base_fee = 1_000_000, .extra_data = &holocene_extra };
+        const holocene = eip1559.Parent{
+            .gas_limit = 30_000_000,
+            .gas_used = 25_000_000,
+            .base_fee = 1_000_000,
+            .extra_data = &holocene_extra,
+        };
         // target 15M; 1e6 * 10M / 15M = 666,666; / 250 = 2,666.
         try testing.expectEqual(@as(u256, 1_002_666), try chain.nextBaseFee(s.holocene, s.holocene + 2, holocene));
         try testing.expectError(error.InvalidExtraDataLength, chain.nextBaseFee(s.jovian, s.jovian + 2, holocene));
         // Jovian parent: DA footprint (blobGasUsed) above gasUsed drives the change, then the
         // 0.05 gwei minimum base fee applies.
         const jovian_extra = [_]u8{ 1, 0, 0, 0, 250, 0, 0, 0, 2, 0, 0, 0, 0, 0x02, 0xfa, 0xf0, 0x80 };
-        const jovian = eip1559.Parent{ .gas_limit = 30_000_000, .gas_used = 1_000_000, .blob_gas_used = 25_000_000, .base_fee = 1_000_000, .extra_data = &jovian_extra };
+        const jovian = eip1559.Parent{
+            .gas_limit = 30_000_000,
+            .gas_used = 1_000_000,
+            .blob_gas_used = 25_000_000,
+            .base_fee = 1_000_000,
+            .extra_data = &jovian_extra,
+        };
         try testing.expectEqual(@as(u256, 50_000_000), try chain.nextBaseFee(s.jovian, s.jovian + 2, jovian));
         var above_min = jovian;
         above_min.base_fee = 100_000_000;
@@ -199,13 +216,31 @@ test "Base next base fee: Holocene and Jovian read the parent extraData" {
 }
 
 test "Base system contracts" {
-    try testing.expectEqual(@as(u256, 0x4200000000000000000000000000000000000007), SystemContracts.L2_CROSS_DOMAIN_MESSENGER.toU256());
-    try testing.expectEqual(@as(u256, 0x420000000000000000000000000000000000000F), SystemContracts.GAS_PRICE_ORACLE.toU256());
-    try testing.expectEqual(@as(u256, 0x4200000000000000000000000000000000000011), SystemContracts.SEQUENCER_FEE_VAULT.toU256());
+    try testing.expectEqual(
+        @as(u256, 0x4200000000000000000000000000000000000007),
+        SystemContracts.L2_CROSS_DOMAIN_MESSENGER.toU256(),
+    );
+    try testing.expectEqual(
+        @as(u256, 0x420000000000000000000000000000000000000F),
+        SystemContracts.GAS_PRICE_ORACLE.toU256(),
+    );
+    try testing.expectEqual(
+        @as(u256, 0x4200000000000000000000000000000000000011),
+        SystemContracts.SEQUENCER_FEE_VAULT.toU256(),
+    );
     try testing.expectEqual(@as(u256, 0x4200000000000000000000000000000000000015), SystemContracts.L1_BLOCK.toU256());
-    try testing.expectEqual(@as(u256, 0x4200000000000000000000000000000000000019), SystemContracts.BASE_FEE_VAULT.toU256());
-    try testing.expectEqual(@as(u256, 0x420000000000000000000000000000000000001A), SystemContracts.L1_FEE_VAULT.toU256());
-    try testing.expectEqual(@as(u256, 0x420000000000000000000000000000000000001B), SystemContracts.OPERATOR_FEE_VAULT.toU256());
+    try testing.expectEqual(
+        @as(u256, 0x4200000000000000000000000000000000000019),
+        SystemContracts.BASE_FEE_VAULT.toU256(),
+    );
+    try testing.expectEqual(
+        @as(u256, 0x420000000000000000000000000000000000001A),
+        SystemContracts.L1_FEE_VAULT.toU256(),
+    );
+    try testing.expectEqual(
+        @as(u256, 0x420000000000000000000000000000000000001B),
+        SystemContracts.OPERATOR_FEE_VAULT.toU256(),
+    );
 }
 
 test "BaseConfig.atTimestamp resolves mainnet and sepolia specs" {

@@ -536,14 +536,32 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         }
 
         /// Fall-through stub: leave to Tier 0 at the PC in `cursor[1]`.
-        fn leaveFall(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+        fn leaveFall(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
             flush(frame, sp, gas, t0, t1, t2, t3);
             of(frame).exit = .{ .kind = .fall, .pc = cursor[1].push_inline.value, .stub = cursor };
             return .stop;
         }
 
         /// Static stub: leave to Tier 0 at the jump target in `cursor[1]`.
-        fn leaveStatic(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+        fn leaveStatic(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
             flush(frame, sp, gas, t0, t1, t2, t3);
             of(frame).exit = .{ .kind = .static, .pc = cursor[1].push_inline.value, .stub = cursor };
             return .stop;
@@ -551,14 +569,27 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
         /// Linked fall-through stub: enter the target block directly, skipping the
         /// block-head handler dispatch when block entry succeeds.
-        fn goto(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+        fn goto(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
             const head: [*]const Item = @ptrCast(@alignCast(cursor[1].jump_static.dispatch));
             if (comptime !N.traced) {
                 const s = N.StackView.init(sp, t0, t1, t2, t3);
                 switch (FrameType.JumpHandlers.checkBlock(frame, head[1].jump_dest, s, gas)) {
                     .ok => |next_gas| {
                         const target = head + Dispatch.jumpdest_items;
-                        return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, sp, next_gas, t0, t1, t2, t3 });
+                        return @call(
+                            handler_abi.tail_mod,
+                            target[0].opcode_handler,
+                            .{ frame, target, sp, next_gas, t0, t1, t2, t3 },
+                        );
                     },
                     .halt => {},
                 }
@@ -620,7 +651,11 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 return .stop;
             };
             const tos = handler_abi.toLimbs(Word, s.tos);
-            return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, s.sp, gas, tos[0], tos[1], tos[2], tos[3] });
+            return @call(
+                handler_abi.tail_mod,
+                target[0].opcode_handler,
+                .{ frame, target, s.sp, gas, tos[0], tos[1], tos[2], tos[3] },
+            );
         }
 
         inline fn dispatchJumpHead(frame: *FrameType, head: [*]const Item, next_sp: [*]Word, gas: Gas) ExitCode {
@@ -631,12 +666,20 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 switch (FrameType.JumpHandlers.checkBlock(frame, head[1].jump_dest, s, gas)) {
                     .ok => |next_gas| {
                         const target = head + Dispatch.jumpdest_items;
-                        return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, next_sp, next_gas, tos[0], tos[1], tos[2], tos[3] });
+                        return @call(
+                            handler_abi.tail_mod,
+                            target[0].opcode_handler,
+                            .{ frame, target, next_sp, next_gas, tos[0], tos[1], tos[2], tos[3] },
+                        );
                     },
                     .halt => {},
                 }
             }
-            return @call(handler_abi.tail_mod, head[0].opcode_handler, .{ frame, head, next_sp, gas, tos[0], tos[1], tos[2], tos[3] });
+            return @call(
+                handler_abi.tail_mod,
+                head[0].opcode_handler,
+                .{ frame, head, next_sp, gas, tos[0], tos[1], tos[2], tos[3] },
+            );
         }
 
         /// Dynamic JUMP in a published block: 1-probe `buckets` lookup handles
@@ -644,7 +687,16 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// Block entry validated its stack input. Since `code_len < empty_pc` and
         /// `publish` always allocates `buckets`, `bucket.jump_pc == key` proves
         /// `t0 < code_len` and `bucket.cursor != null` without loading `code_len`.
-        fn jump(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+        fn jump(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
             if ((t1 | t2 | t3) == 0 and t0 < empty_pc) {
                 const self = of(frame);
                 const key: u32 = @truncate(t0);
@@ -659,13 +711,26 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
         /// Dynamic JUMPI in a published block: not taken continues at `cursor + 1`;
         /// taken does a 1-probe `buckets` lookup.
-        fn jumpi(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+        fn jumpi(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
             const cond = sp[1];
             const next_sp = sp + 2;
             if (cond == 0) {
                 const next = cursor + 1;
                 const tos = handler_abi.toLimbs(Word, next_sp[0]);
-                return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ frame, next, next_sp, gas, tos[0], tos[1], tos[2], tos[3] });
+                return @call(
+                    handler_abi.tail_mod,
+                    next[0].opcode_handler,
+                    .{ frame, next, next_sp, gas, tos[0], tos[1], tos[2], tos[3] },
+                );
             }
             if ((t1 | t2 | t3) == 0 and t0 < empty_pc) {
                 const self = of(frame);

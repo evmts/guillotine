@@ -1,3 +1,4 @@
+//! Standard EVM `Opcode` and `UnifiedOpcode` (standard + synthetic) definitions and re-exports.
 const std = @import("std");
 const OpcodeSynthetic = @import("opcode_synthetic.zig").OpcodeSynthetic;
 

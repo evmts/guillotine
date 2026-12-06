@@ -515,7 +515,12 @@ pub const SpeculativeDb = struct {
     pub fn commitTransient(self: *const Self, base: *Database) !void {
         return settle.commitTransient(self, base);
     }
-    pub fn collectNewTargets(self: *const Self, allocator: Allocator, base: *const Database, targets: *std.ArrayList(Hash)) !void {
+    pub fn collectNewTargets(
+        self: *const Self,
+        allocator: Allocator,
+        base: *const Database,
+        targets: *std.ArrayList(Hash),
+    ) !void {
         return settle.collectNewTargets(self, allocator, base, targets);
     }
     pub fn commit(self: *const Self, base: *Database) !void {

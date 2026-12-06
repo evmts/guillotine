@@ -1,3 +1,7 @@
+//! Hardfork feature flags, active EIP lists, and EIP-specific gas/validation helpers.
+//!
+//! Centralizes fork-gated rules (EIP-1559, EIP-2929/2930, EIP-4844, EIP-7623, EIP-7702,
+//! EIP-7825, EIP-8141, etc.) with per-EIP overrides via `EipOverride`.
 const primitives = @import("voltaire");
 const AccessList = @import("../storage/access_list.zig").AccessList;
 const GasConstants = primitives.GasConstants;
@@ -183,7 +187,11 @@ pub const EMPTY_REQUESTS_HASH: [32]u8 = .{
 };
 
 /// Encode a request as `request_type ++ request_data`. The caller owns the result.
-pub fn encodeRequest(allocator: std.mem.Allocator, request_type: RequestType, request_data: []const u8) std.mem.Allocator.Error![]u8 {
+pub fn encodeRequest(
+    allocator: std.mem.Allocator,
+    request_type: RequestType,
+    request_data: []const u8,
+) std.mem.Allocator.Error![]u8 {
     const total_len = std.math.add(usize, request_data.len, 1) catch return error.OutOfMemory;
     const encoded = try allocator.alloc(u8, total_len);
     encoded[0] = @backingInt(request_type);
@@ -310,7 +318,11 @@ pub const Eips = struct {
 
     /// EIP-3651: Warm COINBASE address at the start of transaction
     /// Shanghai hardfork introduced this optimization
-    pub fn eip_3651_warm_coinbase_address(self: Self, access_list: *AccessList, coinbase: primitives.Address.Address) !void {
+    pub fn eip_3651_warm_coinbase_address(
+        self: Self,
+        access_list: *AccessList,
+        coinbase: primitives.Address.Address,
+    ) !void {
         if (!self.is_eip_active(3651)) return;
         try access_list.pre_warm_addresses(&[_]primitives.Address{coinbase});
     }
@@ -437,30 +449,49 @@ pub const Eips = struct {
     /// Petersburg (EIP-1716) removed it before mainnet activation, and Istanbul
     /// brought net metering back as EIP-2200.
     pub fn get_active_eips(self: Self) []const u16 {
+        const homestead = [_]u16{ 2, 7, 8 };
+        const tangerine_whistle = homestead ++ [_]u16{150};
+        const spurious_dragon = tangerine_whistle ++ [_]u16{ 155, 160, 161, 170 };
+        const byzantium = spurious_dragon ++ [_]u16{ 100, 140, 196, 197, 198, 211, 214, 649, 658 };
+        // Petersburg dropped EIP-1283 before mainnet; Constantinople keeps it.
+        const petersburg = byzantium ++ [_]u16{ 145, 1014, 1052 };
+        const constantinople = petersburg ++ [_]u16{1283};
+        const istanbul = petersburg ++ [_]u16{ 152, 1108, 1344, 1884, 2028, 2200 };
+        const berlin = istanbul ++ [_]u16{ 2565, 2718, 2929, 2930 };
+        const london = berlin ++ [_]u16{ 1559, 3198, 3529, 3541 };
+        const arrow_glacier = london ++ [_]u16{4345};
+        const gray_glacier = arrow_glacier ++ [_]u16{5133};
+        const merge = gray_glacier ++ [_]u16{ 3675, 4399 };
+        const shanghai = merge ++ [_]u16{ 3651, 3855, 3860, 4895 };
+        const cancun = shanghai ++ [_]u16{ 1153, 4788, 4844, 5656, 6780, 7516 };
+        const prague = cancun ++ [_]u16{ 2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702 };
+        const osaka = prague ++ [_]u16{ 7594, 7823, 7825, 7883, 7892, 7918, 7934, 7939, 7951 };
+        // Glamsterdam (Amsterdam EL): adds EIP-2780, EIP-7843, EIP-7928 (BALs), EIP-8037.
+        const amsterdam = osaka ++ [_]u16{ 2780, 7843, 7928, 8037 };
+        // Hegotá (Bogotá EL): adds EIP-8141 (Frame Transactions), EIP-8250 (Keyed Nonces),
+        // and EIP-8288 (PQ Proof Aggregation).
+        const bogota = amsterdam ++ [_]u16{ 8141, 8250, 8288 };
+
         return switch (self.hardfork) {
             .FRONTIER => &[_]u16{},
-            .HOMESTEAD => &[_]u16{ 2, 7, 8 },
-            .DAO => &[_]u16{ 2, 7, 8 }, // DAO fork had no EVM changes
-            .TANGERINE_WHISTLE => &[_]u16{ 2, 7, 8, 150 },
-            .SPURIOUS_DRAGON => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170 },
-            .BYZANTIUM => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658 },
-            .CONSTANTINOPLE => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 1283 },
-            .PETERSBURG => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052 },
-            .ISTANBUL => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200 },
-            .MUIR_GLACIER => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200 },
-            .BERLIN => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930 },
-            .LONDON => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541 },
-            .ARROW_GLACIER => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345 },
-            .GRAY_GLACIER => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133 },
-            .MERGE => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399 },
-            .SHANGHAI => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895 },
-            .CANCUN => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895, 1153, 4788, 4844, 5656, 6780, 7516 },
-            .PRAGUE => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895, 1153, 4788, 4844, 5656, 6780, 7516, 2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702 },
-            .OSAKA => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895, 1153, 4788, 4844, 5656, 6780, 7516, 2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702, 7594, 7823, 7825, 7883, 7892, 7918, 7934, 7939, 7951 },
-            // Glamsterdam (Amsterdam EL): adds EIP-2780, EIP-7843, EIP-7928 (BALs), EIP-8037.
-            .AMSTERDAM => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895, 1153, 4788, 4844, 5656, 6780, 7516, 2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702, 7594, 7823, 7825, 7883, 7892, 7918, 7934, 7939, 7951, 2780, 7843, 7928, 8037 },
-            // Hegotá (Bogotá EL): adds EIP-8141 (Frame Transactions), EIP-8250 (Keyed Nonces), EIP-8288 (PQ Proof Aggregation).
-            .BOGOTA => &[_]u16{ 2, 7, 8, 150, 155, 160, 161, 170, 100, 140, 196, 197, 198, 211, 214, 649, 658, 145, 1014, 1052, 152, 1108, 1344, 1884, 2028, 2200, 2565, 2718, 2929, 2930, 1559, 3198, 3529, 3541, 4345, 5133, 3675, 4399, 3651, 3855, 3860, 4895, 1153, 4788, 4844, 5656, 6780, 7516, 2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702, 7594, 7823, 7825, 7883, 7892, 7918, 7934, 7939, 7951, 2780, 7843, 7928, 8037, 8141, 8250, 8288 },
+            .HOMESTEAD, .DAO => &homestead, // DAO fork had no EVM changes
+            .TANGERINE_WHISTLE => &tangerine_whistle,
+            .SPURIOUS_DRAGON => &spurious_dragon,
+            .BYZANTIUM => &byzantium,
+            .CONSTANTINOPLE => &constantinople,
+            .PETERSBURG => &petersburg,
+            .ISTANBUL, .MUIR_GLACIER => &istanbul,
+            .BERLIN => &berlin,
+            .LONDON => &london,
+            .ARROW_GLACIER => &arrow_glacier,
+            .GRAY_GLACIER => &gray_glacier,
+            .MERGE => &merge,
+            .SHANGHAI => &shanghai,
+            .CANCUN => &cancun,
+            .PRAGUE => &prague,
+            .OSAKA => &osaka,
+            .AMSTERDAM => &amsterdam,
+            .BOGOTA => &bogota,
         };
     }
 
@@ -585,7 +616,11 @@ pub const Eips = struct {
     }
 
     /// EIP-7702: Get effective code address handling delegation
-    pub fn eip_7702_get_effective_code_address(self: Self, account: ?@import("../storage/database_interface_account.zig").Account, address: primitives.Address) primitives.Address {
+    pub fn eip_7702_get_effective_code_address(
+        self: Self,
+        account: ?@import("../storage/database_interface_account.zig").Account,
+        address: primitives.Address,
+    ) primitives.Address {
         if (!self.is_eip_active(7702)) return address;
         return delegated_code_address(account, address);
     }
@@ -894,14 +929,24 @@ pub const Eips = struct {
 
     /// Check the fee caps of a transaction against the block base fee (EIP-1559).
     /// Before London there are no caps to check.
-    pub fn validate_fee_caps(self: Self, base_fee_per_gas: u256, max_fee_per_gas: u256, max_priority_fee_per_gas: u256) error{ MaxFeeBelowBaseFee, PriorityFeeAboveMaxFee }!void {
+    pub fn validate_fee_caps(
+        self: Self,
+        base_fee_per_gas: u256,
+        max_fee_per_gas: u256,
+        max_priority_fee_per_gas: u256,
+    ) error{ MaxFeeBelowBaseFee, PriorityFeeAboveMaxFee }!void {
         if (!self.is_eip_active(1559)) return;
         if (max_fee_per_gas < base_fee_per_gas) return error.MaxFeeBelowBaseFee;
         if (max_priority_fee_per_gas > max_fee_per_gas) return error.PriorityFeeAboveMaxFee;
     }
 
     /// Calculate the effective gas price and miner tip for a transaction.
-    pub fn effective_gas_price(self: Self, base_fee_per_gas: u256, max_fee_per_gas: u256, max_priority_fee_per_gas: u256) struct { effective_gas_price: u256, miner_fee: u256 } {
+    pub fn effective_gas_price(
+        self: Self,
+        base_fee_per_gas: u256,
+        max_fee_per_gas: u256,
+        max_priority_fee_per_gas: u256,
+    ) struct { effective_gas_price: u256, miner_fee: u256 } {
         if (!self.is_eip_active(1559)) {
             return .{ .effective_gas_price = max_fee_per_gas, .miner_fee = max_fee_per_gas };
         }
@@ -1192,7 +1237,10 @@ test "gas_cost_consistency" {
     const post_berlin = Eips{ .hardfork = Hardfork.BERLIN };
 
     // Before Berlin, cold and warm costs should be the same
-    try std.testing.expectEqual(pre_berlin.eip_2929_cold_account_access_cost(), pre_berlin.eip_2929_warm_account_access_cost());
+    try std.testing.expectEqual(
+        pre_berlin.eip_2929_cold_account_access_cost(),
+        pre_berlin.eip_2929_warm_account_access_cost(),
+    );
 
     // After Berlin, cold costs should be higher than warm costs
     try std.testing.expect(post_berlin.eip_2929_cold_account_access_cost() >
@@ -1751,11 +1799,17 @@ test "tokens_in_calldata - empty" {
 }
 
 test "tokens_in_calldata - all zeros" {
-    try std.testing.expectEqual(@as(u64, 10), (Eips{ .hardfork = .ISTANBUL }).tokens_in_calldata(&(@as([10]u8, @splat(0x00)))));
+    try std.testing.expectEqual(
+        @as(u64, 10),
+        (Eips{ .hardfork = .ISTANBUL }).tokens_in_calldata(&(@as([10]u8, @splat(0x00)))),
+    );
 }
 
 test "tokens_in_calldata - all non-zeros" {
-    try std.testing.expectEqual(@as(u64, 40), (Eips{ .hardfork = .ISTANBUL }).tokens_in_calldata(&(@as([10]u8, @splat(0xff)))));
+    try std.testing.expectEqual(
+        @as(u64, 40),
+        (Eips{ .hardfork = .ISTANBUL }).tokens_in_calldata(&(@as([10]u8, @splat(0xff)))),
+    );
 }
 
 test "tokens_in_calldata - mixed data" {
@@ -1987,7 +2041,10 @@ test "EIP-7825 transaction gas limit cap" {
     try std.testing.expectEqual(@as(u64, 1 << 24), TX_GAS_LIMIT_CAP);
     try validateTransactionGasLimit(.OSAKA, TX_GAS_LIMIT_CAP);
     try std.testing.expectError(error.GasLimitExceedsCap, validateTransactionGasLimit(.OSAKA, TX_GAS_LIMIT_CAP + 1));
-    try std.testing.expectError(error.GasLimitExceedsCap, validateTransactionGasLimit(.AMSTERDAM, std.math.maxInt(u64)));
+    try std.testing.expectError(
+        error.GasLimitExceedsCap,
+        validateTransactionGasLimit(.AMSTERDAM, std.math.maxInt(u64)),
+    );
     try validateTransactionGasLimit(.PRAGUE, TX_GAS_LIMIT_CAP + 1);
     try validateTransactionGasLimit(.CANCUN, std.math.maxInt(u64));
 
@@ -2020,11 +2077,26 @@ test "EIP-7892 blob schedule values and lookups" {
 
     // The schedule reproduces the EIP-4844 and EIP-7691 per-block constants.
     try std.testing.expectEqual(GAS_PER_BLOB, primitives.Blob.BLOB_GAS_PER_BLOB);
-    try std.testing.expectEqual(@as(u64, primitives.Blob.TARGET_BLOB_GAS_PER_BLOCK_CANCUN), (Eips{ .hardfork = .CANCUN }).target_blob_gas());
-    try std.testing.expectEqual(@as(u64, primitives.Blob.MAX_BLOB_GAS_PER_BLOCK_CANCUN), (Eips{ .hardfork = .CANCUN }).max_blob_gas());
-    try std.testing.expectEqual(@as(u64, primitives.Blob.TARGET_BLOB_GAS_PER_BLOCK_PRAGUE), (Eips{ .hardfork = .PRAGUE }).target_blob_gas());
-    try std.testing.expectEqual(@as(u64, primitives.Blob.MAX_BLOB_GAS_PER_BLOCK_PRAGUE), (Eips{ .hardfork = .PRAGUE }).max_blob_gas());
-    try std.testing.expectEqual(@as(u64, primitives.Blob.BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE), (Eips{ .hardfork = .OSAKA }).blob_base_fee_update_fraction());
+    try std.testing.expectEqual(
+        @as(u64, primitives.Blob.TARGET_BLOB_GAS_PER_BLOCK_CANCUN),
+        (Eips{ .hardfork = .CANCUN }).target_blob_gas(),
+    );
+    try std.testing.expectEqual(
+        @as(u64, primitives.Blob.MAX_BLOB_GAS_PER_BLOCK_CANCUN),
+        (Eips{ .hardfork = .CANCUN }).max_blob_gas(),
+    );
+    try std.testing.expectEqual(
+        @as(u64, primitives.Blob.TARGET_BLOB_GAS_PER_BLOCK_PRAGUE),
+        (Eips{ .hardfork = .PRAGUE }).target_blob_gas(),
+    );
+    try std.testing.expectEqual(
+        @as(u64, primitives.Blob.MAX_BLOB_GAS_PER_BLOCK_PRAGUE),
+        (Eips{ .hardfork = .PRAGUE }).max_blob_gas(),
+    );
+    try std.testing.expectEqual(
+        @as(u64, primitives.Blob.BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE),
+        (Eips{ .hardfork = .OSAKA }).blob_base_fee_update_fraction(),
+    );
 
     try std.testing.expectEqual(BlobScheduleParams.CANCUN, BlobScheduleParams.forHardfork(.CANCUN));
     try std.testing.expectEqual(BlobScheduleParams.PRAGUE, BlobScheduleParams.forHardfork(.PRAGUE));
@@ -2052,9 +2124,18 @@ test "EIP-7892 blob schedule values and lookups" {
     try std.testing.expectEqual(@as(?BlobScheduleFork, .BPO2), BlobScheduleFork.mainnetAt(1767747671));
     try std.testing.expectEqual(@as(?BlobScheduleFork, .BPO2), BlobScheduleFork.mainnetAt(std.math.maxInt(u64)));
     // Blob schedule timestamps agree with the hardfork activation table.
-    try std.testing.expectEqual(Hardfork.PRAGUE.mainnetActivationTimestamp().?, BlobScheduleFork.PRAGUE.mainnetActivationTimestamp());
-    try std.testing.expectEqual(Hardfork.OSAKA.mainnetActivationTimestamp().?, BlobScheduleFork.OSAKA.mainnetActivationTimestamp());
-    try std.testing.expectEqual(Hardfork.CANCUN.mainnetActivationTimestamp().?, BlobScheduleFork.CANCUN.mainnetActivationTimestamp());
+    try std.testing.expectEqual(
+        Hardfork.PRAGUE.mainnetActivationTimestamp().?,
+        BlobScheduleFork.PRAGUE.mainnetActivationTimestamp(),
+    );
+    try std.testing.expectEqual(
+        Hardfork.OSAKA.mainnetActivationTimestamp().?,
+        BlobScheduleFork.OSAKA.mainnetActivationTimestamp(),
+    );
+    try std.testing.expectEqual(
+        Hardfork.CANCUN.mainnetActivationTimestamp().?,
+        BlobScheduleFork.CANCUN.mainnetActivationTimestamp(),
+    );
 }
 
 test "EIP-7918 excess blob gas uses the reserve-price branch when execution cost dominates" {

@@ -1,3 +1,4 @@
+//! C ABI exports for EVM bytecode analysis and JUMPDEST validation.
 // ============================================================================
 // BYTECODE C API - FFI interface for EVM bytecode analysis and validation
 // ============================================================================

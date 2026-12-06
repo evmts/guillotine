@@ -1,3 +1,4 @@
+//! Bounded HTTP JSON-RPC transport with retry backoff and rate limiting.
 const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;

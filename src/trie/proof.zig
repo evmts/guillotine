@@ -1,3 +1,4 @@
+//! Merkle Patricia Trie inclusion and exclusion proof generation and verification.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const trie = @import("trie.zig");
@@ -291,7 +292,11 @@ test "ProofNodes - add and verify" {
     const path = [_]u8{ 1, 2, 3, 4 };
     const value = "test_value";
 
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, &path), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, &path),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
 
     // Encode the node
@@ -333,7 +338,11 @@ test "ProofRetainer - collect nodes" {
     const path = [_]u8{ 1, 2 }; // First two nibbles of key
     const value = "test_value";
 
-    const extension = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &path), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const extension = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &path),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Extension = extension };
     defer node.deinit(allocator);
 
@@ -367,7 +376,11 @@ test "ProofNodes - verify valid leaf proof" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -398,7 +411,11 @@ test "ProofNodes - verify rejects wrong value" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -427,7 +444,11 @@ test "ProofNodes - verify non-existent key" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -457,7 +478,11 @@ test "ProofNodes - verify invalid root hash" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -506,7 +531,11 @@ test "ProofNodes - duplicate node addition" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -544,7 +573,11 @@ test "ProofNodes - to_node_list conversion" {
         const nibbles = try trie.key_to_nibbles(allocator, key_buf);
         defer allocator.free(nibbles);
 
-        const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value_buf) });
+        const leaf = try trie.LeafNode.init(
+            allocator,
+            try allocator.dupe(u8, nibbles),
+            trie.HashValue{ .Raw = try allocator.dupe(u8, value_buf) },
+        );
         var node = trie.TrieNode{ .Leaf = leaf };
 
         const encoded = try node.encode(allocator);
@@ -594,7 +627,11 @@ test "ProofRetainer - path prefix matching" {
     // Node with matching prefix
     const matching_path = [_]u8{ 1, 2 };
     const value1 = "test1";
-    const ext1 = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &matching_path), trie.HashValue{ .Raw = try allocator.dupe(u8, value1) });
+    const ext1 = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &matching_path),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value1) },
+    );
     var node1 = trie.TrieNode{ .Extension = ext1 };
     defer node1.deinit(allocator);
 
@@ -604,7 +641,11 @@ test "ProofRetainer - path prefix matching" {
     // Node with non-matching prefix
     const non_matching_path = [_]u8{ 7, 8 };
     const value2 = "test2";
-    const ext2 = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &non_matching_path), trie.HashValue{ .Raw = try allocator.dupe(u8, value2) });
+    const ext2 = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &non_matching_path),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value2) },
+    );
     var node2 = trie.TrieNode{ .Extension = ext2 };
     defer node2.deinit(allocator);
 
@@ -683,7 +724,11 @@ test "ProofNodes - verify extension node path" {
     // Create a leaf node as the next node
     const leaf_nibbles = [_]u8{ 4, 5, 6 };
     const leaf_value = "leaf_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, &leaf_nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, leaf_value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, &leaf_nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, leaf_value) },
+    );
     var leaf_node = trie.TrieNode{ .Leaf = leaf };
     defer leaf_node.deinit(allocator);
 
@@ -694,7 +739,11 @@ test "ProofNodes - verify extension node path" {
     std.crypto.hash.sha3.Keccak256.hash(leaf_encoded, &leaf_hash, .{});
 
     // Create extension pointing to leaf
-    const extension = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &ext_nibbles), trie.HashValue{ .Hash = leaf_hash });
+    const extension = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &ext_nibbles),
+        trie.HashValue{ .Hash = leaf_hash },
+    );
     var ext_node = trie.TrieNode{ .Extension = extension };
     defer ext_node.deinit(allocator);
 
@@ -729,7 +778,11 @@ test "ProofNodes - verify rejects corrupted node" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -787,7 +840,11 @@ test "ProofRetainer - collect leaf node" {
     defer allocator.free(nibbles);
 
     const value = "test_value";
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, value) },
+    );
     var node = trie.TrieNode{ .Leaf = leaf };
     defer node.deinit(allocator);
 
@@ -838,7 +895,11 @@ test "ProofNodes - verify with multiple proof nodes" {
     const leaf_value = "final_value";
 
     // Create leaf
-    const leaf = try trie.LeafNode.init(allocator, try allocator.dupe(u8, &leaf_nibbles), trie.HashValue{ .Raw = try allocator.dupe(u8, leaf_value) });
+    const leaf = try trie.LeafNode.init(
+        allocator,
+        try allocator.dupe(u8, &leaf_nibbles),
+        trie.HashValue{ .Raw = try allocator.dupe(u8, leaf_value) },
+    );
     var leaf_node = trie.TrieNode{ .Leaf = leaf };
     defer leaf_node.deinit(allocator);
 
@@ -849,7 +910,11 @@ test "ProofNodes - verify with multiple proof nodes" {
     std.crypto.hash.sha3.Keccak256.hash(leaf_encoded, &leaf_hash, .{});
 
     // Create extension
-    const extension = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &ext_nibbles), trie.HashValue{ .Hash = leaf_hash });
+    const extension = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &ext_nibbles),
+        trie.HashValue{ .Hash = leaf_hash },
+    );
     var ext_node = trie.TrieNode{ .Extension = extension };
     defer ext_node.deinit(allocator);
 
@@ -885,7 +950,11 @@ test "ProofNodes - verify missing intermediate node" {
     var leaf_hash: [32]u8 = undefined;
     @memset(&leaf_hash, 0xAA); // Fake hash
 
-    const extension = try trie.ExtensionNode.init(allocator, try allocator.dupe(u8, &ext_nibbles), trie.HashValue{ .Hash = leaf_hash });
+    const extension = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &ext_nibbles),
+        trie.HashValue{ .Hash = leaf_hash },
+    );
     var ext_node = trie.TrieNode{ .Extension = extension };
     defer ext_node.deinit(allocator);
 

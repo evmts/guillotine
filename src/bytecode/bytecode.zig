@@ -1,3 +1,7 @@
+//! Contract bytecode representation, JUMPDEST bitmask analysis, and fusion detection.
+//!
+//! Pre-scans bytecode once into packed bitmaps, validates PUSH immediates, and identifies
+//! basic-block fusion opportunities for Tier 1 schedule emission.
 const std = @import("std");
 const log = @import("../log.zig");
 const builtin = @import("builtin");
@@ -602,7 +606,10 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
         }
 
-        inline fn memoryEnabled(comptime tag: @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic, value: u256) bool {
+        inline fn memoryEnabled(
+            comptime tag: @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic,
+            value: u256,
+        ) bool {
             if (comptime profile.has(tag) == profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS)) return profile.has(tag);
             return (value <= std.math.maxInt(u64)) == profile.has(tag);
         }
@@ -621,29 +628,54 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const second_op = code[second_op_pc];
             if (!fusesAfterPush(push_size, second_op)) return null;
             const value = pushValueIn(code, pc, push_size);
-            if (profile.accepts(.push_add_dup1, value) and (profile.prefer_add_dup1 or !profile.accepts(.push_add, value)) and
-                second_op == 0x01 and second_op_pc + 1 < code.len and code[second_op_pc + 1] == 0x80)
-            {
+            const can_fuse_add_dup1 = profile.accepts(.push_add_dup1, value) and
+                (profile.prefer_add_dup1 or !profile.accepts(.push_add, value)) and
+                second_op == 0x01 and // ADD
+                second_op_pc + 1 < code.len and
+                code[second_op_pc + 1] == 0x80; // DUP1
+            if (can_fuse_add_dup1) {
                 return .{ .push_add_dup1 = .{
                     .value = value,
                     .original_length = @intCast(1 + @as(usize, push_size) + 2),
                 } };
             }
             return switch (second_op) {
-                0x01 => if (profile.accepts(.push_add, value)) .{ .push_add_fusion = .{ .value = value } } else null,
-                0x02 => if (profile.accepts(.push_mul, value)) .{ .push_mul_fusion = .{ .value = value } } else null,
-                0x03 => if (profile.accepts(.push_sub, value)) .{ .push_sub_fusion = .{ .value = value } } else null,
-                0x04 => if (profile.accepts(.push_div, value)) .{ .push_div_fusion = .{ .value = value } } else null,
-                0x16 => if (profile.accepts(.push_and, value) or (profile.has(.AND_MASK160) and value == std.math.maxInt(u160))) .{ .push_and_fusion = .{ .value = value } } else null,
-                0x17 => if (profile.accepts(.push_or, value)) .{ .push_or_fusion = .{ .value = value } } else null,
-                0x18 => if (profile.accepts(.push_xor, value)) .{ .push_xor_fusion = .{ .value = value } } else null,
-                0x1B => if (profile.has(.PUSH_SHL_INLINE)) .{ .push_shl_fusion = .{ .value = value } } else null,
-                0x1C => if (profile.has(.PUSH_SHR_INLINE)) .{ .push_shr_fusion = .{ .value = value } } else null,
-                0x51 => if (memoryEnabled(.PUSH_MLOAD_INLINE, value)) .{ .push_mload_fusion = .{ .value = value } } else null,
-                0x52 => if (memoryEnabled(.PUSH_MSTORE_INLINE, value)) .{ .push_mstore_fusion = .{ .value = value } } else null,
-                0x53 => if (memoryEnabled(.PUSH_MSTORE8_INLINE, value)) .{ .push_mstore8_fusion = .{ .value = value } } else null,
-                0x56 => if (profile.has(.JUMP_TO_STATIC_LOCATION)) .{ .push_jump_fusion = .{ .value = value } } else null,
-                0x57 => if (profile.has(.JUMPI_TO_STATIC_LOCATION)) .{ .push_jumpi_fusion = .{ .value = value } } else null,
+                0x01 => if (profile.accepts(.push_add, value)) .{ .push_add_fusion = .{ .value = value } } else null, // ADD
+                0x02 => if (profile.accepts(.push_mul, value)) .{ .push_mul_fusion = .{ .value = value } } else null, // MUL
+                0x03 => if (profile.accepts(.push_sub, value)) .{ .push_sub_fusion = .{ .value = value } } else null, // SUB
+                0x04 => if (profile.accepts(.push_div, value)) .{ .push_div_fusion = .{ .value = value } } else null, // DIV
+                // AND (including address-masking 20-byte AND_MASK160 specialization)
+                0x16 => if (profile.accepts(.push_and, value) or
+                    (profile.has(.AND_MASK160) and value == std.math.maxInt(u160)))
+                    .{ .push_and_fusion = .{ .value = value } }
+                else
+                    null,
+                0x17 => if (profile.accepts(.push_or, value)) .{ .push_or_fusion = .{ .value = value } } else null, // OR
+                0x18 => if (profile.accepts(.push_xor, value)) .{ .push_xor_fusion = .{ .value = value } } else null, // XOR
+                0x1B => if (profile.has(.PUSH_SHL_INLINE)) .{ .push_shl_fusion = .{ .value = value } } else null, // SHL
+                0x1C => if (profile.has(.PUSH_SHR_INLINE)) .{ .push_shr_fusion = .{ .value = value } } else null, // SHR
+                // MLOAD / MSTORE / MSTORE8
+                0x51 => if (memoryEnabled(.PUSH_MLOAD_INLINE, value))
+                    .{ .push_mload_fusion = .{ .value = value } }
+                else
+                    null,
+                0x52 => if (memoryEnabled(.PUSH_MSTORE_INLINE, value))
+                    .{ .push_mstore_fusion = .{ .value = value } }
+                else
+                    null,
+                0x53 => if (memoryEnabled(.PUSH_MSTORE8_INLINE, value))
+                    .{ .push_mstore8_fusion = .{ .value = value } }
+                else
+                    null,
+                // JUMP / JUMPI
+                0x56 => if (profile.has(.JUMP_TO_STATIC_LOCATION))
+                    .{ .push_jump_fusion = .{ .value = value } }
+                else
+                    null,
+                0x57 => if (profile.has(.JUMPI_TO_STATIC_LOCATION))
+                    .{ .push_jumpi_fusion = .{ .value = value } }
+                else
+                    null,
                 else => null,
             };
         }
@@ -843,7 +875,11 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             return self.buildBitmapsAndValidateWithTracer(self.runtime_code.len, null);
         }
 
-        fn buildBitmapsAndValidateWithTracer(self: *Self, validation_length: usize, tracer: anytype) ValidationError!void {
+        fn buildBitmapsAndValidateWithTracer(
+            self: *Self,
+            validation_length: usize,
+            tracer: anytype,
+        ) ValidationError!void {
             return self.buildBitmapsAndValidateWithLengthAndTracer(validation_length, tracer);
         }
 
@@ -867,20 +903,40 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const next_op = self.runtime_code[push_end];
             if (next_op == @backingInt(Opcode.JUMP)) {
                 if (tracer) |tr| {
-                    tr.debug("Detected PUSH + JUMP fusion opportunity at pc={}, push_value={}, next_op={x}", .{ i, push_value, next_op });
+                    tr.debug(
+                        "Detected PUSH + JUMP fusion opportunity at pc={}, push_value={}, next_op={x}",
+                        .{ i, push_value, next_op },
+                    );
                 }
             } else if (next_op == @backingInt(Opcode.JUMPI) and last_push_value != null and last_push_end == i) {
                 if (tracer) |tr| {
-                    tr.debug("Detected PUSH + PUSH + JUMPI fusion opportunity at pc={}, jump_dest={}, next_op={x}", .{ i, last_push_value.?, next_op });
+                    tr.debug(
+                        "Detected PUSH + PUSH + JUMPI fusion opportunity at pc={}, jump_dest={}, next_op={x}",
+                        .{ i, last_push_value.?, next_op },
+                    );
                 }
             }
         }
 
-        fn buildBitmapsAndValidateWithLengthAndTracer(self: *Self, validation_length: usize, tracer: anytype) ValidationError!void {
+        fn buildBitmapsAndValidateWithLengthAndTracer(
+            self: *Self,
+            validation_length: usize,
+            tracer: anytype,
+        ) ValidationError!void {
             const N = self.runtime_code.len;
             const validate_up_to = @min(validation_length, N);
-            const zero_bits = PackedBits{ .is_push_data = false, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false };
-            const push_data_bits = PackedBits{ .is_push_data = true, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false };
+            const zero_bits = PackedBits{
+                .is_push_data = false,
+                .is_op_start = false,
+                .is_jumpdest = false,
+                .is_fusion_candidate = false,
+            };
+            const push_data_bits = PackedBits{
+                .is_push_data = true,
+                .is_op_start = false,
+                .is_jumpdest = false,
+                .is_fusion_candidate = false,
+            };
 
             if (N == 0) {
                 self.packed_bitmap = try self.allocator.alloc(PackedBits, 1);
@@ -915,7 +971,12 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     const available: PcType = @intCast(@min(@as(usize, n), validate_up_to - @as(usize, i) - 1));
                     const push_end: PcType = i + 1 + available;
                     const is_fusion = startsFusionIn(code, i, validate_up_to);
-                    bitmap[i] = .{ .is_push_data = false, .is_op_start = true, .is_jumpdest = false, .is_fusion_candidate = is_fusion };
+                    bitmap[i] = .{
+                        .is_push_data = false,
+                        .is_op_start = true,
+                        .is_jumpdest = false,
+                        .is_fusion_candidate = is_fusion,
+                    };
                     if (available > 0) @memset(bitmap[i + 1 .. push_end], push_data_bits);
                     if (comptime has_tracer) {
                         if (available < n) {
@@ -923,14 +984,27 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         }
                         if (comptime describes_fusions) {
                             const push_value = self.pushValuePadded(i, n);
-                            self.tracePushJumpPatterns(tracer, i, push_end, validate_up_to, push_value, last_push_value, last_push_end);
+                            self.tracePushJumpPatterns(
+                                tracer,
+                                i,
+                                push_end,
+                                validate_up_to,
+                                push_value,
+                                last_push_value,
+                                last_push_end,
+                            );
                             last_push_value = push_value;
                             last_push_end = push_end;
                         }
                     }
                     i = push_end;
                 } else {
-                    var bits = PackedBits{ .is_push_data = false, .is_op_start = true, .is_jumpdest = false, .is_fusion_candidate = false };
+                    var bits = PackedBits{
+                        .is_push_data = false,
+                        .is_op_start = true,
+                        .is_jumpdest = false,
+                        .is_fusion_candidate = false,
+                    };
                     if (op == @backingInt(Opcode.JUMPDEST)) {
                         bits.is_jumpdest = true;
                         jumpdest_count += 1;
@@ -941,7 +1015,10 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         bits.is_fusion_candidate = startsFusionIn(code, i, validate_up_to);
                         if (comptime has_tracer) {
                             if (bits.is_fusion_candidate and op == @backingInt(Opcode.ISZERO)) {
-                                if (tracer) |tr| tr.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
+                                if (tracer) |tr| tr.debug(
+                                    "Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate",
+                                    .{i},
+                                );
                             }
                         }
                     }
@@ -1022,16 +1099,44 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
 
             // Header with improved styling
-            try output.print(allocator, "\n{s}╔══════════════════════════════════════╗{s}\n", .{ Colors.bright_cyan, Colors.reset });
-            try output.print(allocator, "{s}║     EVM Bytecode Disassembly         ║{s}\n", .{ Colors.bright_cyan, Colors.reset });
-            try output.print(allocator, "{s}╚══════════════════════════════════════╝{s}\n\n", .{ Colors.bright_cyan, Colors.reset });
+            try output.print(
+                allocator,
+                "\n{s}╔══════════════════════════════════════╗{s}\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}║     EVM Bytecode Disassembly         ║{s}\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}╚══════════════════════════════════════╝{s}\n\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
 
-            try output.print(allocator, "{s}📊 Length: {s}{}{s} bytes{s}\n", .{ Colors.dim, Colors.bright_white, self.runtime_code.len, Colors.dim, Colors.reset });
-            try output.print(allocator, "{s}📍 Legend: {s}{s}●{s}=JUMPDEST  {s}{s}⚡{s}=Fusion  {s}✗{s}=Invalid Jump{s}\n\n", .{ Colors.dim, InstructionColors.jumpdest_bg, Colors.black, Colors.reset, Colors.bg_green, Colors.black, Colors.reset, Colors.bg_red, Colors.reset, Colors.reset });
+            try output.print(
+                allocator,
+                "{s}📊 Length: {s}{}{s} bytes{s}\n",
+                .{ Colors.dim, Colors.bright_white, self.runtime_code.len, Colors.dim, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}📍 Legend: {s}{s}●{s}=JUMPDEST  {s}{s}⚡{s}=Fusion  {s}✗{s}=Invalid Jump{s}\n\n",
+                .{ Colors.dim, InstructionColors.jumpdest_bg, Colors.black, Colors.reset, Colors.bg_green, Colors.black, Colors.reset, Colors.bg_red, Colors.reset, Colors.reset },
+            );
 
             // Column headers with stack depth
-            try output.print(allocator, "{s} #   | PC   | Stack | Hex                     | Opcode         | Jump      | Details{s}\n", .{ Colors.bold, Colors.reset });
-            try output.print(allocator, "{s}-----|------|-------|-------------------------|----------------|-----------|-------------------------------------------{s}\n", .{ Colors.dim, Colors.reset });
+            try output.print(
+                allocator,
+                "{s} #   | PC   | Stack | Hex                     | Opcode         | Jump      | Details{s}\n",
+                .{ Colors.bold, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}-----|------|-------|-------------------------|----------------|-----------|-------------------------------------------{s}\n",
+                .{ Colors.dim, Colors.reset },
+            );
 
             // First pass: collect all JUMPs, JUMPIs and their targets
             var jump_map = std.ArrayList(struct { from_pc: PcType, to_pc: ?PcType, is_conditional: bool, line_from: u32, line_to: ?u32 }).empty;
@@ -1135,7 +1240,11 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
                             // Update stack effect. The height saturates in i32: a block of
                             // millions of pops must not trap.
-                            const step = verified_ops.stackEffectStep(stack_effect, opcode_info[opcode].stack_inputs, opcode_info[opcode].stack_outputs);
+                            const step = verified_ops.stackEffectStep(
+                                stack_effect,
+                                opcode_info[opcode].stack_inputs,
+                                opcode_info[opcode].stack_outputs,
+                            );
                             if (step.low < min_stack) min_stack = step.low;
                             stack_effect = step.high;
                             if (stack_effect > max_stack) max_stack = stack_effect;
@@ -1286,10 +1395,18 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 // Format the hex column with proper padding and optional markers
                 if (is_jumpdest) {
                     // JUMPDEST marker - emoji takes ~2 display columns, so reduce padding by 2
-                    try output.print(allocator, "{s}{s}●{s} {s}{s:<21}{s} | ", .{ InstructionColors.jumpdest_bg, Colors.black, Colors.reset, Colors.dim, hex_output.items, Colors.reset });
+                    try output.print(
+                        allocator,
+                        "{s}{s}●{s} {s}{s:<21}{s} | ",
+                        .{ InstructionColors.jumpdest_bg, Colors.black, Colors.reset, Colors.dim, hex_output.items, Colors.reset },
+                    );
                 } else if (is_fusion) {
                     // Fusion marker - emoji takes ~2 display columns, so reduce padding by 2
-                    try output.print(allocator, "{s}{s}⚡{s} {s}{s:<20}{s} | ", .{ Colors.bg_green, Colors.black, Colors.reset, Colors.dim, hex_output.items, Colors.reset });
+                    try output.print(
+                        allocator,
+                        "{s}{s}⚡{s} {s}{s:<20}{s} | ",
+                        .{ Colors.bg_green, Colors.black, Colors.reset, Colors.dim, hex_output.items, Colors.reset },
+                    );
                 } else {
                     // No marker, full width for hex bytes
                     try output.print(allocator, "{s}{s:<23}{s} | ", .{ Colors.dim, hex_output.items, Colors.reset });
@@ -1302,12 +1419,52 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
                     switch (opcode) {
                         .PUSH0 => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.push, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.push, @tagName(opcode), Colors.reset },
+                            );
                             push_value = 0;
                         },
-                        .PUSH1, .PUSH2, .PUSH3, .PUSH4, .PUSH5, .PUSH6, .PUSH7, .PUSH8, .PUSH9, .PUSH10, .PUSH11, .PUSH12, .PUSH13, .PUSH14, .PUSH15, .PUSH16, .PUSH17, .PUSH18, .PUSH19, .PUSH20, .PUSH21, .PUSH22, .PUSH23, .PUSH24, .PUSH25, .PUSH26, .PUSH27, .PUSH28, .PUSH29, .PUSH30, .PUSH31, .PUSH32 => {
+                        .PUSH1,
+                        .PUSH2,
+                        .PUSH3,
+                        .PUSH4,
+                        .PUSH5,
+                        .PUSH6,
+                        .PUSH7,
+                        .PUSH8,
+                        .PUSH9,
+                        .PUSH10,
+                        .PUSH11,
+                        .PUSH12,
+                        .PUSH13,
+                        .PUSH14,
+                        .PUSH15,
+                        .PUSH16,
+                        .PUSH17,
+                        .PUSH18,
+                        .PUSH19,
+                        .PUSH20,
+                        .PUSH21,
+                        .PUSH22,
+                        .PUSH23,
+                        .PUSH24,
+                        .PUSH25,
+                        .PUSH26,
+                        .PUSH27,
+                        .PUSH28,
+                        .PUSH29,
+                        .PUSH30,
+                        .PUSH31,
+                        .PUSH32,
+                        => {
                             const push_size = @backingInt(opcode) - @backingInt(Opcode.PUSH1) + 1;
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.push, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.push, @tagName(opcode), Colors.reset },
+                            );
 
                             // Extract push value for details column
                             var value: u256 = 0;
@@ -1320,40 +1477,162 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                             }
                         },
                         .JUMPDEST => {
-                            try output.print(allocator, "{s}{s}{s:<14}{s}", .{ InstructionColors.jumpdest_bg, Colors.black, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s}{s:<14}{s}",
+                                .{ InstructionColors.jumpdest_bg, Colors.black, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .JUMP => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.jump_yellow, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.jump_yellow, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .JUMPI => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.jump_gold, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.jump_gold, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .STOP, .RETURN, .REVERT, .INVALID, .SELFDESTRUCT, .APPROVE => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.flow_control, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.flow_control, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .ADD, .SUB, .MUL, .DIV, .SDIV, .MOD, .SMOD, .ADDMOD, .MULMOD, .EXP, .SIGNEXTEND => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.arithmetic, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.arithmetic, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .LT, .GT, .SLT, .SGT, .EQ, .ISZERO => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.comparison, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.comparison, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .AND, .OR, .XOR, .NOT, .BYTE, .SHL, .SHR, .SAR, .CLZ => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.bitwise, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.bitwise, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .MLOAD, .MSTORE, .MSTORE8, .MSIZE, .MCOPY => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.memory, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.memory, @tagName(opcode), Colors.reset },
+                            );
                         },
                         .SLOAD, .SSTORE, .TLOAD, .TSTORE => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.storage, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.storage, @tagName(opcode), Colors.reset },
+                            );
                         },
-                        .POP, .DUP1, .DUP2, .DUP3, .DUP4, .DUP5, .DUP6, .DUP7, .DUP8, .DUP9, .DUP10, .DUP11, .DUP12, .DUP13, .DUP14, .DUP15, .DUP16, .SWAP1, .SWAP2, .SWAP3, .SWAP4, .SWAP5, .SWAP6, .SWAP7, .SWAP8, .SWAP9, .SWAP10, .SWAP11, .SWAP12, .SWAP13, .SWAP14, .SWAP15, .SWAP16 => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.stack, @tagName(opcode), Colors.reset });
+                        .POP,
+                        .DUP1,
+                        .DUP2,
+                        .DUP3,
+                        .DUP4,
+                        .DUP5,
+                        .DUP6,
+                        .DUP7,
+                        .DUP8,
+                        .DUP9,
+                        .DUP10,
+                        .DUP11,
+                        .DUP12,
+                        .DUP13,
+                        .DUP14,
+                        .DUP15,
+                        .DUP16,
+                        .SWAP1,
+                        .SWAP2,
+                        .SWAP3,
+                        .SWAP4,
+                        .SWAP5,
+                        .SWAP6,
+                        .SWAP7,
+                        .SWAP8,
+                        .SWAP9,
+                        .SWAP10,
+                        .SWAP11,
+                        .SWAP12,
+                        .SWAP13,
+                        .SWAP14,
+                        .SWAP15,
+                        .SWAP16,
+                        => {
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.stack, @tagName(opcode), Colors.reset },
+                            );
                         },
-                        .ADDRESS, .BALANCE, .ORIGIN, .CALLER, .CALLVALUE, .CALLDATALOAD, .CALLDATASIZE, .CALLDATACOPY, .CODESIZE, .CODECOPY, .GASPRICE, .EXTCODESIZE, .EXTCODECOPY, .RETURNDATASIZE, .RETURNDATACOPY, .EXTCODEHASH, .BLOCKHASH, .COINBASE, .TIMESTAMP, .NUMBER, .DIFFICULTY, .GASLIMIT, .CHAINID, .SELFBALANCE, .BASEFEE, .BLOBHASH, .BLOBBASEFEE, .PC, .GAS, .CREATE, .CREATE2, .CALL, .CALLCODE, .DELEGATECALL, .STATICCALL, .LOG0, .LOG1, .LOG2, .LOG3, .LOG4, .KECCAK256 => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.system, @tagName(opcode), Colors.reset });
+                        .ADDRESS,
+                        .BALANCE,
+                        .ORIGIN,
+                        .CALLER,
+                        .CALLVALUE,
+                        .CALLDATALOAD,
+                        .CALLDATASIZE,
+                        .CALLDATACOPY,
+                        .CODESIZE,
+                        .CODECOPY,
+                        .GASPRICE,
+                        .EXTCODESIZE,
+                        .EXTCODECOPY,
+                        .RETURNDATASIZE,
+                        .RETURNDATACOPY,
+                        .EXTCODEHASH,
+                        .BLOCKHASH,
+                        .COINBASE,
+                        .TIMESTAMP,
+                        .NUMBER,
+                        .DIFFICULTY,
+                        .GASLIMIT,
+                        .CHAINID,
+                        .SELFBALANCE,
+                        .BASEFEE,
+                        .BLOBHASH,
+                        .BLOBBASEFEE,
+                        .PC,
+                        .GAS,
+                        .CREATE,
+                        .CREATE2,
+                        .CALL,
+                        .CALLCODE,
+                        .DELEGATECALL,
+                        .STATICCALL,
+                        .LOG0,
+                        .LOG1,
+                        .LOG2,
+                        .LOG3,
+                        .LOG4,
+                        .KECCAK256,
+                        => {
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ InstructionColors.system, @tagName(opcode), Colors.reset },
+                            );
                         },
                         else => {
-                            try output.print(allocator, "{s}{s:<14}{s}", .{ Colors.white, @tagName(opcode), Colors.reset });
+                            try output.print(
+                                allocator,
+                                "{s}{s:<14}{s}",
+                                .{ Colors.white, @tagName(opcode), Colors.reset },
+                            );
                         },
                     }
 
@@ -1373,9 +1652,17 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                                 if (jump.line_to) |target_line| {
                                     const color = if (jump.is_conditional) InstructionColors.jump_gold else InstructionColors.jump_yellow;
                                     if (target_line > line_num) {
-                                        try jump_visual.print(allocator, "{s}┐→{d}{s}", .{ color, target, Colors.reset });
+                                        try jump_visual.print(
+                                            allocator,
+                                            "{s}┐→{d}{s}",
+                                            .{ color, target, Colors.reset },
+                                        );
                                     } else {
-                                        try jump_visual.print(allocator, "{s}┘→{d}{s}", .{ color, target, Colors.reset });
+                                        try jump_visual.print(
+                                            allocator,
+                                            "{s}┘→{d}{s}",
+                                            .{ color, target, Colors.reset },
+                                        );
                                     }
                                 } else {
                                     try jump_visual.print(allocator, "{s}→?{s}", .{ Colors.red, Colors.reset });
@@ -1419,11 +1706,23 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
                     // Special details for specific opcodes
                     if (opcode == .JUMPDEST) {
-                        try output.print(allocator, "{s}[target: PC={d}]{s} ", .{ Colors.bright_green, pc, Colors.reset });
+                        try output.print(
+                            allocator,
+                            "{s}[target: PC={d}]{s} ",
+                            .{ Colors.bright_green, pc, Colors.reset },
+                        );
                     } else if (opcode == .JUMP) {
-                        try output.print(allocator, "{s}[unconditional jump]{s} ", .{ InstructionColors.jump_yellow, Colors.reset });
+                        try output.print(
+                            allocator,
+                            "{s}[unconditional jump]{s} ",
+                            .{ InstructionColors.jump_yellow, Colors.reset },
+                        );
                     } else if (opcode == .JUMPI) {
-                        try output.print(allocator, "{s}[conditional jump]{s} ", .{ InstructionColors.jump_gold, Colors.reset });
+                        try output.print(
+                            allocator,
+                            "{s}[conditional jump]{s} ",
+                            .{ InstructionColors.jump_gold, Colors.reset },
+                        );
                     }
 
                     // Gas cost
@@ -1431,9 +1730,17 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
                     // Stack effects
                     if (opcode_info.stack_inputs > 0 or opcode_info.stack_outputs > 0) {
-                        try output.print(allocator, " {s}[stack: -{}, +{}]{s}", .{ Colors.dim, opcode_info.stack_inputs, opcode_info.stack_outputs, Colors.reset });
+                        try output.print(
+                            allocator,
+                            " {s}[stack: -{}, +{}]{s}",
+                            .{ Colors.dim, opcode_info.stack_inputs, opcode_info.stack_outputs, Colors.reset },
+                        );
                         // Update stack depth based on this instruction
-                        stack_depth = verified_ops.stackEffectStep(stack_depth, opcode_info.stack_inputs, opcode_info.stack_outputs).high;
+                        stack_depth = verified_ops.stackEffectStep(
+                            stack_depth,
+                            opcode_info.stack_inputs,
+                            opcode_info.stack_outputs,
+                        ).high;
                     }
 
                     // Check if this is a block terminator
@@ -1443,7 +1750,11 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     };
                 } else {
                     // Invalid opcode case
-                    try output.print(allocator, "{s}INVALID(0x{x:0>2}){s}", .{ Colors.bright_red, opcode_byte, Colors.reset });
+                    try output.print(
+                        allocator,
+                        "{s}INVALID(0x{x:0>2}){s}",
+                        .{ Colors.bright_red, opcode_byte, Colors.reset },
+                    );
                     try output.print(allocator, " | ", .{}); // Jump column
                     try output.print(allocator, "          | ", .{}); // Empty jump visual
                     last_was_terminator = true; // INVALID terminates block
@@ -1453,20 +1764,76 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 if (self.packed_bitmap[pc].is_fusion_candidate) {
                     const fusion_data = self.getFusionData(pc);
                     switch (fusion_data) {
-                        .push_add_fusion => try output.print(allocator, " {s}⚡ PUSH+ADD{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_mul_fusion => try output.print(allocator, " {s}⚡ PUSH+MUL{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_sub_fusion => try output.print(allocator, " {s}⚡ PUSH+SUB{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_mstore_fusion => try output.print(allocator, " {s}⚡ PUSH+MSTORE{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_mstore8_fusion => try output.print(allocator, " {s}⚡ PUSH+MSTORE8{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_mload_fusion => try output.print(allocator, " {s}⚡ PUSH+MLOAD{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_jump_fusion => try output.print(allocator, " {s}⚡ PUSH+JUMP{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_jumpi_fusion => try output.print(allocator, " {s}⚡ PUSH+JUMPI{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_and_fusion => try output.print(allocator, " {s}⚡ PUSH+AND{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_or_fusion => try output.print(allocator, " {s}⚡ PUSH+OR{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_xor_fusion => try output.print(allocator, " {s}⚡ PUSH+XOR{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_div_fusion => try output.print(allocator, " {s}⚡ PUSH+DIV{s}", .{ Colors.bright_green, Colors.reset }),
-                        .push_add_dup1 => try output.print(allocator, " {s}⚡ PUSH+ADD+DUP1{s}", .{ Colors.bright_green, Colors.reset }),
-                        .iszero_jumpi => try output.print(allocator, " {s}⚡ ISZERO+JUMPI{s}", .{ Colors.bright_green, Colors.reset }),
+                        .push_add_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+ADD{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_mul_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+MUL{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_sub_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+SUB{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_mstore_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+MSTORE{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_mstore8_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+MSTORE8{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_mload_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+MLOAD{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_jump_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+JUMP{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_jumpi_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+JUMPI{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_and_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+AND{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_or_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+OR{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_xor_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+XOR{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_div_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+DIV{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_add_dup1 => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+ADD+DUP1{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .iszero_jumpi => try output.print(
+                            allocator,
+                            " {s}⚡ ISZERO+JUMPI{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
                         .compare_jumpi => try output.print(
                             allocator,
                             " {s}⚡ COMPARE+JUMPI{s}",
@@ -1493,9 +1860,21 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             }
 
             // Footer with enhanced summary
-            try output.print(allocator, "\n{s}╔══════════════════════════════════════╗{s}\n", .{ Colors.bright_cyan, Colors.reset });
-            try output.print(allocator, "{s}║            Summary                   ║{s}\n", .{ Colors.bright_cyan, Colors.reset });
-            try output.print(allocator, "{s}╚══════════════════════════════════════╝{s}\n", .{ Colors.bright_cyan, Colors.reset });
+            try output.print(
+                allocator,
+                "\n{s}╔══════════════════════════════════════╗{s}\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}║            Summary                   ║{s}\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}╚══════════════════════════════════════╝{s}\n",
+                .{ Colors.bright_cyan, Colors.reset },
+            );
 
             // Count jump destinations and fusions
             var jumpdest_count: u32 = 0;
@@ -1527,21 +1906,53 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 }
             }
 
-            try output.print(allocator, "{s}📈 Basic blocks: {s}{}{s}\n", .{ Colors.dim, Colors.bright_white, current_block + 1, Colors.reset });
-            try output.print(allocator, "{s}🎯 Jump destinations: {s}{}{s}\n", .{ Colors.dim, Colors.bright_green, jumpdest_count, Colors.reset });
-            try output.print(allocator, "{s}➡️  Unconditional jumps: {s}{}{s}\n", .{ Colors.dim, Colors.bright_yellow, jump_count, Colors.reset });
-            try output.print(allocator, "{s}❓ Conditional jumps: {s}{}{s}\n", .{ Colors.dim, Colors.yellow, jumpi_count, Colors.reset });
+            try output.print(
+                allocator,
+                "{s}📈 Basic blocks: {s}{}{s}\n",
+                .{ Colors.dim, Colors.bright_white, current_block + 1, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}🎯 Jump destinations: {s}{}{s}\n",
+                .{ Colors.dim, Colors.bright_green, jumpdest_count, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}➡️  Unconditional jumps: {s}{}{s}\n",
+                .{ Colors.dim, Colors.bright_yellow, jump_count, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}❓ Conditional jumps: {s}{}{s}\n",
+                .{ Colors.dim, Colors.yellow, jumpi_count, Colors.reset },
+            );
             if (invalid_jump_count > 0) {
-                try output.print(allocator, "{s}⚠️  Invalid jumps: {s}{}{s}\n", .{ Colors.dim, Colors.bright_red, invalid_jump_count, Colors.reset });
+                try output.print(
+                    allocator,
+                    "{s}⚠️  Invalid jumps: {s}{}{s}\n",
+                    .{ Colors.dim, Colors.bright_red, invalid_jump_count, Colors.reset },
+                );
             }
-            try output.print(allocator, "{s}⚡ Fusion candidates: {s}{}{s}\n", .{ Colors.dim, Colors.bright_cyan, fusion_count, Colors.reset });
-            try output.print(allocator, "{s}📝 Total instructions: {s}{}{s}\n", .{ Colors.dim, Colors.bright_white, line_num - 1, Colors.reset });
+            try output.print(
+                allocator,
+                "{s}⚡ Fusion candidates: {s}{}{s}\n",
+                .{ Colors.dim, Colors.bright_cyan, fusion_count, Colors.reset },
+            );
+            try output.print(
+                allocator,
+                "{s}📝 Total instructions: {s}{}{s}\n",
+                .{ Colors.dim, Colors.bright_white, line_num - 1, Colors.reset },
+            );
 
             // Stack analysis summary
             if (stack_depth != 0) {
                 const stack_msg = if (stack_depth > 0) "⚠️  Final stack depth:" else "❌ Stack underflow:";
                 const stack_color = if (stack_depth > 0) Colors.yellow else Colors.red;
-                try output.print(allocator, "{s}{s} {s}{}{s}\n", .{ Colors.dim, stack_msg, stack_color, stack_depth, Colors.reset });
+                try output.print(
+                    allocator,
+                    "{s}{s} {s}{}{s}\n",
+                    .{ Colors.dim, stack_msg, stack_color, stack_depth, Colors.reset },
+                );
             }
 
             return output.toOwnedSlice(allocator);

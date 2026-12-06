@@ -1,3 +1,4 @@
+//! Ethereum mainnet consensus (beacon deposits/withdrawals) and L2 trace event definitions.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

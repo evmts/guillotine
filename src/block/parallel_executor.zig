@@ -136,7 +136,14 @@ pub const ParallelExecutor = struct {
 
     /// Apply the matching output of recover() against the current transaction view.
     /// A recovered authority is warm even when its nonce or code makes its tuple ineligible.
-    pub fn applyAuthorizations(vm: anytype, db: anytype, eips: Eips, chain: u64, tuples: []const Authorization, authorities: []const ?Address) !u64 {
+    pub fn applyAuthorizations(
+        vm: anytype,
+        db: anytype,
+        eips: Eips,
+        chain: u64,
+        tuples: []const Authorization,
+        authorities: []const ?Address,
+    ) !u64 {
         if (tuples.len != authorities.len) return error.InvalidRecoveryCount;
         if (tuples.len > 0 and !eips.is_eip_active(7702)) return error.AuthorizationsNotActive;
         var gas: i64 = std.math.maxInt(i64);

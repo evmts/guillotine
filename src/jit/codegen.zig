@@ -1027,7 +1027,10 @@ pub const Codegen = struct {
         );
         const est_fixups = blocks.len * 3 + @as(usize, self.an.live_heavy_ops) * 3 + 32;
         try self.e.words.ensureTotalCapacity(self.allocator, est_words);
-        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + self.an.live_slow_ops * 2 + 32);
+        try self.labels.ensureTotalCapacity(
+            self.allocator,
+            fixed_labels + blocks.len * 3 + self.an.live_slow_ops * 2 + 32,
+        );
         try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
         if (self.an.live_slow_ops > 0) {
             try self.slows.ensureTotalCapacity(self.allocator, self.an.live_slow_ops);

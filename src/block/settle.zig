@@ -25,7 +25,12 @@ pub fn commitTransient(self: *const SpeculativeDb, base: *Database) !void {
 
 /// Database snapshots preserve known designators even on CALL rollback.
 /// A failed host commit must also restore this auxiliary content index.
-pub fn collectNewTargets(self: *const SpeculativeDb, allocator: Allocator, base: *const Database, targets: *std.ArrayList(Hash)) !void {
+pub fn collectNewTargets(
+    self: *const SpeculativeDb,
+    allocator: Allocator,
+    base: *const Database,
+    targets: *std.ArrayList(Hash),
+) !void {
     var hashes = self.designators.keyIterator();
     while (hashes.next()) |hash| {
         if (!base.delegation_targets.contains(hash.*)) try targets.append(allocator, hash.*);

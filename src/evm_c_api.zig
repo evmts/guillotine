@@ -1663,7 +1663,11 @@ fn execute(
             };
             var result = instance.call(call_params);
             defer result.deinit(instance.allocator);
-            const converted = convertCallResult(result_allocator, &result, traceStatus(instance, include_trace)) catch |err| {
+            const converted = convertCallResult(
+                result_allocator,
+                &result,
+                traceStatus(instance, include_trace),
+            ) catch |err| {
                 database.revert_to_depth(depth);
                 setError("Failed to copy call result, call rolled back: {s}", .{@errorName(err)});
                 return null;
@@ -1719,7 +1723,11 @@ export fn guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?
     return run(handle, params, .simulate);
 }
 
-fn convertTxResult(tx_res: *const evm.tx_runner.TxResult, call_tracer: ?*evm.CallTracer, trace_status: TraceStatus) !*EvmResult {
+fn convertTxResult(
+    tx_res: *const evm.tx_runner.TxResult,
+    call_tracer: ?*evm.CallTracer,
+    trace_status: TraceStatus,
+) !*EvmResult {
     const out = try ffi_allocator.create(EvmResult);
     out.* = emptyResult();
     errdefer freeResult(out);
@@ -1942,7 +1950,15 @@ fn executeBlock(instance: anytype, txs: []const BlockTxFFI, threads: u32) ?*Bloc
         };
         var failed: ?usize = null;
         const database: *Database = instance.database;
-        return block_api.executeWithSink(database, instance.block_info, instance.context, txs, threads, sink, &failed) catch |err| {
+        return block_api.executeWithSink(
+            database,
+            instance.block_info,
+            instance.context,
+            txs,
+            threads,
+            sink,
+            &failed,
+        ) catch |err| {
             if (failed) |index| {
                 setError("Block rejected at transaction {d}: {s}", .{ index, @errorName(err) });
             } else {

@@ -309,7 +309,10 @@ test "E2E Tempo: 0x76 batch is atomic, uses a 2D nonce, a P256 signer and a spon
     try testing.expectEqual(@as(u64, 0), try nonceOf(&db, passkey.address));
     // Intrinsic: 21,000 + 5,000 P256 + 2 * 2,600 extra calls + calldata + 22,100 new nonce key.
     const tokens = 2 * tempo.tx.calldataTokens(&pay_bob) + tempo.tx.calldataTokens(&word);
-    try testing.expectEqual(@as(u64, 21_000 + 5_000 + 5_200 + 22_100) + tokens * 4, tempo.tx.intrinsicGas(tx, .T0, true).gas);
+    try testing.expectEqual(
+        @as(u64, 21_000 + 5_000 + 5_200 + 22_100) + tokens * 4,
+        tempo.tx.intrinsicGas(tx, .T0, true).gas,
+    );
 
     // Replay: the 2D nonce is spent.
     try testing.expectError(error.NonceMismatch, host.executeTempo(tx));
@@ -405,8 +408,14 @@ test "E2E Tempo: unmodeled precompiles abort, 0x100 is absent at T0 and value is
 
     const name = tempo.abi.selector("name()");
     try testing.expectError(error.Unmodeled, host.execute(stdTx(PATH_USD, 0, 100_000, &name)));
-    try testing.expectError(error.Unmodeled, host.execute(stdTx(tempo.system_contracts.STABLECOIN_DEX, 0, 100_000, &name)));
-    try testing.expectError(error.Unmodeled, host.execute(stdTx(tempo.system_contracts.TIP20_FACTORY, 0, 100_000, &name)));
+    try testing.expectError(
+        error.Unmodeled,
+        host.execute(stdTx(tempo.system_contracts.STABLECOIN_DEX, 0, 100_000, &name)),
+    );
+    try testing.expectError(
+        error.Unmodeled,
+        host.execute(stdTx(tempo.system_contracts.TIP20_FACTORY, 0, 100_000, &name)),
+    );
     try testing.expectEqual(@as(u64, 0), try nonceOf(&db, ALICE));
     try testing.expectEqual(@as(u256, 10_000_000), try bal(&db, PATH_USD, ALICE));
 

@@ -1,3 +1,4 @@
+//! Synthetic fused bitwise and shift opcode handlers (PUSH+AND, AND_MASK160, PUSH+OR/XOR/SHL/SHR).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");

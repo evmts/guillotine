@@ -1,3 +1,4 @@
+//! OP Stack transaction types including EIP-2718 deposit transactions (type 0x7E).
 const std = @import("std");
 const OpSpecId = @import("spec.zig").OpSpecId;
 

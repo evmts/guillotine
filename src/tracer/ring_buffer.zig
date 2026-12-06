@@ -1,3 +1,4 @@
+//! Fixed-capacity ring buffer recording the last N executed opcodes for divergence reports.
 const std = @import("std");
 
 /// Fixed-size ring buffer for tracking recent opcodes

@@ -1,3 +1,6 @@
+//! Call and transaction input union (`CallParams`) passed into `Evm.call` and `Evm.inner_call`.
+//!
+//! Covers CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE, CREATE2, and EIP-8141 frames.
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 const Hardfork = primitives.Hardfork;
@@ -815,9 +818,26 @@ test "call params validation - input data has no size limit" {
     defer std.testing.allocator.free(input);
     @memset(input, 0xBB);
 
-    try (DefaultCallParams{ .call = .{ .caller = caller, .to = to, .value = 0, .input = input, .gas = 1000000 } }).validate();
-    try (DefaultCallParams{ .callcode = .{ .caller = caller, .to = to, .value = 0, .input = input, .gas = 1000000 } }).validate();
-    try (DefaultCallParams{ .delegatecall = .{ .caller = caller, .to = to, .input = input, .gas = 1000000 } }).validate();
+    try (DefaultCallParams{ .call = .{
+        .caller = caller,
+        .to = to,
+        .value = 0,
+        .input = input,
+        .gas = 1000000,
+    } }).validate();
+    try (DefaultCallParams{ .callcode = .{
+        .caller = caller,
+        .to = to,
+        .value = 0,
+        .input = input,
+        .gas = 1000000,
+    } }).validate();
+    try (DefaultCallParams{ .delegatecall = .{
+        .caller = caller,
+        .to = to,
+        .input = input,
+        .gas = 1000000,
+    } }).validate();
     try (DefaultCallParams{ .staticcall = .{ .caller = caller, .to = to, .input = input, .gas = 1000000 } }).validate();
 }
 
@@ -1394,9 +1414,25 @@ test "call params validation - EIP-3860 init code limit applies only from Shangh
     @memset(oversized, 0x60);
     const at_limit = oversized[0..limit];
 
-    const create_oversized = DefaultCallParams{ .create = .{ .caller = caller, .value = 0, .init_code = oversized, .gas = 1000000 } };
-    const create2_oversized = DefaultCallParams{ .create2 = .{ .caller = caller, .value = 0, .init_code = oversized, .salt = 1, .gas = 1000000 } };
-    const create_at_limit = DefaultCallParams{ .create = .{ .caller = caller, .value = 0, .init_code = at_limit, .gas = 1000000 } };
+    const create_oversized = DefaultCallParams{ .create = .{
+        .caller = caller,
+        .value = 0,
+        .init_code = oversized,
+        .gas = 1000000,
+    } };
+    const create2_oversized = DefaultCallParams{ .create2 = .{
+        .caller = caller,
+        .value = 0,
+        .init_code = oversized,
+        .salt = 1,
+        .gas = 1000000,
+    } };
+    const create_at_limit = DefaultCallParams{ .create = .{
+        .caller = caller,
+        .value = 0,
+        .init_code = at_limit,
+        .gas = 1000000,
+    } };
 
     // Before Shanghai there is no init code limit.
     try create_oversized.validateFor(.LONDON, limit);
@@ -1405,15 +1441,37 @@ test "call params validation - EIP-3860 init code limit applies only from Shangh
 
     // From Shanghai on, init code above the limit is rejected.
     try create_at_limit.validateFor(.SHANGHAI, limit);
-    try std.testing.expectError(DefaultCallParams.ValidationError.InvalidInitCodeSize, create_oversized.validateFor(.SHANGHAI, limit));
-    try std.testing.expectError(DefaultCallParams.ValidationError.InvalidInitCodeSize, create2_oversized.validateFor(.SHANGHAI, limit));
-    try std.testing.expectError(DefaultCallParams.ValidationError.InvalidInitCodeSize, create_oversized.validateFor(.CANCUN, limit));
+    try std.testing.expectError(
+        DefaultCallParams.ValidationError.InvalidInitCodeSize,
+        create_oversized.validateFor(.SHANGHAI, limit),
+    );
+    try std.testing.expectError(
+        DefaultCallParams.ValidationError.InvalidInitCodeSize,
+        create2_oversized.validateFor(.SHANGHAI, limit),
+    );
+    try std.testing.expectError(
+        DefaultCallParams.ValidationError.InvalidInitCodeSize,
+        create_oversized.validateFor(.CANCUN, limit),
+    );
 
     // A configured limit replaces the protocol default.
-    const small_ok = DefaultCallParams{ .create = .{ .caller = caller, .value = 0, .init_code = oversized[0..16], .gas = 1000000 } };
-    const small_over = DefaultCallParams{ .create = .{ .caller = caller, .value = 0, .init_code = oversized[0..17], .gas = 1000000 } };
+    const small_ok = DefaultCallParams{ .create = .{
+        .caller = caller,
+        .value = 0,
+        .init_code = oversized[0..16],
+        .gas = 1000000,
+    } };
+    const small_over = DefaultCallParams{ .create = .{
+        .caller = caller,
+        .value = 0,
+        .init_code = oversized[0..17],
+        .gas = 1000000,
+    } };
     try small_ok.validateFor(.CANCUN, 16);
-    try std.testing.expectError(DefaultCallParams.ValidationError.InvalidInitCodeSize, small_over.validateFor(.CANCUN, 16));
+    try std.testing.expectError(
+        DefaultCallParams.ValidationError.InvalidInitCodeSize,
+        small_over.validateFor(.CANCUN, 16),
+    );
     try small_over.validateFor(.BERLIN, 16);
 
     // `validate` keeps the default (post-Shanghai) rule.
@@ -1423,5 +1481,8 @@ test "call params validation - EIP-3860 init code limit applies only from Shangh
 test "call params type is shared across configs" {
     const Eips = @import("../eips_and_hardforks/eips.zig").Eips;
     // Frames build CallParams(.{}) values and pass them to Evm(config).inner_call.
-    try std.testing.expect(CallParams(.{}) == CallParams(.{ .eips = Eips{ .hardfork = .LONDON }, .max_initcode_size = @as(u32, 1) }));
+    try std.testing.expect(CallParams(.{}) == CallParams(.{
+        .eips = Eips{ .hardfork = .LONDON },
+        .max_initcode_size = @as(u32, 1),
+    }));
 }

@@ -1,3 +1,4 @@
+//! Common block/transaction metadata attached to emitted trace events.
 const std = @import("std");
 const primitives = @import("voltaire");
 

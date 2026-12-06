@@ -381,7 +381,11 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             try self.database.set_account(tx.sender.bytes, sender);
 
             self.vm.resetForTx();
-            if (comptime spec.collect_blob_fee) try creditAccount(self.database, spec.base_fee_sink.collector, v.blob_fee);
+            if (comptime spec.collect_blob_fee) try creditAccount(
+                self.database,
+                spec.base_fee_sink.collector,
+                v.blob_fee,
+            );
             self.vm.context.blob_versioned_hashes = tx.blob_hashes;
             defer self.vm.context.blob_versioned_hashes = &.{};
             self.vm.context.is_blob_transaction = tx.kind == .eip4844;

@@ -1,3 +1,4 @@
+//! EVM lifecycle hooks (frame start/end, call enter/exit, arena events) for `Tracer`.
 const std = @import("std");
 const log = @import("../log.zig");
 const primitives = @import("voltaire");
@@ -212,7 +213,10 @@ pub inline fn Handlers(comptime TracerType: type) type {
         ) void {
             if (!self.config.enabled) return;
             if (self.config.enable_debug_logging) {
-                log.debug("[ARENA] Growing: {d} -> {d} bytes (requested={d})", .{ old_capacity, new_capacity, requested_size });
+                log.debug(
+                    "[ARENA] Growing: {d} -> {d} bytes (requested={d})",
+                    .{ old_capacity, new_capacity, requested_size },
+                );
             }
         }
 
@@ -225,7 +229,10 @@ pub inline fn Handlers(comptime TracerType: type) type {
         ) void {
             if (!self.config.enabled) return;
             if (comptime (builtin.mode == .debug or builtin.mode == .safe)) {
-                log.warn("[ARENA] Allocation failed: size={d}, current={d}, max={d}", .{ size, current_capacity, max_capacity });
+                log.warn(
+                    "[ARENA] Allocation failed: size={d}, current={d}, max={d}",
+                    .{ size, current_capacity, max_capacity },
+                );
             }
         }
 

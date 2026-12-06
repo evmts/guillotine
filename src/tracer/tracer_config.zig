@@ -1,3 +1,4 @@
+//! Comptime and runtime configuration (`TracerConfig`) for execution tracing and sync checks.
 const std = @import("std");
 const log = @import("../log.zig");
 const primitives = @import("voltaire");

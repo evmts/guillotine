@@ -1,3 +1,4 @@
+//! High-level Ethereum JSON-RPC client (`Provider`) with retry and response parsing.
 const std = @import("std");
 const Address = @import("voltaire").Address;
 const validation = @import("validation.zig");

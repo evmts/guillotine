@@ -247,7 +247,14 @@ const World = struct {
 
     /// Runs one transaction; the caller owns the result.
     fn run(self: *World, params: TestEvm.CallParams, env: Env) !TestEvm.CallResult {
-        var evm = try TestEvm.init(testing.allocator, &self.db, testBlock(env.base_fee), testContext(env), env.gas_price, env.origin);
+        var evm = try TestEvm.init(
+            testing.allocator,
+            &self.db,
+            testBlock(env.base_fee),
+            testContext(env),
+            env.gas_price,
+            env.origin,
+        );
         defer evm.deinit();
         return evm.call(params);
     }

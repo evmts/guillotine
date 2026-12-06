@@ -479,12 +479,18 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
 
     const sender = Address.fromU256(0xA11CE);
     const l1_dest = Address.fromU256(0xD057);
-    try db.set_account(sender.bytes, .{ .balance = 10 * ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = 10 * ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 },
+    );
 
     // Contract that burns ~300,000 gas via ArbosTest.burnArbGas(300_000) to push gas_backlog above tolerance.
     const gas_burner = Address.fromU256(0xB001);
     const burn_code = forwarder(0x69, false);
-    try db.set_account(gas_burner.bytes, .{ .balance = 0, .code_hash = try db.set_code(&burn_code), .storage_root = ZERO32, .nonce = 1 });
+    try db.set_account(
+        gas_burner.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&burn_code), .storage_root = ZERO32, .nonce = 1 },
+    );
 
     const gas_info_reader = Address.fromU256(0xB002);
     // CALLDATACOPY(0, 0, CALLDATASIZE); STATICCALL(GAS, 0x6c, 0, CALLDATASIZE, 0, 192);
@@ -496,7 +502,10 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
         0x00, 0x55, 0x60, 0xa0, 0x51, 0x60,
         0x01, 0x55, 0x00,
     };
-    try db.set_account(gas_info_reader.bytes, .{ .balance = 0, .code_hash = try db.set_code(&prices_reader_code), .storage_root = ZERO32, .nonce = 1 });
+    try db.set_account(
+        gas_info_reader.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&prices_reader_code), .storage_root = ZERO32, .nonce = 1 },
+    );
 
     // 1. High-gas block: burn 400k gas so backlog > tolerance * speed_limit (100k).
     const burn_call = try abi.encodeCall(testing.allocator, sys.SEL_BURN_ARB_GAS, &.{400_000});
@@ -513,7 +522,11 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
     try testing.expect(arbos.gas_backlog > arbos.backlog_tolerance * arbos.speed_limit_per_second);
 
     // 2. startBlock(0x6a) with 1s elapsed raises l2_base_fee above min_l2_base_fee.
-    const start_congested = try abi.encodeCall(testing.allocator, abi.selector("startBlock(uint256,uint64,uint64,uint64)"), &.{ 20_000_000_000, 2, 2, 1 });
+    const start_congested = try abi.encodeCall(
+        testing.allocator,
+        abi.selector("startBlock(uint256,uint64,uint64,uint64)"),
+        &.{ 20_000_000_000, 2, 2, 1 },
+    );
     defer testing.allocator.free(start_congested);
     _ = try host.execute(.{ .arb_type = .internal, .sender = chain_config.ARBOS_ADDRESS, .input = start_congested });
     const raised_base_fee = arbos.l2_base_fee;
@@ -533,7 +546,11 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
     try testing.expectEqual(raised_base_fee, try db.get_storage(gas_info_reader.bytes, 1));
 
     // 4. Idle block (100s elapsed) drains gas_backlog to 0 and returns l2_base_fee to min_l2_base_fee.
-    const start_idle = try abi.encodeCall(testing.allocator, abi.selector("startBlock(uint256,uint64,uint64,uint64)"), &.{ 20_000_000_000, 3, 3, 100 });
+    const start_idle = try abi.encodeCall(
+        testing.allocator,
+        abi.selector("startBlock(uint256,uint64,uint64,uint64)"),
+        &.{ 20_000_000_000, 3, 3, 100 },
+    );
     defer testing.allocator.free(start_idle);
     _ = try host.execute(.{ .arb_type = .internal, .sender = chain_config.ARBOS_ADDRESS, .input = start_idle });
     try testing.expectEqual(@as(u64, 0), arbos.gas_backlog);
@@ -542,7 +559,10 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
     // 5. Retryable submit + auto-redeem + direct ArbSys.sendTxToL1.
     const target = Address.fromU256(0xB003);
     const store_val = [_]u8{ 0x34, 0x60, 0x00, 0x55, 0x00 };
-    try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_val), .storage_root = ZERO32, .nonce = 1 });
+    try db.set_account(
+        target.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&store_val), .storage_root = ZERO32, .nonce = 1 },
+    );
     const tid: [32]u8 = @splat(0x77);
     const sub_fee: u256 = 1_400 * arbos.l1_base_fee_estimate;
     const retry_res = try host.execute(.{
@@ -578,7 +598,8 @@ test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1
     try testing.expectEqual(Outcome.success, send_res.outcome);
     try testing.expectEqual(@as(usize, 1), arbos.l2_to_l1_sends.items.len);
 
-    // 6. Reverted / halted direct precompile call rolls back ArbOsState atomically (unknown selector or insufficient gas).
+    // 6. Reverted / halted direct precompile call rolls back ArbOsState atomically (unknown selector or
+    // insufficient gas).
     const sends_before = arbos.l2_to_l1_sends.items.len;
     const bad_send = try host.execute(.{
         .sender = sender,
@@ -630,9 +651,18 @@ test "E2E ArbOS version progression (arbos_11..arbos_40_callisto): ArbSys.arbOSV
         const sender = Address.fromU256(0xA11CE);
         const sys_contract = Address.fromU256(0xC001);
         const p256_contract = Address.fromU256(0xC002);
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 });
-        try db.set_account(sys_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(&arbsys_reader), .storage_root = ZERO32, .nonce = 1 });
-        try db.set_account(p256_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(&p256_caller), .storage_root = ZERO32, .nonce = 1 });
+        try db.set_account(
+            sender.bytes,
+            .{ .balance = ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 },
+        );
+        try db.set_account(
+            sys_contract.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&arbsys_reader), .storage_root = ZERO32, .nonce = 1 },
+        );
+        try db.set_account(
+            p256_contract.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&p256_caller), .storage_root = ZERO32, .nonce = 1 },
+        );
 
         // 1. ArbSys.arbOSVersion() returns 55 + versionNumber.
         const ver_res = try host.execute(.{

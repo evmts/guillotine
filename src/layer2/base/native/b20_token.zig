@@ -210,68 +210,301 @@ pub const FUNCTIONS = [_]Function{
     .{ .tag = .decimals, .selector = .{ 0x31, 0x3c, 0xe5, 0x67 }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .total_supply, .selector = .{ 0x18, 0x16, 0x0d, 0xdd }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .balance_of, .selector = .{ 0x70, 0xa0, 0x82, 0x31 }, .parameters = "(address)", .kinds = &.{.address} },
-    .{ .tag = .allowance, .selector = .{ 0xdd, 0x62, 0xed, 0x3e }, .parameters = "(address,address)", .kinds = &.{ .address, .address } },
-    .{ .tag = .transfer, .selector = .{ 0xa9, 0x05, 0x9c, 0xbb }, .parameters = "(address,uint256)", .kinds = &.{ .address, .uint256 } },
-    .{ .tag = .transfer_from, .selector = .{ 0x23, 0xb8, 0x72, 0xdd }, .parameters = "(address,address,uint256)", .kinds = &.{ .address, .address, .uint256 } },
-    .{ .tag = .approve, .selector = .{ 0x09, 0x5e, 0xa7, 0xb3 }, .parameters = "(address,uint256)", .kinds = &.{ .address, .uint256 } },
+    .{
+        .tag = .allowance,
+        .selector = .{ 0xdd, 0x62, 0xed, 0x3e },
+        .parameters = "(address,address)",
+        .kinds = &.{ .address, .address },
+    },
+    .{
+        .tag = .transfer,
+        .selector = .{ 0xa9, 0x05, 0x9c, 0xbb },
+        .parameters = "(address,uint256)",
+        .kinds = &.{ .address, .uint256 },
+    },
+    .{
+        .tag = .transfer_from,
+        .selector = .{ 0x23, 0xb8, 0x72, 0xdd },
+        .parameters = "(address,address,uint256)",
+        .kinds = &.{ .address, .address, .uint256 },
+    },
+    .{
+        .tag = .approve,
+        .selector = .{ 0x09, 0x5e, 0xa7, 0xb3 },
+        .parameters = "(address,uint256)",
+        .kinds = &.{ .address, .uint256 },
+    },
     .{ .tag = .update_name, .selector = .{ 0x84, 0xda, 0x92, 0xa7 }, .parameters = "(string)", .kinds = &.{.string} },
     .{ .tag = .update_symbol, .selector = .{ 0x53, 0x7f, 0x53, 0x12 }, .parameters = "(string)", .kinds = &.{.string} },
-    .{ .tag = .transfer_with_memo, .selector = .{ 0x95, 0x77, 0x7d, 0x59 }, .parameters = "(address,uint256,bytes32)", .kinds = &.{ .address, .uint256, .bytes32 } },
-    .{ .tag = .transfer_from_with_memo, .selector = .{ 0x92, 0x9c, 0x25, 0x39 }, .parameters = "(address,address,uint256,bytes32)", .kinds = &.{ .address, .address, .uint256, .bytes32 } },
-    .{ .tag = .mint, .selector = .{ 0x40, 0xc1, 0x0f, 0x19 }, .parameters = "(address,uint256)", .kinds = &.{ .address, .uint256 } },
-    .{ .tag = .mint_with_memo, .selector = .{ 0xe4, 0x4f, 0x0b, 0x12 }, .parameters = "(address,uint256,bytes32)", .kinds = &.{ .address, .uint256, .bytes32 } },
+    .{
+        .tag = .transfer_with_memo,
+        .selector = .{ 0x95, 0x77, 0x7d, 0x59 },
+        .parameters = "(address,uint256,bytes32)",
+        .kinds = &.{ .address, .uint256, .bytes32 },
+    },
+    .{
+        .tag = .transfer_from_with_memo,
+        .selector = .{ 0x92, 0x9c, 0x25, 0x39 },
+        .parameters = "(address,address,uint256,bytes32)",
+        .kinds = &.{ .address, .address, .uint256, .bytes32 },
+    },
+    .{
+        .tag = .mint,
+        .selector = .{ 0x40, 0xc1, 0x0f, 0x19 },
+        .parameters = "(address,uint256)",
+        .kinds = &.{ .address, .uint256 },
+    },
+    .{
+        .tag = .mint_with_memo,
+        .selector = .{ 0xe4, 0x4f, 0x0b, 0x12 },
+        .parameters = "(address,uint256,bytes32)",
+        .kinds = &.{ .address, .uint256, .bytes32 },
+    },
     .{ .tag = .burn, .selector = .{ 0x42, 0x96, 0x6c, 0x68 }, .parameters = "(uint256)", .kinds = &.{.uint256} },
-    .{ .tag = .burn_with_memo, .selector = .{ 0x38, 0xf2, 0x3b, 0x0b }, .parameters = "(uint256,bytes32)", .kinds = &.{ .uint256, .bytes32 } },
-    .{ .tag = .burn_blocked, .selector = .{ 0xec, 0x0c, 0xf3, 0xdc }, .parameters = "(address,uint256)", .kinds = &.{ .address, .uint256 } },
-    .{ .tag = .has_role, .selector = .{ 0x91, 0xd1, 0x48, 0x54 }, .parameters = "(bytes32,address)", .kinds = &.{ .bytes32, .address } },
-    .{ .tag = .get_role_admin, .selector = .{ 0x24, 0x8a, 0x9c, 0xa3 }, .parameters = "(bytes32)", .kinds = &.{.bytes32} },
-    .{ .tag = .grant_role, .selector = .{ 0x2f, 0x2f, 0xf1, 0x5d }, .parameters = "(bytes32,address)", .kinds = &.{ .bytes32, .address } },
-    .{ .tag = .revoke_role, .selector = .{ 0xd5, 0x47, 0x74, 0x1f }, .parameters = "(bytes32,address)", .kinds = &.{ .bytes32, .address } },
-    .{ .tag = .renounce_role, .selector = .{ 0x36, 0x56, 0x8a, 0xbe }, .parameters = "(bytes32,address)", .kinds = &.{ .bytes32, .address } },
+    .{
+        .tag = .burn_with_memo,
+        .selector = .{ 0x38, 0xf2, 0x3b, 0x0b },
+        .parameters = "(uint256,bytes32)",
+        .kinds = &.{ .uint256, .bytes32 },
+    },
+    .{
+        .tag = .burn_blocked,
+        .selector = .{ 0xec, 0x0c, 0xf3, 0xdc },
+        .parameters = "(address,uint256)",
+        .kinds = &.{ .address, .uint256 },
+    },
+    .{
+        .tag = .has_role,
+        .selector = .{ 0x91, 0xd1, 0x48, 0x54 },
+        .parameters = "(bytes32,address)",
+        .kinds = &.{ .bytes32, .address },
+    },
+    .{
+        .tag = .get_role_admin,
+        .selector = .{ 0x24, 0x8a, 0x9c, 0xa3 },
+        .parameters = "(bytes32)",
+        .kinds = &.{.bytes32},
+    },
+    .{
+        .tag = .grant_role,
+        .selector = .{ 0x2f, 0x2f, 0xf1, 0x5d },
+        .parameters = "(bytes32,address)",
+        .kinds = &.{ .bytes32, .address },
+    },
+    .{
+        .tag = .revoke_role,
+        .selector = .{ 0xd5, 0x47, 0x74, 0x1f },
+        .parameters = "(bytes32,address)",
+        .kinds = &.{ .bytes32, .address },
+    },
+    .{
+        .tag = .renounce_role,
+        .selector = .{ 0x36, 0x56, 0x8a, 0xbe },
+        .parameters = "(bytes32,address)",
+        .kinds = &.{ .bytes32, .address },
+    },
     .{ .tag = .renounce_last_admin, .selector = .{ 0x6f, 0x79, 0xe3, 0xd7 }, .parameters = "()", .kinds = &.{} },
-    .{ .tag = .set_role_admin, .selector = .{ 0x1e, 0x4e, 0x00, 0x91 }, .parameters = "(bytes32,bytes32)", .kinds = &.{ .bytes32, .bytes32 } },
+    .{
+        .tag = .set_role_admin,
+        .selector = .{ 0x1e, 0x4e, 0x00, 0x91 },
+        .parameters = "(bytes32,bytes32)",
+        .kinds = &.{ .bytes32, .bytes32 },
+    },
     .{ .tag = .paused_features, .selector = .{ 0xde, 0x99, 0x97, 0xe3 }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .is_paused, .selector = .{ 0xbc, 0x61, 0xe7, 0x33 }, .parameters = "(uint8)", .kinds = &.{.enumeration} },
-    .{ .tag = .pause, .selector = .{ 0xa2, 0x90, 0x24, 0x9c }, .parameters = "(uint8[])", .kinds = &.{.enumeration_array} },
-    .{ .tag = .unpause, .selector = .{ 0x8b, 0x93, 0xdd, 0x63 }, .parameters = "(uint8[])", .kinds = &.{.enumeration_array} },
+    .{
+        .tag = .pause,
+        .selector = .{ 0xa2, 0x90, 0x24, 0x9c },
+        .parameters = "(uint8[])",
+        .kinds = &.{.enumeration_array},
+    },
+    .{
+        .tag = .unpause,
+        .selector = .{ 0x8b, 0x93, 0xdd, 0x63 },
+        .parameters = "(uint8[])",
+        .kinds = &.{.enumeration_array},
+    },
     .{ .tag = .policy_id, .selector = .{ 0xdb, 0x3d, 0xe6, 0x24 }, .parameters = "(bytes32)", .kinds = &.{.bytes32} },
-    .{ .tag = .update_policy, .selector = .{ 0xad, 0xf9, 0xc4, 0xea }, .parameters = "(bytes32,uint64)", .kinds = &.{ .bytes32, .uint64 } },
+    .{
+        .tag = .update_policy,
+        .selector = .{ 0xad, 0xf9, 0xc4, 0xea },
+        .parameters = "(bytes32,uint64)",
+        .kinds = &.{ .bytes32, .uint64 },
+    },
     .{ .tag = .supply_cap, .selector = .{ 0x8f, 0x77, 0x0a, 0xd0 }, .parameters = "()", .kinds = &.{} },
-    .{ .tag = .update_supply_cap, .selector = .{ 0xe5, 0xa9, 0x7f, 0x07 }, .parameters = "(uint256)", .kinds = &.{.uint256} },
+    .{
+        .tag = .update_supply_cap,
+        .selector = .{ 0xe5, 0xa9, 0x7f, 0x07 },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+    },
     .{ .tag = .domain_separator, .selector = .{ 0x36, 0x44, 0xe5, 0x15 }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .nonces, .selector = .{ 0x7e, 0xce, 0xbe, 0x00 }, .parameters = "(address)", .kinds = &.{.address} },
-    .{ .tag = .permit, .selector = .{ 0xd5, 0x05, 0xac, 0xcf }, .parameters = "(address,address,uint256,uint256,uint8,bytes32,bytes32)", .kinds = &.{ .address, .address, .uint256, .uint256, .uint8, .bytes32, .bytes32 } },
+    .{
+        .tag = .permit,
+        .selector = .{ 0xd5, 0x05, 0xac, 0xcf },
+        .parameters = "(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+        .kinds = &.{ .address, .address, .uint256, .uint256, .uint8, .bytes32, .bytes32 },
+    },
     .{ .tag = .eip712_domain, .selector = .{ 0x84, 0xb0, 0x19, 0x6e }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .contract_uri, .selector = .{ 0xe8, 0xa3, 0xd4, 0x85 }, .parameters = "()", .kinds = &.{} },
-    .{ .tag = .update_contract_uri, .selector = .{ 0x7e, 0x5b, 0x1e, 0x24 }, .parameters = "(string)", .kinds = &.{.string} },
+    .{
+        .tag = .update_contract_uri,
+        .selector = .{ 0x7e, 0x5b, 0x1e, 0x24 },
+        .parameters = "(string)",
+        .kinds = &.{.string},
+    },
     .{ .tag = .operator_role, .selector = .{ 0xf5, 0xb5, 0x41, 0xa6 }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .wad_precision, .selector = .{ 0x66, 0x48, 0x08, 0xa8 }, .parameters = "()", .kinds = &.{} },
-    .{ .tag = .is_announcement_id_used, .selector = .{ 0xc0, 0xda, 0x47, 0x4e }, .parameters = "(string)", .kinds = &.{.string} },
+    .{
+        .tag = .is_announcement_id_used,
+        .selector = .{ 0xc0, 0xda, 0x47, 0x4e },
+        .parameters = "(string)",
+        .kinds = &.{.string},
+    },
     .{ .tag = .multiplier, .selector = .{ 0x1b, 0x3e, 0xd7, 0x22 }, .parameters = "()", .kinds = &.{} },
-    .{ .tag = .to_scaled_balance, .selector = .{ 0x04, 0xf0, 0x4c, 0x99 }, .parameters = "(uint256)", .kinds = &.{.uint256} },
-    .{ .tag = .to_raw_balance, .selector = .{ 0x0c, 0xa0, 0x6c, 0x44 }, .parameters = "(uint256)", .kinds = &.{.uint256} },
-    .{ .tag = .scaled_balance_of, .selector = .{ 0x1d, 0xa2, 0x4f, 0x3e }, .parameters = "(address)", .kinds = &.{.address} },
-    .{ .tag = .update_multiplier, .selector = .{ 0x5f, 0xfe, 0x61, 0x46 }, .parameters = "(uint256)", .kinds = &.{.uint256} },
-    .{ .tag = .batch_mint, .selector = .{ 0x68, 0x57, 0x31, 0x07 }, .parameters = "(address[],uint256[])", .kinds = &.{ .address_array, .uint256_array } },
-    .{ .tag = .extra_metadata, .selector = .{ 0x4d, 0xdf, 0x9d, 0xa0 }, .parameters = "(string)", .kinds = &.{.string} },
-    .{ .tag = .update_extra_metadata, .selector = .{ 0xb2, 0x85, 0x1e, 0xf5 }, .parameters = "(string,string)", .kinds = &.{ .string, .string } },
-    .{ .tag = .announce, .selector = .{ 0x59, 0x51, 0x35, 0xdd }, .parameters = "(bytes[],string,string,string)", .kinds = &.{ .bytes_array, .string, .string, .string } },
+    .{
+        .tag = .to_scaled_balance,
+        .selector = .{ 0x04, 0xf0, 0x4c, 0x99 },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+    },
+    .{
+        .tag = .to_raw_balance,
+        .selector = .{ 0x0c, 0xa0, 0x6c, 0x44 },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+    },
+    .{
+        .tag = .scaled_balance_of,
+        .selector = .{ 0x1d, 0xa2, 0x4f, 0x3e },
+        .parameters = "(address)",
+        .kinds = &.{.address},
+    },
+    .{
+        .tag = .update_multiplier,
+        .selector = .{ 0x5f, 0xfe, 0x61, 0x46 },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+    },
+    .{
+        .tag = .batch_mint,
+        .selector = .{ 0x68, 0x57, 0x31, 0x07 },
+        .parameters = "(address[],uint256[])",
+        .kinds = &.{ .address_array, .uint256_array },
+    },
+    .{
+        .tag = .extra_metadata,
+        .selector = .{ 0x4d, 0xdf, 0x9d, 0xa0 },
+        .parameters = "(string)",
+        .kinds = &.{.string},
+    },
+    .{
+        .tag = .update_extra_metadata,
+        .selector = .{ 0xb2, 0x85, 0x1e, 0xf5 },
+        .parameters = "(string,string)",
+        .kinds = &.{ .string, .string },
+    },
+    .{
+        .tag = .announce,
+        .selector = .{ 0x59, 0x51, 0x35, 0xdd },
+        .parameters = "(bytes[],string,string,string)",
+        .kinds = &.{ .bytes_array, .string, .string, .string },
+    },
     .{ .tag = .currency, .selector = .{ 0xe5, 0xa6, 0xb1, 0x0f }, .parameters = "()", .kinds = &.{} },
     .{ .tag = .seize_role, .selector = .{ 0x3c, 0x7e, 0x9b, 0xa5 }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .seize_exempt_policy, .selector = .{ 0xfe, 0xb3, 0x46, 0xec }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .seize_receiver_policy, .selector = .{ 0xb3, 0x1d, 0xa2, 0x7f }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .seize_with_memo, .selector = .{ 0xf9, 0x16, 0xd8, 0x1b }, .parameters = "(address,address,uint256,bytes32)", .kinds = &.{ .address, .address, .uint256, .bytes32 }, .since = .v2 },
-    .{ .tag = .max_ui_multiplier, .selector = .{ 0x78, 0x5c, 0x0c, 0xf0 }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .ui_multiplier, .selector = .{ 0xa6, 0x0b, 0xf1, 0x3d }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .new_ui_multiplier, .selector = .{ 0xdc, 0x76, 0x70, 0x07 }, .parameters = "()", .kinds = &.{}, .since = .v2 },
+    .{
+        .tag = .seize_exempt_policy,
+        .selector = .{ 0xfe, 0xb3, 0x46, 0xec },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .seize_receiver_policy,
+        .selector = .{ 0xb3, 0x1d, 0xa2, 0x7f },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .seize_with_memo,
+        .selector = .{ 0xf9, 0x16, 0xd8, 0x1b },
+        .parameters = "(address,address,uint256,bytes32)",
+        .kinds = &.{ .address, .address, .uint256, .bytes32 },
+        .since = .v2,
+    },
+    .{
+        .tag = .max_ui_multiplier,
+        .selector = .{ 0x78, 0x5c, 0x0c, 0xf0 },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .ui_multiplier,
+        .selector = .{ 0xa6, 0x0b, 0xf1, 0x3d },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .new_ui_multiplier,
+        .selector = .{ 0xdc, 0x76, 0x70, 0x07 },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
     .{ .tag = .effective_at, .selector = .{ 0x97, 0xa4, 0x06, 0x4f }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .balance_of_ui, .selector = .{ 0x43, 0x7a, 0x99, 0x58 }, .parameters = "(address)", .kinds = &.{.address}, .since = .v2 },
-    .{ .tag = .total_supply_ui, .selector = .{ 0x9b, 0xea, 0x64, 0x29 }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .to_ui_amount, .selector = .{ 0x32, 0x48, 0xd4, 0xff }, .parameters = "(uint256)", .kinds = &.{.uint256}, .since = .v2 },
-    .{ .tag = .from_ui_amount, .selector = .{ 0x65, 0xcd, 0x9b, 0x3c }, .parameters = "(uint256)", .kinds = &.{.uint256}, .since = .v2 },
-    .{ .tag = .update_ui_multiplier, .selector = .{ 0x62, 0x8e, 0x60, 0x0f }, .parameters = "(uint256,uint256)", .kinds = &.{ .uint256, .uint256 }, .since = .v2 },
-    .{ .tag = .cancel_ui_multiplier_update, .selector = .{ 0x2c, 0x97, 0xa0, 0xf0 }, .parameters = "()", .kinds = &.{}, .since = .v2 },
-    .{ .tag = .supports_interface, .selector = .{ 0x01, 0xff, 0xc9, 0xa7 }, .parameters = "(bytes4)", .kinds = &.{.bytes4}, .since = .v2 },
+    .{
+        .tag = .balance_of_ui,
+        .selector = .{ 0x43, 0x7a, 0x99, 0x58 },
+        .parameters = "(address)",
+        .kinds = &.{.address},
+        .since = .v2,
+    },
+    .{
+        .tag = .total_supply_ui,
+        .selector = .{ 0x9b, 0xea, 0x64, 0x29 },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .to_ui_amount,
+        .selector = .{ 0x32, 0x48, 0xd4, 0xff },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+        .since = .v2,
+    },
+    .{
+        .tag = .from_ui_amount,
+        .selector = .{ 0x65, 0xcd, 0x9b, 0x3c },
+        .parameters = "(uint256)",
+        .kinds = &.{.uint256},
+        .since = .v2,
+    },
+    .{
+        .tag = .update_ui_multiplier,
+        .selector = .{ 0x62, 0x8e, 0x60, 0x0f },
+        .parameters = "(uint256,uint256)",
+        .kinds = &.{ .uint256, .uint256 },
+        .since = .v2,
+    },
+    .{
+        .tag = .cancel_ui_multiplier_update,
+        .selector = .{ 0x2c, 0x97, 0xa0, 0xf0 },
+        .parameters = "()",
+        .kinds = &.{},
+        .since = .v2,
+    },
+    .{
+        .tag = .supports_interface,
+        .selector = .{ 0x01, 0xff, 0xc9, 0xa7 },
+        .parameters = "(bytes4)",
+        .kinds = &.{.bytes4},
+        .since = .v2,
+    },
 };
 
 pub fn selectorOf(tag: Tag) [4]u8 {
@@ -311,7 +544,11 @@ pub fn dispatch(context: *Context, input: []const u8) Error![]const u8 {
 
 pub fn route(context: *Context, input: []const u8, privileged: bool) Error![]const u8 {
     const selector = ctx_mod.selectorOf(input);
-    const function = find(selector, variantOf(context), versionOf(context)) orelse return context.revertUnknown(selector);
+    const function = find(
+        selector,
+        variantOf(context),
+        versionOf(context),
+    ) orelse return context.revertUnknown(selector);
     if (function.tag != .announce) return execute(context, function, input, privileged);
     const args = try decode(context, function, input);
     try announce(context, &args, privileged);
@@ -497,9 +734,18 @@ fn viewExtension(context: *Context, tag: Tag, args: *const Arguments) Error!?[]c
             const product = std.math.mul(u256, args.uint256(0), WAD) catch return b20.overflow(context);
             break :blk writeU256(context, product / divisor);
         },
-        .scaled_balance_of, .balance_of_ui => writeU256(context, try toScaled(context, try b20.balanceOf(context, args.address(0)))),
-        .extra_metadata => try writeString(context, try loadString(context, stringSlot(args.bytes(0), BASE_EXTRA_METADATA))),
-        .is_announcement_id_used => writeBool(context, try context.sload(stringSlot(args.bytes(0), BASE_ANNOUNCEMENT_IDS)) != 0),
+        .scaled_balance_of, .balance_of_ui => writeU256(
+            context,
+            try toScaled(context, try b20.balanceOf(context, args.address(0))),
+        ),
+        .extra_metadata => try writeString(
+            context,
+            try loadString(context, stringSlot(args.bytes(0), BASE_EXTRA_METADATA)),
+        ),
+        .is_announcement_id_used => writeBool(
+            context,
+            try context.sload(stringSlot(args.bytes(0), BASE_ANNOUNCEMENT_IDS)) != 0,
+        ),
         else => null,
     };
 }
@@ -755,7 +1001,11 @@ fn updateMetadata(context: *Context, tag: Tag, value: []const u8) Error!void {
 
 fn ensureAdminMutationsAvailable(context: *Context) Error!void {
     if (try b20.roleMemberCount(context, b20.ROLE_DEFAULT_ADMIN) != 0) return;
-    return b20.revertWords(context, b20.ERROR_UNAUTHORIZED_ACCOUNT, &.{ addressWord(context.caller), word(b20.ROLE_DEFAULT_ADMIN) });
+    return b20.revertWords(
+        context,
+        b20.ERROR_UNAUTHORIZED_ACCOUNT,
+        &.{ addressWord(context.caller), word(b20.ROLE_DEFAULT_ADMIN) },
+    );
 }
 
 fn grantRole(context: *Context, role: u256, account: [20]u8, privileged: bool) Error!void {
@@ -986,5 +1236,9 @@ test "b20_token: ERC-7201 asset and stablecoin roots match definitions" {
     const stable_outer = ctx_mod.keccak256(&word(stable_id - 1));
     try testing.expectEqual(STABLECOIN_ROOT, std.mem.readInt(u256, &stable_outer, .big) & ~@as(u256, 0xff));
     try testing.expectEqualSlices(u8, ctx_mod.keccak256("transfer(address,uint256)")[0..4], &selectorOf(.transfer));
-    try testing.expectEqualSlices(u8, ctx_mod.keccak256("seizeWithMemo(address,address,uint256,bytes32)")[0..4], &selectorOf(.seize_with_memo));
+    try testing.expectEqualSlices(
+        u8,
+        ctx_mod.keccak256("seizeWithMemo(address,address,uint256,bytes32)")[0..4],
+        &selectorOf(.seize_with_memo),
+    );
 }

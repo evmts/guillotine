@@ -1,3 +1,4 @@
+//! Event logging opcode handlers (LOG0..LOG4).
 const std = @import("std");
 const verified_ops = @import("../core/verified_ops.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -172,7 +173,11 @@ pub fn Handlers(FrameType: type) type {
                                 else
                                     verified_ops.chargeGasChecked(FrameType.GasType, gas, data_gas) orelse {
                                         @branchHint(.cold);
-                                        return @call(handler_abi.tail_mod, N.outlined(general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                                        return @call(
+                                            handler_abi.tail_mod,
+                                            N.outlined(general_handler),
+                                            .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                                        );
                                     };
                                 var s = N.StackView.init(sp, t0, t1, t2, t3);
                                 N.before(self, unified_opcode, cursor, s, gas);
@@ -190,7 +195,11 @@ pub fn Handlers(FrameType: type) type {
                             }
                         }
                     }
-                    return @call(handler_abi.tail_mod, N.outlined(general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                    return @call(
+                        handler_abi.tail_mod,
+                        N.outlined(general_handler),
+                        .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                    );
                 }
             }.nativeLog;
         }

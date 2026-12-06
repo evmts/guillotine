@@ -1,3 +1,7 @@
+//! EIP-2929 / EIP-2930 warm address and storage-slot access-list tracking.
+//!
+//! Uses an inline fast path for small transactions before spilling to hash maps,
+//! with checkpoint/revert support for nested call frames.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
@@ -231,7 +235,10 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                 }
             }
             if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) {
-                return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = &self.addresses.values()[self.last_warm_index] };
+                return .{
+                    .cost = WARM_ACCOUNT_ACCESS_COST,
+                    .recorded = &self.addresses.values()[self.last_warm_index],
+                };
             }
             const result = try self.addresses.getOrPut(self.allocator, address);
             self.last_warm_addr = address;
@@ -254,8 +261,14 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
             const count: usize = self.inline_state.slot_len;
             try self.storage_slots.ensureUnusedCapacity(self.allocator, count + 1);
             for (0..count) |i| {
-                const k = StorageKey{ .address = self.inline_state.slot_addrs[i], .slot = self.inline_state.slot_keys[i] };
-                const res = self.storage_slots.getOrPutAssumeCapacityAdapted(k, PrehashedStorageKey{ .value = self.inline_state.slot_hashes[i] });
+                const k = StorageKey{
+                    .address = self.inline_state.slot_addrs[i],
+                    .slot = self.inline_state.slot_keys[i],
+                };
+                const res = self.storage_slots.getOrPutAssumeCapacityAdapted(
+                    k,
+                    PrehashedStorageKey{ .value = self.inline_state.slot_hashes[i] },
+                );
                 res.key_ptr.* = k;
                 res.value_ptr.* = self.inline_state.slot_recorded[i];
             }
@@ -302,7 +315,11 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                 }
             }
             const key = StorageKey{ .address = address, .slot = slot };
-            const result = try self.storage_slots.getOrPutAdapted(self.allocator, key, PrehashedStorageKey{ .value = hash });
+            const result = try self.storage_slots.getOrPutAdapted(
+                self.allocator,
+                key,
+                PrehashedStorageKey{ .value = hash },
+            );
             const new_idx: u32 = @intCast(result.index);
             if (new_idx != self.last_slot_index[0]) {
                 self.last_slot_hash[1] = self.last_slot_hash[0];

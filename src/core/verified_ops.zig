@@ -814,7 +814,10 @@ test "verified_ops: checkedBlobGasCost rejects overflow instead of clamping" {
     try testing.expectEqual(@as(?u256, 131072 * 7), checkedBlobGasCost(131072, 7));
     // 2^17 * 2^239 = 2^256 overflows; one less fits.
     try testing.expectEqual(@as(?u256, null), checkedBlobGasCost(131072, @as(u256, 1) << 239));
-    try testing.expectEqual(@as(?u256, 131072 * ((@as(u256, 1) << 239) - 1)), checkedBlobGasCost(131072, (@as(u256, 1) << 239) - 1));
+    try testing.expectEqual(
+        @as(?u256, 131072 * ((@as(u256, 1) << 239) - 1)),
+        checkedBlobGasCost(131072, (@as(u256, 1) << 239) - 1),
+    );
 }
 
 test "verified_ops: pcTypeWidthBits accounts for the 33-byte headroom" {

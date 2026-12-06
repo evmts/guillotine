@@ -1,3 +1,4 @@
+//! Minimal JSON-RPC provider wrapper over `HttpTransport`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const HttpTransport = @import("transport/http_simple.zig").HttpTransport;

@@ -82,8 +82,16 @@ fn hex32(comptime hex: []const u8) [32]u8 {
 test "recoverPublicKey matches the ECRECOVER reference vector and the library fast path" {
     // go-ethereum `core/vm/testdata/precompiles/ecRecover.json` ValidKey vector.
     const hash = comptime hex32("18c547e4f7b0f325ad1e56f57e26c745b09a3e503d86e00e5255ff7f715d3d1c");
-    const r = std.mem.readInt(u256, &comptime hex32("73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f"), .big);
-    const s = std.mem.readInt(u256, &comptime hex32("eeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549"), .big);
+    const r = std.mem.readInt(
+        u256,
+        &comptime hex32("73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f"),
+        .big,
+    );
+    const s = std.mem.readInt(
+        u256,
+        &comptime hex32("eeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549"),
+        .big,
+    );
     const key = recoverPublicKey(&hash, r, s, 1).?;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&key, &digest, .{});

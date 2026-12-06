@@ -608,12 +608,24 @@ test "E2E Monad: the staking contract answers CALL and rejects STATICCALL" {
     var host = try MonadHost(.mainnet, .MONAD_EIGHT, .optimized).init(testing.allocator, &db, block(.MONAD_EIGHT));
     defer host.deinit();
 
-    var called = try host.execute(.{ .sender = SENDER, .to = CONTRACT, .nonce = 0, .gas_limit = 5_000_000, .fee = FEE });
+    var called = try host.execute(.{
+        .sender = SENDER,
+        .to = CONTRACT,
+        .nonce = 0,
+        .gas_limit = 5_000_000,
+        .fee = FEE,
+    });
     defer called.deinit(testing.allocator);
     try testing.expect(called.success);
     try testing.expectEqual(@as(u256, 2), try db.get_storage(CONTRACT.bytes, 0));
 
-    var static = try host.execute(.{ .sender = SENDER, .to = DELEGATE, .nonce = 1, .gas_limit = 5_000_000, .fee = FEE });
+    var static = try host.execute(.{
+        .sender = SENDER,
+        .to = DELEGATE,
+        .nonce = 1,
+        .gas_limit = 5_000_000,
+        .fee = FEE,
+    });
     defer static.deinit(testing.allocator);
     try testing.expect(static.success);
     try testing.expectEqual(@as(u256, 1), try db.get_storage(DELEGATE.bytes, 0));

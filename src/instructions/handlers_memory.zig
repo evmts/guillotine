@@ -1,3 +1,4 @@
+//! Linear memory opcode handlers (MLOAD, MSTORE, MSTORE8, MSIZE, MCOPY).
 const std = @import("std");
 const verified_ops = @import("../core/verified_ops.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;

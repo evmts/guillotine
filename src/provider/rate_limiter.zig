@@ -1,3 +1,4 @@
+//! Token-bucket rate limiter throttling outbound JSON-RPC requests.
 const std = @import("std");
 const clock = @import("clock.zig");
 

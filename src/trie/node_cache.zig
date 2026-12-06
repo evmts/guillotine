@@ -1,3 +1,4 @@
+//! Node hash cache (`CachedHash`) avoiding redundant Keccak hashing of unchanged trie subtries.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 

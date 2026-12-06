@@ -1,3 +1,4 @@
+//! Flare chain module exports (hardforks, EIP-1559, fees, precompiles, system contracts).
 pub const hardforks = @import("hardforks.zig");
 pub const system_contracts = @import("system_contracts.zig");
 pub const eip1559 = @import("eip1559.zig");

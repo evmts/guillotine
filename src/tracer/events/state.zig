@@ -1,3 +1,4 @@
+//! Account, balance, nonce, and storage mutation trace event definitions.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;

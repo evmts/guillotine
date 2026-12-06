@@ -2370,7 +2370,17 @@ test "MinimalFrame SSTORE applies the EIP-2200 sentry and fork refunds" {
         defer evm.deinitPtr(allocator);
         evm.setHardfork(.CANCUN);
         const code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x55 };
-        var frame = try MinimalFrame.init(allocator, &code, 6 + 2300, Address{ .bytes = @as([20]u8, @splat(0)) }, Address{ .bytes = @as([20]u8, @splat(0)) }, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &code,
+            6 + 2300,
+            Address{ .bytes = @as([20]u8, @splat(0)) },
+            Address{ .bytes = @as([20]u8, @splat(0)) },
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         defer frame.deinit();
         try testing.expectError(error.OutOfGas, frame.execute());
     }
@@ -2388,7 +2398,17 @@ test "MinimalFrame SSTORE applies the EIP-2200 sentry and fork refunds" {
         defer evm.deinitPtr(allocator);
         evm.setHardfork(case.hardfork);
         const code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0x55 };
-        var frame = try MinimalFrame.init(allocator, &code, 100000, Address{ .bytes = @as([20]u8, @splat(0)) }, Address{ .bytes = @as([20]u8, @splat(0)) }, 0, &.{}, evm, case.hardfork);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &code,
+            100000,
+            Address{ .bytes = @as([20]u8, @splat(0)) },
+            Address{ .bytes = @as([20]u8, @splat(0)) },
+            0,
+            &.{},
+            evm,
+            case.hardfork,
+        );
         defer frame.deinit();
         try frame.execute();
         try testing.expectEqual(case.refund, evm.gas_refund);
@@ -2415,7 +2435,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         defer evm.deinitPtr(allocator);
         evm.setHardfork(.CANCUN);
         try evm.setBalance(contract, 1000);
-        var frame = try MinimalFrame.init(allocator, &destroy_to_self, 100_000, caller, contract, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &destroy_to_self,
+            100_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         defer frame.deinit();
         try frame.execute();
         try testing.expect(frame.stopped);
@@ -2430,7 +2460,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         evm.setHardfork(.CANCUN);
         try evm.setBalance(contract, 1000);
         try evm.markCreated(contract);
-        var frame = try MinimalFrame.init(allocator, &destroy_to_self, 100_000, caller, contract, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &destroy_to_self,
+            100_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         defer frame.deinit();
         try frame.execute();
         try testing.expectEqual(@as(u256, 0), evm.get_balance(contract));
@@ -2442,7 +2482,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         defer evm.deinitPtr(allocator);
         evm.setHardfork(.SHANGHAI);
         try evm.setBalance(contract, 1000);
-        var frame = try MinimalFrame.init(allocator, &destroy_to_self, 100_000, caller, contract, 0, &.{}, evm, .SHANGHAI);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &destroy_to_self,
+            100_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .SHANGHAI,
+        );
         defer frame.deinit();
         try frame.execute();
         try testing.expectEqual(@as(u256, 0), evm.get_balance(contract));
@@ -2455,7 +2505,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         evm.setHardfork(.CANCUN);
         try evm.setBalance(contract, 1000);
         try evm.setBalance(other, 5);
-        var frame = try MinimalFrame.init(allocator, &destroy_to_other, 100_000, caller, contract, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &destroy_to_other,
+            100_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         defer frame.deinit();
         try frame.execute();
         try testing.expectEqual(@as(u256, 0), evm.get_balance(contract));
@@ -2477,7 +2537,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
             evm.setHardfork(.CANCUN);
             try evm.setBalance(contract, 1000);
             try evm.setNonce(other, case.nonce);
-            var frame = try MinimalFrame.init(allocator, &destroy_to_other, 100_000, caller, contract, 0, &.{}, evm, .CANCUN);
+            var frame = try MinimalFrame.init(
+                allocator,
+                &destroy_to_other,
+                100_000,
+                caller,
+                contract,
+                0,
+                &.{},
+                evm,
+                .CANCUN,
+            );
             defer frame.deinit();
             try frame.execute();
             try testing.expectEqual(@as(i64, 100_000) - case.gas, frame.gas_remaining);
@@ -2491,7 +2561,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         evm.setHardfork(.CANCUN);
         try evm.setBalance(contract, 1000);
         try evm.setBalance(other, 5);
-        var frame = try MinimalFrame.init(allocator, &destroy_to_other, 100_000, caller, contract, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            allocator,
+            &destroy_to_other,
+            100_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         defer frame.deinit();
         frame.is_static = true;
         try testing.expectError(error.WriteProtection, frame.execute());
@@ -2505,7 +2585,17 @@ test "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, static context, EIP
         defer evm.deinitPtr(allocator);
         evm.setHardfork(.BERLIN);
         for (0..2) |_| {
-            var frame = try MinimalFrame.init(allocator, &destroy_to_other, 100_000, caller, contract, 0, &.{}, evm, .BERLIN);
+            var frame = try MinimalFrame.init(
+                allocator,
+                &destroy_to_other,
+                100_000,
+                caller,
+                contract,
+                0,
+                &.{},
+                evm,
+                .BERLIN,
+            );
             defer frame.deinit();
             try frame.execute();
         }
@@ -2559,7 +2649,17 @@ test "W3-13: MinimalFrame refuses SSTORE, TSTORE, LOG and value CALL in a static
         try evm.setCode(other, &sstore);
         const plain_call = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73 } ++
             @as([20]u8, @splat(0xBB)) ++ [_]u8{ 0x5a, 0xf1 };
-        var frame = try MinimalFrame.init(evm.allocator, &plain_call, 1_000_000, caller, contract, 0, &.{}, evm, .CANCUN);
+        var frame = try MinimalFrame.init(
+            evm.allocator,
+            &plain_call,
+            1_000_000,
+            caller,
+            contract,
+            0,
+            &.{},
+            evm,
+            .CANCUN,
+        );
         frame.is_static = true;
         try evm.frames.append(evm.allocator, &frame);
         try frame.execute();

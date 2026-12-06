@@ -251,7 +251,11 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         /// Return a slice with the same bytes and length as `code` that is followed
         /// by `code_pad.len` zero bytes. Zero-cost when `has_sentinel` is true
         /// (database-owned bytecode, stored with the pad).
-        inline fn ensureSentinel(code: []const u8, has_sentinel: bool, scratch: std.mem.Allocator) Blocks.Error![]const u8 {
+        inline fn ensureSentinel(
+            code: []const u8,
+            has_sentinel: bool,
+            scratch: std.mem.Allocator,
+        ) Blocks.Error![]const u8 {
             if (has_sentinel or code.len == 0) return code;
             return code_pad.dupe(scratch, code) catch return error.AllocationError;
         }
@@ -497,8 +501,29 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
         ) Outcome {
-            if (blocks) |schedule| return executeWithSchedule(frame, code, schedule, emit, scratch, null, 0, false, db_has_sentinel);
-            return executePureTier0(frame, code, .{ .address = frame.contract_address, .code_hash = null, .allow_promote = false, .has_sentinel = false }, emit, scratch);
+            if (blocks) |schedule| return executeWithSchedule(
+                frame,
+                code,
+                schedule,
+                emit,
+                scratch,
+                null,
+                0,
+                false,
+                db_has_sentinel,
+            );
+            return executePureTier0(
+                frame,
+                code,
+                .{
+                    .address = frame.contract_address,
+                    .code_hash = null,
+                    .allow_promote = false,
+                    .has_sentinel = false,
+                },
+                emit,
+                scratch,
+            );
         }
 
         pub fn executeCold(
@@ -575,7 +600,13 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const large_cache = @hasDecl(FrameType.Evm, "DispatchCache") and
                 FrameType.Evm.DispatchCache.max_entries >= 1024;
 
-            pub inline fn noteBackJump(self: *ColdJumpState, pc: usize, target: usize, code_len: usize, looping: *bool) void {
+            pub inline fn noteBackJump(
+                self: *ColdJumpState,
+                pc: usize,
+                target: usize,
+                code_len: usize,
+                looping: *bool,
+            ) void {
                 const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
                 const idx: usize = ((target >> 2) ^ (pc >> 2)) & 7;
                 const slot = &self.back_hits[idx];
@@ -679,7 +710,17 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const exit = Tco.run(&ctx);
             if (ctx.promoted) {
                 @branchHint(.unlikely);
-                return promoteAndRun(frame, evm, safe_code, cold_target, emit, scratch, frame.stack.stack_ptr, frame.gas_remaining, ctx.promote_pc);
+                return promoteAndRun(
+                    frame,
+                    evm,
+                    safe_code,
+                    cold_target,
+                    emit,
+                    scratch,
+                    frame.stack.stack_ptr,
+                    frame.gas_remaining,
+                    ctx.promote_pc,
+                );
             }
             return .{ .exit = exit };
         }
@@ -697,7 +738,13 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         ) Outcome {
             if (comptime !@hasDecl(FrameType.Evm, "promoteColdSchedule")) return finish(frame, sp, gas, .invalid_opcode);
             var local_blocks: Blocks = undefined;
-            const promoted = evm.promoteColdSchedule(cold_target.address, cold_target.code_hash, code, &local_blocks, scratch) catch |err| return .{ .fault = err };
+            const promoted = evm.promoteColdSchedule(
+                cold_target.address,
+                cold_target.code_hash,
+                code,
+                &local_blocks,
+                scratch,
+            ) catch |err| return .{ .fault = err };
             defer {
                 if (promoted.cached_entry) |entry| {
                     if (comptime @hasDecl(FrameType.Evm, "releasePromotedSchedule")) evm.releasePromotedSchedule(entry);

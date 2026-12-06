@@ -683,7 +683,11 @@ pub fn executeWithSink(
             return err;
         };
         if (tx.tx_type == 3) {
-            const tx_blob_gas = std.math.mul(u64, @intCast(tx.blob_hashes.len), primitives.Blob.BLOB_GAS_PER_BLOB) catch {
+            const tx_blob_gas = std.math.mul(
+                u64,
+                @intCast(tx.blob_hashes.len),
+                primitives.Blob.BLOB_GAS_PER_BLOB,
+            ) catch {
                 failed_tx.* = index;
                 return error.BlockBlobGasLimitExceeded;
             };
@@ -764,7 +768,11 @@ test "block execution equals serial tx_runner execution with access list and EIP
         .s = signed.s,
     }};
     const slot_zero = [_][32]u8{@splat(0)};
-    const warmed = [_]api.AccessListEntryFFI{.{ .address = counter.bytes, .storage_keys = &slot_zero, .storage_keys_len = 1 }};
+    const warmed = [_]api.AccessListEntryFFI{.{
+        .address = counter.bytes,
+        .storage_keys = &slot_zero,
+        .storage_keys_len = 1,
+    }};
 
     const Build = struct {
         fn word(value: u64) [32]u8 {

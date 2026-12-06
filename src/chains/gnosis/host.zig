@@ -58,7 +58,11 @@ pub fn GnosisHost(comptime net: gnosis.Network, comptime fork: evm.Hardfork, com
                 for (self.inner.vm.logs.items) |entry| {
                     if (!std.meta.eql(entry.address, net.deposits()) or entry.topics.len == 0) continue;
                     const deposits = evm.validator_deposits;
-                    if (entry.topics[0] != std.mem.readInt(u256, &deposits.DEPOSIT_EVENT_SIGNATURE_HASH, .big)) continue;
+                    if (entry.topics[0] != std.mem.readInt(
+                        u256,
+                        &deposits.DEPOSIT_EVENT_SIGNATURE_HASH,
+                        .big,
+                    )) continue;
                     const record = try deposits.extractDepositData(entry.data);
                     try self.deposits.appendSlice(self.inner.allocator, &record);
                 }
@@ -178,7 +182,15 @@ test "Gnosis blob pricing, collector credit at Prague and block quota" {
         const price: u256 = 1_000_000_898;
         try testing.expectEqual(price, host.inner.block.blob_base_fee);
         const hash = [1]u8{1} ++ @as([31]u8, @splat(0xab));
-        const tx = common.Transaction{ .kind = .eip4844, .sender = sender, .to = target, .gas_limit = 120_000, .fee = .{ .dynamic = .{ .max_fee_per_gas = 12, .max_priority_fee_per_gas = 2 } }, .max_fee_per_blob_gas = price + 1, .blob_hashes = &.{ hash, hash } };
+        const tx = common.Transaction{
+            .kind = .eip4844,
+            .sender = sender,
+            .to = target,
+            .gas_limit = 120_000,
+            .fee = .{ .dynamic = .{ .max_fee_per_gas = 12, .max_priority_fee_per_gas = 2 } },
+            .max_fee_per_blob_gas = price + 1,
+            .blob_hashes = &.{ hash, hash },
+        };
         var result = try host.execute(tx);
         defer result.deinit(testing.allocator);
         try testing.expect(result.success);
@@ -188,7 +200,10 @@ test "Gnosis blob pricing, collector credit at Prague and block quota" {
         const collector = gnosis.MAINNET_SPEC.base_fee_sink.collector;
         const extra = if (fork == .OSAKA) result.blob_fee_paid else 0;
         try testing.expectEqual(result.base_fee_paid + extra, try db.get_balance(collector.bytes));
-        try testing.expectEqual(initial - result.blob_fee_paid - result.base_fee_paid - result.priority_fee_paid, try db.get_balance(sender.bytes));
+        try testing.expectEqual(
+            initial - result.blob_fee_paid - result.base_fee_paid - result.priority_fee_paid,
+            try db.get_balance(sender.bytes),
+        );
         try testing.expectError(error.TooManyBlobs, host.execute(tx));
         try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
     }
@@ -216,9 +231,18 @@ test "Gnosis system calls run in order and roll back invalid bridge rewards" {
     const hash = @as([32]u8, @splat(0xaa));
     const root = @as([32]u8, @splat(0xbb));
     try host.beginBlock(hash, root);
-    try testing.expectEqual(std.mem.readInt(u256, &hash, .big), try db.get_storage(evm.historical_block_hashes.HISTORY_CONTRACT_ADDRESS.bytes, 0));
-    try testing.expectEqual(std.mem.readInt(u256, &root, .big), try db.get_storage(evm.beacon_roots.BEACON_ROOTS_ADDRESS.bytes, 0));
-    try testing.expectEqual(std.mem.readInt(u160, &evm.beacon_roots.SYSTEM_ADDRESS.bytes, .big), try db.get_storage(evm.beacon_roots.BEACON_ROOTS_ADDRESS.bytes, 1));
+    try testing.expectEqual(
+        std.mem.readInt(u256, &hash, .big),
+        try db.get_storage(evm.historical_block_hashes.HISTORY_CONTRACT_ADDRESS.bytes, 0),
+    );
+    try testing.expectEqual(
+        std.mem.readInt(u256, &root, .big),
+        try db.get_storage(evm.beacon_roots.BEACON_ROOTS_ADDRESS.bytes, 0),
+    );
+    try testing.expectEqual(
+        std.mem.readInt(u160, &evm.beacon_roots.SYSTEM_ADDRESS.bytes, .big),
+        try db.get_storage(evm.beacon_roots.BEACON_ROOTS_ADDRESS.bytes, 1),
+    );
 
     // Each request queue returns one byte. Check both payloads and their ordering in requests_hash.
     contract.code_hash = try db.set_code(&.{ 0x60, 1, 0x5f, 0x53, 0x60, 1, 0x5f, 0xf3 });
@@ -273,7 +297,12 @@ test "Gnosis EIP-6110 filters by network deposit address and rolls back malforme
         .base_fee = 1,
     });
     defer host.deinit();
-    var tx = common.Transaction{ .to = foreign, .sender = sender, .gas_limit = 200_000, .fee = .{ .dynamic = .{ .max_fee_per_gas = 2, .max_priority_fee_per_gas = 1 } } };
+    var tx = common.Transaction{
+        .to = foreign,
+        .sender = sender,
+        .gas_limit = 200_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 2, .max_priority_fee_per_gas = 1 } },
+    };
     var ignored = try host.execute(tx);
     defer ignored.deinit(alloc);
     try testing.expect(ignored.success);

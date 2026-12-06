@@ -1,3 +1,4 @@
+//! Mantle chain execution host integrating deposits, fee settlement, and EVM execution.
 const std = @import("std");
 const evm = @import("evm");
 const m = evm.chains.mantle;

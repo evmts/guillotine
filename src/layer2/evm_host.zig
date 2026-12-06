@@ -134,7 +134,12 @@ fn baseNativeDispatcher(cfg: *const layer2.base.native.Config) evm.StatefulPreco
                 fn createSnapshot(ctx: *anyopaque) anyerror!layer2.base.native.context.Snapshot {
                     const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
                     const s = try host_ptr.create_snapshot(host_ptr.context);
-                    return .{ .journal_id = s.journal_id, .db_depth = s.db_depth, .logs_len = s.logs_len, .refund = s.refund };
+                    return .{
+                        .journal_id = s.journal_id,
+                        .db_depth = s.db_depth,
+                        .logs_len = s.logs_len,
+                        .refund = s.refund,
+                    };
                 }
                 fn revertSnapshot(ctx: *anyopaque, snap: layer2.base.native.context.Snapshot) anyerror!void {
                     const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
@@ -409,7 +414,12 @@ pub const Host = struct {
     /// `process_transaction`: intrinsic checks, sender nonce, warm set, authorization
     /// list, message call, refunds and the EIP-7623 floor. The authorization list is
     /// applied outside the message call's snapshot, so a reverting call keeps it.
-    fn runFrame(self: *Host, comptime spec: OpSpecId, tx: executor.Transaction, effects: *Finalization) !executor.Result {
+    fn runFrame(
+        self: *Host,
+        comptime spec: OpSpecId,
+        tx: executor.Transaction,
+        effects: *Finalization,
+    ) !executor.Result {
         const hardfork = comptime spec.toEthHardfork();
         const config = comptime evmConfig(spec);
         const Evm = evm.Evm(config);
@@ -621,8 +631,27 @@ test "REVERT(0, 0) with exactly zero gas left is a revert; out-of-gas and INVALI
         var db = Database.init(testing.allocator);
         defer db.deinit();
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(case.code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = hardforks.MAINNET.ecotone, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 1_000_000 });
+        try db.set_account(
+            target.bytes,
+            .{
+                .balance = 0,
+                .code_hash = try db.set_code(case.code),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 1,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = hardforks.MAINNET.ecotone,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 1_000_000,
+            },
+        );
         defer host.deinit();
 
         const sender = Address.fromU256(0xA11CE);
@@ -635,7 +664,14 @@ test "REVERT(0, 0) with exactly zero gas left is a revert; out-of-gas and INVALI
             .to = target,
             .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(7)), @intCast(ETHER), false),
         };
-        const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.ecotone, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const result = try executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            hardforks.MAINNET.ecotone,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(case.outcome, result.outcome);
         // A revert and a halt both undo the frame's storage writes.
         try testing.expectEqual(@as(u256, 0), try db.get_storage(target.bytes, 0));
@@ -658,10 +694,29 @@ test "EIP-161 on the OP Stack: an empty account touched by a deposit's call is d
         // The failing variant ends in INVALID instead of STOP.
         var variant = code;
         if (!call_succeeds) variant[variant.len - 1] = 0xfe;
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&variant), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{
+                .balance = 0,
+                .code_hash = try db.set_code(&variant),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 1,
+            },
+        );
         try db.set_account(empty.bytes, Account.zero());
         try db.set_account(untouched.bytes, Account.zero());
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = hardforks.MAINNET.ecotone, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 1_000_000 });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = hardforks.MAINNET.ecotone,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 1_000_000,
+            },
+        );
         defer host.deinit();
 
         const tx = executor.Transaction{
@@ -673,7 +728,14 @@ test "EIP-161 on the OP Stack: an empty account touched by a deposit's call is d
             .to = target,
             .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(7)), @intCast(ETHER), false),
         };
-        const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.ecotone, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const result = try executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            hardforks.MAINNET.ecotone,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(if (call_succeeds) deposits.Outcome.success else deposits.Outcome.halt, result.outcome);
         // Touched and empty: deleted, unless the touching frame failed.
         try testing.expectEqual(!call_succeeds, db.account_exists(empty.bytes));
@@ -692,8 +754,22 @@ test "Base Mainnet and Sepolia deposit: mint, value transfer, CALL, CHAINID as u
         // CALLVALUE PUSH1 0 SSTORE CHAINID PUSH1 1 SSTORE STOP
         const code = [_]u8{ 0x34, 0x60, 0x00, 0x55, 0x46, 0x60, 0x01, 0x55, 0x00 };
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = case.chain_id, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 1_000_000 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = case.chain_id,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 1_000_000,
+            },
+        );
         defer host.deinit();
 
         const sender = Address.fromU256(0xA11CE);
@@ -706,7 +782,14 @@ test "Base Mainnet and Sepolia deposit: mint, value transfer, CALL, CHAINID as u
             .to = target,
             .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(7)), @intCast(ETHER), false),
         };
-        const result = try executor.executeBase(&host, L1BlockInfo.empty(), case.chain_id, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const result = try executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            case.chain_id,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         // 21000 + CALLVALUE 2 + PUSH1 3 + SSTORE 22100 + CHAINID 2 + PUSH1 3 + SSTORE 22100.
         try testing.expectEqual(@as(u64, 65_210), result.gas_used);
@@ -728,10 +811,27 @@ test "deposit that halts is a failed deposit: mint and nonce kept, frame effects
     // PUSH1 1 PUSH1 0 SSTORE INVALID
     const code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0xfe };
     const target = Address.fromU256(0xBAD);
-    try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        target.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
     const sender = Address.fromU256(0xA11CE);
-    try db.set_account(sender.bytes, .{ .balance = 5, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = hardforks.MAINNET.ecotone, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 7 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = 5, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = hardforks.MAINNET.ecotone,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 7,
+        },
+    );
     defer host.deinit();
     const tx = executor.Transaction{
         .sender = sender,
@@ -742,7 +842,14 @@ test "deposit that halts is a failed deposit: mint and nonce kept, frame effects
         .to = target,
         .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(8)), 2_000, false),
     };
-    const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.ecotone, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBase(
+        &host,
+        L1BlockInfo.empty(),
+        8453,
+        hardforks.MAINNET.ecotone,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.halt, result.outcome);
     try testing.expectEqual(@as(u64, 80_000), result.gas_used);
     try testing.expectEqual(@as(u256, 2_005), try db.get_balance(sender.bytes));
@@ -753,7 +860,14 @@ test "deposit that halts is a failed deposit: mint and nonce kept, frame effects
     // A deposit below intrinsic gas is also a failed deposit, without running the EVM.
     var short = tx;
     short.gas_limit = 20_000;
-    const failed = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.ecotone, short, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const failed = try executor.executeBase(
+        &host,
+        L1BlockInfo.empty(),
+        8453,
+        hardforks.MAINNET.ecotone,
+        short,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(@as(u64, 20_000), failed.gas_used);
     try testing.expectEqual(@as(u256, 4_005), try db.get_balance(sender.bytes));
     try testing.expectEqual(@as(u64, 5), try db.get_nonce(sender.bytes));
@@ -770,13 +884,35 @@ test "EIP-1559 user transaction: L1 data fee and vault routing with exact balanc
         // GASPRICE PUSH1 0 SSTORE STOP
         const code = [_]u8{ 0x3a, 0x60, 0x00, 0x55, 0x00 };
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
         const sender = Address.fromU256(0xA11CE);
         const funded = ETHER;
-        try db.set_account(sender.bytes, .{ .balance = funded, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 9 });
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = funded,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 9,
+            },
+        );
         const coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS;
         const base_fee: u64 = 1_000_000_000;
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = case.chain_id, .number = 12, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = base_fee });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = case.chain_id,
+                .number = 12,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = coinbase,
+                .base_fee = base_fee,
+            },
+        );
         defer host.deinit();
 
         var info = L1BlockInfo.empty();
@@ -821,17 +957,69 @@ test "user transaction rejections leave state untouched" {
     var db = Database.init(testing.allocator);
     defer db.deinit();
     const sender = Address.fromU256(0xA11CE);
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 2 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = hardforks.MAINNET.canyon, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 100 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 2 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = hardforks.MAINNET.canyon,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 100,
+        },
+    );
     defer host.deinit();
-    var tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x01 }, .gas_limit = 21_000, .fee = .{ .legacy = 100 }, .base_fee = 100, .nonce = 1, .to = Address.fromU256(0xB0B) };
-    try testing.expectError(error.NonceTooLow, executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.canyon, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    var tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x01 },
+        .gas_limit = 21_000,
+        .fee = .{ .legacy = 100 },
+        .base_fee = 100,
+        .nonce = 1,
+        .to = Address.fromU256(0xB0B),
+    };
+    try testing.expectError(
+        error.NonceTooLow,
+        executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            hardforks.MAINNET.canyon,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        ),
+    );
     tx.nonce = 2;
     tx.gas_limit = 20_999;
-    try testing.expectError(error.IntrinsicGasTooLow, executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.canyon, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try testing.expectError(
+        error.IntrinsicGasTooLow,
+        executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            hardforks.MAINNET.canyon,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        ),
+    );
     tx.gas_limit = 21_000;
     tx.value = ETHER;
-    try testing.expectError(error.InsufficientBalance, executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.canyon, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try testing.expectError(
+        error.InsufficientBalance,
+        executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            hardforks.MAINNET.canyon,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        ),
+    );
     try testing.expectEqual(ETHER, try db.get_balance(sender.bytes));
     try testing.expectEqual(@as(u64, 2), try db.get_nonce(sender.bytes));
     try testing.expect(!db.account_exists(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes));
@@ -839,7 +1027,14 @@ test "user transaction rejections leave state untouched" {
 
     // A plain transfer then succeeds and pays exactly 21000 gas.
     tx.value = 1;
-    const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.canyon, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBase(
+        &host,
+        L1BlockInfo.empty(),
+        8453,
+        hardforks.MAINNET.canyon,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(@as(u64, 21_000), result.gas_used);
     try testing.expectEqual(ETHER - 1 - 21_000 * 100, try db.get_balance(sender.bytes));
     try testing.expectEqual(@as(u256, 21_000 * 100), try db.get_balance(constants.BASE_FEE_VAULT_ADDRESS.bytes));
@@ -850,12 +1045,41 @@ test "CREATE user transaction increments the sender nonce once" {
     var db = Database.init(testing.allocator);
     defer db.deinit();
     const sender = Address.fromU256(0xA11CE);
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = hardforks.MAINNET.ecotone, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = hardforks.MAINNET.ecotone,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
     // PUSH1 0 PUSH1 0 RETURN: deploys empty code.
-    const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x02 }, .gas_limit = 100_000, .fee = .{ .legacy = 0 }, .base_fee = 0, .is_call = false, .input = &.{ 0x60, 0x00, 0x60, 0x00, 0xf3 } };
-    const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, hardforks.MAINNET.ecotone, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x02 },
+        .gas_limit = 100_000,
+        .fee = .{ .legacy = 0 },
+        .base_fee = 0,
+        .is_call = false,
+        .input = &.{ 0x60, 0x00, 0x60, 0x00, 0xf3 },
+    };
+    const result = try executor.executeBase(
+        &host,
+        L1BlockInfo.empty(),
+        8453,
+        hardforks.MAINNET.ecotone,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     try testing.expectEqual(@as(u64, 1), try db.get_nonce(sender.bytes));
 }
@@ -896,16 +1120,52 @@ test "Fjord P256VERIFY at 0x100: nested STATICCALL verifies the RIP-7212 vector;
         var db = Database.init(testing.allocator);
         defer db.deinit();
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
         const sender = Address.fromU256(0xA11CE);
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
         info.operator_fee_constant = 0;
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x04 }, .gas_limit = 200_000, .base_fee = 0, .to = target, .input = &input };
-        const result = try executor.executeBase(&host, info, 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x04 },
+            .gas_limit = 200_000,
+            .base_fee = 0,
+            .to = target,
+            .input = &input,
+        };
+        const result = try executor.executeBase(
+            &host,
+            info,
+            8453,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(@as(u256, 0xff), try db.get_storage(target.bytes, 3));
         // A call to a precompile and a call to an empty account both succeed.
@@ -958,17 +1218,53 @@ test "Granite and Jovian BN254 pairing input limits halt a nested CALL; Fjord ha
         var db = Database.init(testing.allocator);
         defer db.deinit();
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
         const sender = Address.fromU256(0xA11CE);
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
         info.operator_fee_constant = 0;
         // 587 pairs cost 45,000 + 34,000 * 587 = 20,003,000 gas inside the CALL.
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x05 }, .gas_limit = 25_000_000, .base_fee = 0, .to = target, .input = input };
-        const result = try executor.executeBase(&host, info, 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x05 },
+            .gas_limit = 25_000_000,
+            .base_fee = 0,
+            .to = target,
+            .input = input,
+        };
+        const result = try executor.executeBase(
+            &host,
+            info,
+            8453,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(@as(u256, 0xff), try db.get_storage(target.bytes, 3));
         try testing.expectEqual(@as(u256, if (case.accepted) 1 else 0), try db.get_storage(target.bytes, 0));
@@ -991,9 +1287,21 @@ test "Isthmus and Jovian operator fee: OperatorFeeVault receives the fee on gas 
     const gas_used: u256 = 43_105;
     const cases = [_]struct { timestamp: u64, spec: OpSpecId, scalar: u256, constant: u256, operator_fee: u256 }{
         // Isthmus: gas_used * scalar / 1e6 + constant = 43,105 * 2,500,000 / 1e6 + 1,000.
-        .{ .timestamp = schedule.isthmus, .spec = .ISTHMUS, .scalar = 2_500_000, .constant = 1_000, .operator_fee = 107_762 + 1_000 },
+        .{
+            .timestamp = schedule.isthmus,
+            .spec = .ISTHMUS,
+            .scalar = 2_500_000,
+            .constant = 1_000,
+            .operator_fee = 107_762 + 1_000,
+        },
         // Jovian: gas_used * scalar * 100 + constant = 43,105 * 3 * 100 + 1,000.
-        .{ .timestamp = schedule.jovian, .spec = .JOVIAN, .scalar = 3, .constant = 1_000, .operator_fee = 12_931_500 + 1_000 },
+        .{
+            .timestamp = schedule.jovian,
+            .spec = .JOVIAN,
+            .scalar = 3,
+            .constant = 1_000,
+            .operator_fee = 12_931_500 + 1_000,
+        },
     };
     for (cases) |case| {
         try testing.expectEqual(case.spec, try schedule.specAt(case.timestamp));
@@ -1002,13 +1310,35 @@ test "Isthmus and Jovian operator fee: OperatorFeeVault receives the fee on gas 
         // GASPRICE PUSH1 0 SSTORE STOP
         const code = [_]u8{ 0x3a, 0x60, 0x00, 0x55, 0x00 };
         const target = Address.fromU256(0xC0DE);
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
         const sender = Address.fromU256(0xA11CE);
         const funded = ETHER;
-        try db.set_account(sender.bytes, .{ .balance = funded, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 4 });
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = funded,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 4,
+            },
+        );
         const coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS;
         const base_fee: u64 = 1_000_000_000;
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 12, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = base_fee });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 12,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = coinbase,
+                .base_fee = base_fee,
+            },
+        );
         defer host.deinit();
 
         var info = L1BlockInfo.empty();
@@ -1039,7 +1369,10 @@ test "Isthmus and Jovian operator fee: OperatorFeeVault receives the fee on gas 
         const price = base_fee + GWEI / 2;
         try testing.expectEqual(price, try db.get_storage(target.bytes, 0));
         try testing.expectEqual(case.operator_fee, try db.get_balance(constants.OPERATOR_FEE_VAULT_ADDRESS.bytes));
-        try testing.expectEqual(funded - 777 - gas_used * price - l1_fee - case.operator_fee, try db.get_balance(sender.bytes));
+        try testing.expectEqual(
+            funded - 777 - gas_used * price - l1_fee - case.operator_fee,
+            try db.get_balance(sender.bytes),
+        );
         try testing.expectEqual(@as(u64, 5), try db.get_nonce(sender.bytes));
         try testing.expectEqual(@as(u256, 777), try db.get_balance(target.bytes));
         try testing.expectEqual(gas_used * (GWEI / 2), try db.get_balance(coinbase.bytes));
@@ -1060,10 +1393,32 @@ test "Bedrock on the MERGE EVM: Bedrock L1 fee, free system deposit, invalid dep
     {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
         const base_fee: u64 = 1_000;
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = base_fee });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 10,
+                .number = 1,
+                .timestamp = 1,
+                .gas_limit = 30_000_000,
+                .coinbase = coinbase,
+                .base_fee = base_fee,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.l1_base_fee = 30 * GWEI;
@@ -1074,7 +1429,14 @@ test "Bedrock on the MERGE EVM: Bedrock L1 fee, free system deposit, invalid dep
         const l1_fee: u256 = 1_932 * 30 * GWEI * 684_000 / 1_000_000;
         var cost_info = info;
         try testing.expectEqual(l1_fee, cost_info.calculateTxL1Cost(&envelope, .BEDROCK));
-        const tx = executor.Transaction{ .sender = sender, .envelope = &envelope, .gas_limit = 50_000, .fee = .{ .dynamic = .{ .max_fee_per_gas = 3_000, .max_priority_fee_per_gas = 500 } }, .base_fee = base_fee, .to = target };
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &envelope,
+            .gas_limit = 50_000,
+            .fee = .{ .dynamic = .{ .max_fee_per_gas = 3_000, .max_priority_fee_per_gas = 500 } },
+            .base_fee = base_fee,
+            .to = target,
+        };
         const result = try executor.execute(&host, info, .BEDROCK, tx, coinbase);
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         // Berlin cold SSTORE: 21000 + 2 + 3 + 22100.
@@ -1093,10 +1455,36 @@ test "Bedrock on the MERGE EVM: Bedrock L1 fee, free system deposit, invalid dep
         defer db.deinit();
         // PUSH1 1 PUSH1 0 SSTORE STOP
         const store_one = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 };
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_one), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 0 });
+        try db.set_account(
+            target.bytes,
+            .{
+                .balance = 0,
+                .code_hash = try db.set_code(&store_one),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 1,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 10,
+                .number = 1,
+                .timestamp = 1,
+                .gas_limit = 30_000_000,
+                .coinbase = coinbase,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{0x7e}, .gas_limit = 100_000, .base_fee = 0, .to = target, .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(9)), 10, true) };
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{0x7e},
+            .gas_limit = 100_000,
+            .base_fee = 0,
+            .to = target,
+            .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(9)), 10, true),
+        };
         const result = try executor.execute(&host, L1BlockInfo.empty(), .BEDROCK, tx, coinbase);
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(@as(u64, 0), result.gas_used);
@@ -1111,11 +1499,33 @@ test "Bedrock on the MERGE EVM: Bedrock L1 fee, free system deposit, invalid dep
     for ([_]bool{ false, true }) |system| {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(sender.bytes, .{ .balance = 5, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 0 });
+        try db.set_account(
+            sender.bytes,
+            .{ .balance = 5, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 10,
+                .number = 1,
+                .timestamp = 1,
+                .gas_limit = 30_000_000,
+                .coinbase = coinbase,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         // PUSH1 0 PUSH1 0 RETURN; a CREATE needs 53,000 intrinsic gas.
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{0x7e}, .gas_limit = 30_000, .base_fee = 0, .is_call = false, .input = &.{ 0x60, 0x00, 0x60, 0x00, 0xf3 }, .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(10)), 1_000, system) };
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{0x7e},
+            .gas_limit = 30_000,
+            .base_fee = 0,
+            .is_call = false,
+            .input = &.{ 0x60, 0x00, 0x60, 0x00, 0xf3 },
+            .deposit = DepositTransactionParts.deposit(@as([32]u8, @splat(10)), 1_000, system),
+        };
         const result = try executor.execute(&host, L1BlockInfo.empty(), .BEDROCK, tx, coinbase);
         try testing.expectEqual(deposits.Outcome.halt, result.outcome);
         try testing.expectEqual(@as(u64, if (system) 0 else 30_000), result.gas_used);
@@ -1129,8 +1539,22 @@ test "checkpoint composes with Evm.call snapshots and refuses foreign snapshots"
     var db = Database.init(testing.allocator);
     defer db.deinit();
     const address = Address.fromU256(0x1234);
-    try db.set_account(address.bytes, .{ .balance = 10, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = 0, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        address.bytes,
+        .{ .balance = 10, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
 
     // A snapshot the host did not open blocks a checkpoint.
@@ -1160,12 +1584,24 @@ test "checkpoint composes with Evm.call snapshots and refuses foreign snapshots"
     // PUSH1 1 PUSH1 0 SSTORE STOP
     const code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 };
     const target = Address.fromU256(0xC0DE);
-    try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        target.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
     const sender = Address.fromU256(0xA11CE);
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
     try host.configure(.JOVIAN);
     const token = try host.checkpoint();
-    const result = try host.executeFrame(.{ .sender = sender, .envelope = &.{ 0x01, 0x06 }, .gas_limit = 100_000, .base_fee = 0, .to = target });
+    const result = try host.executeFrame(.{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x06 },
+        .gas_limit = 100_000,
+        .base_fee = 0,
+        .to = target,
+    });
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     try testing.expectEqual(@as(usize, 1), db.snapshot_depth());
     try testing.expectEqual(@as(u256, 1), try db.get_storage(target.bytes, 0));
@@ -1182,9 +1618,23 @@ test "checkpoint rollback restores accounts and storage; commit keeps them" {
     var db = Database.init(testing.allocator);
     defer db.deinit();
     const address = Address.fromU256(0x1234);
-    try db.set_account(address.bytes, .{ .balance = 10, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        address.bytes,
+        .{ .balance = 10, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
     try db.set_storage(address.bytes, 5, 50);
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = 0, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
 
     const outer = try host.checkpoint();
@@ -1211,8 +1661,22 @@ test "rollback restores storage slot counts: re-set and clear after rollback doe
     var db = Database.init(testing.allocator);
     defer db.deinit();
     const address = Address.fromU256(0x5107);
-    try db.set_account(address.bytes, .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = 0, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        address.bytes,
+        .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
 
     // (1) Set slot 1 non-zero under a checkpoint.
@@ -1262,7 +1726,10 @@ test "EIP-2930 type-1 access list: 2,400 per address, 1,900 per key, duplicates 
     const one_key = [_]u256{0};
     const unused = [_]executor.AccessListEntry{.{ .address = listed }};
     const reader_slot = [_]executor.AccessListEntry{.{ .address = reader, .storage_keys = &one_key }};
-    const duplicates = [_]executor.AccessListEntry{ .{ .address = listed, .storage_keys = &keys }, .{ .address = listed, .storage_keys = &one_key } };
+    const duplicates = [_]executor.AccessListEntry{
+        .{ .address = listed, .storage_keys = &keys },
+        .{ .address = listed, .storage_keys = &one_key },
+    };
     const cases = [_]struct { to: Address, list: []const executor.AccessListEntry, gas_used: u64 }{
         // a. One listed address the transaction never touches: 21,000 + 2,400.
         .{ .to = listed, .list = &unused, .gas_used = 23_400 },
@@ -1276,12 +1743,48 @@ test "EIP-2930 type-1 access list: 2,400 per address, 1,900 per key, duplicates 
     for (cases) |case| {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(reader.bytes, .{ .balance = 0, .code_hash = try db.set_code(&sload), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            reader.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&sload), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x07 }, .gas_limit = 100_000, .base_fee = 0, .to = case.to, .access_list = case.list };
-        const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x07 },
+            .gas_limit = 100_000,
+            .base_fee = 0,
+            .to = case.to,
+            .access_list = case.list,
+        };
+        const result = try executor.executeBase(
+            &host,
+            L1BlockInfo.empty(),
+            8453,
+            timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(case.gas_used, result.gas_used);
         try testing.expectEqual(@as(u64, 1), try db.get_nonce(sender.bytes));
@@ -1292,7 +1795,17 @@ test "EIP-2930 type-1 access list: 2,400 per address, 1,900 per key, duplicates 
         short.gas_limit = 21_000 + 2_400 * @as(u64, case.list.len) - 1;
         for (case.list) |entry| short.gas_limit += 1_900 * @as(u64, entry.storage_keys.len);
         if (case.list.len == 0) continue;
-        try testing.expectError(error.IntrinsicGasTooLow, executor.executeBase(&host, L1BlockInfo.empty(), 8453, timestamp, short, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try testing.expectError(
+            error.IntrinsicGasTooLow,
+            executor.executeBase(
+                &host,
+                L1BlockInfo.empty(),
+                8453,
+                timestamp,
+                short,
+                constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            ),
+        );
         try testing.expectEqual(@as(u64, 1), try db.get_nonce(sender.bytes));
         try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
     }
@@ -1316,10 +1829,32 @@ test "EIP-2930 access list on a type-2 transaction: charged, warmed and paid at 
         try testing.expectEqual(case.spec, try schedule.specAt(case.timestamp));
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(reader.bytes, .{ .balance = 0, .code_hash = try db.set_code(&sload), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
+        try db.set_account(
+            reader.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&sload), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
         const base_fee: u64 = 1_000;
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = base_fee });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = base_fee,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
@@ -1333,12 +1868,22 @@ test "EIP-2930 access list on a type-2 transaction: charged, warmed and paid at 
             .to = reader,
             .access_list = &list,
         };
-        const result = try executor.executeBase(&host, info, 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const result = try executor.executeBase(
+            &host,
+            info,
+            8453,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         // 21,000 + 2,400 + 1,900 + PUSH1 3 + warm SLOAD 100.
         try testing.expectEqual(@as(u64, 25_403), result.gas_used);
         try testing.expectEqual(ETHER - 25_403 * 1_500, try db.get_balance(sender.bytes));
-        try testing.expectEqual(@as(u256, 25_403 * 500), try db.get_balance(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes));
+        try testing.expectEqual(
+            @as(u256, 25_403 * 500),
+            try db.get_balance(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes),
+        );
         try testing.expectEqual(@as(u256, 25_403 * 1_000), try db.get_balance(constants.BASE_FEE_VAULT_ADDRESS.bytes));
     }
 }
@@ -1360,11 +1905,41 @@ test "EIP-7702 type-4 on Isthmus and Jovian: delegation applied, delegated code 
         try testing.expectEqual(case.spec, try schedule.specAt(case.timestamp));
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(delegate.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_one), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        try db.set_account(sponsor.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
+        try db.set_account(
+            delegate.bytes,
+            .{
+                .balance = 0,
+                .code_hash = try db.set_code(&store_one),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 1,
+            },
+        );
+        try db.set_account(
+            sponsor.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
         // The authority exists, so its tuple earns PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST.
-        try db.set_account(authority.bytes, .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            authority.bytes,
+            .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
@@ -1381,7 +1956,14 @@ test "EIP-7702 type-4 on Isthmus and Jovian: delegation applied, delegated code 
             .to = authority,
             .authorization_list = &auths,
         };
-        const result = try executor.executeBase(&host, info, 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const result = try executor.executeBase(
+            &host,
+            info,
+            8453,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         // 21,000 + 25,000 + PUSH1 3 + PUSH1 3 + SSTORE 22,100 = 68,106, less the
         // 12,500 authorization refund (below the 68,106 / 5 cap).
@@ -1406,9 +1988,26 @@ test "EIP-7702 self-sponsored authorization sees the incremented sender nonce" {
     const delegate = Address.fromU256(0xDE1E);
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(delegate.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_one), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 5 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = schedule.isthmus, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        delegate.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&store_one), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 5 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = schedule.isthmus,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
     var info = L1BlockInfo.empty();
     info.operator_fee_scalar = 0;
@@ -1427,7 +2026,14 @@ test "EIP-7702 self-sponsored authorization sees the incremented sender nonce" {
         .to = sender,
         .authorization_list = &auths,
     };
-    const result = try executor.executeBase(&host, info, 8453, schedule.isthmus, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBase(
+        &host,
+        info,
+        8453,
+        schedule.isthmus,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     try testing.expectEqual(@as(u64, 68_106 - 12_500), result.gas_used);
     const account = (try db.get_account(sender.bytes)).?;
@@ -1446,9 +2052,26 @@ test "EIP-7702 invalid authorizations are skipped but still pay intrinsic gas" {
     const target = Address.fromU256(0xB0B);
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(sponsor.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-    try db.set_account(authority.bytes, .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = schedule.jovian, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        sponsor.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
+    try db.set_account(
+        authority.bytes,
+        .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = schedule.jovian,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
     var info = L1BlockInfo.empty();
     info.operator_fee_scalar = 0;
@@ -1468,7 +2091,14 @@ test "EIP-7702 invalid authorizations are skipped but still pay intrinsic gas" {
         .to = target,
         .authorization_list = &auths,
     };
-    const result = try executor.executeBase(&host, info, 8453, schedule.jovian, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBase(
+        &host,
+        info,
+        8453,
+        schedule.jovian,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     // 21,000 + 2 * 25,000; a skipped tuple earns no refund.
     try testing.expectEqual(@as(u64, 71_000), result.gas_used);
@@ -1481,7 +2111,10 @@ test "EIP-7702 invalid authorizations are skipped but still pay intrinsic gas" {
     var short = tx;
     short.nonce = 1;
     short.gas_limit = 70_999;
-    try testing.expectError(error.IntrinsicGasTooLow, executor.executeBase(&host, info, 8453, schedule.jovian, short, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+    try testing.expectError(
+        error.IntrinsicGasTooLow,
+        executor.executeBase(&host, info, 8453, schedule.jovian, short, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
     try testing.expectEqual(@as(u64, 1), try db.get_nonce(sponsor.bytes));
 }
 
@@ -1496,10 +2129,35 @@ test "EIP-7702 delegation and authority nonce persist when the execution reverts
     const delegate = Address.fromU256(0xDE1E);
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(delegate.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_then_revert), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    try db.set_account(sponsor.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-    try db.set_account(authority.bytes, .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = schedule.isthmus, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        delegate.bytes,
+        .{
+            .balance = 0,
+            .code_hash = try db.set_code(&store_then_revert),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        },
+    );
+    try db.set_account(
+        sponsor.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
+    try db.set_account(
+        authority.bytes,
+        .{ .balance = 1, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 3 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = schedule.isthmus,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
     var info = L1BlockInfo.empty();
     info.operator_fee_scalar = 0;
@@ -1517,7 +2175,14 @@ test "EIP-7702 delegation and authority nonce persist when the execution reverts
         .to = authority,
         .authorization_list = &auths,
     };
-    const result = try executor.executeBase(&host, info, 8453, schedule.isthmus, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBase(
+        &host,
+        info,
+        8453,
+        schedule.isthmus,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.revert, result.outcome);
     // 21,000 + 25,000 + 3 + 3 + 22,100 + 3 + 3 = 68,112. The authorization refund
     // applies to a reverted transaction too.
@@ -1553,8 +2218,27 @@ test "EIP-7702 type-4 is rejected before Isthmus without touching state" {
         try testing.expectEqual(case.spec, try schedule.specAt(case.timestamp));
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(sponsor.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            sponsor.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         const tx = executor.Transaction{
             .sender = sponsor,
@@ -1565,7 +2249,17 @@ test "EIP-7702 type-4 is rejected before Isthmus without touching state" {
             .to = authority,
             .authorization_list = &auths,
         };
-        try testing.expectError(error.TxTypeNotSupported, executor.executeBase(&host, L1BlockInfo.empty(), 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+        try testing.expectError(
+            error.TxTypeNotSupported,
+            executor.executeBase(
+                &host,
+                L1BlockInfo.empty(),
+                8453,
+                case.timestamp,
+                tx,
+                constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            ),
+        );
         try testing.expect(!db.account_exists(authority.bytes));
         try testing.expectEqual(@as(u64, 0), try db.get_nonce(sponsor.bytes));
         try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
@@ -1591,20 +2285,49 @@ test "EIP-3860 init code limit applies from Canyon only; calldata has no size ca
     for (cases) |case| {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 10,
+                .number = 1,
+                .timestamp = 1,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
         info.operator_fee_constant = 0;
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x0e }, .gas_limit = 600_000, .base_fee = 0, .is_call = false, .input = oversized[0..case.len] };
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x0e },
+            .gas_limit = 600_000,
+            .base_fee = 0,
+            .is_call = false,
+            .input = oversized[0..case.len],
+        };
         if (case.gas_used) |gas_used| {
             const result = try executor.execute(&host, info, case.spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
             try testing.expectEqual(deposits.Outcome.success, result.outcome);
             try testing.expectEqual(gas_used, result.gas_used);
             try testing.expectEqual(@as(u64, 1), try db.get_nonce(sender.bytes));
         } else {
-            try testing.expectError(error.CreateInitCodeSizeLimit, executor.execute(&host, info, case.spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
+            try testing.expectError(
+                error.CreateInitCodeSizeLimit,
+                executor.execute(&host, info, case.spec, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+            );
             try testing.expectEqual(@as(u64, 0), try db.get_nonce(sender.bytes));
         }
         try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
@@ -1616,11 +2339,38 @@ test "EIP-3860 init code limit applies from Canyon only; calldata has no size ca
     @memset(calldata, 0);
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 10,
+            .number = 1,
+            .timestamp = 1,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
-    const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x0f }, .gas_limit = 17_000_000, .base_fee = 0, .to = Address.fromU256(0xB0B), .input = calldata };
-    const result = try executor.execute(&host, L1BlockInfo.empty(), .ECOTONE, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x0f },
+        .gas_limit = 17_000_000,
+        .base_fee = 0,
+        .to = Address.fromU256(0xB0B),
+        .input = calldata,
+    };
+    const result = try executor.execute(
+        &host,
+        L1BlockInfo.empty(),
+        .ECOTONE,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     try testing.expectEqual(@as(u64, 21_000 + 4_194_305 * 4), result.gas_used);
 }
@@ -1642,15 +2392,51 @@ test "BLOBBASEFEE defaults to 1 from Ecotone on; an explicit block value wins" {
         try testing.expectEqual(case.spec, try schedule.specAt(case.timestamp));
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = case.timestamp, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0, .blob_base_fee = case.block_value });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
+        try db.set_account(
+            sender.bytes,
+            .{
+                .balance = ETHER,
+                .code_hash = @as([32]u8, @splat(0)),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 0,
+            },
+        );
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = case.timestamp,
+                .gas_limit = 30_000_000,
+                .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+                .base_fee = 0,
+                .blob_base_fee = case.block_value,
+            },
+        );
         defer host.deinit();
         var info = L1BlockInfo.empty();
         info.operator_fee_scalar = 0;
         info.operator_fee_constant = 0;
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x10 }, .gas_limit = 100_000, .base_fee = 0, .to = target };
-        const result = try executor.executeBase(&host, info, 8453, case.timestamp, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x10 },
+            .gas_limit = 100_000,
+            .base_fee = 0,
+            .to = target,
+        };
+        const result = try executor.executeBase(
+            &host,
+            info,
+            8453,
+            case.timestamp,
+            tx,
+            constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        );
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(case.expected, try db.get_storage(target.bytes, 0));
     }
@@ -1667,14 +2453,43 @@ test "a recursive call chain runs on the frame stack and keeps every frame's wri
     const sender = Address.fromU256(0xA11CE);
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 });
-    var host = Host.init(testing.allocator, &db, .{ .chain_id = 10, .number = 1, .timestamp = 1, .gas_limit = 30_000_000, .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS, .base_fee = 0 });
+    try db.set_account(
+        target.bytes,
+        .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
+    try db.set_account(
+        sender.bytes,
+        .{ .balance = ETHER, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)), .nonce = 0 },
+    );
+    var host = Host.init(
+        testing.allocator,
+        &db,
+        .{
+            .chain_id = 10,
+            .number = 1,
+            .timestamp = 1,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        },
+    );
     defer host.deinit();
     // Each frame reserves its EVM memory buffer; the Debug test allocator commits all
     // of it, so the chain is kept short here.
-    const tx = executor.Transaction{ .sender = sender, .envelope = &.{ 0x01, 0x11 }, .gas_limit = 60_000, .base_fee = 0, .to = target };
-    const result = try executor.execute(&host, L1BlockInfo.empty(), .ECOTONE, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x11 },
+        .gas_limit = 60_000,
+        .base_fee = 0,
+        .to = target,
+    };
+    const result = try executor.execute(
+        &host,
+        L1BlockInfo.empty(),
+        .ECOTONE,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     // EIP-150 forwards 63/64 of the gas at each level; 60,000 gas runs out after
     // 32 frames, each of which incremented the counter.
@@ -1692,9 +2507,27 @@ test "touched empty fee recipient is pruned only after OP fee settlement" {
         try db.set_balance(sender.bytes, ETHER);
         try db.set_account(miner.bytes, Account.zero());
         try db.set_storage(miner.bytes, 1, 17);
-        var host = Host.init(testing.allocator, &db, .{ .chain_id = 8453, .number = 1, .timestamp = timestamp, .gas_limit = 1_000_000, .coinbase = miner, .base_fee = 0 });
+        var host = Host.init(
+            testing.allocator,
+            &db,
+            .{
+                .chain_id = 8453,
+                .number = 1,
+                .timestamp = timestamp,
+                .gas_limit = 1_000_000,
+                .coinbase = miner,
+                .base_fee = 0,
+            },
+        );
         defer host.deinit();
-        const tx = executor.Transaction{ .sender = sender, .envelope = &.{1}, .gas_limit = 21_000, .fee = .{ .legacy = tip }, .base_fee = 0, .to = miner };
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{1},
+            .gas_limit = 21_000,
+            .fee = .{ .legacy = tip },
+            .base_fee = 0,
+            .to = miner,
+        };
         const result = try executor.executeBase(&host, L1BlockInfo.empty(), 8453, timestamp, tx, miner);
         try testing.expectEqual(deposits.Outcome.success, result.outcome);
         try testing.expectEqual(tip != 0, db.account_exists(miner.bytes));
@@ -1736,7 +2569,15 @@ test "Base Azul: EIP-7951 reprices P256VERIFY from 3450 (Jovian) to 6900 gas (Az
     }) |case| {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&caller_code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{
+                .balance = 0,
+                .code_hash = try db.set_code(&caller_code),
+                .storage_root = @as([32]u8, @splat(0)),
+                .nonce = 1,
+            },
+        );
         try db.set_balance(sender.bytes, ETHER);
         var host = Host.init(testing.allocator, &db, .{
             .chain_id = 8453,
@@ -1805,7 +2646,14 @@ test "Base Azul: EIP-7825 caps user txs at 16,777,216 gas while exempting deposi
     // At cap: user tx succeeds on Azul.
     var at_cap = over_cap;
     at_cap.gas_limit = cap;
-    const ok = try executor.executeBase(&host, info, 8453, schedule.azul.?, at_cap, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const ok = try executor.executeBase(
+        &host,
+        info,
+        8453,
+        schedule.azul.?,
+        at_cap,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, ok.outcome);
     try testing.expectEqual(@as(u64, 21_000), ok.gas_used);
 
@@ -1819,7 +2667,14 @@ test "Base Azul: EIP-7825 caps user txs at 16,777,216 gas while exempting deposi
         .value = 5,
         .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x55), 10, false),
     };
-    const dep_res = try executor.executeBase(&host, info, 8453, schedule.azul.?, big_deposit, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const dep_res = try executor.executeBase(
+        &host,
+        info,
+        8453,
+        schedule.azul.?,
+        big_deposit,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, dep_res.outcome);
     try testing.expectEqual(@as(u256, 5), try db.get_balance(receiver.bytes));
 }
@@ -1840,7 +2695,10 @@ test "Base Azul: EIP-7939 CLZ opcode executes on Azul and halts on Jovian" {
     }) |case| {
         var db = Database.init(testing.allocator);
         defer db.deinit();
-        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_account(
+            target.bytes,
+            .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+        );
         try db.set_balance(sender.bytes, ETHER);
         var host = Host.init(testing.allocator, &db, .{
             .chain_id = 8453,
@@ -1902,7 +2760,15 @@ test "Base Sepolia block 57122811 tx 2 regression: deposit value above balance +
         .value = 5,
         .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x11), 1, false),
     };
-    const failed = try executor.executeBaseFromState(&host, &db, 57_122_811, 84532, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const failed = try executor.executeBaseFromState(
+        &host,
+        &db,
+        57_122_811,
+        84532,
+        ts,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.halt, failed.outcome);
     try testing.expectEqual(@as(u64, 100_000), failed.gas_used);
     try testing.expectEqual(@as(u256, 4), try db.get_balance(depositor.bytes));
@@ -1911,7 +2777,15 @@ test "Base Sepolia block 57122811 tx 2 regression: deposit value above balance +
 
     // A second deposit minting 1 brings balance to 5 == value, so the transfer succeeds at 21,000 gas.
     tx.deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x22), 1, false);
-    const paid = try executor.executeBaseFromState(&host, &db, 57_122_811, 84532, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const paid = try executor.executeBaseFromState(
+        &host,
+        &db,
+        57_122_811,
+        84532,
+        ts,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, paid.outcome);
     try testing.expectEqual(@as(u64, 21_000), paid.gas_used);
     try testing.expectEqual(@as(u256, 0), try db.get_balance(depositor.bytes));
@@ -1946,13 +2820,22 @@ test "Base block sequence: L1 attributes deposit updates L1Block storage read by
     std.mem.writeInt(u256, calldata[32..64], slot3, .big);
     // Slot 7: l1_blob_base_fee = 1
     std.mem.writeInt(u256, calldata[64..96], 1, .big);
-    // Slot 8: da_footprint_scalar = 400 at [18..20), operator_scalar = 3 at [20..24), operator_constant = 500 at [24..32)
+    // Slot 8: da_footprint_scalar = 400 at [18..20), operator_scalar = 3 at [20..24), operator_constant = 500
+    // at [24..32)
     const slot8: u256 = (@as(u256, 400) << (12 * 8)) | (@as(u256, 3) << (8 * 8)) | 500;
     std.mem.writeInt(u256, calldata[96..128], slot8, .big);
 
     var db = Database.init(testing.allocator);
     defer db.deinit();
-    try db.set_account(l1_block.bytes, .{ .balance = 0, .code_hash = try db.set_code(&l1_updater), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        l1_block.bytes,
+        .{
+            .balance = 0,
+            .code_hash = try db.set_code(&l1_updater),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        },
+    );
     try db.set_balance(sender.bytes, ETHER);
     var host = Host.init(testing.allocator, &db, .{
         .chain_id = 8453,
@@ -1974,7 +2857,15 @@ test "Base block sequence: L1 attributes deposit updates L1Block storage read by
         .input = &calldata,
         .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0xAA), 0, false),
     };
-    const l1_res = try executor.executeBaseFromState(&host, &db, 50_000_000, 8453, ts, l1_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const l1_res = try executor.executeBaseFromState(
+        &host,
+        &db,
+        50_000_000,
+        8453,
+        ts,
+        l1_tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, l1_res.outcome);
 
     // Tx 1: User EIP-1559 tx reads the updated L1Block slots automatically and settles all four vaults.
@@ -1988,14 +2879,25 @@ test "Base block sequence: L1 attributes deposit updates L1Block storage read by
         .value = 123,
         .to = receiver,
     };
-    const user_res = try executor.executeBaseFromState(&host, &db, 50_000_000, 8453, ts, user_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const user_res = try executor.executeBaseFromState(
+        &host,
+        &db,
+        50_000_000,
+        8453,
+        ts,
+        user_tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, user_res.outcome);
     try testing.expectEqual(@as(u64, 21_000), user_res.gas_used);
     try testing.expectEqual(@as(u256, 21_000 * 50), try db.get_balance(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes));
     try testing.expectEqual(@as(u256, 21_000 * 100), try db.get_balance(constants.BASE_FEE_VAULT_ADDRESS.bytes));
     try testing.expect((try db.get_balance(constants.L1_FEE_VAULT_ADDRESS.bytes)) > 0);
     // Jovian/Azul operator fee: 21_000 * 3 * 100 + 500
-    try testing.expectEqual(@as(u256, 21_000 * 3 * 100 + 500), try db.get_balance(constants.OPERATOR_FEE_VAULT_ADDRESS.bytes));
+    try testing.expectEqual(
+        @as(u256, 21_000 * 3 * 100 + 500),
+        try db.get_balance(constants.OPERATOR_FEE_VAULT_ADDRESS.bytes),
+    );
     try testing.expectEqual(@as(u256, 123), try db.get_balance(receiver.bytes));
 }
 
@@ -2025,7 +2927,15 @@ test "Canyon irregular transition deploys canonical CREATE2 deployer executable 
         .base_fee = 0,
         .to = layer2.base.predeploys.CREATE2_DEPLOYER,
     };
-    const result = try executor.executeBaseFromState(&host, &db, 9_101_527, 8453, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    const result = try executor.executeBaseFromState(
+        &host,
+        &db,
+        9_101_527,
+        8453,
+        ts,
+        tx,
+        constants.SEQUENCER_FEE_VAULT_ADDRESS,
+    );
     try testing.expectEqual(deposits.Outcome.success, result.outcome);
     try testing.expect(result.gas_used > 21_000);
 }
@@ -2069,7 +2979,10 @@ test "E2E multi-block OP Stack/Base lifecycle: L1Block slots 0..8, tryFetch, Jov
     var holo_extra_buf: [e1559.JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
     const holo_extra = e1559.encodeExtraData(&holo_extra_buf, .{ .denominator = 250, .elasticity = 6 });
     var jov_extra_buf: [e1559.JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
-    const jov_extra = e1559.encodeExtraData(&jov_extra_buf, .{ .denominator = 250, .elasticity = 6, .min_base_fee = 50_000_000 });
+    const jov_extra = e1559.encodeExtraData(
+        &jov_extra_buf,
+        .{ .denominator = 250, .elasticity = 6, .min_base_fee = 50_000_000 },
+    );
 
     const BlockStep = struct {
         number: u64,
@@ -2084,9 +2997,42 @@ test "E2E multi-block OP Stack/Base lifecycle: L1Block slots 0..8, tryFetch, Jov
         da_scalar: u16,
     };
     const steps = [_]BlockStep{
-        .{ .number = 100, .ts = schedule.holocene, .spec = .HOLOCENE, .l1_base_fee = 1_000_000_000, .base_scalar = 1_500, .blob_scalar = 800_000, .blob_base_fee = 10, .op_scalar = 0, .op_const = 0, .da_scalar = 0 },
-        .{ .number = 101, .ts = schedule.isthmus, .spec = .ISTHMUS, .l1_base_fee = 1_200_000_000, .base_scalar = 1_800, .blob_scalar = 900_000, .blob_base_fee = 20, .op_scalar = 2_000_000, .op_const = 500, .da_scalar = 0 },
-        .{ .number = 102, .ts = schedule.jovian, .spec = .JOVIAN, .l1_base_fee = 1_500_000_000, .base_scalar = 2_200, .blob_scalar = 1_000_000, .blob_base_fee = 30, .op_scalar = 4, .op_const = 750, .da_scalar = 400 },
+        .{
+            .number = 100,
+            .ts = schedule.holocene,
+            .spec = .HOLOCENE,
+            .l1_base_fee = 1_000_000_000,
+            .base_scalar = 1_500,
+            .blob_scalar = 800_000,
+            .blob_base_fee = 10,
+            .op_scalar = 0,
+            .op_const = 0,
+            .da_scalar = 0,
+        },
+        .{
+            .number = 101,
+            .ts = schedule.isthmus,
+            .spec = .ISTHMUS,
+            .l1_base_fee = 1_200_000_000,
+            .base_scalar = 1_800,
+            .blob_scalar = 900_000,
+            .blob_base_fee = 20,
+            .op_scalar = 2_000_000,
+            .op_const = 500,
+            .da_scalar = 0,
+        },
+        .{
+            .number = 102,
+            .ts = schedule.jovian,
+            .spec = .JOVIAN,
+            .l1_base_fee = 1_500_000_000,
+            .base_scalar = 2_200,
+            .blob_scalar = 1_000_000,
+            .blob_base_fee = 30,
+            .op_scalar = 4,
+            .op_const = 750,
+            .da_scalar = 400,
+        },
     };
 
     var cur_base_fee: u256 = 1_000_000_000;
@@ -2295,7 +3241,10 @@ test "E2E OP Stack EIP-7702 + P256VERIFY (3450 gas) + SELFDESTRUCT targeting SEQ
         .sender = sponsor,
         .envelope = &env,
         .gas_limit = 300_000,
-        .fee = .{ .dynamic = .{ .max_fee_per_gas = base_fee + priority_fee, .max_priority_fee_per_gas = priority_fee } },
+        .fee = .{ .dynamic = .{
+            .max_fee_per_gas = base_fee + priority_fee,
+            .max_priority_fee_per_gas = priority_fee,
+        } },
         .base_fee = base_fee,
         .value = tx_value,
         .to = authority,
@@ -2413,7 +3362,15 @@ test "Base Denim: ActivationRegistry activates features, rejects non-admin, valu
     @memcpy(dcall_code[p..][0..suffix.len], &suffix);
     p += suffix.len;
     const caller_contract = Address.fromU256(0xDCA11);
-    try db.set_account(caller_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(dcall_code[0..p]), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        caller_contract.bytes,
+        .{
+            .balance = 0,
+            .code_hash = try db.set_code(dcall_code[0..p]),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        },
+    );
     const dcall_res = try executor.executeBaseFromState(&host, &db, 55_000_000, 8453, ts, .{
         .sender = other,
         .envelope = &.{ 0x01, 0x43 },
@@ -2424,7 +3381,11 @@ test "Base Denim: ActivationRegistry activates features, rejects non-admin, valu
     }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
     try testing.expectEqual(deposits.Outcome.success, dcall_res.outcome);
     try testing.expectEqual(@as(u256, 0), try db.get_storage(caller_contract.bytes, 0));
-    const expected_err = @as(u256, std.mem.readInt(u32, &layer2.base.native.context.SELECTOR_DELEGATE_CALL_NOT_ALLOWED, .big)) << (28 * 8);
+    const expected_err = @as(u256, std.mem.readInt(
+        u32,
+        &layer2.base.native.context.SELECTOR_DELEGATE_CALL_NOT_ALLOWED,
+        .big,
+    )) << (28 * 8);
     try testing.expectEqual(expected_err, try db.get_storage(caller_contract.bytes, 1));
 }
 
@@ -2442,8 +3403,15 @@ test "Base Denim: PolicyRegistry V3, TxContext, NonceManager, and BaseTime prede
     try db.set_balance(user.bytes, ETHER);
     // Seed BaseTime proxy so ensureBaseTimePredeploy can install and link it.
     const bt_proxy = layer2.base.predeploys.BASE_TIME.bytes;
-    try db.set_account(bt_proxy, .{ .balance = 0, .code_hash = try db.set_code(&.{0x00}), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
-    try db.set_storage(bt_proxy, layer2.base.transitions.BASE_TIME_ADMIN_SLOT, std.mem.readInt(u160, &layer2.base.predeploys.PROXY_ADMIN.bytes, .big));
+    try db.set_account(
+        bt_proxy,
+        .{ .balance = 0, .code_hash = try db.set_code(&.{0x00}), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 },
+    );
+    try db.set_storage(
+        bt_proxy,
+        layer2.base.transitions.BASE_TIME_ADMIN_SLOT,
+        std.mem.readInt(u160, &layer2.base.predeploys.PROXY_ADMIN.bytes, .big),
+    );
     // Seed a 2D nonce for (user, key=7) -> 42 in NonceManager storage.
     try db.set_storage(txc.NONCE_MANAGER_ADDRESS, txc.nonceSlot(user.bytes, 7), 42);
 
@@ -2492,7 +3460,8 @@ test "Base Denim: PolicyRegistry V3, TxContext, NonceManager, and BaseTime prede
         .input = &create_pol_cd,
     }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
 
-    // Verify NonceManager.getNonce(user, 7) returns 42 and TxContext.getTransactionSender() returns user via a probe contract.
+    // Verify NonceManager.getNonce(user, 7) returns 42 and TxContext.getTransactionSender() returns user via
+    // a probe contract.
     // Probe contract: calls target = calldata[0..20] with calldata[20..], stores 32-byte returndata in slot 0.
     // CALLDATASIZE PUSH1 20 SWAP1 SUB DUP1 PUSH1 20 PUSH1 0 CALLDATACOPY
     // PUSH1 32 PUSH1 0 DUP3 PUSH1 0 PUSH1 0 CALLDATALOAD PUSH1 96 SHR GAS STATICCALL
@@ -2504,7 +3473,15 @@ test "Base Denim: PolicyRegistry V3, TxContext, NonceManager, and BaseTime prede
         0x00,
     };
     const probe = Address.fromU256(0x9808E);
-    try db.set_account(probe.bytes, .{ .balance = 0, .code_hash = try db.set_code(&probe_code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_account(
+        probe.bytes,
+        .{
+            .balance = 0,
+            .code_hash = try db.set_code(&probe_code),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        },
+    );
 
     // 1. TxContext.getTransactionSender() -> user
     var txc_call: [24]u8 = undefined;
@@ -2576,10 +3553,12 @@ test "Base Denim: B20Factory creates Asset token, mints, transfers, and rejects 
         .input = &activate_cd,
     }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
 
-    // Build createB20(variant=0 (asset), salt=0x01.., params=abi.encode(B20AssetCreateParams{1,"BaseUSD","BUSD",creator,6}), initCalls=[])
+    // Build createB20(variant=0 (asset), salt=0x01..,
+    // params=abi.encode(B20AssetCreateParams{1,"BaseUSD","BUSD",creator,6}), initCalls=[])
     const salt: [32]u8 = @splat(0x01);
     const token_addr = Address{ .bytes = factory.tokenAddress(.asset, creator.bytes, &salt) };
-    // Inner params: offset(0x20), version(1), name_off(0xa0), sym_off(0xe0), admin(creator), decimals(6), name("BaseUSD"), sym("BUSD")
+    // Inner params: offset(0x20), version(1), name_off(0xa0), sym_off(0xe0), admin(creator), decimals(6),
+    // name("BaseUSD"), sym("BUSD")
     var params_bytes: [10 * 32]u8 = @splat(0);
     params_bytes[31] = 0x20;
     params_bytes[32 + 31] = 1; // version

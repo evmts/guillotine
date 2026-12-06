@@ -1,3 +1,4 @@
+//! Comptime-toggleable loop safety counter (`SafetyCounter`) guarding analysis loops in Debug/ReleaseSafe.
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../log.zig");

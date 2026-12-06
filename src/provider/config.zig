@@ -1,3 +1,4 @@
+//! Configuration and validation types for the Ethereum JSON-RPC provider.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 

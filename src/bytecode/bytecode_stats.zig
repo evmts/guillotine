@@ -1,3 +1,4 @@
+//! Bytecode instruction-frequency and n-gram opcode pattern analyzer.
 const std = @import("std");
 const ArrayList = std.ArrayListAligned;
 const Opcode = @import("../opcodes/opcode.zig").Opcode;
@@ -779,7 +780,11 @@ test "BytecodeStats formatStats large values" {
     // Verify large numbers are formatted correctly
     try std.testing.expect(std.mem.indexOf(u8, output, "PUSH32: 999999") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Total opcodes: 999999") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "PC 0: 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        output,
+        "PC 0: 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ) != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "PC 100000 ↓ target 0xdeadbeefcafebabe") != null);
 }
 

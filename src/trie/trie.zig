@@ -1,3 +1,4 @@
+//! Core Merkle Patricia Trie node types (`BranchNode`, `ExtensionNode`, `LeafNode`) and nibbles.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;

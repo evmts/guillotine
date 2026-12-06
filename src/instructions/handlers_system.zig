@@ -1,3 +1,4 @@
+//! System, call, create, and termination opcode handlers (STOP, RETURN, REVERT, INVALID, SELFDESTRUCT, CALL*, CREATE*).
 const std = @import("std");
 const log = @import("../log.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -184,15 +185,42 @@ pub fn Handlers(FrameType: type) type {
         ) CallParams {
             const stipend: u64 = if (value != 0) GasConstants.CallStipend else 0;
             return switch (kind) {
-                .call => .{ .call = .{ .caller = self.contract_address, .to = addr, .value = value, .input = input, .gas = forwarded + stipend } },
-                .callcode => .{ .callcode = .{ .caller = self.contract_address, .to = addr, .value = value, .input = input, .gas = forwarded + stipend } },
-                .delegatecall => .{ .delegatecall = .{ .caller = self.caller, .to = addr, .input = input, .gas = forwarded, .context_address = self.contract_address } },
-                .staticcall => .{ .staticcall = .{ .caller = self.contract_address, .to = addr, .input = input, .gas = forwarded } },
+                .call => .{ .call = .{
+                    .caller = self.contract_address,
+                    .to = addr,
+                    .value = value,
+                    .input = input,
+                    .gas = forwarded + stipend,
+                } },
+                .callcode => .{ .callcode = .{
+                    .caller = self.contract_address,
+                    .to = addr,
+                    .value = value,
+                    .input = input,
+                    .gas = forwarded + stipend,
+                } },
+                .delegatecall => .{ .delegatecall = .{
+                    .caller = self.caller,
+                    .to = addr,
+                    .input = input,
+                    .gas = forwarded,
+                    .context_address = self.contract_address,
+                } },
+                .staticcall => .{ .staticcall = .{
+                    .caller = self.contract_address,
+                    .to = addr,
+                    .input = input,
+                    .gas = forwarded,
+                } },
             };
         }
 
         /// CALL, CALLCODE, DELEGATECALL and STATICCALL (execution-specs `vm/instructions/system.py`).
-        fn callFamily(self: *FrameType, cursor: [*]const Dispatch.Item, comptime kind: CallKind) Error![*]const FrameType.Dispatch.Item {
+        fn callFamily(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            comptime kind: CallKind,
+        ) Error![*]const FrameType.Dispatch.Item {
             const opcode: Dispatch.UnifiedOpcode = comptime switch (kind) {
                 .call => .CALL,
                 .callcode => .CALLCODE,
@@ -202,7 +230,10 @@ pub fn Handlers(FrameType: type) type {
             const has_value_argument = comptime (kind == .call or kind == .callcode);
 
             self.beforeInstruction(opcode, cursor);
-            (&self.getEvm().tracer).assert(self.stack.size() >= (if (has_value_argument) 7 else 6), "CALL-family opcode requires its stack arguments");
+            (&self.getEvm().tracer).assert(
+                self.stack.size() >= (if (has_value_argument) 7 else 6),
+                "CALL-family opcode requires its stack arguments",
+            );
 
             const gas_param = self.stack.pop_unsafe();
             const addr = address_utils.fromWord(WordType, self.stack.pop_unsafe());
@@ -275,7 +306,10 @@ pub fn Handlers(FrameType: type) type {
                     return Error.GasOverflow;
                 };
                 self.gas_remaining += returned;
-                (&evm.tracer).assert(self.stack.size() < @TypeOf(self.stack).stack_capacity, "Stack must have space for push");
+                (&evm.tracer).assert(
+                    self.stack.size() < @TypeOf(self.stack).stack_capacity,
+                    "Stack must have space for push",
+                );
                 self.stack.push_unsafe(1);
                 return dispatch_next.nextInstruction(FrameType, self, cursor, opcode);
             }
@@ -311,7 +345,11 @@ pub fn Handlers(FrameType: type) type {
                 if (comptime FrameType.Memory.is_flat) {
                     @memcpy(self.memory.flat.data[@intCast(output_offset)..][0..copy_len], result.output[0..copy_len]);
                 } else {
-                    self.memory.set_data(evm.getCallArenaAllocator(), @intCast(output_offset), result.output[0..copy_len]) catch |err| {
+                    self.memory.set_data(
+                        evm.getCallArenaAllocator(),
+                        @intCast(output_offset),
+                        result.output[0..copy_len],
+                    ) catch |err| {
                         @branchHint(.cold);
                         self.afterComplete(opcode);
                         return FrameType.memoryHalt(err);
@@ -319,7 +357,10 @@ pub fn Handlers(FrameType: type) type {
                 }
             }
 
-            (&evm.tracer).assert(self.stack.size() < @TypeOf(self.stack).stack_capacity, "Stack must have space for push");
+            (&evm.tracer).assert(
+                self.stack.size() < @TypeOf(self.stack).stack_capacity,
+                "Stack must have space for push",
+            );
             self.stack.push_unsafe(if (result.success) 1 else 0);
             return dispatch_next.nextInstruction(FrameType, self, cursor, opcode);
         }
@@ -394,7 +435,15 @@ pub fn Handlers(FrameType: type) type {
                 rem_gas -= @intCast(forwarded);
                 const in_buf: []const u8 = if (in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..out_end];
-                const outcome = evm.executeNestedCallCode(self.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                const outcome = evm.executeNestedCallCode(
+                    self.contract_address,
+                    addr,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                );
                 rem_gas += @intCast(outcome.gas_left);
                 const next = cursor + 1;
                 return @call(
@@ -418,7 +467,10 @@ pub fn Handlers(FrameType: type) type {
         const return_general_handler = handler_abi.wrap(FrameType, return_general);
         const revert_general_handler = handler_abi.wrap(FrameType, revert_general);
 
-        fn delegatecall_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        fn delegatecall_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
             return callFamily(self, cursor, .delegatecall);
         }
 
@@ -529,9 +581,17 @@ pub fn Handlers(FrameType: type) type {
                 }
                 evm.clear_return_data();
                 const next = cursor + 1;
-                return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ self, next, sp + 5, rem_gas, 1, 0, 0, 0 });
+                return @call(
+                    handler_abi.tail_mod,
+                    next[0].opcode_handler,
+                    .{ self, next, sp + 5, rem_gas, 1, 0, 0, 0 },
+                );
             }
-            return @call(handler_abi.tail_mod, delegatecall_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(
+                handler_abi.tail_mod,
+                delegatecall_general_handler,
+                .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+            );
         }
 
         fn staticcall_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
@@ -603,7 +663,15 @@ pub fn Handlers(FrameType: type) type {
                 rem_gas -= @intCast(forwarded);
                 const in_buf: []const u8 = if (in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..out_end];
-                const outcome = evm.executeNestedStaticCode(self.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                const outcome = evm.executeNestedStaticCode(
+                    self.contract_address,
+                    addr,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                );
                 rem_gas += @intCast(outcome.gas_left);
                 const next = cursor + 1;
                 return @call(
@@ -621,11 +689,18 @@ pub fn Handlers(FrameType: type) type {
         /// EIP-3860 init code word cost (Shanghai+) and, for CREATE2, the hash cost. A
         /// frame that cannot pay it, that runs in a static context, or whose init code
         /// exceeds the EIP-3860 limit halts exceptionally. It does not push 0 and go on.
-        fn createFamily(self: *FrameType, cursor: [*]const Dispatch.Item, comptime is_create2: bool) Error![*]const FrameType.Dispatch.Item {
+        fn createFamily(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            comptime is_create2: bool,
+        ) Error![*]const FrameType.Dispatch.Item {
             const opcode: Dispatch.UnifiedOpcode = comptime if (is_create2) .CREATE2 else .CREATE;
 
             self.beforeInstruction(opcode, cursor);
-            (&self.getEvm().tracer).assert(self.stack.size() >= (if (is_create2) 4 else 3), "CREATE-family opcode requires its stack arguments");
+            (&self.getEvm().tracer).assert(
+                self.stack.size() >= (if (is_create2) 4 else 3),
+                "CREATE-family opcode requires its stack arguments",
+            );
 
             const value = self.stack.pop_unsafe();
             const offset = self.stack.pop_unsafe();
@@ -726,7 +801,10 @@ pub fn Handlers(FrameType: type) type {
             };
 
             // Push created contract address or 0 on failure
-            (&evm.tracer).assert(self.stack.size() < @TypeOf(self.stack).stack_capacity, "Stack must have space for push");
+            (&evm.tracer).assert(
+                self.stack.size() < @TypeOf(self.stack).stack_capacity,
+                "Stack must have space for push",
+            );
             if (result.success and result.created_address != null) {
                 self.stack.push_unsafe(address_utils.toWord(WordType, result.created_address.?));
             } else {
@@ -781,7 +859,10 @@ pub fn Handlers(FrameType: type) type {
 
             // Point `output_data` directly at frame memory (still alive until the host
             // finishes `execute_frame` and copies it out), avoiding a call-arena copy.
-            const range = self.memory.get_slice(@as(u32, @intCast(offset_usize)), @as(u32, @intCast(size_usize))) catch {
+            const range = self.memory.get_slice(
+                @as(u32, @intCast(offset_usize)),
+                @as(u32, @intCast(size_usize)),
+            ) catch {
                 return Error.OutOfBounds;
             };
             self.output_data = range;

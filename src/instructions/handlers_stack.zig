@@ -1,3 +1,4 @@
+//! Stack manipulation opcode handlers (POP, PUSH0..PUSH32, DUP1..DUP16, SWAP1..SWAP16).
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");

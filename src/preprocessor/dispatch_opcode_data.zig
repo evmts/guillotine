@@ -1,3 +1,4 @@
+//! Comptime cursor-offset helpers mapping each opcode to its inline dispatch metadata layout.
 const std = @import("std");
 const opcode_mod = @import("../opcodes/opcode.zig");
 const UnifiedOpcode = opcode_mod.UnifiedOpcode;

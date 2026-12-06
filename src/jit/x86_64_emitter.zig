@@ -708,7 +708,13 @@ test "x86_64 encodings match clang" {
     try cases.append(allocator, .{ .text = "movq $-1, %rcx", .want = &.{ 0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF } });
     try Step.mark(&ends, allocator, &e);
     try e.movImm(.rdx, 0x1122334455667788);
-    try cases.append(allocator, .{ .text = "movabsq $0x1122334455667788, %rdx", .want = &.{ 0x48, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 } });
+    try cases.append(
+        allocator,
+        .{
+            .text = "movabsq $0x1122334455667788, %rdx",
+            .want = &.{ 0x48, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 },
+        },
+    );
     try Step.mark(&ends, allocator, &e);
     try e.load(.rax, .rdi, 0);
     try cases.append(allocator, .{ .text = "movq (%rdi), %rax", .want = &.{ 0x48, 0x8B, 0x07 } });
@@ -720,7 +726,10 @@ test "x86_64 encodings match clang" {
     try cases.append(allocator, .{ .text = "movq 16(%rsp), %rax", .want = &.{ 0x48, 0x8B, 0x44, 0x24, 0x10 } });
     try Step.mark(&ends, allocator, &e);
     try e.store(.r12, 512, .rcx);
-    try cases.append(allocator, .{ .text = "movq %rcx, 512(%r12)", .want = &.{ 0x49, 0x89, 0x8C, 0x24, 0x00, 0x02, 0x00, 0x00 } });
+    try cases.append(
+        allocator,
+        .{ .text = "movq %rcx, 512(%r12)", .want = &.{ 0x49, 0x89, 0x8C, 0x24, 0x00, 0x02, 0x00, 0x00 } },
+    );
     try Step.mark(&ends, allocator, &e);
     try e.lea(.rsi, .rbx, -32);
     try cases.append(allocator, .{ .text = "leaq -32(%rbx), %rsi", .want = &.{ 0x48, 0x8D, 0x73, 0xE0 } });
@@ -738,7 +747,10 @@ test "x86_64 encodings match clang" {
     try cases.append(allocator, .{ .text = "subq $32, %rbx", .want = &.{ 0x48, 0x83, 0xEB, 0x20 } });
     try Step.mark(&ends, allocator, &e);
     try e.aluRI(.cmp, .r14, 4096);
-    try cases.append(allocator, .{ .text = "cmpq $4096, %r14", .want = &.{ 0x49, 0x81, 0xFE, 0x00, 0x10, 0x00, 0x00 } });
+    try cases.append(
+        allocator,
+        .{ .text = "cmpq $4096, %r14", .want = &.{ 0x49, 0x81, 0xFE, 0x00, 0x10, 0x00, 0x00 } },
+    );
     try Step.mark(&ends, allocator, &e);
     try e.aluRR(.xor, .rax, .rax);
     try cases.append(allocator, .{ .text = "xorq %rax, %rax", .want = &.{ 0x48, 0x31, 0xC0 } });

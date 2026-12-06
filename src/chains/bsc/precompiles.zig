@@ -59,7 +59,11 @@ pub const P256_GAS_OSAKA: u64 = 6_900;
 const SECP256K1_INPUT_LENGTH: usize = 33 + 64 + 32;
 
 /// `tmHeaderValidateDeprecated` (Pasteur): charges `3000` gas, then fails on every input.
-pub fn tmHeaderValidateDeprecated(_: std.mem.Allocator, _: []const u8, gas_limit: u64) PrecompileError!PrecompileResult {
+pub fn tmHeaderValidateDeprecated(
+    _: std.mem.Allocator,
+    _: []const u8,
+    gas_limit: u64,
+) PrecompileError!PrecompileResult {
     if (gas_limit < TM_HEADER_VALIDATE_GAS) return error.OutOfGas;
     return error.InvalidInput;
 }

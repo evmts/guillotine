@@ -1,3 +1,4 @@
+//! Cache-aligned Ethereum `Account` state representation and EIP-7702 delegation helpers.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;
