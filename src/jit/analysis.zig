@@ -718,12 +718,58 @@ const AbsStack = struct {
     }
 };
 
+/// One past the last byte of the run of `0x5B` bytes that starts at `pc`.
+pub fn jumpdestRunEnd(code: []const u8, pc: usize) usize {
+    const Chunk = @Vector(32, u8);
+    var end = pc;
+    while (end + 32 <= code.len) : (end += 32) {
+        const chunk: Chunk = code[end..][0..32].*;
+        const other: u32 = @bitCast(chunk != @as(Chunk, @splat(0x5B)));
+        if (other != 0) return end + @ctz(other);
+    }
+    while (end < code.len and code[end] == 0x5B) end += 1;
+    return end;
+}
+
+/// The first index in `from..to` whose bit is set, or `to` when none is.
+fn firstSetBit(bits: *const jump_scan.Bits, from: usize, to: usize) usize {
+    var idx = from;
+    while (idx < to) {
+        if (idx & 7 == 0 and idx + 8 <= to and bits[idx >> 3] == 0) {
+            idx += 8;
+        } else if (isBitSet(bits, idx)) {
+            return idx;
+        } else {
+            idx += 1;
+        }
+    }
+    return to;
+}
+
+fn setBitRange(bits: *jump_scan.Bits, from: usize, to: usize) void {
+    var idx = from;
+    while (idx < to) {
+        if (idx & 7 == 0 and idx + 8 <= to) {
+            bits[idx >> 3] = 0xFF;
+            idx += 8;
+        } else {
+            setBit(bits, idx);
+            idx += 1;
+        }
+    }
+}
+
 fn buildValidJumpdests(code: []const u8) [(max_code_size + 7) / 8]u8 {
     var bits: [(max_code_size + 7) / 8]u8 = @splat(0);
     var pc: usize = 0;
     while (pc < code.len) {
         const op = code[pc];
-        if (op == 0x5B) setBit(&bits, pc);
+        if (op == 0x5B) {
+            const end = jumpdestRunEnd(code, pc);
+            setBitRange(&bits, pc, end);
+            pc = end;
+            continue;
+        }
         pc += 1 + pushLen(op);
     }
     return bits;
@@ -745,6 +791,60 @@ fn enqueueDest(
     }
 }
 
+/// Abstract states of the joining scan, keyed by the pc they hold at. `has`
+/// mirrors the keys of `map` so a run of JUMPDESTs is skipped on a bit test.
+const ScanStates = struct {
+    map: std.AutoHashMapUnmanaged(u16, AbsStack) = .empty,
+    has: jump_scan.Bits = @splat(0),
+    worklist: std.ArrayList(u16) = .empty,
+    /// JUMPDEST bytes the scan may still pass without recording a state.
+    lazy_left: usize = 0,
+
+    fn deinit(self: *ScanStates, allocator: std.mem.Allocator) void {
+        self.map.deinit(allocator);
+        self.worklist.deinit(allocator);
+    }
+
+    /// Joins `incoming` into the state of the jump destination `pc` and queues
+    /// `pc` when that state is new or widened.
+    fn enqueue(self: *ScanStates, allocator: std.mem.Allocator, pc: u16, incoming: AbsStack) error{OutOfMemory}!void {
+        try enqueueDest(allocator, &self.map, &self.worklist, pc, incoming);
+        setBit(&self.has, pc);
+    }
+
+    /// Joins the fallthrough `stack` into the JUMPDEST at `pc`. Returns false
+    /// when the state there already covers `stack`, so the walk can stop.
+    fn fallInto(self: *ScanStates, allocator: std.mem.Allocator, pc: u16, stack: *AbsStack) error{OutOfMemory}!bool {
+        const gop = try self.map.getOrPut(allocator, pc);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = stack.*;
+            setBit(&self.has, pc);
+            return true;
+        }
+        if (!gop.value_ptr.joinInto(stack.*)) return false;
+        stack.* = gop.value_ptr.*;
+        return true;
+    }
+
+    /// Length of the run of JUMPDESTs from `pc` that hold no state. A JUMPDEST
+    /// leaves the abstract stack alone, so a walk that just passed one may
+    /// pass these too: a later jump into the run records a state at its target
+    /// and walks the rest of the run itself.
+    fn plainRun(self: *ScanStates, code: []const u8, kinds: *const KindTable, pc: usize) usize {
+        if (kinds[0x5B] != .jumpdest) return 0;
+        const end = firstSetBit(&self.has, pc, jumpdestRunEnd(code, pc));
+        const len = @min(end - pc, self.lazy_left);
+        self.lazy_left -= len;
+        return len;
+    }
+};
+
+fn countBits(bits: *const jump_scan.Bits) usize {
+    var total: usize = 0;
+    for (bits) |byte| total += @popCount(byte);
+    return total;
+}
+
 /// Sound bounded abstract-stack CFG pass: discovers all reachable static jump targets
 /// (including hoisted `PUSH loop_pc; ...; DUPk; JUMPI` targets) while ignoring dead
 /// code/metadata after terminators. Bails immediately with `true` (dynamic) on the
@@ -759,52 +859,47 @@ fn scanJumpTargets(
 ) error{OutOfMemory}!bool {
     if (code.len == 0) return false;
     const valid_jd = buildValidJumpdests(code);
-    var states: std.AutoHashMapUnmanaged(u16, AbsStack) = .empty;
+    var states: ScanStates = .{ .lazy_left = 4 * code.len };
     defer states.deinit(allocator);
-    var worklist: std.ArrayList(u16) = .empty;
-    defer worklist.deinit(allocator);
-    try enqueueDest(allocator, &states, &worklist, 0, .{});
+    try states.enqueue(allocator, 0, .{});
 
-    var steps: usize = 0;
-    const max_worklist_pops = 4096;
-    while (worklist.items.len > 0) {
-        steps += 1;
-        if (steps > max_worklist_pops) {
-            resolved.clearRetainingCapacity();
-            return true;
-        }
-        const start_pc = worklist.pop().?;
-        var stack = states.get(start_pc) orelse AbsStack{};
+    // Every JUMPDEST may be queued once, plus a fixed allowance for the
+    // re-walks after a join; the instruction budget bounds the whole scan.
+    const max_worklist_pops = 4096 + countBits(&valid_jd);
+    var instr_budget: usize = 32 * code.len + 4096;
+    var pops: usize = 0;
+    while (states.worklist.pop()) |start_pc| {
+        pops += 1;
+        if (pops > max_worklist_pops) return scanGiveUp(resolved);
+        var stack = states.map.get(start_pc) orelse AbsStack{};
         var pc: usize = start_pc;
+        var after_jumpdest = false;
         while (pc < code.len) {
+            if (instr_budget == 0) return scanGiveUp(resolved);
+            instr_budget -= 1;
             const instr = Instr.decode(code, kinds, @intCast(pc));
-            if (pc != start_pc and instr.kind == .jumpdest) {
-                const gop = try states.getOrPut(allocator, @intCast(pc));
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = stack;
-                } else if (gop.value_ptr.joinInto(stack)) {
-                    stack = gop.value_ptr.*;
-                } else {
-                    break;
+            if (instr.kind == .jumpdest and pc != start_pc) {
+                const run = if (after_jumpdest) states.plainRun(code, kinds, pc) else 0;
+                if (run > 0) {
+                    pc += run;
+                    continue;
                 }
+                if (!try states.fallInto(allocator, @intCast(pc), &stack)) break;
             }
+            after_jumpdest = instr.kind == .jumpdest;
             pc = instr.next();
             if (instr.kind == .jump or instr.kind == .jumpi) {
-                const target = stack.pop() orelse {
-                    resolved.clearRetainingCapacity();
-                    return true;
-                };
+                const target = stack.pop() orelse return scanGiveUp(resolved);
                 if (instr.kind == .jumpi) _ = stack.pop();
                 const gop = try resolved.getOrPut(allocator, instr.pc);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = target;
                 } else if (gop.value_ptr.* != target) {
-                    resolved.clearRetainingCapacity();
-                    return true;
+                    return scanGiveUp(resolved);
                 }
                 if (target != Analysis.invalid_jump_pc) {
                     setBit(static_targets, target);
-                    try enqueueDest(allocator, &states, &worklist, target, stack);
+                    try states.enqueue(allocator, target, stack);
                 }
                 if (instr.kind == .jump) break;
                 continue;
@@ -814,6 +909,12 @@ fn scanJumpTargets(
         }
     }
     return false;
+}
+
+/// Ends the joining scan as dynamic: no jump stays resolved.
+fn scanGiveUp(resolved: *std.AutoHashMapUnmanaged(u16, u16)) bool {
+    resolved.clearRetainingCapacity();
+    return true;
 }
 
 /// Resolves the jumps of `code` into `out.resolved_jumps`, `static_targets`
@@ -855,6 +956,13 @@ fn resolveJumps(
     out.jump_sets.clear();
     out.dynamic_dests = valid_jd;
     return true;
+}
+
+/// Length of the run of JUMPDESTs from `pc` that no jump targets. After a
+/// JUMPDEST each one only adds its gas and its count to the open block.
+fn plainJumpdestRun(code: []const u8, kinds: *const KindTable, targets: *const jump_scan.Bits, pc: usize) usize {
+    if (kinds[0x5B] != .jumpdest) return 0;
+    return firstSetBit(targets, pc, jumpdestRunEnd(code, pc)) - pc;
 }
 
 /// Splits `code` (at most `max_code_size` bytes) into blocks. Returns false
@@ -948,6 +1056,13 @@ pub fn analyzeWithParams(
             try closeBlock(allocator, out, block, &seg, end_pc, true, false);
             open = null;
             continue;
+        }
+        if (instr.kind == .jumpdest and !any_dest) {
+            const run = plainJumpdestRun(code, kinds, &static_targets, pc);
+            block.count += @intCast(run);
+            seg.cur_gas += @as(u32, @intCast(run)) * shape.gas;
+            out.live_instrs += @intCast(run);
+            pc += run;
         }
         open = block;
     }
@@ -1546,4 +1661,118 @@ test "propagateBlockConstants preserves hoisted masks/shifts across loops and wi
     const dconsts = an_d.blockEntryConsts(merge_blk).?;
     try std.testing.expectEqual(@as(?u256, null), dconsts[0]);
     try std.testing.expectEqual(@as(?u256, 0xAA), dconsts[1]);
+}
+
+test "a JUMPDEST run in a loop body is one block charged once" {
+    const allocator = std.testing.allocator;
+    // PUSH2 n; JUMPDEST x1000; PUSH1 1; SWAP1; SUB; DUP1; PUSH1 3; JUMPI; STOP
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(allocator);
+    try code.appendSlice(allocator, &.{ 0x61, 0x01, 0x00 });
+    try code.appendNTimes(allocator, 0x5B, 1000);
+    try code.appendSlice(allocator, &.{ 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x00 });
+    const kinds = kindTable(.{});
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, code.items, &kinds, &an));
+    try std.testing.expect(!an.has_dynamic_jump);
+    try std.testing.expectEqual(@as(usize, 3), an.blocks.items.len);
+    const body = an.blocks.items[1];
+    try std.testing.expectEqual(@as(u16, 3), body.start_pc);
+    try std.testing.expect(body.is_dest);
+    try std.testing.expectEqual(@as(u16, 1006), body.count);
+    try std.testing.expectEqual(@as(u32, 1000 + 3 + 3 + 3 + 3 + 3 + 10), body.first_seg_gas);
+    try std.testing.expectEqual(@as(u8, 1), body.carry);
+    try std.testing.expectEqual(@as(u32, 1 + 1006 + 1), an.live_instrs);
+    try std.testing.expectEqual(@as(?u256, 3), an.resolvedTarget(1010));
+    try std.testing.expectEqual(@as(?u32, null), an.destBlock(4));
+}
+
+test "a jump into the middle of a JUMPDEST run splits the run at its target" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    // JUMPDEST x4; PUSH1 2; JUMP: the walk from pc 0 passes pc 2 before the jump targets it.
+    const loop = [_]u8{ 0x5B, 0x5B, 0x5B, 0x5B, 0x60, 0x02, 0x56 };
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &loop, &kinds, &an));
+    try std.testing.expect(!an.has_dynamic_jump);
+    try std.testing.expectEqual(@as(usize, 2), an.blocks.items.len);
+    try std.testing.expectEqual(@as(u16, 2), an.blocks.items[0].count);
+    try std.testing.expectEqual(@as(u32, 2), an.blocks.items[0].first_seg_gas);
+    try std.testing.expect(!an.blocks.items[0].is_dest);
+    try std.testing.expectEqual(@as(?u32, 1), an.destBlock(2));
+    try std.testing.expectEqual(@as(u16, 4), an.blocks.items[1].count);
+    try std.testing.expectEqual(@as(u32, 2 + 3 + 8), an.blocks.items[1].first_seg_gas);
+
+    // PUSH1 7; JUMP; JUMPDEST x10; STOP: the four JUMPDESTs before the target are dead.
+    var skip: [14]u8 = @splat(0x5B);
+    skip[0..3].* = .{ 0x60, 0x07, 0x56 };
+    skip[13] = 0x00;
+    var an_skip: Analysis = .{};
+    defer an_skip.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &skip, &kinds, &an_skip));
+    try std.testing.expectEqual(@as(usize, 2), an_skip.blocks.items.len);
+    try std.testing.expectEqual(@as(?u32, 1), an_skip.destBlock(7));
+    try std.testing.expectEqual(@as(?u32, null), an_skip.destBlock(3));
+    try std.testing.expectEqual(@as(u16, 7), an_skip.blocks.items[1].count);
+    try std.testing.expectEqual(@as(u32, 6), an_skip.blocks.items[1].first_seg_gas);
+    try std.testing.expectEqual(@as(u32, 2 + 7), an_skip.live_instrs);
+}
+
+test "a jump into a JUMPDEST run with a conflicting stack makes the later jump dynamic" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    // PUSH1 5; JUMPDEST(2); JUMPDEST(3); JUMP; JUMPDEST(5); PUSH1 11; PUSH1 3; JUMP; JUMPDEST(11); STOP
+    // Falling through the run, the JUMP at pc 4 goes to 5; entered at pc 3 it goes to 11.
+    const code = [_]u8{ 0x60, 0x05, 0x5B, 0x5B, 0x56, 0x5B, 0x60, 0x0B, 0x60, 0x03, 0x56, 0x5B, 0x00 };
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an));
+    try std.testing.expect(an.has_dynamic_jump);
+    try std.testing.expectEqual(@as(?u256, null), an.resolvedTarget(4));
+    for ([_]u256{ 2, 3, 5, 11 }) |pc| try std.testing.expect(an.destBlock(pc) != null);
+}
+
+test "more single-jump blocks than the fixed worklist allowance still resolve" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    const blocks = 4500;
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(allocator);
+    for (0..blocks) |index| {
+        const next: u16 = @intCast((index + 1) * 5);
+        try code.appendSlice(allocator, &.{ 0x5B, 0x61, @intCast(next >> 8), @truncate(next), 0x56 });
+    }
+    try code.appendSlice(allocator, &.{ 0x5B, 0x00 });
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, code.items, &kinds, &an));
+    try std.testing.expect(!an.has_dynamic_jump);
+    try std.testing.expectEqual(@as(u32, blocks), an.resolved_jumps.count());
+    try std.testing.expectEqual(@as(usize, blocks + 1), an.blocks.items.len);
+}
+
+test "JUMPDEST run and bit range helpers match a byte-at-a-time scan" {
+    var code: [200]u8 = @splat(0x5B);
+    for ([_]usize{ 0, 1, 31, 32, 33, 63, 64, 65, 100, 199 }) |stop| {
+        code[stop] = 0x00;
+        for ([_]usize{ 0, 1, 7, 8, 30, 33, 70 }) |from| {
+            var want = from;
+            while (want < code.len and code[want] == 0x5B) want += 1;
+            try std.testing.expectEqual(want, jumpdestRunEnd(&code, from));
+        }
+        code[stop] = 0x5B;
+    }
+    try std.testing.expectEqual(@as(usize, 200), jumpdestRunEnd(&code, 3));
+    try std.testing.expectEqual(@as(usize, 200), jumpdestRunEnd(&code, 200));
+    for ([_]usize{ 0, 3, 8, 9, 16 }) |from| {
+        for ([_]usize{ 0, 5, 8, 17, 64, 67 }) |to| {
+            var bits: jump_scan.Bits = @splat(0);
+            setBitRange(&bits, from, to);
+            for (0..80) |idx| try std.testing.expectEqual(idx >= from and idx < to, isBitSet(&bits, idx));
+            try std.testing.expectEqual(if (from < to) from else to, firstSetBit(&bits, 0, to));
+            try std.testing.expectEqual(@as(usize, 80), firstSetBit(&bits, @max(from, to), 80));
+        }
+    }
 }

@@ -1881,3 +1881,188 @@ test "x86-64: cross-block hoisted constant propagation (Blake2b shifts/masks, dy
         }
     }
 }
+
+test "x86-64: register-resident constant DIV/MOD across DUP, carry-loop, and register-pressure shapes" {
+    const allocator = testing.allocator;
+    const Helper = struct {
+        fn push32(code: *std.ArrayList(u8), a: std.mem.Allocator, value: u256) !void {
+            var buf: [33]u8 = undefined;
+            buf[0] = 0x7F;
+            std.mem.writeInt(u256, buf[1..33], value, .big);
+            try code.appendSlice(a, &buf);
+        }
+        fn push64(code: *std.ArrayList(u8), a: std.mem.Allocator, value: u64) !void {
+            var buf: [9]u8 = undefined;
+            buf[0] = 0x67;
+            std.mem.writeInt(u64, buf[1..9], value, .big);
+            try code.appendSlice(a, &buf);
+        }
+        fn loadCd(code: *std.ArrayList(u8), a: std.mem.Allocator, index: u8) !void {
+            try code.appendSlice(a, &.{ 0x60, index * 32, 0x35 });
+        }
+        fn buildShape(code: *std.ArrayList(u8), a: std.mem.Allocator, shape: usize, c: u64, op: u8) !void {
+            switch (shape) {
+                0 => {
+                    try push64(code, a, c);
+                    try loadCd(code, a, 0);
+                    try code.append(a, op);
+                },
+                1 => {
+                    try loadCd(code, a, 0);
+                    try code.append(a, 0x80);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x18 });
+                },
+                2 => {
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.append(a, 0x01);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op });
+                },
+                3 => {
+                    try loadCd(code, a, 1);
+                    try loadCd(code, a, 2);
+                    try code.append(a, 0x01);
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.appendSlice(a, &.{ 0x18, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x01, 0x01 });
+                },
+                4 => {
+                    try loadCd(code, a, 0);
+                    try code.append(a, 0x80);
+                    try push64(code, a, 0x9e3779b97f4a7c15);
+                    try code.append(a, 0x02);
+                    try push32(code, a, 0x010000000000000001);
+                    try code.appendSlice(a, &.{ 0x01, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x18, 0x18 });
+                },
+                5, 6, 7 => {
+                    try loadCd(code, a, 0);
+                    try code.appendSlice(a, &.{ 0x60, @intCast(64 * (shape - 4)), 0x1C });
+                    if (shape == 6) try code.append(a, 0x80);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op });
+                    if (shape == 6) try code.append(a, 0x01);
+                },
+                8 => {
+                    try loadCd(code, a, 0);
+                    try push32(code, a, (@as(u256, 1) << 128) - 1);
+                    try code.appendSlice(a, &.{ 0x16, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x03 });
+                },
+                9 => {
+                    for (0..3) |i| {
+                        try loadCd(code, a, @intCast(i));
+                        try loadCd(code, a, @intCast((i + 1) % 3));
+                        try code.append(a, 0x01);
+                    }
+                    try code.append(a, 0x82);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op });
+                    try push64(code, a, c | 1);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x01, 0x18, 0x18 });
+                },
+                10 => {
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.appendSlice(a, &.{ 0x18, 0x80, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x01, 0x18 });
+                },
+                11 => {
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.appendSlice(a, &.{ 0x01, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x02, 0x80, 0x80 });
+                    try push64(code, a, c ^ 0x55);
+                    try code.appendSlice(a, &.{ 0x02, 0x01, 0x18, 0x18 });
+                },
+                12 => {
+                    try loadCd(code, a, 0);
+                    try code.appendSlice(a, &.{ 0x60, 0x05, 0x5B });
+                    const head: u8 = @intCast(code.items.len - 1);
+                    try code.append(a, 0x81);
+                    try push64(code, a, 0x9e3779b97f4a7c15);
+                    try code.append(a, 0x02);
+                    try loadCd(code, a, 1);
+                    try code.appendSlice(a, &.{ 0x01, 0x80 });
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x18, 0x91, 0x50, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, head, 0x57 });
+                },
+                14, 15 => {
+                    for (0..3) |i| try loadCd(code, a, @intCast(i));
+                    const dest: u8 = @intCast(code.items.len + 3);
+                    try code.appendSlice(a, &.{ 0x60, dest, 0x56, 0x5B });
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.append(a, 0x01);
+                    try loadCd(code, a, 1);
+                    try loadCd(code, a, 2);
+                    try code.appendSlice(a, &.{ 0x18, 0x91 });
+                    if (shape == 15) try code.append(a, 0x80);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op });
+                    if (shape == 15) try code.append(a, 0x18);
+                    try code.appendSlice(a, &.{ 0x01, 0x01, 0x01, 0x01 });
+                },
+                else => {
+                    try loadCd(code, a, 0);
+                    try loadCd(code, a, 1);
+                    try code.append(a, 0x81);
+                    try push64(code, a, c);
+                    try code.appendSlice(a, &.{ 0x90, op, 0x01, 0x01 });
+                },
+            }
+            try code.append(a, 0x00);
+        }
+        fn randWord(r: std.Random) u256 {
+            const bits = r.uintLessThan(u16, 257);
+            const v = r.int(u256);
+            if (bits == 0) return 0;
+            if (bits == 256) return v;
+            const top = @as(u256, 1) << @intCast(bits - 1);
+            return (v & (top - 1)) | top;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xD1C0FFEE);
+    const r = prng.random();
+    const fixed_divisors = [_]u64{
+        3,
+        5,
+        0x61,
+        10,
+        1000,
+        0xFFFF_FFFF,
+        0x1_0000_0001,
+        (@as(u64, 1) << 63) | 1,
+        std.math.maxInt(u64) - 1,
+        std.math.maxInt(u64),
+        1_000_000_000_000_000_000,
+    };
+    const configs = [_]Options{ .{}, .{ .instruction_budget = false, .stateful = true, .inline_return = true } };
+    for (fixed_divisors) |c| {
+        var calldata: [96]u8 = undefined;
+        for (0..3) |i| std.mem.writeInt(u256, calldata[i * 32 ..][0..32], Helper.randWord(r), .big);
+        for (0..16) |shape| {
+            for ([_]u8{ 0x04, 0x06 }) |op| {
+                var code: std.ArrayList(u8) = .empty;
+                defer code.deinit(allocator);
+                try Helper.buildShape(&code, allocator, shape, c, op);
+                for (configs) |cfg| {
+                    var got = try runX86(allocator, code.items, 10_000_000, &calldata, cfg);
+                    defer got.deinit(allocator);
+                    var ref = try support.runReference(allocator, code.items, 10_000_000, &calldata, cfg);
+                    defer ref.deinit(allocator);
+                    try expectEqualOutcome(ref, got);
+                }
+            }
+        }
+    }
+}

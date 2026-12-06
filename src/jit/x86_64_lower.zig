@@ -266,6 +266,31 @@ pub const Stack = struct {
         }
     }
 
+    /// True when `transferCarry(carry)` would emit nothing: the top `carry`
+    /// items already sit in their carry registers and every item below is
+    /// at its home, with the stack pointer synced.
+    pub fn carryInPlace(self: *const Stack, carry: u8) Error!bool {
+        const len = self.slots.items.len;
+        if (carry == 0 or carry > len or self.synced != len) return false;
+        for (self.slots.items[0 .. len - carry], 0..) |sl, i| {
+            const home = self.homeAt(i);
+            switch (sl) {
+                .mem => |m| if (m != home) return false,
+                .constant => |v| if (!self.isCleanEntryConst(home, v)) return false,
+                .reg64, .reg256 => return false,
+            }
+        }
+        for (0..carry) |pos| {
+            const want = try carryRegs(pos);
+            const sl = self.slots.items[len - 1 - pos];
+            if (sl != .reg256) return false;
+            for (sl.reg256, want) |have, reg| {
+                if (have != reg) return false;
+            }
+        }
+        return true;
+    }
+
     pub fn isFlushedSynced(self: *const Stack) bool {
         if (self.slots.items.len != self.synced) return false;
         for (self.slots.items, 0..) |sl, i| {
@@ -445,6 +470,29 @@ pub const Stack = struct {
             try storeSlotTo(self.e, R.sp, d, sl.*);
             self.releaseSlot(sl.*);
             sl.* = .{ .mem = d };
+            return true;
+        }
+        return false;
+    }
+
+    /// Moves the stack slot that shares every register of `limbs` with a popped
+    /// operand to its home in memory, so the operand can be changed in place.
+    /// Returns false, emitting nothing, when no single slot holds the other
+    /// reference or its home is taken. Changes no CPU flags.
+    pub fn unshareReg256(self: *Stack, limbs: RegLimbs) Error!bool {
+        for (limbs) |mr| {
+            const r = mr orelse return false;
+            if (self.refs[@backingInt(r)] != 2) return false;
+        }
+        const len = self.slots.items.len;
+        for (self.slots.items, 0..) |*sl, i| {
+            if (sl.* != .reg256 or !std.meta.eql(sl.reg256, limbs)) continue;
+            const home = self.homeAt(i);
+            if (home < self.min_disp or home > self.max_disp) return false;
+            if (self.isUsedBelow(len, home)) return false;
+            try storeSlotTo(self.e, R.sp, home, sl.*);
+            self.releaseSlot(sl.*);
+            sl.* = .{ .mem = home };
             return true;
         }
         return false;
@@ -1628,6 +1676,10 @@ fn emitMulConstU64(cg: *Codegen, k: u64) Error!void {
     const top = try st.popRaw();
     const second = try st.popRaw();
     const other = if (top == .constant) second else top;
+    // A DUP of the multiplicand goes to its home so the product stays in registers.
+    if (other == .reg256 and !canMutateReg256(st, other.reg256, .{ .constant = 0 })) {
+        _ = try st.unshareReg256(other.reg256);
+    }
     const keep_len = st.slots.items.len;
     const dest = if (other == .mem and !st.isUsedBelow(keep_len, other.mem))
         other.mem
@@ -2511,78 +2563,188 @@ fn divModConst64(cg: *Codegen, dividend: Operand, d: u64, modulo: bool) Error!vo
     try st.pushSlotOwned(.{ .reg64 = out });
 }
 
-/// One branchless Möller-Granlund 2-by-1 step on x86-64:
-/// `r8 = d_norm`, `r9 = d_inv`, `r10 = rem`, `rcx = ui`. Updates `r10` and optionally
-/// stores the quotient limb to `[R.sp + dest + step*8]`.
-fn emitPreinvStepX86(e: *Emitter, modulo: bool, dest: i32, step: usize) Error!void {
-    try e.movRR(.rax, .r10);
-    try e.mul(.r9);
+fn regMaskOf(op: Operand) u16 {
+    var mask: u16 = 0;
+    switch (op) {
+        .reg64 => |r| mask |= regBit(r),
+        .reg256 => |ls| for (ls) |mr| if (mr) |r| {
+            mask |= regBit(r);
+        },
+        .constant, .mem => {},
+    }
+    return mask;
+}
+
+/// Registers of the inline 256-by-64 division: the normalized divisor, its
+/// reciprocal, the running remainder and a quotient limb on its way to memory.
+/// `saved` lists the live registers borrowed for them, which the wide path
+/// keeps at `[rsp + 64 + 8 * index]`.
+const DivWork = struct {
+    d: Reg,
+    inv: Reg,
+    rem: Reg,
+    q: Reg,
+    saved: [4]?Reg = @splat(null),
+
+    /// Picks `count` registers outside `busy`: free ones first, then live
+    /// ones, which `save` and `restore` preserve.
+    fn pick(st: *const Stack, busy: u16, count: usize) Error!DivWork {
+        var regs: [4]Reg = @splat(.rax);
+        var saved: [4]?Reg = @splat(null);
+        var taken = busy;
+        for (0..count) |idx| {
+            const free = st.free_mask & ~taken;
+            const pool = if (free != 0) free else st.alloc_mask & ~taken;
+            if (pool == 0) return error.UnsupportedOpcode;
+            const r: Reg = @fromBackingInt(@intCast(@ctz(pool)));
+            if (free == 0) saved[idx] = r;
+            regs[idx] = r;
+            taken |= regBit(r);
+        }
+        return .{ .d = regs[0], .inv = regs[1], .rem = regs[2], .q = regs[3], .saved = saved };
+    }
+
+    fn save(self: DivWork, e: *Emitter) Error!void {
+        for (self.saved, 0..) |mr, idx| {
+            if (mr) |r| try e.store(.rsp, @intCast(64 + idx * 8), r);
+        }
+    }
+
+    fn restore(self: DivWork, e: *Emitter) Error!void {
+        for (self.saved, 0..) |mr, idx| {
+            if (mr) |r| try e.load(r, .rsp, @intCast(64 + idx * 8));
+        }
+    }
+};
+
+/// Loads the divisor `constant << s`, its reciprocal and the initial
+/// remainder (the bits of limb `highest` that normalization shifts out).
+fn emitPreinvSetup(e: *Emitter, work: DivWork, dividend: Operand, constant: u64, highest: usize) Error!void {
+    const s: u6 = @intCast(@clz(constant));
+    const d: u64 = constant << s;
+    const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
+    try e.movImm(work.d, d);
+    try e.movImm(work.inv, d_inv);
+    if (s == 0) return e.movImm(work.rem, 0);
+    try loadLimb(e, work.rem, dividend, highest);
+    try e.shrImm(work.rem, @intCast(64 - @as(u7, s)));
+}
+
+/// Loads limb `step` of `dividend << s` into `rcx`. Clobbers `rax`.
+fn emitPreinvLimb(e: *Emitter, dividend: Operand, s: u6, step: usize) Error!void {
+    try loadLimb(e, .rcx, dividend, step);
+    if (s == 0) return;
+    if (step == 0) return e.shlImm(.rcx, s);
+    try loadLimb(e, .rax, dividend, step - 1);
+    try e.shldImm(.rcx, .rax, s);
+}
+
+/// One branchless Möller-Granlund 2-by-1 step on x86-64 with the limb in
+/// `rcx`: updates `work.rem` and leaves the quotient limb in `quot` when one
+/// is given. Clobbers `rax`, `rcx`, `rdx`.
+fn emitPreinvStepX86(e: *Emitter, work: DivWork, quot: ?Reg) Error!void {
+    try e.movRR(.rax, work.rem);
+    try e.mul(work.inv);
     try e.aluRR(.add, .rax, .rcx);
-    try e.aluRR(.adc, .rdx, .r10);
+    try e.aluRR(.adc, .rdx, work.rem);
     try e.aluRI(.add, .rdx, 1);
-    try e.movRR(.r11, .rdx);
-    try e.imulRR(.rdx, .r8);
+    if (quot) |q| try e.movRR(q, .rdx);
+    try e.imulRR(.rdx, work.d);
     try e.aluRR(.sub, .rcx, .rdx);
     // If r > q0: r += d; q1 -= 1.
     try e.movRR(.rdx, .rcx);
-    try e.aluRR(.add, .rdx, .r8);
+    try e.aluRR(.add, .rdx, work.d);
     try e.aluRR(.cmp, .rcx, .rax);
     try e.cmov(.a, .rcx, .rdx);
-    if (!modulo) {
-        try e.lea(.rdx, .r11, -1);
-        try e.cmov(.a, .r11, .rdx);
+    if (quot) |q| {
+        try e.lea(.rdx, q, -1);
+        try e.cmov(.a, q, .rdx);
     }
     // If r >= d: r -= d; q1 += 1.
     try e.movRR(.rdx, .rcx);
-    try e.aluRR(.sub, .rdx, .r8);
+    try e.aluRR(.sub, .rdx, work.d);
     try e.cmov(.ae, .rcx, .rdx);
-    if (!modulo) {
-        try e.lea(.rdx, .r11, 1);
-        try e.cmov(.ae, .r11, .rdx);
-        try e.store(R.sp, limbDisp(dest, step), .r11);
+    if (quot) |q| {
+        try e.lea(.rdx, q, 1);
+        try e.cmov(.ae, q, .rdx);
     }
-    try e.movRR(.r10, .rcx);
+    try e.movRR(work.rem, .rcx);
 }
 
-/// Inline 256-bit ÷ constant `u64` (DIV or MOD): checks runtime 64-bit dividends
-/// first (5 instructions, zero saves), skips statically-zero upper limbs, reads
-/// directly from `[R.sp + mem]` when non-aliasing, and saves only live `r8..r11`.
-fn divModConstU64(cg: *Codegen, dividend: Operand, constant: u64, modulo: bool) Error!void {
-    const st = &cg.st;
+/// Branches to `wide` unless limbs `1..highest` of `dividend` are all zero.
+fn emitDivWideCheck(cg: *Codegen, dividend: Operand, highest: usize, wide: codegen.Label) Error!void {
     const e = &cg.e;
-    var highest: usize = 3;
-    if (dividend == .reg256) {
-        while (highest > 0 and dividend.reg256[highest] == null) highest -= 1;
-        if (highest == 0) return divModConst64(cg, dividend, constant, modulo);
-    }
-    const keep_len = st.slots.items.len;
-    const dest: i32 = if (!modulo) blk: {
-        if (dividend == .mem and !st.isUsedBelow(keep_len, dividend.mem)) break :blk dividend.mem;
-        break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
-    } else 0;
-    const out: ?Reg = if (modulo) try st.allocRegAvoiding(if (dividend == .mem) dividend.mem else null, null) else null;
-
-    const wide_128 = try cg.newLabel();
-    const wide = try cg.newLabel();
-    const done = try cg.newLabel();
     try loadLimb(e, .rax, dividend, 1);
     for (2..highest + 1) |limb| try aluLimb(e, .@"or", .rax, dividend, limb);
     try e.testRR(.rax, .rax);
-    try cg.jcc(.ne, wide_128);
-    try loadLimb(e, .rcx, dividend, 0);
-    try emitDivModConst64Core(e, constant, modulo);
-    if (out) |r| {
-        try e.movRR(r, .rax);
-    } else {
-        try e.store(R.sp, dest, .rax);
-        for (1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
-    }
-    try cg.jmp(done);
+    try cg.jcc(.ne, wide);
+}
 
-    // Fast 128÷64 path: when limbs 2..3 are zero and limb1 < constant, a single
-    // hardware `div` computes exact 64-bit quotient & remainder with zero spills
-    // (covers WAD/RAY fixed-point `(a * 1e18) / 1e18` for all u64 `a`).
-    cg.bind(wide_128);
+/// Where the quotient of `divConstU64` goes: registers (limbs above the
+/// dividend's highest are null, known zero) or `[R.sp + mem]`.
+const QuotDest = union(enum) {
+    regs: RegLimbs,
+    mem: i32,
+    /// The registers are the dividend's own: the quotient replaces it.
+    in_place: RegLimbs,
+
+    fn limbs(self: QuotDest) ?RegLimbs {
+        return switch (self) {
+            .regs, .in_place => |l| l,
+            .mem => null,
+        };
+    }
+};
+
+/// Prefers the dividend's own registers (after moving a DUP of it to its home
+/// in memory), then free registers, then memory.
+fn pickQuotDest(st: *Stack, dividend: Operand, highest: usize) Error!QuotDest {
+    const none: Operand = .{ .constant = 0 };
+    if (dividend == .reg256) {
+        const own = dividend.reg256;
+        if (!canMutatePartialReg256(st, own, none)) _ = try st.unshareReg256(own);
+        var dense = true;
+        for (own[0 .. highest + 1]) |mr| dense = dense and mr != null;
+        if (dense and canMutatePartialReg256(st, own, none)) return .{ .in_place = own };
+    }
+    // Fresh registers must leave three more for the divisor, reciprocal and remainder.
+    const need = highest + 1;
+    const others = @popCount(st.alloc_mask & ~regMaskOf(dividend));
+    if (@popCount(st.free_mask) >= need and others >= need + 3) {
+        var fresh: RegLimbs = @splat(null);
+        for (fresh[0..need]) |*r| r.* = st.tryAllocFreeReg() orelse return error.UnsupportedOpcode;
+        return .{ .regs = fresh };
+    }
+    const keep_len = st.slots.items.len;
+    if (dividend == .mem and !st.isUsedBelow(keep_len, dividend.mem)) return .{ .mem = dividend.mem };
+    return .{ .mem = try st.allocDisp(keep_len, st.disp(-1), null, null) };
+}
+
+/// Stores the 64-bit quotient in `rax` as the whole 256-bit result.
+fn storeNarrowQuot(e: *Emitter, dest: QuotDest, highest: usize) Error!void {
+    const regs = dest.limbs() orelse {
+        try e.store(R.sp, dest.mem, .rax);
+        for (1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest.mem, limb), 0);
+        return;
+    };
+    for (regs[0 .. highest + 1], 0..) |mr, limb| {
+        const r = mr orelse return error.UnsupportedOpcode;
+        if (limb == 0) try e.movRR(r, .rax) else try e.movImm(r, 0);
+    }
+}
+
+/// Fast 128÷64 path: when limbs `2..highest` are zero and `limb1 < constant`,
+/// a single hardware `div` leaves the exact 64-bit quotient in `rax` and
+/// remainder in `rdx` with zero spills (covers WAD/RAY `(a * 1e18) / 1e18`).
+/// Branches to `wide` otherwise.
+fn emitDiv128Fast(
+    cg: *Codegen,
+    dividend: Operand,
+    constant: u64,
+    highest: usize,
+    wide: codegen.Label,
+) Error!void {
+    const e = &cg.e;
     if (highest >= 2) {
         try loadLimb(e, .rax, dividend, 2);
         if (highest >= 3) try aluLimb(e, .@"or", .rax, dividend, 3);
@@ -2595,66 +2757,114 @@ fn divModConstU64(cg: *Codegen, dividend: Operand, constant: u64, modulo: bool) 
     try cg.jcc(.ae, wide);
     try loadLimb(e, .rax, dividend, 0);
     try e.div(.rcx);
-    if (out) |r| {
-        try e.movRR(r, .rdx);
-    } else {
-        try e.store(R.sp, dest, .rax);
-        for (1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
-    }
+}
+
+/// Inline 256-bit DIV by a constant `u64` that is not a power of two. A
+/// dividend that fits 64 bits at run time takes one reciprocal multiply; a
+/// 128-bit dividend with `limb1 < constant` takes one hardware `div`; a wider
+/// one takes a Möller-Granlund step per limb, reading the dividend where it
+/// lives and writing the quotient over it when nothing else uses it.
+fn divConstU64(cg: *Codegen, dividend: Operand, constant: u64, highest: usize) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const dest = try pickQuotDest(st, dividend, highest);
+    const wide_128 = try cg.newLabel();
+    const wide = try cg.newLabel();
+    const done = try cg.newLabel();
+    try emitDivWideCheck(cg, dividend, highest, wide_128);
+    try loadLimb(e, .rcx, dividend, 0);
+    try emitDivModConst64Core(e, constant, false);
+    try storeNarrowQuot(e, dest, highest);
+    try cg.jmp(done);
+
+    cg.bind(wide_128);
+    try emitDiv128Fast(cg, dividend, constant, highest, wide);
+    try storeNarrowQuot(e, dest, highest);
     try cg.jmp(done);
 
     cg.bind(wide);
-    const s: u6 = @intCast(@clz(constant));
-    const d: u64 = constant << s;
-    const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
-    const direct_mem = dividend == .mem and (modulo or dest != dividend.mem);
-    if (!direct_mem) try Stack.storeSlotTo(e, .rsp, 0, dividend);
-    const src_base: Reg = if (direct_mem) R.sp else .rsp;
-    const src_disp: i32 = if (direct_mem) dividend.mem else 0;
-    const save_regs = [_]Reg{ .r8, .r9, .r10, .r11 };
-    const save_mask = st.liveMask() & ~(if (out) |r| regBit(r) else @as(u16, 0));
-    for (save_regs, 0..) |r, idx| {
-        if ((save_mask & regBit(r)) != 0) try e.store(.rsp, @intCast(64 + idx * 8), r);
-    }
-    try e.movImm(.r8, d);
-    try e.movImm(.r9, d_inv);
-    if (s == 0) {
-        try e.movImm(.r10, 0);
-    } else {
-        try e.load(.r10, src_base, limbDisp(src_disp, highest));
-        try e.shrImm(.r10, @intCast(64 - @as(u7, s)));
-    }
-    if (!modulo) {
-        for (highest + 1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
+    const quot_regs = dest.limbs();
+    const busy = regMaskOf(dividend) | (if (quot_regs) |l| regMaskOf(.{ .reg256 = l }) else 0);
+    const work = try DivWork.pick(st, busy, if (quot_regs == null) 4 else 3);
+    try work.save(e);
+    try emitPreinvSetup(e, work, dividend, constant, highest);
+    if (dest == .mem) {
+        for (highest + 1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest.mem, limb), 0);
     }
     var step: usize = highest + 1;
     while (step > 0) {
         step -= 1;
-        if (s == 0) {
-            try e.load(.rcx, src_base, limbDisp(src_disp, step));
-        } else if (step == 0) {
-            try e.load(.rcx, src_base, src_disp);
-            try e.shlImm(.rcx, s);
-        } else {
-            try e.load(.rcx, src_base, limbDisp(src_disp, step));
-            try e.load(.rax, src_base, limbDisp(src_disp, step - 1));
-            try e.shldImm(.rcx, .rax, s);
-        }
-        try emitPreinvStepX86(e, modulo, dest, step);
+        try emitPreinvLimb(e, dividend, @intCast(@clz(constant)), step);
+        const quot = if (quot_regs) |l| l[step] orelse return error.UnsupportedOpcode else work.q;
+        try emitPreinvStepX86(e, work, quot);
+        if (dest == .mem) try e.store(R.sp, limbDisp(dest.mem, step), quot);
     }
-    if (modulo) {
-        try e.movRR(.rax, .r10);
-        if (s > 0) try e.shrImm(.rax, s);
+    try work.restore(e);
+    cg.bind(done);
+
+    switch (dest) {
+        .in_place => |l| return st.pushSlotOwned(.{ .reg256 = l }),
+        .regs => |l| {
+            st.releaseSlot(dividend);
+            return st.pushSlotOwned(.{ .reg256 = l });
+        },
+        .mem => |at| {
+            st.releaseSlot(dividend);
+            return st.pushMemAt(at);
+        },
     }
-    for (save_regs, 0..) |r, idx| {
-        if ((save_mask & regBit(r)) != 0) try e.load(r, .rsp, @intCast(64 + idx * 8));
+}
+
+/// Inline 256-bit MOD by a constant `u64` that is not a power of two; the
+/// remainder stays in one register.
+fn modConstU64(cg: *Codegen, dividend: Operand, constant: u64, highest: usize) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const out = try st.allocRegAvoiding(if (dividend == .mem) dividend.mem else null, null);
+    const wide_128 = try cg.newLabel();
+    const wide = try cg.newLabel();
+    const done = try cg.newLabel();
+    try emitDivWideCheck(cg, dividend, highest, wide_128);
+    try loadLimb(e, .rcx, dividend, 0);
+    try emitDivModConst64Core(e, constant, true);
+    try e.movRR(out, .rax);
+    try cg.jmp(done);
+
+    cg.bind(wide_128);
+    try emitDiv128Fast(cg, dividend, constant, highest, wide);
+    try e.movRR(out, .rdx);
+    try cg.jmp(done);
+
+    cg.bind(wide);
+    var work = try DivWork.pick(st, regMaskOf(dividend) | regBit(out), 2);
+    work.rem = out;
+    try work.save(e);
+    try emitPreinvSetup(e, work, dividend, constant, highest);
+    const s: u6 = @intCast(@clz(constant));
+    var step: usize = highest + 1;
+    while (step > 0) {
+        step -= 1;
+        try emitPreinvLimb(e, dividend, s, step);
+        try emitPreinvStepX86(e, work, null);
     }
-    if (out) |r| try e.movRR(r, .rax);
+    if (s > 0) try e.shrImm(out, s);
+    try work.restore(e);
     cg.bind(done);
 
     st.releaseSlot(dividend);
-    if (out) |r| return st.pushSlotOwned(.{ .reg64 = r });
-    try st.pushMemAt(dest);
+    return st.pushSlotOwned(.{ .reg64 = out });
+}
+
+/// Inline 256-bit ÷ constant `u64` (DIV or MOD) for a dividend not known to
+/// fit 64 bits; statically zero upper limbs are skipped.
+fn divModConstU64(cg: *Codegen, dividend: Operand, constant: u64, modulo: bool) Error!void {
+    var highest: usize = 3;
+    if (dividend == .reg256) {
+        while (highest > 0 and dividend.reg256[highest] == null) highest -= 1;
+        if (highest == 0) return divModConst64(cg, dividend, constant, modulo);
+    }
+    if (modulo) return modConstU64(cg, dividend, constant, highest);
+    return divConstU64(cg, dividend, constant, highest);
 }
 
 pub fn divMod(cg: *Codegen, instr: Instr) Error!void {

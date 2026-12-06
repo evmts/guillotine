@@ -612,6 +612,8 @@ pub const Codegen = struct {
         if (res.carry == 0 and self.st.isFlushedSynced()) {
             return self.jcc(cond, res.label);
         }
+        // A backedge whose carried items are already in place needs no stub.
+        if (res.carry > 0 and try self.st.carryInPlace(res.carry)) return self.jcc(cond, res.label);
         const entry = try self.newLabel();
         const start: u32 = @intCast(self.saved_slots.items.len);
         try self.saved_slots.appendSlice(self.allocator, self.st.slots.items);
@@ -751,6 +753,14 @@ pub const Codegen = struct {
                 self.seg_remaining_gas = seg;
             }
             const instr = Instr.decode(self.code, self.kinds, pc);
+            if (instr.kind == .jumpdest) {
+                // A JUMPDEST inside a block emits no code: charge the whole run at once.
+                const run = self.jumpdestRun(pc, block.end_pc);
+                self.seg_remaining_gas -= @as(u64, run) * instr.shape().gas;
+                segment_ended = false;
+                pc += run;
+                continue;
+            }
             self.seg_remaining_gas -= instr.shape().gas;
             segment_ended = instr.kind.endsSegment();
             const next_pc = try self.emitInstr(instr, block.end_pc);
@@ -789,6 +799,12 @@ pub const Codegen = struct {
                 if (index + 1 == blocks.len) try self.exitWith(.stop);
             }
         }
+    }
+
+    /// Number of consecutive JUMPDEST bytes from the JUMPDEST at `pc` to `end_pc`.
+    fn jumpdestRun(self: *const Codegen, pc: u32, end_pc: u32) u32 {
+        const end: u32 = @intCast(analysis.jumpdestRunEnd(self.code, pc));
+        return @min(end, end_pc) - pc;
     }
 
     pub fn isParamPush(self: *const Codegen, pc: u32) bool {
