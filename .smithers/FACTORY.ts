@@ -283,7 +283,7 @@ export const home = S.Factory.Home({
           links: [
             { label: "Factory dashboard", url: "https://smithers.sh/evmts/guillotine/-/factory" },
             { label: "Engineering Wiki", url: "https://smithers.sh/evmts/guillotine/-/wiki" },
-            { label: "Lighthouse Audit Report", url: "https://guillotine.tevm.sh/audit.html" },
+            { label: "Automated CI Scorecard", url: "https://guillotine.tevm.sh/audit.html" },
             { label: "Mythical History", url: "https://guillotine.tevm.sh/wiki.html#Mythical-History.md" },
             { label: "GitHub Releases", url: "https://github.com/evmts/guillotine/releases" }
           ]
@@ -341,7 +341,7 @@ export const home = S.Factory.Home({
             { label: "Issues", url: "https://smithers.sh/evmts/guillotine/issues" },
             { label: "Pull requests", url: "https://smithers.sh/evmts/guillotine/pulls" },
             { label: "Engineering Wiki", url: "https://smithers.sh/evmts/guillotine/-/wiki" },
-            { label: "Lighthouse Backpressure Audit", url: "https://guillotine.tevm.sh/audit.html" },
+            { label: "Automated CI Scorecard", url: "https://guillotine.tevm.sh/audit.html" },
             { label: "Contributing guide", url: "https://guillotine.tevm.sh/contributing" }
           ]
         },
@@ -363,7 +363,7 @@ export const home = S.Factory.Home({
           install: "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
           actions: [
             { label: "Read Docs", url: "https://guillotine.tevm.sh" },
-            { label: "Audit Report", url: "https://guillotine.tevm.sh/audit.html" },
+            { label: "CI Scorecard", url: "https://guillotine.tevm.sh/audit.html" },
             { label: "Wiki and History", url: "https://guillotine.tevm.sh/wiki.html" }
           ],
           announcement: {
@@ -501,7 +501,7 @@ export const home = S.Factory.Home({
             { label: "Public MCP Endpoint", url: "https://smithers.sh/evmts/guillotine/mcp" },
             { label: "Engineering Wiki", url: "https://smithers.sh/evmts/guillotine/-/wiki" },
             { label: "Mythical History", url: "https://guillotine.tevm.sh/wiki.html#Mythical-History.md" },
-            { label: "Lighthouse Audit Report", url: "https://guillotine.tevm.sh/audit.html" },
+            { label: "Automated CI Scorecard", url: "https://guillotine.tevm.sh/audit.html" },
             { label: "Documentation", url: "https://guillotine.tevm.sh" },
             { label: "Telegram", url: "https://t.me/+ANThR9bHDLAwMjUx" },
             { label: "Twitter / X", url: "https://x.com/tevmtools" }

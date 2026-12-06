@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Guillotine Backpressure Audit Report</title>
-  <meta name="description" content="Chrome-Lighthouse-style backpressure, TigerStyle safety, formal verification, and Smithers Cloud trust audit report for evmts/guillotine." />
+  <title>Guillotine Automated CI Scorecard</title>
+  <meta name="description" content="Automated, machine-generated CI scorecard of backpressure, TigerStyle safety, formal verification, and Smithers Cloud trust checks for evmts/guillotine. Not a third-party security audit." />
   <style>
     :root {
       --bg: #f8f9fb;
@@ -436,7 +436,7 @@
       <div class="brand">
         <span class="brand-dot">G</span>
         <div>
-          <div>Guillotine Backpressure Audit</div>
+          <div>Guillotine Automated CI Scorecard</div>
           <div class="brand-meta">evmts/guillotine v0.1.1 | Zig 0.17.1 | OSAKA</div>
         </div>
       </div>
@@ -454,8 +454,9 @@
     <section class="card">
       <div class="hero-top">
         <div class="hero-title">
-          <h1>Lighthouse Backpressure Scorecard</h1>
+          <h1>Automated CI Scorecard</h1>
           <p>Continuous safety, TigerStyle, modularity, formal verification, documentation, and Smithers Cloud trust diagnostics measured directly from repository source and CI policy.</p>
+          <p><strong>This is a machine-generated report from automated CI checks. It is not a security audit by a third-party auditing firm.</strong></p>
         </div>
         <div class="composite-wrap">
           <svg class="lh-gauge-svg lh-band-average" width="92" height="92" viewBox="0 0 120 120" aria-hidden="true">
@@ -466,7 +467,7 @@
           <div class="composite-meta">
             <span class="composite-label">Composite Score</span>
             <span class="composite-stats">17 pass | 4 warn | 2 fail</span>
-            <span class="composite-stats">11 flows | 8 wiki pages</span>
+            <span class="composite-stats">13 flows | 8 wiki pages</span>
           </div>
         </div>
       </div>
@@ -496,8 +497,8 @@
       <a class="lh-gauge-card" href="#cat-footprint" data-category="footprint">
         <svg class="lh-gauge-svg lh-band-fail" width="96" height="96" viewBox="0 0 120 120" aria-hidden="true">
     <circle class="lh-gauge-base" cx="60" cy="60" r="48" />
-    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="190.00" transform="rotate(-90 60 60)" />
-    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">37</text>
+    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="186.99" transform="rotate(-90 60 60)" />
+    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">38</text>
   </svg>
         <div class="lh-gauge-label">Footprint &amp; Modularity</div>
         <div class="lh-gauge-sub">2 audits</div>
@@ -549,17 +550,6 @@
         </div>
         <div class="opp-list">
           
-            <a class="opp-row" href="#metric-style-line-length">
-              <div class="opp-meta">
-                <span class="opp-cat">style</span>
-                <span class="opp-name">line-length (56 items)</span>
-              </div>
-              <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:100%"></div>
-              </div>
-              <div class="opp-gain">+4 pts</div>
-            </a>
-
             <a class="opp-row" href="#metric-safety-rust-unsafe-blocks">
               <div class="opp-meta">
                 <span class="opp-cat">safety</span>
@@ -582,15 +572,26 @@
               <div class="opp-gain">+4 pts</div>
             </a>
 
+            <a class="opp-row" href="#metric-style-line-length">
+              <div class="opp-meta">
+                <span class="opp-cat">style</span>
+                <span class="opp-name">line-length (56 items)</span>
+              </div>
+              <div class="opp-bar-wrap">
+                <div class="opp-bar" style="width:100%"></div>
+              </div>
+              <div class="opp-gain">+4 pts</div>
+            </a>
+
             <a class="opp-row" href="#metric-style-function-length">
               <div class="opp-meta">
                 <span class="opp-cat">style</span>
                 <span class="opp-name">function-length (26 items)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:100%"></div>
+                <div class="opp-bar" style="width:75%"></div>
               </div>
-              <div class="opp-gain">+4 pts</div>
+              <div class="opp-gain">+3 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -740,7 +741,7 @@
           <div class="kpi-box">
             <div class="kpi-label">Lean Diff Vectors</div>
             <div class="kpi-val lh-text-pass">116,384 / 116,384</div>
-            <div class="kpi-sub">Inline Zig tests 97.70%</div>
+            <div class="kpi-sub">Inline Zig tests 97.90%</div>
           </div>
         </div>
       </section>
@@ -817,7 +818,7 @@
       <div class="changes-grid"><div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">safety/zig-assertion-density</span>
-              <span class="change-val">0.87 -&gt; 0.49</span>
+              <span class="change-val">0.87 -&gt; 0.48</span>
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
@@ -1007,7 +1008,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">218 / 219 pass</span>
+                <span class="metric-pill lh-text-pass">235 / 236 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
@@ -1037,14 +1038,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
+                <span class="metric-pill lh-text-pass">236 / 236 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 236 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -1058,14 +1059,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
+                <span class="metric-pill lh-text-pass">236 / 236 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 236 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -1079,7 +1080,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">0.49</span>
+                <span class="metric-pill lh-text-average">0.48</span>
                 <span class="metric-target">Target &gt;= 25</span>
                 <span class="metric-weight">w1</span>
                 <span class="metric-score lh-pill-average">52</span>
@@ -1172,18 +1173,18 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">245 / 245 pass</span>
+                <span class="metric-pill lh-text-pass">262 / 262 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 245 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 262 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
-          <details class="audit-item" id="metric-style-function-length" data-band="average" data-search="style function-length function length keep every production zig runtime function at or below 70 lines (tigerstyle limit), decompose large handlers. src/tracer/minimal_frame.zig src/log.zig src/preprocessor/dispatch_pretty_print.zig src/jit/x86_64_lower.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch_opcode_data.zig src/tx_runner.zig src/layer2/evm_host.zig src/bytecode/bytecode_bench_simple.zig src/frame/frame_handlers.zig src/trie/hash_builder_complete.zig src/jit/x86_64_codegen.zig src/jit/ops.zig src/tracer/tracer.zig src/evm_c_api.zig src/layer2/arbitrum/host_frame.zig src/modules.build.zig src/jit/analysis.zig src/layer2/executor.zig src/jit/fast_paths.zig src/provider/config.zig src/evmc_c_api.zig src/evm_c_api_block.zig src/provider/provider.zig src/trie/proof.zig src/provider/transport/json_rpc.zig" open>
+          <details class="audit-item" id="metric-style-function-length" data-band="average" data-search="style function-length function length keep every production zig runtime function at or below 70 lines (tigerstyle limit), decompose large handlers. src/tracer/minimal_frame.zig src/log.zig src/preprocessor/dispatch_pretty_print.zig src/jit/x86_64_lower.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch_opcode_data.zig src/tx_runner.zig src/layer2/evm_host.zig src/bytecode/bytecode_bench_simple.zig src/frame/frame_handlers.zig src/trie/hash_builder_complete.zig src/jit/x86_64_codegen.zig src/jit/ops.zig src/modules.build.zig src/tracer/tracer.zig src/evm_c_api.zig src/layer2/arbitrum/host_frame.zig src/jit/analysis.zig src/layer2/executor.zig src/trie/proof.zig src/jit/fast_paths.zig src/provider/config.zig src/evmc_c_api.zig src/evm_c_api_block.zig src/provider/provider.zig src/provider/transport/json_rpc.zig" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-average" title="Needs improvement (50 to 89)" aria-label="Average"></span>
@@ -1193,10 +1194,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">104</span>
+                <span class="metric-pill lh-text-average">103</span>
                 <span class="metric-target">Target &lt;= 70</span>
                 <span class="metric-weight">w2</span>
-                <span class="metric-score lh-pill-average">79</span>
+                <span class="metric-score lh-pill-average">80</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1269,6 +1270,11 @@
                           <td>emitBinary() is 124 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
+                          <td class="mono">src/modules.build.zig</td>
+                          <td class="mono">118</td>
+                          <td>createModules() is 118 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
                           <td class="mono">src/tracer/tracer.zig</td>
                           <td class="mono">117</td>
                           <td>recordFusedSteps() is 117 lines (TigerStyle limit 70)</td>
@@ -1284,11 +1290,6 @@
                           <td>runAt() is 110 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/modules.build.zig</td>
-                          <td class="mono">106</td>
-                          <td>createModules() is 106 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
                           <td class="mono">src/jit/analysis.zig</td>
                           <td class="mono">104</td>
                           <td>analyze() is 104 lines (TigerStyle limit 70)</td>
@@ -1297,6 +1298,11 @@
                           <td class="mono">src/layer2/executor.zig</td>
                           <td class="mono">103</td>
                           <td>execute() is 103 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/trie/proof.zig</td>
+                          <td class="mono">103</td>
+                          <td>verify_path() is 103 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/jit/fast_paths.zig</td>
@@ -1324,11 +1330,6 @@
                           <td>call() is 82 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/trie/proof.zig</td>
-                          <td class="mono">73</td>
-                          <td>verify_path() is 73 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
                           <td class="mono">src/provider/transport/json_rpc.zig</td>
                           <td class="mono">71</td>
                           <td>from_json() is 71 lines (TigerStyle limit 70)</td>
@@ -1348,10 +1349,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">163 / 219 pass</span>
+                <span class="metric-pill lh-text-average">180 / 236 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w1</span>
-                <span class="metric-score lh-pill-average">74</span>
+                <span class="metric-score lh-pill-average">76</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1371,7 +1372,7 @@
 <tr>
                           <td class="mono">src/block/speculative_db.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 496: 131 chars (limit 120)</td>
+                          <td>line 495: 131 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/bytecode/bytecode.zig</td>
@@ -1481,7 +1482,7 @@
 <tr>
                           <td class="mono">src/instructions/handlers_system.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 91: 128 chars (limit 120)</td>
+                          <td>line 157: 123 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/instructions/keccak_cache.zig</td>
@@ -1573,14 +1574,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
+                <span class="metric-pill lh-text-pass">236 / 236 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w1</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 236 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
         </div>
@@ -1591,8 +1592,8 @@
           <div class="cat-header-left">
             <svg class="lh-gauge-svg lh-band-fail" width="64" height="64" viewBox="0 0 120 120" aria-hidden="true">
     <circle class="lh-gauge-base" cx="60" cy="60" r="48" />
-    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="190.00" transform="rotate(-90 60 60)" />
-    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">37</text>
+    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="186.99" transform="rotate(-90 60 60)" />
+    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">38</text>
   </svg>
             <div>
               <h2>Footprint &amp; Modularity</h2>
@@ -1600,12 +1601,12 @@
             </div>
           </div>
           <div class="cat-header-meta">
-            <span class="cat-score-chip lh-pill-fail">37 / 100</span>
+            <span class="cat-score-chip lh-pill-fail">38 / 100</span>
           </div>
         </div>
         <div class="audit-list">
           
-          <details class="audit-item" id="metric-footprint-file-lines" data-band="fail" data-search="footprint file-lines file lines keep production zig files focused and under 500 lines, split monolithic modules like src/evm.zig. src/evm.zig src/storage/database.zig src/jit/x86_64_lower.zig src/tracer/minimal_frame.zig src/layer2/evm_host.zig src/evm_c_api.zig src/bytecode/bytecode.zig src/instructions/handlers_system.zig src/eips_and_hardforks/eips.zig src/frame/tco_tier0.zig src/instructions/handlers_storage.zig src/instructions/handlers_context.zig src/tracer/tracer.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch.zig src/memory/memory.zig src/jit/evm_bridge.zig src/frame/call_params.zig src/storage/journal.zig src/trie/trie.zig src/tracer/minimal_evm.zig src/core/verified_ops.zig src/jit/x86_64_codegen.zig src/frame/call_result.zig src/tx_runner.zig src/stack/stack.zig src/instructions/handlers_arithmetic.zig src/instructions/handlers_memory.zig src/preprocessor/dispatch_pretty_print.zig src/jit/lower.zig src/storage/access_list.zig src/layer2/base/native/b20_token.zig src/trie/hash_builder_complete.zig src/instructions/handlers_jump.zig src/jit/fast_paths.zig src/jit/x86_64_emitter.zig src/evm_c_api_block.zig src/provider/config.zig src/bytecode/bytecode_c.zig src/provider/transport/http_simple.zig" open>
+          <details class="audit-item" id="metric-footprint-file-lines" data-band="fail" data-search="footprint file-lines file lines keep production zig files focused and under 500 lines, split monolithic modules like src/evm.zig. src/evm.zig src/storage/database.zig src/jit/x86_64_lower.zig src/tracer/minimal_frame.zig src/layer2/evm_host.zig src/evm_c_api.zig src/bytecode/bytecode.zig src/instructions/handlers_system.zig src/eips_and_hardforks/eips.zig src/frame/tco_tier0.zig src/instructions/handlers_storage.zig src/instructions/handlers_context.zig src/tracer/tracer.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch.zig src/memory/memory.zig src/jit/evm_bridge.zig src/frame/call_params.zig src/storage/journal.zig src/trie/trie.zig src/tracer/minimal_evm.zig src/core/verified_ops.zig src/jit/x86_64_codegen.zig src/frame/call_result.zig src/tx_runner.zig src/stack/stack.zig src/instructions/handlers_arithmetic.zig src/instructions/handlers_memory.zig src/preprocessor/dispatch_pretty_print.zig src/jit/lower.zig src/storage/access_list.zig src/layer2/base/native/b20_token.zig src/trie/hash_builder_complete.zig src/instructions/handlers_jump.zig src/jit/fast_paths.zig src/jit/x86_64_emitter.zig src/evm_c_api_block.zig src/provider/config.zig src/trie/proof.zig src/bytecode/bytecode_c.zig" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-fail" title="Fail (0 to 49)" aria-label="Fail"></span>
@@ -1615,10 +1616,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-fail">1303</span>
+                <span class="metric-pill lh-text-fail">1248</span>
                 <span class="metric-target">Target &lt;= 500</span>
                 <span class="metric-weight">w2</span>
-                <span class="metric-score lh-pill-fail">45</span>
+                <span class="metric-score lh-pill-fail">47</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1627,12 +1628,12 @@
                   <tbody>
                     <tr>
                           <td class="mono">src/evm.zig</td>
-                          <td class="mono">9278</td>
+                          <td class="mono">9301</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/storage/database.zig</td>
-                          <td class="mono">3950</td>
+                          <td class="mono">3961</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1662,7 +1663,7 @@
                         </tr>
 <tr>
                           <td class="mono">src/instructions/handlers_system.zig</td>
-                          <td class="mono">2185</td>
+                          <td class="mono">2192</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1816,13 +1817,13 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/bytecode/bytecode_c.zig</td>
-                          <td class="mono">878</td>
+                          <td class="mono">src/trie/proof.zig</td>
+                          <td class="mono">905</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/provider/transport/http_simple.zig</td>
-                          <td class="mono">876</td>
+                          <td class="mono">src/bytecode/bytecode_c.zig</td>
+                          <td class="mono">878</td>
                           <td>Exceeds target</td>
                         </tr>
                   </tbody>
@@ -1830,7 +1831,7 @@
             </div>
           </details>
 
-          <details class="audit-item" id="metric-footprint-subsystem-size" data-band="fail" data-search="footprint subsystem-size subsystem size keep each src/ subsystem compact and modular, split sprawling subsystems into cohesive packages. src/(root) src/layer2 src/instructions src/jit src/storage src/frame src/tracer src/bytecode src/preprocessor src/eips_and_hardforks src/block src/trie src/provider src/core src/memory" open>
+          <details class="audit-item" id="metric-footprint-subsystem-size" data-band="fail" data-search="footprint subsystem-size subsystem size keep each src/ subsystem compact and modular, split sprawling subsystems into cohesive packages. src/(root) src/layer2 src/instructions src/jit src/storage src/frame src/tracer src/bytecode src/preprocessor src/eips_and_hardforks src/block src/trie src/provider src/core src/memory src/chains" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-fail" title="Fail (0 to 49)" aria-label="Fail"></span>
@@ -1852,7 +1853,7 @@
                   <tbody>
                     <tr>
                           <td class="mono">src/(root)</td>
-                          <td class="mono">869933</td>
+                          <td class="mono">874037</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1862,7 +1863,7 @@
                         </tr>
 <tr>
                           <td class="mono">src/instructions</td>
-                          <td class="mono">638704</td>
+                          <td class="mono">639001</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1872,12 +1873,12 @@
                         </tr>
 <tr>
                           <td class="mono">src/storage</td>
-                          <td class="mono">493829</td>
+                          <td class="mono">494439</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/frame</td>
-                          <td class="mono">394397</td>
+                          <td class="mono">394713</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1902,12 +1903,12 @@
                         </tr>
 <tr>
                           <td class="mono">src/block</td>
-                          <td class="mono">173246</td>
+                          <td class="mono">173206</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/trie</td>
-                          <td class="mono">152553</td>
+                          <td class="mono">154428</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1923,6 +1924,11 @@
 <tr>
                           <td class="mono">src/memory</td>
                           <td class="mono">120623</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/chains</td>
+                          <td class="mono">104499</td>
                           <td>Exceeds target</td>
                         </tr>
                   </tbody>
@@ -2024,7 +2030,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">97.70</span>
+                <span class="metric-pill lh-text-pass">97.90</span>
                 <span class="metric-target">Target &gt;= 95</span>
                 <span class="metric-weight">w1.5</span>
                 <span class="metric-score lh-pill-pass">92</span>
@@ -2066,14 +2072,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">34 / 34 pass</span>
+                <span class="metric-pill lh-text-pass">36 / 36 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 34 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 36 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -2087,14 +2093,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">18 / 18 pass</span>
+                <span class="metric-pill lh-text-pass">19 / 19 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w1</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 18 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 19 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
         </div>
@@ -2213,25 +2219,25 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">12 / 12 pass</span>
+                <span class="metric-pill lh-text-pass">14 / 14 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 12 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 14 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
         </div>
       </section>
 
     <footer class="footer">
-      Generated 2026-12-05T23:43:20.437Z by .smithers/reports/audit.mjs from Uphill telemetry and Smithers Cloud factory projections.
+      Generated 2026-12-06T16:08:19.145Z by .smithers/reports/audit.mjs from Uphill telemetry and Smithers Cloud factory projections.
     </footer>
   </main>
 
-  <script id="audit-summary-data" type="application/json">{"repository":"evmts/guillotine","version":"0.1.1","compositeScore":86,"generatedAt":"2026-12-05T23:43:20.437Z","categories":[{"name":"safety","title":"Safety & TigerStyle","score":90},{"name":"style","title":"Style & Limits","score":89},{"name":"footprint","title":"Footprint & Modularity","score":37},{"name":"verification","title":"Verification & Tests","score":98},{"name":"documentation","title":"Documentation","score":100},{"name":"factory","title":"Factory & Trust","score":100}]}</script>
+  <script id="audit-summary-data" type="application/json">{"repository":"evmts/guillotine","version":"0.1.1","compositeScore":86,"generatedAt":"2026-12-06T16:08:19.145Z","categories":[{"name":"safety","title":"Safety & TigerStyle","score":90},{"name":"style","title":"Style & Limits","score":89},{"name":"footprint","title":"Footprint & Modularity","score":38},{"name":"verification","title":"Verification & Tests","score":98},{"name":"documentation","title":"Documentation","score":100},{"name":"factory","title":"Factory & Trust","score":100}]}</script>
   <script>
     (function () {
       const root = document.documentElement;

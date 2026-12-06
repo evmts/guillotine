@@ -37,7 +37,7 @@
               "url": "https://smithers.sh/evmts/guillotine/-/wiki"
             },
             {
-              "label": "Lighthouse Audit Report",
+              "label": "Automated CI Scorecard",
               "url": "https://guillotine.tevm.sh/audit.html"
             },
             {
@@ -113,7 +113,7 @@
               "url": "https://smithers.sh/evmts/guillotine/-/wiki"
             },
             {
-              "label": "Lighthouse Backpressure Audit",
+              "label": "Automated CI Scorecard",
               "url": "https://guillotine.tevm.sh/audit.html"
             },
             {
@@ -144,7 +144,7 @@
               "url": "https://guillotine.tevm.sh"
             },
             {
-              "label": "Audit Report",
+              "label": "CI Scorecard",
               "url": "https://guillotine.tevm.sh/audit.html"
             },
             {
@@ -315,7 +315,7 @@
               "url": "https://guillotine.tevm.sh/wiki.html#Mythical-History.md"
             },
             {
-              "label": "Lighthouse Audit Report",
+              "label": "Automated CI Scorecard",
               "url": "https://guillotine.tevm.sh/audit.html"
             },
             {

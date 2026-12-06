@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Guillotine Lighthouse Backpressure Audit Generator
+ * Guillotine Automated CI Scorecard Generator
  *
  * Reads Uphill telemetry (.uphill/report.json), Smithers Cloud factory
  * projections (.smithers/factory.json, .smithers/home.json), wiki metadata,
@@ -501,8 +501,8 @@ export function renderAuditHtml(model) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Guillotine Backpressure Audit Report</title>
-  <meta name="description" content="Chrome-Lighthouse-style backpressure, TigerStyle safety, formal verification, and Smithers Cloud trust audit report for evmts/guillotine." />
+  <title>Guillotine Automated CI Scorecard</title>
+  <meta name="description" content="Automated, machine-generated CI scorecard of backpressure, TigerStyle safety, formal verification, and Smithers Cloud trust checks for evmts/guillotine. Not a third-party security audit." />
   <style>
     :root {
       --bg: #f8f9fb;
@@ -934,7 +934,7 @@ export function renderAuditHtml(model) {
       <div class="brand">
         <span class="brand-dot">G</span>
         <div>
-          <div>Guillotine Backpressure Audit</div>
+          <div>Guillotine Automated CI Scorecard</div>
           <div class="brand-meta">${esc(model.repository)} v${esc(model.version)} | Zig ${esc(model.zigVersion)} | ${esc(model.hardfork)}</div>
         </div>
       </div>
@@ -952,8 +952,9 @@ export function renderAuditHtml(model) {
     <section class="card">
       <div class="hero-top">
         <div class="hero-title">
-          <h1>Lighthouse Backpressure Scorecard</h1>
+          <h1>Automated CI Scorecard</h1>
           <p>Continuous safety, TigerStyle, modularity, formal verification, documentation, and Smithers Cloud trust diagnostics measured directly from repository source and CI policy.</p>
+          <p><strong>This is a machine-generated report from automated CI checks. It is not a security audit by a third-party auditing firm.</strong></p>
         </div>
         <div class="composite-wrap">
           ${renderGaugeSvg(model.compositeScore, model.compositeBand, 92)}
