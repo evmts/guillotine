@@ -27,7 +27,7 @@ Guillotine is financial execution infrastructure where a consensus bug or crash 
 5. **Documentation**: Zero broken local links across root docs, `docs/`, and `.smithers/wiki/`, plus `README.md` coverage for every `src/` subsystem.
 6. **Smithers Factory**: Valid factory/home projections, shared cloud cache trust separation, Engineering Wiki freshness, release version lockstep, and workflow capability hygiene.
 
-Run `uphill --compact` locally or generate the interactive Lighthouse HTML dashboard with `node .smithers/reports/audit.mjs --write` (published to `https://guillotine.tevm.sh/audit.html`).
+Run `uphill --compact` locally or generate the interactive CI Scorecard dashboard (machine-generated, not a third-party audit) with `node .smithers/reports/audit.mjs --write` (published to `https://guillotine.tevm.sh/audit.html`).
 
 ## Related Pages
 

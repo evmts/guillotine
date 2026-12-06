@@ -12,7 +12,7 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 | Cloud Workflows | `.smithers/workflows/*.ts` | QuickJS-safe workflows for CI, Uphill audit, wiki refresh, and release readiness |
 | Agent Flows | `.smithers/flows/**/flow.mdx` | Bounded review, repro, PoC, PR triage, wiki refresh, release check, and playground execution flows |
 | EVM Playground | `.smithers/playground/` | CSP-hardened interactive bytecode analyzer and sandboxed runner |
-| Lighthouse Audit Report | `.smithers/reports/audit.mjs` | Renders Uphill backpressure telemetry into `docs/public/audit.html` and `.smithers/reports/lighthouse-audit.html` |
+| Automated CI Scorecard | `.smithers/reports/audit.mjs` | Renders Uphill backpressure telemetry into `docs/public/audit.html` and `.smithers/reports/lighthouse-audit.html` |
 | Engineering Wiki & History | `.smithers/wiki/` | Obsidian-compatible knowledge base, `Mythical-History.md`, feed validator, and `docs/public/wiki.html` |
 | Cloud MCP & One-Time Auth | `.smithers/mcp/`, `scripts/smithers-auth.mjs` | Live MCP verification, PKCE S256 BYOA attach claim/redeem (mode-`0600`), and attenuated sandbox env isolation |
 

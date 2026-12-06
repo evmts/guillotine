@@ -36,7 +36,7 @@ We actively encourage non-maintainers and external contributors to run builds, t
 
 - **Maintainer**: New branch action (`b`), live triage and PR board, TODO and changeset stack, recent factory runs, and operations links.
 - **Contributor**: Local verification commands, 4-step contribution workflow, public TODO stack, featured flows, and workspace prompt.
-- **Viewer (`everyone`)**: Public showcase hero, runnable Zig example, verified EEST/benchmark/proof stats, ecosystem cards, releases, MCP endpoint, Wiki, Mythical History, and Lighthouse Audit Report.
+- **Viewer (`everyone`)**: Public showcase hero, runnable Zig example, verified EEST/benchmark/proof stats, ecosystem cards, releases, MCP endpoint, Wiki, Mythical History, and the automated CI Scorecard.
 
 ## Automated Releases and Docs Publishing
 
