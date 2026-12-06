@@ -21,6 +21,12 @@
 //!   9. `fuzzJitRunGuardFallback`: `RunGuard` / `JitContext` with random `instruction_budget`,
 //!      `replay_exceptional_halts`, and nulled `keccak256`/`HostHelpers` verifying exact
 //!      `.fallback` state restoration.
+//!  10. `fuzzJitSkiRentalAdmission`: `jit.jit_cache.Cache` online Ski-Rental admission
+//!      (`.self_gas` and `.ski_rental_ticks`), `recordWork`, pins/unpins, evictions, decay,
+//!      hash collisions, and EVM differential parity across repeated calls.
+//!  11. `fuzzJitAuditRecorderAndStaticProfile`: `jit.audit` (`StaticProfile`,
+//!      `analyzeStaticOpcodes`, `profileContractWithPool`, `AuditRecorder`) invariants plus
+//!      `enable_jit_audit = true` vs `false` EVM differential parity.
 
 const std = @import("std");
 const evm = @import("evm");
@@ -44,6 +50,31 @@ const Tier1FusionOffVm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion =
 const Tier2JitVm = evm.Evm(.{ .enable_jit = true, .jit_hot_threshold = 0, .eips = .{ .hardfork = .OSAKA } });
 const jit = Tier2JitVm.JitBridge.jit;
 const Tier2JitKeccakCacheVm = evm.Evm(.{ .enable_jit = true, .jit_hot_threshold = 0, .enable_keccak_cache = true, .eips = .{ .hardfork = .OSAKA } });
+const Tier2SkiGasVm = evm.Evm(.{
+    .enable_jit = true,
+    .jit_hot_threshold = 2,
+    .jit_admission = .self_gas,
+    .jit_min_code_bytes = 16,
+    .jit_gas_min = 500,
+    .jit_gas_per_byte = 4,
+    .jit_compile_floor_bytes = 16,
+    .eips = .{ .hardfork = .OSAKA },
+});
+const Tier2SkiTicksVm = evm.Evm(.{
+    .enable_jit = true,
+    .jit_hot_threshold = 2,
+    .jit_admission = .ski_rental_ticks,
+    .jit_min_code_bytes = 16,
+    .jit_ski_mult_x10 = 10,
+    .jit_compile_floor_bytes = 16,
+    .eips = .{ .hardfork = .OSAKA },
+});
+const Tier2JitAuditOnVm = evm.Evm(.{
+    .enable_jit = true,
+    .jit_hot_threshold = 0,
+    .enable_jit_audit = true,
+    .eips = .{ .hardfork = .OSAKA },
+});
 const TracedVm = evm.Evm(.{
     .enable_cold_tier0 = false,
     .enable_fusion = false,
@@ -153,6 +184,72 @@ fn runVm(
     defer vm.deinit();
 
     const params = Vm.CallParams{
+        .call = .{
+            .caller = CALLER,
+            .to = CONTRACT_A,
+            .value = value,
+            .input = calldata,
+            .gas = gas_limit,
+        },
+    };
+
+    var last_snap: ?Snapshot = null;
+    errdefer if (last_snap) |*s| s.deinit(allocator);
+
+    const runs = @max(repeat_calls, 1);
+    for (0..runs) |_| {
+        if (last_snap) |*prev| prev.deinit(allocator);
+        last_snap = null;
+        var res = vm.call(params);
+        defer res.deinit(allocator);
+
+        var snap = Snapshot{
+            .success = res.success,
+            .reverted = res.reverted,
+            .gas_left = res.gas_left,
+            .output = try allocator.dupe(u8, res.output),
+            .log_count = res.logs.len,
+            .slots_a = undefined,
+            .slots_b = undefined,
+        };
+        errdefer snap.deinit(allocator);
+        for (0..4) |k| {
+            snap.slots_a[k] = try db.get_storage(CONTRACT_A.bytes, k);
+            snap.slots_b[k] = try db.get_storage(CONTRACT_B.bytes, k);
+        }
+        last_snap = snap;
+    }
+    return last_snap.?;
+}
+
+fn runVmWithAudit(
+    allocator: std.mem.Allocator,
+    recorder: *jit.audit.AuditRecorder,
+    code_a: []const u8,
+    code_b: []const u8,
+    calldata: []const u8,
+    gas_limit: u64,
+    value: u256,
+    seed_byte: u8,
+    repeat_calls: usize,
+) !Snapshot {
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const init_slot0: u256 = if ((seed_byte & 1) == 1) @as(u256, seed_byte) + 1 else 0;
+    try setupWorld(&db, code_a, code_b, init_slot0);
+
+    const block_info = makeBlockInfo(seed_byte);
+    const tx_ctx = TransactionContext{
+        .gas_limit = @max(gas_limit, 100_000),
+        .coinbase = BENEFICIARY,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+    var vm = try Tier2JitAuditOnVm.init(allocator, &db, block_info, tx_ctx, 1, CALLER);
+    defer vm.deinit();
+    vm.jit_audit = recorder;
+
+    const params = Tier2JitAuditOnVm.CallParams{
         .call = .{
             .caller = CALLER,
             .to = CONTRACT_A,
@@ -1185,6 +1282,494 @@ pub fn fuzzJitRunGuardFallback(_: void, input: []const u8) anyerror!void {
 }
 
 // =============================================================================
+// 10. JIT Ski-Rental Admission Fuzzer
+// =============================================================================
+
+pub fn fuzzJitSkiRentalAdmission(_: void, input: []const u8) anyerror!void {
+    if (input.len < 6) return;
+    const allocator = fuzz_alloc.get();
+
+    // Part A: Fuzz jit.jit_cache.Cache with online Ski-Rental admission (.self_gas / .ski_rental_ticks).
+    const capacity: usize = 1 + @as(usize, input[0] % 8);
+    const hot_threshold: u32 = 1 + @as(u32, input[1] % 4);
+    const admission: jit.AdmissionPolicy = if ((input[2] & 1) == 0) .self_gas else .ski_rental_ticks;
+    const content_addressed: bool = (input[2] & 2) != 0;
+    const record_compile_timing: bool = (input[2] & 4) != 0;
+    const min_code_bytes: u32 = switch ((input[2] >> 3) & 3) {
+        0 => 0,
+        1 => 16,
+        2 => 32,
+        else => 64,
+    };
+    const gas_min: u64 = 256 + @as(u64, input[3]) * 64;
+    const gas_per_byte: u64 = @as(u64, input[4] & 0x3F);
+    const ski_mult_x10: u32 = 1 + @as(u32, input[4] >> 2);
+    const compile_floor_bytes: u32 = 16 + @as(u32, input[5] & 0x3F) * 4;
+    const decay_interval: u32 = 4 + @as(u32, input[5] >> 2);
+
+    var cache = try jit.jit_cache.AssemblyCache.init(allocator, .{
+        .capacity = capacity,
+        .hot_threshold = hot_threshold,
+        .admission = admission,
+        .min_code_bytes = min_code_bytes,
+        .gas_min = gas_min,
+        .gas_per_byte = gas_per_byte,
+        .ski_mult_x10 = ski_mult_x10,
+        .compile_floor_bytes = compile_floor_bytes,
+        .content_addressed = content_addressed,
+        .record_compile_timing = record_compile_timing,
+    });
+    defer cache.deinit();
+    cache.decay_interval = decay_interval;
+
+    const forks = [_]jit.Options{
+        jit.Options.forFork(.tangerine_whistle),
+        jit.Options.forFork(.spurious_dragon),
+        jit.Options.forFork(.cancun),
+        jit.Options.forFork(.osaka),
+    };
+
+    const PinRec = struct {
+        prog: *const jit.Assembly,
+        hash: [32]u8,
+        code: [80]u8,
+        code_len: usize,
+        opts: jit.Options,
+    };
+    var pinned: [8]?PinRec = @splat(null);
+    defer {
+        for (&pinned) |*slot| {
+            if (slot.*) |rec| {
+                cache.unpin(rec.prog);
+                slot.* = null;
+            }
+        }
+    }
+
+    var i: usize = 6;
+    while (i + 2 < input.len and i < 512) : (i += 3) {
+        const op = input[i];
+        const arg = input[i + 1];
+        const work_arg = input[i + 2];
+
+        // Intentional 64-bit tag collisions (id % 3 shares prefix).
+        const id: u8 = arg % 16;
+        var hash: [32]u8 = @splat(id);
+        std.mem.writeInt(u64, hash[0..8], @as(u64, id % 3), .little);
+        const opts = forks[(op >> 5) % forks.len];
+
+        var code_buf: [80]u8 = @splat(0x00);
+        var code_len: usize = 16 + @as(usize, id % 5) * 16;
+        if (id == 15) {
+            // Ineligible code (SLOAD without stateful=true) above max min_code_bytes.
+            code_buf[0] = 0x60;
+            code_buf[1] = 0x00;
+            code_buf[2] = 0x54;
+            code_buf[3] = 0x00;
+            code_len = 72;
+        } else if (id == 14) {
+            // Tiny stub below min_code_bytes when min_code_bytes >= 16.
+            code_buf[0] = 0x60;
+            code_buf[1] = 0x01;
+            code_buf[2] = 0x50;
+            code_buf[3] = 0x00;
+            code_len = 4;
+        } else {
+            code_buf[0] = 0x60;
+            code_buf[1] = id;
+            code_buf[2] = 0x50;
+            code_buf[3] = 0x00;
+        }
+        const code = code_buf[0..code_len];
+
+        switch (op & 0x07) {
+            0, 1 => { // lookupWith
+                const prev_compiles = cache.compiles;
+                const got = try cache.lookupWith(&hash, code, opts);
+                if (id == 15) try std.testing.expect(got == null);
+                if (min_code_bytes > 0 and code_len < min_code_bytes) {
+                    try std.testing.expect(got == null);
+                }
+                if (cache.compiles > prev_compiles and min_code_bytes > 0) {
+                    try std.testing.expect(code_len >= min_code_bytes);
+                }
+                if (got) |prog| {
+                    if ((op & 0x08) != 0) {
+                        for (&pinned) |*slot| {
+                            if (slot.* == null) {
+                                cache.pin(prog);
+                                slot.* = .{
+                                    .prog = prog,
+                                    .hash = hash,
+                                    .code = code_buf,
+                                    .code_len = code_len,
+                                    .opts = opts,
+                                };
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+            2, 3, 4 => { // recordWork (normal, preemption spike, saturation boundaries)
+                const self_gas: u64 = switch (work_arg % 6) {
+                    0 => 0,
+                    1 => 100 + @as(u64, work_arg) * 8,
+                    2 => 5_000 + @as(u64, work_arg) * 256,
+                    3 => 550_000, // crosses cold bootstrap 500k gas threshold
+                    4 => 10, // tiny gas paired with huge ticks (preemption spike)
+                    else => std.math.maxInt(u64), // saturation / no-wrap test
+                };
+                const self_ticks: u64 = switch ((work_arg >> 2) % 5) {
+                    0 => 0,
+                    1 => 1 + @as(u64, work_arg) * 32,
+                    2 => 10_000 + @as(u64, work_arg) * 4_096,
+                    3 => 1_000_000_000,
+                    else => std.math.maxInt(u64), // saturation / no-wrap test
+                };
+                cache.recordWork(&hash, code.len, opts, self_gas, self_ticks);
+            },
+            5 => { // Verify a pinned entry was never evicted
+                const p_idx = arg % pinned.len;
+                if (pinned[p_idx]) |rec| {
+                    const again = try cache.lookupWith(&rec.hash, rec.code[0..rec.code_len], rec.opts);
+                    try std.testing.expect(again != null);
+                    try std.testing.expectEqual(rec.prog, again.?);
+                }
+            },
+            6 => { // Unpin a slot
+                const p_idx = arg % pinned.len;
+                if (pinned[p_idx]) |rec| {
+                    cache.unpin(rec.prog);
+                    pinned[p_idx] = null;
+                }
+            },
+            else => { // Hash collision with different bytes / length
+                var alt_code: [20]u8 = @splat(0x00);
+                alt_code[0] = 0x60;
+                alt_code[1] = id ^ 0xFF;
+                alt_code[2] = 0x50;
+                alt_code[3] = 0x00;
+                _ = try cache.lookupWith(&hash, &alt_code, opts);
+            },
+        }
+
+        // Core cache & Ski-Rental invariants after every operation.
+        try std.testing.expect(cache.isConsistent());
+        try std.testing.expect(cache.compiled_count <= capacity);
+        try std.testing.expectEqual(cache.len(), cache.compiled_count);
+        try std.testing.expect(cache.compiles >= cache.evictions);
+        try std.testing.expectEqual(cache.compiled_count, cache.compiles - cache.evictions);
+        if (admission == .ski_rental_ticks and cache.compiles > 0) {
+            try std.testing.expect(cache.ticks_per_byte_q8 > 0);
+            try std.testing.expectEqual(@as(u32, @intCast(cache.compiles)), cache.cal_samples);
+        }
+        for (cache.entries[0..cache.count]) |entry| {
+            try std.testing.expect(entry.work_per_hit >= 1);
+            if (min_code_bytes > 0) {
+                try std.testing.expect(entry.code_len >= min_code_bytes);
+            }
+        }
+    }
+
+    // Part B: EVM differential check (enable_jit=true with Ski-Rental vs enable_jit=false)
+    // across repeated calls to looping & straight-line contracts.
+    const seed_byte = input[0];
+    const gas_limit: u64 = 50_000 + @as(u64, input[1]) * 1_000;
+    const is_loop = (input[2] & 0x20) != 0;
+    const repeat_calls: usize = 3 + @as(usize, input[3] % 4); // 3..6 calls to trigger promotion
+
+    var code_a = std.ArrayList(u8).empty;
+    defer code_a.deinit(allocator);
+    if (is_loop) {
+        // Bounded loop + storage update (length > 16 bytes so eligible under jit_min_code_bytes=16).
+        const iters: u8 = 4 + (input[4] % 16);
+        try code_a.appendSlice(allocator, &.{
+            0x60, 0x00, 0x54, // acc = SLOAD(0)
+            0x60, iters, // n = iters
+            0x5B, // pc=5: JUMPDEST
+            0x80, 0x15, // ISZERO(n)
+            0x60, 0x18, 0x57, // PUSH1 24; JUMPI done
+            0x80, 0x82, 0x01, // acc + n
+            0x91, 0x50, // replace acc
+            0x60, 0x01, 0x90, 0x03, // n - 1
+            0x60, 0x05, 0x56, // JUMP 5
+            0x5B, // pc=24: done
+            0x50, // pop n
+            0x80, 0x60, 0x00, 0x55, // SSTORE(0, acc)
+            0x60, 0x00, 0x52, // MSTORE(0, acc)
+            0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+        });
+    } else {
+        // Straight-line arithmetic + storage + memory contract (>= 24 bytes).
+        const imm1 = input[4];
+        const imm2 = input[5];
+        try code_a.appendSlice(allocator, &.{
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x60, imm1, 0x01, // + imm1
+            0x60, imm2 | 1, 0x02, // * (imm2 | 1)
+            0x60, 0x00, 0x35, 0x18, // ^ CALLDATALOAD(0)
+            0x80, 0x60, 0x00, 0x55, // SSTORE(0, v)
+            0x60, 0x00, 0x52, // MSTORE(0, v)
+            0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+        });
+    }
+    const code_b = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const calldata = if (input.len > 32) input[0..32] else input;
+
+    var s_plain = try runVm(Tier1FusionOnVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, repeat_calls);
+    defer s_plain.deinit(allocator);
+    var s_ski_gas = try runVm(Tier2SkiGasVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, repeat_calls);
+    defer s_ski_gas.deinit(allocator);
+    var s_ski_ticks = try runVm(Tier2SkiTicksVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, repeat_calls);
+    defer s_ski_ticks.deinit(allocator);
+
+    try Snapshot.expectEqual(s_plain, s_ski_gas);
+    try Snapshot.expectEqual(s_plain, s_ski_ticks);
+}
+
+// =============================================================================
+// 11. JIT Audit Recorder & Static Profile Fuzzer
+// =============================================================================
+
+pub fn fuzzJitAuditRecorderAndStaticProfile(_: void, input: []const u8) anyerror!void {
+    if (input.len < 4) return;
+    const allocator = fuzz_alloc.get();
+
+    const mode = input[0] % 4;
+    const seed_byte = input[1];
+    const fork_sel = input[2] % 3;
+    const payload = input[3..];
+
+    // Part A: Fuzz StaticProfile / analyzeStaticOpcodes / profileContractWithPool
+    // on arbitrary random and structured bytecodes (truncated pushes, loops, dynamic jumps, host ops).
+    var code = std.ArrayList(u8).empty;
+    defer code.deinit(allocator);
+
+    switch (mode) {
+        0 => { // Raw arbitrary bytes (including truncated pushes, invalid opcodes)
+            const n = @min(payload.len, 512);
+            try code.appendSlice(allocator, payload[0..n]);
+        },
+        1 => { // Structured loop with JUMPDEST, ALU, memory, and backward JUMP
+            const iters: u8 = 1 + (if (payload.len > 0) payload[0] % 10 else 3);
+            try code.appendSlice(allocator, &.{
+                0x60, 0x01, 0x60, iters,
+                0x5B, // pc=4
+                0x80, 0x15, 0x60, 0x17, 0x57,
+                0x80, 0x82, 0x01, 0x80, 0x60, 0x00, 0x52,
+                0x91, 0x50, 0x60, 0x01, 0x90, 0x03,
+                0x60, 0x04, 0x56,
+                0x5B, // pc=26 (intentionally reachable or target)
+                0x50, 0x60, 0x20, 0x60, 0x00, 0xF3,
+            });
+            // Append fuzzer tail to exercise dead/reachable blocks.
+            const tail_len = @min(payload.len, 64);
+            try code.appendSlice(allocator, payload[0..tail_len]);
+        },
+        2 => { // Dynamic jumps + host ops (SLOAD, SSTORE, TLOAD, TSTORE, LOG, CALL, KECCAK, ENV)
+            try code.appendSlice(allocator, &.{
+                0x30, 0x50, // ADDRESS POP
+                0x38, 0x50, // CODESIZE POP
+                0x58, 0x50, // PC POP
+                0x5A, 0x50, // GAS POP
+                0x60, 0x00, 0x54, 0x60, 0x00, 0x55, // SLOAD SSTORE
+                0x60, 0x00, 0x5C, 0x60, 0x00, 0x5D, // TLOAD TSTORE
+                0x60, 0x20, 0x60, 0x00, 0x20, 0x50, // KECCAK256 POP
+                0x60, 0x20, 0x60, 0x00, 0xA0, // LOG0
+                0x60, 0x00, 0x35, 0x56, // CALLDATALOAD(0) -> dynamic JUMP
+                0x5B, // JUMPDEST
+                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+                0x60, CONTRACT_B.bytes[19], 0x61, 0x75, 0x30, 0xFA, 0x50, // STATICCALL
+                0x00,
+            });
+        },
+        else => { // Truncated PUSH1..PUSH32 near end of code mixed with 0x5B
+            const width: u8 = 1 + (seed_byte % 32);
+            const trunc: u8 = if (payload.len > 0) payload[0] % (width + 1) else 0;
+            try code.appendSlice(allocator, &.{ 0x5B, 0x60, 0x01, 0x60, 0x02, 0x01, 0x50 });
+            try code.append(allocator, 0x5F + width);
+            for (0..trunc) |k| {
+                const byte: u8 = if (k < payload.len) payload[k] else 0x5B;
+                try code.append(allocator, byte);
+            }
+        },
+    }
+
+    const base_fork: jit.Fork = switch (fork_sel) {
+        0 => .shanghai,
+        1 => .cancun,
+        else => .osaka,
+    };
+
+    for ([_]bool{ false, true }) |stateful| {
+        var opts = jit.Options.forFork(base_fork);
+        opts.stateful = stateful;
+        const prof = try jit.audit.analyzeStaticOpcodes(allocator, code.items, opts);
+
+        try std.testing.expectEqual(@as(u32, @intCast(@min(code.items.len, std.math.maxInt(u32)))), prof.code_len);
+        try std.testing.expect(prof.live_bytes <= prof.code_len);
+        try std.testing.expect(prof.num_jumpdests <= prof.num_blocks);
+        try std.testing.expect(prof.num_loops <= prof.num_blocks);
+        const accounted: u32 = prof.alu_ops + prof.stack_ops + prof.mem_ops + prof.keccak_ops +
+            prof.env_ops + prof.hostOps() + prof.num_static_jumps + prof.num_dynamic_jumps;
+        try std.testing.expect(prof.total_live_ops >= accounted);
+        try std.testing.expectEqual(prof.alu_ops + prof.stack_ops + prof.mem_ops, prof.computeOps());
+        try std.testing.expectEqual(prof.storage_ops + prof.call_ops + prof.log_ops + prof.other_host_ops, prof.hostOps());
+        if (prof.call_ops == 0) try std.testing.expect(!prof.isLikelyProxy());
+    }
+
+    // Exercise profileContractWithPool on the generated bytecode (1 rep to stay fast).
+    {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        var pool = jit.jit_mem.ExecPool.init(allocator);
+        defer pool.deinit();
+        var opts = jit.Options.forFork(base_fork);
+        opts.stateful = (seed_byte & 1) != 0;
+        const prof = try jit.audit.profileContractWithPool(allocator, code.items, opts, 1, &scratch, &pool);
+        const accounted: u32 = prof.alu_ops + prof.stack_ops + prof.mem_ops + prof.keccak_ops +
+            prof.env_ops + prof.hostOps() + prof.num_static_jumps + prof.num_dynamic_jumps;
+        try std.testing.expect(prof.total_live_ops >= accounted);
+        if (prof.eligible) {
+            try std.testing.expect(prof.native_len > 0);
+            try std.testing.expect(prof.mapped_len >= prof.native_len);
+        }
+    }
+
+    // Part B: Direct AuditRecorder state-machine fuzzing (nested frames, aborts, precompiles, resets).
+    {
+        var rec = jit.audit.AuditRecorder.init(allocator);
+        defer rec.deinit();
+
+        var tokens: [32]usize = undefined;
+        var open_count: usize = 0;
+
+        var i: usize = 0;
+        while (i + 2 < payload.len and i < 192) : (i += 3) {
+            const op = payload[i];
+            const a = payload[i + 1];
+            const b = payload[i + 2];
+            switch (op % 5) {
+                0, 1 => { // beginFrame
+                    if (open_count < tokens.len) {
+                        const hash: ?[32]u8 = if ((a & 0x0F) == 0) null else @as([32]u8, @splat(a));
+                        const addr: [20]u8 = @splat(b);
+                        const gas_in: u64 = 1_000 + @as(u64, b) * 500;
+                        const tok = rec.beginFrame(hash, 32 + @as(usize, a), addr, gas_in, @intCast(open_count));
+                        tokens[open_count] = tok;
+                        open_count += 1;
+                    }
+                },
+                2 => { // endFrame
+                    if (open_count > 0) {
+                        open_count -= 1;
+                        const tok = tokens[open_count];
+                        const gas_left: u64 = @as(u64, b) * 200;
+                        const compile_info = jit.audit.CompileEvent{
+                            .compiled = (a & 1) != 0,
+                            .evicted = (a & 2) != 0,
+                            .rejected = (a & 4) != 0,
+                            .compile_ns = @as(u64, b) * 10,
+                            .native_len = 64,
+                            .mapped_len = 64,
+                        };
+                        const fast_path: jit.audit.FastPathKind = switch ((a >> 3) % 3) {
+                            0 => .general,
+                            1 => .nested_static,
+                            else => .nested_mutable,
+                        };
+                        rec.endFrame(tok, gas_left, (a & 8) != 0, compile_info, (a & 16) != 0, (a & 32) != 0, fast_path);
+                    }
+                },
+                3 => { // abortFrame
+                    if (open_count > 0) {
+                        open_count -= 1;
+                        const prev_events = rec.events.items.len;
+                        rec.abortFrame(tokens[open_count]);
+                        try std.testing.expectEqual(prev_events, rec.events.items.len);
+                    }
+                },
+                else => { // recordPrecompile
+                    rec.recordPrecompile(@as(u64, a) * 10, @as(u64, b) * 100);
+                },
+            }
+            try std.testing.expectEqual(open_count, rec.active_depth);
+            try std.testing.expectEqual(rec.contracts.items.len, rec.contract_map.count());
+        }
+        // Unwind any remaining open frames.
+        while (open_count > 0) {
+            open_count -= 1;
+            rec.endFrame(tokens[open_count], 0, false, .{}, false, false, .general);
+        }
+        try rec.checkError();
+        try std.testing.expectEqual(@as(usize, 0), rec.active_depth);
+        for (rec.events.items) |ev| {
+            try std.testing.expect(ev.contract_id < rec.contracts.items.len);
+            try std.testing.expect(ev.self_gas <= ev.gas_forwarded);
+        }
+        // resetRun clears events while keeping interned contracts intact.
+        const saved_contracts = rec.contracts.items.len;
+        rec.resetRun();
+        try std.testing.expectEqual(@as(usize, 0), rec.events.items.len);
+        try std.testing.expectEqual(@as(usize, 0), rec.active_depth);
+        try std.testing.expectEqual(saved_contracts, rec.contracts.items.len);
+    }
+
+    // Part C: EVM differential check with enable_jit_audit = true vs false.
+    {
+        var exec_a = std.ArrayList(u8).empty;
+        defer exec_a.deinit(allocator);
+        // Contract A: SLOAD(0), ADD seed, SSTORE(0), STATICCALL to CONTRACT_B,
+        // optional IDENTITY precompile (0x04), RETURN 32 bytes.
+        try exec_a.appendSlice(allocator, &.{
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x60, seed_byte | 1, 0x01, // + (seed_byte | 1)
+            0x80, 0x60, 0x00, 0x55, // SSTORE(0, v)
+            0x60, 0x00, 0x52, // MSTORE(0, v)
+            // STATICCALL CONTRACT_B (ret 32 bytes at mem[32])
+            0x60, 0x20, 0x60, 0x20, 0x60, 0x20, 0x60, 0x00,
+            0x60, CONTRACT_B.bytes[19], 0x61, 0xC3, 0x50, 0xFA, 0x50,
+        });
+        if ((seed_byte & 2) != 0) {
+            // STATICCALL IDENTITY precompile (0x04)
+            try exec_a.appendSlice(allocator, &.{
+                0x60, 0x20, 0x60, 0x40, 0x60, 0x20, 0x60, 0x00,
+                0x60, 0x04, 0x61, 0x75, 0x30, 0xFA, 0x50,
+            });
+        }
+        try exec_a.appendSlice(allocator, &.{ 0x60, 0x60, 0x60, 0x00, 0xF3 });
+
+        const exec_b = [_]u8{
+            0x60, 0x00, 0x35, // CALLDATALOAD(0)
+            0x60, 0x07, 0x01, // + 7
+            0x60, 0x00, 0x52, // MSTORE(0, v)
+            0x60, 0x20, 0x60, 0x00, 0xF3, // RETURN(0, 32)
+        };
+
+        const gas_limit: u64 = 150_000;
+        const calldata = if (payload.len > 32) payload[0..32] else payload;
+
+        var s_audit_off = try runVm(Tier2JitVm, allocator, exec_a.items, &exec_b, calldata, gas_limit, 0, seed_byte, 2);
+        defer s_audit_off.deinit(allocator);
+
+        var recorder = jit.audit.AuditRecorder.init(allocator);
+        defer recorder.deinit();
+        var s_audit_on = try runVmWithAudit(allocator, &recorder, exec_a.items, &exec_b, calldata, gas_limit, 0, seed_byte, 2);
+        defer s_audit_on.deinit(allocator);
+
+        try Snapshot.expectEqual(s_audit_off, s_audit_on);
+        try recorder.checkError();
+        try std.testing.expectEqual(@as(usize, 0), recorder.active_depth);
+        try std.testing.expect(recorder.events.items.len > 0);
+        try std.testing.expect(recorder.contracts.items.len > 0);
+        for (recorder.events.items) |ev| {
+            try std.testing.expect(ev.contract_id < recorder.contracts.items.len);
+        }
+    }
+}
+
+// =============================================================================
 // Zig std.testing.fuzz test blocks
 // =============================================================================
 
@@ -1275,6 +1860,32 @@ test "fuzz jit run guard fallback" {
             &.{ 100, 0x08, 50, 2 },
             &.{ 100, 0x02, 10, 3 },
             &.{ 10, 0x03, 10, 0 },
+        },
+    });
+}
+
+test "fuzz jit ski-rental admission" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzJitSkiRentalAdmission), .{
+        .corpus = &.{
+            // .self_gas mode with min_code_bytes=16, recordWork, lookup, pin, evict, loop EVM diff
+            &.{ 2, 1, 0x28, 4, 8, 8, 2, 0, 2, 0x08, 0, 0, 2, 1, 3, 0x08, 1, 0, 2, 2, 5, 0, 2, 0, 5, 0, 0, 6, 0, 0, 0, 14, 0, 0, 15, 0 },
+            // .ski_rental_ticks mode with calibration, preemption spike, saturation, straight-line EVM diff
+            &.{ 3, 2, 0x15, 8, 12, 16, 2, 0, 3, 0x08, 0, 0, 2, 1, 4, 0, 1, 0, 2, 1, 5, 0, 1, 0, 7, 1, 0, 5, 0, 0, 6, 0, 0 },
+        },
+    });
+}
+
+test "fuzz jit audit recorder and static profile" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzJitAuditRecorderAndStaticProfile), .{
+        .corpus = &.{
+            // Mode 0: raw bytecode with truncated PUSH32 + AuditRecorder nested ops
+            &.{ 0, 3, 2, 0, 1, 20, 0, 2, 10, 4, 5, 6, 2, 1, 5, 2, 0, 10, 0x7F, 0x5B, 0x5B },
+            // Mode 1: structured loop + AuditRecorder abort + precompile
+            &.{ 1, 2, 1, 4, 1, 15, 3, 0, 0, 0, 5, 20, 4, 3, 10, 2, 9, 5 },
+            // Mode 2: dynamic jump + host ops
+            &.{ 2, 1, 2, 0, 7, 30, 0, 8, 20, 2, 1, 10, 2, 0, 5 },
+            // Mode 3: truncated PUSH near end of bytecode
+            &.{ 3, 31, 0, 5, 0x5B, 0xAA, 0xBB, 0xCC, 0xDD },
         },
     });
 }

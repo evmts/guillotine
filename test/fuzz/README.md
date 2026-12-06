@@ -35,17 +35,18 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 18. **`tx_eips_pq_fuzz.zig`** — EIP-4788/2935 differential bytecode oracle, EIP-6110 deposit parser, `tx_runner` full lifecycle across types `0x00..0x04` & `0x06` (EIP-8141) and hardforks up to `OSAKA`/`AMSTERDAM`/`BOGOTA`, and PQ precompiles (`0x0200..0x0204`) + KZG `0x0A` + Falcon/ML-DSA NTT roundtrip.
 19. **`evmc_c_api_ext_fuzz.zig`** — EVMC v12 `execute` across all 15 revisions & call kinds, `EvmcHostDb` stateful snapshot/flush/rollback model, `guillotine_execute_block_parallel`, `CallbackHostDb` read-through/OOM model, and extended C ABI tier matrix & `dump_state`.
 20. **`storage_trie_ext_fuzz.zig`** — `state_root` canonical/order-independence & EIP-7702 equivalence, `LruCache`, `SelfDestruct`/`CreatedContracts`, `MemoryDatabase`/`DatabaseProxy`, `Database` ephemeral spill & `transient_cache` collisions, `ProofNodes`/RLP/`TrieIterator`/`CompactBranchNode`.
+21. **`base_native_fuzz.zig`** — Base Native Stateful Precompiles (`Beryl`, `Cobalt`, `Denim`): custom `abi.zig` codec, `ActivationRegistry` & `DELEGATECALL`/static routing, `B20Factory`/`B20Token` stateful ERC-20 supply/allowance/role/pause conservation + adversarial calldata, `PolicyRegistry` V1–V3 (composite & inverted IDs), and `TxContext`/`NonceManager`.
 
 ## Running Locally (macOS or Linux)
 
 ```bash
-# 1. Run all 20 Zig std.testing.fuzz modules over seed corpora with strict leak checking
+# 1. Run all 21 Zig std.testing.fuzz modules over seed corpora with strict leak checking
 zig build test-fuzz
 
-# 1b. Run all 20 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
+# 1b. Run all 21 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
 zig build test-fuzz-fast
 
-# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (103 targets, macOS & Linux)
+# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (111 targets, macOS & Linux)
 zig build fuzz-campaign -- --seconds=60 --threads=8
 
 # 3. Filter to a specific subsystem

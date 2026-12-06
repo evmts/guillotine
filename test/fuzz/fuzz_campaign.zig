@@ -43,6 +43,7 @@ const layer2_fuzz = @import("layer2_fuzz.zig");
 const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
 const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
 const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
+const base_native_fuzz = @import("base_native_fuzz.zig");
 const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
@@ -125,6 +126,8 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "jit_fast_paths_proj_shift", .weight = 10, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitFastPathsAndProjectedShift },
     .{ .name = "jit_keccak_copy_direct", .weight = 8, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitKeccakAndCopyDirect },
     .{ .name = "jit_run_guard_fallback", .weight = 6, .max_len = 128, .func = jit_tier0_fuzz.fuzzJitRunGuardFallback },
+    .{ .name = "jit_ski_rental_admission", .weight = 8, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitSkiRentalAdmission },
+    .{ .name = "jit_audit_static_profile", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitAuditRecorderAndStaticProfile },
     // Core, preprocessor, wide-arith & cache targets
     .{ .name = "core_dispatch_single_vs_two", .weight = 6, .max_len = 256, .func = core_caches_fuzz.fuzzDispatchSingleVsTwoPass },
     .{ .name = "core_jump_table_all_widths", .weight = 5, .max_len = 256, .func = core_caches_fuzz.fuzzJumpTableAllPcWidths },
@@ -171,6 +174,13 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "audit_provider_pool_jsonrpc_oom", .weight = 5, .max_len = 256, .func = memory_oom_audit_fuzz.fuzzProviderPoolAndJsonRpcOom },
     .{ .name = "audit_l2_bytecode_tracer_oom", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzBaseNativeAndBytecodeTracerOom },
     .{ .name = "audit_jit_blockstm_guards", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzJitAndBlockStmMemoryGuards },
+    // Base Native Stateful Precompiles (Beryl, Cobalt, Denim) targets
+    .{ .name = "base_native_abi_codec", .weight = 5, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeAbiCodec },
+    .{ .name = "base_native_activation_route", .weight = 5, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeActivationAndRouting },
+    .{ .name = "base_native_b20_token_model", .weight = 10, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20TokenModel },
+    .{ .name = "base_native_b20_adversarial", .weight = 8, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20AdversarialCalldata },
+    .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
+    .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
 };
 
 const MAX_BUF_LEN: usize = 1024;
