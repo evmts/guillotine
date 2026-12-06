@@ -31,6 +31,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("voltaire");
+const crypto = @import("crypto");
+const p256_fast = crypto.p256_fast;
 const Address = primitives.Address;
 const common = @import("common.zig");
 const PrecompileError = common.PrecompileError;
@@ -51,9 +53,11 @@ pub const VerifierFn = *const fn (
 /// Built-in P-256 verification backends.
 pub const Backend = enum {
     /// Assembly-backed P-256 via AWS-LC (`p256-armv8-asm` / `p256-x86_64-asm`).
-    /// Default on native targets.
     asm_native,
-    /// Pure-Zig `std.crypto.ecc.P256` backend. Default on WASM and available as fallback.
+    /// Variable-time pure-Zig / x86_64 ADX+BMI2 P-256 verifier (zero heap allocations).
+    /// Default on x86_64 with ADX+BMI2 and on non-small WASM targets.
+    fast_zig,
+    /// Pure-Zig `std.crypto.ecc.P256` backend. Default on ReleaseSmall and available as fallback.
     pure_zig,
 };
 
@@ -63,8 +67,17 @@ pub const has_asm_backend = builtin.target.cpu.arch != .wasm32 and
     builtin.target.cpu.arch != .wasm64 and
     builtin.mode != .small;
 
-/// Default verifier for the current target: assembly-backed on native, pure-Zig on WASM.
-pub const default_verifier: VerifierFn = if (has_asm_backend) verifyAsm else verifyPureZig;
+/// Default verifier for the current target: variable-time ADX+BMI2 on x86_64,
+/// assembly-backed AWS-LC on other native targets, fast-Zig on non-small WASM,
+/// and pure-Zig stdlib on ReleaseSmall.
+pub const default_verifier: VerifierFn = if (p256_fast.has_x64_adx)
+    verifyFast
+else if (has_asm_backend)
+    verifyAsm
+else if (builtin.mode != .small)
+    verifyFast
+else
+    verifyPureZig;
 
 var active_verifier: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
@@ -88,6 +101,7 @@ pub fn setBackend(backend: Backend) error{UnsupportedBackend}!void {
             if (comptime !has_asm_backend) return error.UnsupportedBackend;
             setVerifier(verifyAsm);
         },
+        .fast_zig => setVerifier(verifyFast),
         .pure_zig => setVerifier(verifyPureZig),
     }
 }
@@ -155,7 +169,21 @@ pub fn verify(
     x: *const [32]u8,
     y: *const [32]u8,
 ) bool {
-    return getVerifier()(hash, r, s, x, y);
+    const raw = active_verifier.load(.acquire);
+    if (raw == 0) return default_verifier(hash, r, s, x, y);
+    const custom: VerifierFn = @ptrFromInt(raw);
+    return custom(hash, r, s, x, y);
+}
+
+/// Variable-time pure-Zig / x86_64 ADX+BMI2 P-256 verifier (zero heap allocations).
+pub fn verifyFast(
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) bool {
+    return p256_fast.verify(hash, r, s, x, y);
 }
 
 /// Assembly-backed P-256 verifier via AWS-LC (`p256-armv8-asm` / `p256-x86_64-asm`).
@@ -419,7 +447,13 @@ test "P256VERIFY pluggable backends agree and custom verifier overrides default"
     const qy = rip7212_reference[128..160];
 
     try testing.expectEqual(verifyAsm(h, r, s, qx, qy), verifyPureZig(h, r, s, qx, qy));
+    try testing.expectEqual(verifyFast(h, r, s, qx, qy), verifyPureZig(h, r, s, qx, qy));
     try testing.expect(verifyAsm(h, r, s, qx, qy));
+    try testing.expect(verifyFast(h, r, s, qx, qy));
+
+    try setBackend(.fast_zig);
+    try testing.expectEqual(@intFromPtr(&verifyFast), @intFromPtr(getVerifier()));
+    try testing.expect(verify(h, r, s, qx, qy));
 
     try setBackend(.pure_zig);
     try testing.expectEqual(@intFromPtr(&verifyPureZig), @intFromPtr(getVerifier()));

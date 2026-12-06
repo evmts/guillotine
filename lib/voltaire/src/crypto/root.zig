@@ -28,6 +28,7 @@
 // Core cryptographic modules
 pub const Crypto = @import("crypto.zig");
 pub const secp256k1 = @import("secp256k1.zig");
+pub const p256_fast = @import("p256_fast.zig");
 pub const ml_dsa = @import("ml_dsa.zig");
 pub const ml_kem = @import("ml_kem.zig");
 pub const lean_sphincs = @import("lean_sphincs.zig");
@@ -38,10 +39,13 @@ const secp256k1_field = @import("secp256k1_field.zig");
 const secp256k1_scalar = @import("secp256k1_scalar.zig");
 const secp256k1_modinv = @import("secp256k1_modinv.zig");
 const secp256k1_x64 = @import("secp256k1_x64.zig");
+const p256_x64 = @import("p256_x64.zig");
 
 test {
     _ = modexp_module;
     _ = secp256k1;
+    _ = p256_fast;
+    _ = p256_x64;
     _ = secp256k1_field;
     _ = secp256k1_scalar;
     _ = secp256k1_modinv;
