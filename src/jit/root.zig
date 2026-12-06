@@ -118,6 +118,14 @@ pub const JitContext = extern struct {
     memory_limit: usize = std.math.maxInt(usize),
     /// Safety counter budget per run. Native code decrements it at block entry.
     instruction_budget: u64 = instruction_limit,
+    /// Byte length of the latest child call/create return data buffer,
+    /// refreshed after every call/create trampoline so RETURNDATASIZE is inline.
+    /// Packed into cache line 2 alongside `instruction_budget` and template `code_*`.
+    returndata_len: usize = 0,
+    /// Live bytecode pointer and length of the executing frame, used by
+    /// parameterized template programs (`PUSH32` immutable loads and `CODESIZE`).
+    code_ptr: ?[*]const u8 = null,
+    code_len: usize = 0,
     /// ADDRESS, CALLER and CALLVALUE of the frame as 64-bit limbs, least
     /// significant first. Stateful code reads them inline. The two addresses
     /// are 160-bit values: limb 3 must be zero.
@@ -137,16 +145,13 @@ pub const JitContext = extern struct {
     prevrandao: [4]u64 = @splat(0),
     basefee: [4]u64 = @splat(0),
     blobbasefee: [4]u64 = @splat(0),
-    /// Byte length of the latest child call/create return data buffer,
-    /// refreshed after every call/create trampoline so RETURNDATASIZE is inline.
-    returndata_len: usize = 0,
-    /// Live bytecode pointer and length of the executing frame, used by
-    /// parameterized template programs (`PUSH32` immutable loads and `CODESIZE`).
-    code_ptr: ?[*]const u8 = null,
-    code_len: usize = 0,
 };
 
 comptime {
+    // Hot frame fields (`returndata_len`, `code_ptr`, `code_len`) live in cache line 2 (< 192B).
+    if (@offsetOf(JitContext, "code_len") >= 160) {
+        @compileError("JitContext hot frame fields drifted past cache line 2");
+    }
     // AArch64 `ldp` signed 7-bit scaled-by-8 immediate caps at +504 bytes.
     if (@offsetOf(JitContext, "blobbasefee") + 16 > 504) {
         @compileError("JitContext inline env fields exceed AArch64 LDP immediate range");

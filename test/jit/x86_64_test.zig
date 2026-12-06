@@ -1399,3 +1399,80 @@ test "x86_64: wide MUL unsigned-first, 1x4, 4x1, signed i64, 4x4 and factorial l
     try testing.expectEqual(ExitCode.stop, fact_out.code);
     try testing.expectEqualSlices(u256, &.{expected_fact}, fact_out.stack);
 }
+
+test "x86_64: branchless dynamic SHR/SAR and BYTE on reg64 match reference across all boundaries" {
+    const allocator = testing.allocator;
+    // Construct a known .reg64 value via `CALLDATALOAD(0) & max_u64` (keeps value in .reg64!).
+    // Then test BOTH narrow index (`CALLDATALOAD(32) & max_u64`) and full 256-bit index (`CALLDATALOAD(32)`),
+    // and BOTH reuse (`val` single-ref) and non-reuse (`DUP` retains `val` across op).
+    const u64_mask_push = [_]u8{ 0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const ops = [_]u8{ 0x1A, 0x1C, 0x1D }; // BYTE, SHR, SAR
+    const test_vals = [_]u64{
+        0,
+        1,
+        0x0123_4567_89AB_CDEF,
+        0x8000_0000_0000_0000,
+        0xFEDC_BA98_7654_3210,
+        std.math.maxInt(u64),
+    };
+    const test_indices = [_]u256{
+        0,
+        1,
+        7,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        255,
+        256,
+        std.math.maxInt(u64),
+        (@as(u256, 1) << 64) | 24,
+        (@as(u256, 1) << 64) | 31,
+        (@as(u256, 1) << 128) | 1,
+        (@as(u256, 1) << 192) | 30,
+        std.math.maxInt(u256),
+    };
+
+    for (ops) |op| {
+        for ([_]bool{ false, true }) |narrow_idx| {
+            for ([_]bool{ false, true }) |dup_val| {
+                var code: std.ArrayList(u8) = .empty;
+                defer code.deinit(allocator);
+                // val64 = CALLDATALOAD(0) & max_u64
+                try code.appendSlice(allocator, &.{ 0x5F, 0x35 });
+                try code.appendSlice(allocator, &u64_mask_push);
+                try code.append(allocator, 0x16); // AND -> .reg64
+                if (dup_val) try code.append(allocator, 0x80); // DUP1 -> refs == 2 (non-reuse path)
+                // idx = CALLDATALOAD(32) [& max_u64 if narrow_idx]
+                try code.appendSlice(allocator, &.{ 0x60, 32, 0x35 });
+                if (narrow_idx) {
+                    try code.appendSlice(allocator, &u64_mask_push);
+                    try code.append(allocator, 0x16);
+                }
+                try code.appendSlice(allocator, &.{ op, 0x00 });
+
+                for (test_vals) |v| {
+                    for (test_indices) |idx| {
+                        var cd: [64]u8 = undefined;
+                        std.mem.writeInt(u256, cd[0..32], v, .big);
+                        std.mem.writeInt(u256, cd[32..64], idx, .big);
+                        var out = try expectSame(allocator, code.items, 100_000, &cd, .{});
+                        defer out.deinit(allocator);
+                        try testing.expectEqual(ExitCode.stop, out.code);
+                    }
+                }
+            }
+        }
+    }
+}

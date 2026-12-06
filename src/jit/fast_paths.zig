@@ -135,6 +135,45 @@ comptime {
     if (ctxOffset("calldata_len") != ctxOffset("calldata_ptr") + 8) @compileError("calldata_ptr/calldata_len must be adjacent");
 }
 
+/// Single-branch `ccmp` check that `limbs + width <= T.a` (with `1 <= width <= 4095`).
+/// Clobbers `T.a` when `width > 1`; preserves `T.b` so `ldp(T.b, T.a, ...)` stays live.
+fn emitLimbBoundsBranch(cg: *Codegen, limbs: [4]Reg, width: u32, slow: Label) Error!void {
+    const e = &cg.e;
+    // Collect distinct non-zero upper limbs to verify `limbs[1..3] == 0`.
+    var highs: [3]Reg = undefined;
+    var n_high: usize = 0;
+    for ([3]Reg{ limbs[1], limbs[2], limbs[3] }) |r| {
+        if (r == zr) continue;
+        var dup = false;
+        for (highs[0..n_high]) |prev| {
+            if (prev == r) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            highs[n_high] = r;
+            n_high += 1;
+        }
+    }
+    if (width == 1) {
+        try e.cmp(limbs[0], T.a);
+        if (n_high == 0) return cg.bcond(.hs, slow);
+        try e.ccmp(highs[0], zr, 0b0000, .lo);
+        for (highs[1..n_high]) |r| try e.ccmp(r, zr, 0b0000, .eq);
+        return cg.bcond(.ne, slow);
+    }
+    // offset <= length - width, checking both `length >= width` (.hs) and
+    // `limbs[0] <= length - width` (.ls) via one `ccmp` (nzcv = 0b0010 sets
+    // C=1, Z=0 so .hi is true / .ls is false whenever `length < width`).
+    try e.subsImm(T.a, T.a, width);
+    try e.ccmp(limbs[0], T.a, 0b0010, .hs);
+    if (n_high == 0) return cg.bcond(.hi, slow);
+    try e.ccmp(highs[0], zr, 0b0000, .ls);
+    for (highs[1..n_high]) |r| try e.ccmp(r, zr, 0b0000, .eq);
+    try cg.bcond(.ne, slow);
+}
+
 /// Branches to `slow` unless `offset + width <= length`, where the length is
 /// the context field at `len_field` and `width` is between 1 and 4095.
 fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: Label) Error!void {
@@ -146,19 +185,8 @@ fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: 
             try cg.bcond(.lo, slow);
         },
         .limbs => |limbs| {
-            const high = try orLimbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
-            if (high != zr) try cg.cbnz(high, slow);
             try e.ldr(T.a, R.ctx, len_field);
-            if (width == 1) {
-                try e.cmp(limbs[0], T.a);
-                return cg.bcond(.hs, slow);
-            }
-            // offset <= length - width, with the subtraction checked first so
-            // that neither side can wrap.
-            try e.subsImm(T.a, T.a, width);
-            try cg.bcond(.lo, slow);
-            try e.cmp(limbs[0], T.a);
-            try cg.bcond(.hi, slow);
+            try emitLimbBoundsBranch(cg, limbs, width, slow);
         },
     }
 }
@@ -182,18 +210,8 @@ pub fn boundsCheckWithPtr(cg: *Codegen, offset: Operand, width: u32, ptr_field: 
             return false;
         },
         .limbs => |limbs| {
-            const high = try orLimbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
-            if (high != zr) try cg.cbnz(high, slow);
             try e.ldp(T.b, T.a, R.ctx, @intCast(ptr_field), .offset);
-            if (width == 1) {
-                try e.cmp(limbs[0], T.a);
-                try cg.bcond(.hs, slow);
-                return true;
-            }
-            try e.subsImm(T.a, T.a, width);
-            try cg.bcond(.lo, slow);
-            try e.cmp(limbs[0], T.a);
-            try cg.bcond(.hi, slow);
+            try emitLimbBoundsBranch(cg, limbs, width, slow);
             return true;
         },
     }

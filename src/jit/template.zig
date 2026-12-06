@@ -451,16 +451,22 @@ pub const TemplateStore = struct {
         return &set[victim_way];
     }
 
+    /// 2-bit same-word block Bloom probe: selects one 64-bit word and two guaranteed-distinct
+    /// bit positions (`b2 = b1 ^ (delta | 1)`) so every key sets exactly 2 bits in 1 L1d load.
     inline fn bloomBit(tag: u64) struct { word: usize, mask: u64 } {
-        const idx: usize = @intCast((tag ^ (tag >> 16)) & (alias_bloom_words * 64 - 1));
-        return .{ .word = idx >> 6, .mask = @as(u64, 1) << @as(u6, @truncate(idx)) };
+        const mixed = tag ^ (tag >> 16);
+        const word: usize = @intCast((mixed >> 6) & (alias_bloom_words - 1));
+        const b1: u6 = @truncate(mixed);
+        const delta: u6 = @as(u6, @truncate((tag >> 22) ^ (tag >> 38))) | 1;
+        const b2: u6 = b1 ^ delta;
+        return .{ .word = word, .mask = (@as(u64, 1) << b1) | (@as(u64, 1) << b2) };
     }
 
-    /// 1-cycle L1d Bloom filter rejecting non-aliased hashes without touching `aliases`.
+    /// 1-cycle L1d 2-bit block Bloom filter rejecting non-aliased hashes without touching `aliases`.
     pub inline fn mayHaveAlias(self: *const TemplateStore, tag: u64) bool {
         if (self.alias_count == 0) return false;
         const b = bloomBit(tag);
-        return (self.alias_bloom[b.word] & b.mask) != 0;
+        return (self.alias_bloom[b.word] & b.mask) == b.mask;
     }
 
     fn findSkelCache(self: *TemplateStore, htag: u64) ?*SkelCacheSlot {
@@ -823,4 +829,36 @@ test "ParamMask widens monotonically and stays sorted" {
     try testing.expect(m.contains(150));
     try testing.expect(m.contains(300));
     try testing.expect(!m.contains(11));
+}
+
+test "2-bit same-word Bloom filter sets 2 bits per tag with zero false negatives and low FP rate" {
+    var prng = std.Random.DefaultPrng.init(0xB100_02F2);
+    const rng = prng.random();
+    for (0..1024) |_| {
+        const b = TemplateStore.bloomBit(rng.int(u64));
+        try testing.expect(b.word < TemplateStore.alias_bloom_words);
+        try testing.expectEqual(@as(u7, 2), @popCount(b.mask));
+    }
+
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    var inserted: [256]u64 = undefined;
+    const gens = [_]u32{1};
+    for (&inserted, 0..) |*slot_tag, i| {
+        var hash: [32]u8 = @splat(0);
+        rng.bytes(&hash);
+        const tag = std.mem.readInt(u64, hash[0..8], .little) ^ (@as(u64, i) *% 0x9E37_79B9_7F4A_7C15);
+        slot_tag.* = tag;
+        try testing.expect(store.bindAlias(tag, &hash, 0, 64, 0, 1, 0, &gens) != null);
+    }
+    // Zero false negatives for every bound alias.
+    for (inserted) |tag| {
+        try testing.expect(store.mayHaveAlias(tag));
+    }
+    // False positive rate at 256 items in 16,384 bits (k=2) should stay well under 0.5%.
+    var fps: usize = 0;
+    for (0..10_000) |_| {
+        if (store.mayHaveAlias(rng.int(u64))) fps += 1;
+    }
+    try testing.expect(fps < 50);
 }

@@ -663,3 +663,80 @@ test "inline_return = true vs false parity across both ISAs on memory boundaries
         }
     }
 }
+
+test "arm64/x86_64: single-branch ccmp boundsCheck and signed MUL edge matrix" {
+    const allocator = testing.allocator;
+
+    // 1. Dynamic MLOAD (width=32) and MSTORE8 (width=1) with memory_len=0 (len < width wrap!),
+    // memory_len=32, and memory_len=64 across in-bounds, exact-boundary, off-by-one, and high-limb offsets.
+    const mload_code = [_]u8{
+        // Pre-size memory conditionally based on CALLDATALOAD(32): if non-zero, MSTORE(cd1-32, 0xCAFE).
+        0x60, 32, 0x35, // size_flag
+        0x80, 0x15, 0x60, 14, 0x57, // DUP1 ISZERO PUSH1 14 JUMPI
+        0x61, 0xCA, 0xFE, 0x90, 0x52, // PUSH2 0xCAFE SWAP1 MSTORE (offset = size_flag)
+        0x5B, // pc=14 JUMPDEST
+        0x5F, 0x35, 0x51, // PUSH0 CALLDATALOAD MLOAD
+        0x00,
+    };
+    const mstore8_code = [_]u8{
+        0x60, 32, 0x35,
+        0x80, 0x15, 0x60, 14, 0x57,
+        0x61, 0xBE, 0xEF, 0x90, 0x52,
+        0x5B, // pc=14
+        0x60, 0xAB, 0x5F, 0x35, 0x53, // PUSH1 0xAB PUSH0 CALLDATALOAD MSTORE8
+        0x59, 0x00, // MSIZE STOP
+    };
+    const offsets = [_]u256{
+        0,
+        1,
+        31,
+        32,
+        33,
+        63,
+        64,
+        (@as(u256, 1) << 64),
+        (@as(u256, 1) << 128),
+        (@as(u256, 1) << 192),
+        std.math.maxInt(u64),
+        std.math.maxInt(u256),
+    };
+    for ([_]u256{ 0, 32 }) |init_off| {
+        for (offsets) |off| {
+            var cd: [64]u8 = undefined;
+            std.mem.writeInt(u256, cd[0..32], off, .big);
+            std.mem.writeInt(u256, cd[32..64], init_off, .big);
+            // Low gas ensures huge offsets OOG cleanly on both JIT and reference.
+            var r1 = try expectAllBackends(allocator, &mload_code, 50_000, &cd, .{});
+            defer r1.deinit(allocator);
+            var r2 = try expectAllBackends(allocator, &mstore8_code, 50_000, &cd, .{});
+            defer r2.deinit(allocator);
+        }
+    }
+
+    // 2. Dynamic 4-limb MUL hitting every branch combination of the single-branch ccmp guard:
+    // (a_i64, b_i64), (a_i64, b_wide), (a_wide, b_i64), (a_wide, b_wide).
+    const mul_code = [_]u8{ 0x60, 32, 0x35, 0x5F, 0x35, 0x02, 0x00 };
+    const min_i64 = (~@as(u256, 0)) << 63;
+    const mul_vals = [_]u256{
+        0,
+        1,
+        @as(u256, std.math.maxInt(i64)),
+        @as(u256, std.math.maxInt(i64)) + 1,
+        ~@as(u256, 0),
+        min_i64,
+        min_i64 - 1,
+        (@as(u256, 1) << 128) | 7,
+        (@as(u256, 1) << 192) | 3,
+    };
+    for (mul_vals) |a| {
+        for (mul_vals) |b| {
+            var cd: [64]u8 = undefined;
+            std.mem.writeInt(u256, cd[0..32], a, .big);
+            std.mem.writeInt(u256, cd[32..64], b, .big);
+            var out = try expectAllBackends(allocator, &mul_code, 50_000, &cd, .{});
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.stop, out.code);
+            try testing.expectEqualSlices(u256, &.{a *% b}, out.stack);
+        }
+    }
+}

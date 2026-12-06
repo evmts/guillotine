@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:820 (canAdmitBytes)
+;; --- src/jit/jit_cache.zig:847 (canAdmitBytes)
 ;;   |         fn canAdmitBytes(self: *const Self, est_bytes: usize, candidate_hits: u32) bool {
 ;;   |             const budget = self.config.max_code_bytes;
 ;;   |             if (budget == 0) return true;
@@ -31,7 +31,7 @@
 ;;   |             }
 ;;   |             return false;
 ;;   |         }
-;; --- src/jit/jit_cache.zig:842 (makeByteRoom)
+;; --- src/jit/jit_cache.zig:869 (makeByteRoom)
 ;;   |         fn makeByteRoom(self: *Self, needed: usize, candidate_hits: u32) bool {
 ;;   |             const budget = self.config.max_code_bytes;
 ;;   |             if (budget == 0) return true;
@@ -57,7 +57,7 @@
 ;;   |             for (victims[0..victim_count]) |v| self.evictToFreeList(v);
 ;;   |             return true;
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1003 (recordGas)
+;; --- src/jit/jit_cache.zig:1046 (recordGas)
 ;;   |         pub fn recordGas(self: *Self, hash: *const [32]u8, code: []const u8, gas_used: u64) void {
 ;;   |             if (comptime !Backend.available) return;
 ;;   |             if (self.config.gas_weight_shift == 0 or gas_used == 0) return;

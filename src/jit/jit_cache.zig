@@ -584,7 +584,10 @@ pub fn Cache(comptime Backend: type) type {
 
         fn promote(self: *Self, number: u32, tag: u64) void {
             self.promoteRecencyOnly(number);
-            self.recent[self.entries[number].hash[0] & 63] = .{ .tag = tag, .idx = number, .is_alias = false };
+            const rec = &self.recent[self.entries[number].hash[0] & 63];
+            if (rec.is_alias or rec.idx != number or rec.tag != tag) {
+                rec.* = .{ .tag = tag, .idx = number, .is_alias = false };
+            }
         }
 
         fn hotSet(self: *Self, htag: u64) *HotSet {
@@ -762,25 +765,30 @@ pub fn Cache(comptime Backend: type) type {
 
         /// Periodically halves all frequency counters (TinyLFU aging) so workloads
         /// that shift across blocks can displace formerly hot contracts.
-        fn maybeDecay(self: *Self) void {
+        /// Cold body is `noinline` so `lookup` stays small with zero spills on hits.
+        inline fn maybeDecay(self: *Self) void {
             self.lookups_since_decay += 1;
             if (self.lookups_since_decay >= self.decay_interval) {
                 @branchHint(.cold);
-                self.lookups_since_decay = 0;
-                for (self.entries[0..self.count]) |*entry| {
-                    if (!entry.live) continue;
-                    entry.hits >>= 1;
-                    // Tier 3 promotes on recent runs, so a contract that was
-                    // hot once does not drift over the threshold later.
-                    entry.runs >>= 1;
-                }
-                for (self.hot_sets) |*set| {
-                    for (set) |*slot| {
-                        if (slot.tag != 0) slot.hits >>= 1;
-                    }
-                }
-                if (self.templates) |*tpl| tpl.decay();
+                self.decayAll();
             }
+        }
+
+        noinline fn decayAll(self: *Self) void {
+            self.lookups_since_decay = 0;
+            for (self.entries[0..self.count]) |*entry| {
+                if (!entry.live) continue;
+                entry.hits >>= 1;
+                // Tier 3 promotes on recent runs, so a contract that was
+                // hot once does not drift over the threshold later.
+                entry.runs >>= 1;
+            }
+            for (self.hot_sets) |*set| {
+                for (set) |*slot| {
+                    if (slot.tag != 0) slot.hits >>= 1;
+                }
+            }
+            if (self.templates) |*tpl| tpl.decay();
         }
 
         /// Selects an unpinned victim when the compiled cache is full.
@@ -992,7 +1000,14 @@ pub fn Cache(comptime Backend: type) type {
         ) Backend.Error!?*const Backend.Program {
             if (comptime !Backend.available) return null;
             self.maybeDecay();
-            if (comptime tiered) self.installFinished();
+            if (comptime tiered) {
+                if (self.tier3) |service| {
+                    if (service.ready.load(.acquire) != 0) {
+                        @branchHint(.cold);
+                        self.installFinished();
+                    }
+                }
+            }
             const tag = makeTag(hash, options_bits);
             if (self.findCompiled(tag, hash, options_bits)) |number| {
                 @branchHint(.likely);
@@ -1001,15 +1016,23 @@ pub fn Cache(comptime Backend: type) type {
                 entry.hits +|= entry.work_per_hit;
                 if (!self.sameCode(entry, code)) return null;
                 if (comptime tiered) {
-                    entry.runs +|= 1;
-                    if (entry.tier3 == .cold) self.considerTier3(entry, code, options);
+                    if (self.tier3) |service| {
+                        entry.runs +|= 1;
+                        if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
+                            @branchHint(.cold);
+                            self.considerTier3(entry, code, options);
+                        }
+                    }
                 }
                 return &entry.program;
             }
             if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
                 @branchHint(.likely);
                 self.promoteRecencyOnly(hit.entry_idx);
-                self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                const rec = &self.recent[hash[0] & 63];
+                if (!rec.is_alias or rec.idx != hit.alias_idx or rec.tag != tag) {
+                    rec.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                }
                 const entry = &self.entries[hit.entry_idx];
                 entry.hits +|= entry.work_per_hit;
                 return &entry.program;
@@ -1685,7 +1708,7 @@ pub fn Cache(comptime Backend: type) type {
             }
         }
 
-        fn lookupMiss(
+        noinline fn lookupMiss(
             self: *Self,
             tag: u64,
             hash: *const [32]u8,
@@ -1911,7 +1934,7 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         /// Promotes a Tier 2 entry once it has run often enough for LLVM.
-        fn considerTier3(self: *Self, entry: *Entry, code: []const u8, options: Options) void {
+        noinline fn considerTier3(self: *Self, entry: *Entry, code: []const u8, options: Options) void {
             if (entry.is_template) return;
             const service = self.tier3 orelse return;
             const config = service.config;
@@ -1938,7 +1961,7 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         /// Installs every background Tier 3 compilation that has finished.
-        fn installFinished(self: *Self) void {
+        noinline fn installFinished(self: *Self) void {
             const service = self.tier3 orelse return;
             while (service.take()) |done| {
                 const tag = makeTag(&done.key.hash, done.key.options_bits);

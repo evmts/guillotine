@@ -55,8 +55,9 @@ pub fn tryShiftReg256WholeLimbs(st: *lower.Stack, op: u8, shift: u256) Error!boo
     return true;
 }
 
-/// Register-resident dynamic `SHR`/`SAR` when the shifted value is known 64-bit (`.reg64`).
-/// Avoids `spillAllRegs()` and keeps the result in `.reg64`.
+/// Register-resident, branchless dynamic `SHR`/`SAR` when the shifted value is
+/// known 64-bit (`.reg64`, so bit 255 is 0 and `SAR == SHR`).
+/// Avoids `spillAllRegs()` and branches via `CMOVcc`, keeping the result in `.reg64`.
 pub fn tryNarrowDynShr(cg: *Codegen, op: u8) Error!bool {
     if (op != 0x1C and op != 0x1D) return false;
     const st = &cg.st;
@@ -71,23 +72,21 @@ pub fn tryNarrowDynShr(cg: *Codegen, op: u8) Error!bool {
     } else try st.allocReg();
     const top = try st.popRaw();
     const val = try st.popRaw();
-    const zero_lbl = try cg.newLabel();
-    const done = try cg.newLabel();
+    try lower.loadLimb(e, out, val, 0);
+    try lower.loadLimb(e, .rcx, top, 0);
+    try e.shrCl(out);
     if (!top.isNarrow()) {
         try lower.loadLimb(e, .rax, top, 1);
         try lower.aluLimb(e, .@"or", .rax, top, 2);
         try lower.aluLimb(e, .@"or", .rax, top, 3);
-        try cg.jcc(.ne, zero_lbl);
+        try e.movImm(.rdx, 0);
+        try e.testRR(.rax, .rax);
+        try e.cmov(.ne, out, .rdx);
+    } else {
+        try e.movImm(.rdx, 0);
     }
-    try lower.loadLimb(e, .rcx, top, 0);
     try e.aluRI(.cmp, .rcx, 64);
-    try cg.jcc(.ae, zero_lbl);
-    try lower.loadLimb(e, out, val, 0);
-    try e.shrCl(out);
-    try cg.jmp(done);
-    cg.bind(zero_lbl);
-    try e.movImm(out, 0);
-    cg.bind(done);
+    try e.cmov(.ae, out, .rdx);
     st.releaseSlot(top);
     st.releaseSlot(val);
     try st.pushSlotOwned(.{ .reg64 = out });

@@ -1587,9 +1587,9 @@ fn writeStateMismatch(io: std.Io, expected: *const evm.Database, actual: *const 
     var transient = expected.transient_storage.iterator();
     while (transient.next()) |entry| {
         if (shown >= 35) break;
-        const got = actual.transient_storage.get(entry.key_ptr.*);
-        if (got == null or got.? != entry.value_ptr.*) {
-            try w.print("  transient diff addr={x} slot={x}: exp={x} got={any}\n", .{ entry.key_ptr.address, entry.key_ptr.key, entry.value_ptr.*, got });
+        const got = actual.findBaseTransientSlot(entry.key_ptr.*);
+        if (got == null or got.? != entry.value_ptr.value) {
+            try w.print("  transient diff addr={x} slot={x}: exp={x} got={any}\n", .{ entry.key_ptr.address, entry.key_ptr.key, entry.value_ptr.value, got });
             shown += 1;
         }
     }

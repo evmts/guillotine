@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:593 (recordWork)
+;; --- src/jit/jit_cache.zig:609 (recordWork)
 ;;   |         pub fn recordWork(
 ;;   |             self: *Self,
 ;;   |             hash: *const [32]u8,
@@ -82,8 +82,8 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1585 (lookupMiss)
-;;   |         fn lookupMiss(
+;; --- src/jit/jit_cache.zig:1711 (lookupMiss)
+;;   |         noinline fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,
 ;;   |             hash: *const [32]u8,

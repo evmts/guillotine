@@ -251,29 +251,33 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     /// waits: the caller submits again on a later lookup.
     pub fn submitEx(self: *Self, spec: JobSpec, code: []const u8) bool {
         if (self.in_flight.load(.acquire) >= self.queue_cap) return false;
-        const code_copy = self.allocator.dupe(u8, code) catch {
-            _ = self.submit_failures.fetchAdd(1, .monotonic);
-            return false;
-        };
         if (!self.lock.tryLock()) {
-            self.allocator.free(code_copy);
             _ = self.contended.fetchAdd(1, .monotonic);
             return false;
         }
         if (self.pending.items.len >= self.queue_cap) {
             self.lock.unlock();
-            self.allocator.free(code_copy);
             return false;
         }
-        // Pre-reserve completion capacity so the worker's `pushResult` is infallible
-        // and never drops a result (which would strand `HotSlot.queued = true`).
+        // Pre-reserve completion and pending capacity before duping bytecode so
+        // contended or full submissions never allocate/free `code_copy`, and so
+        // the worker's `pushResult` is infallible (never stranding `queued = true`).
         self.completed.ensureUnusedCapacity(self.allocator, self.reserved_completed + 1) catch {
             self.lock.unlock();
-            self.allocator.free(code_copy);
             _ = self.submit_failures.fetchAdd(1, .monotonic);
             return false;
         };
-        self.pending.append(self.allocator, .{
+        self.pending.ensureUnusedCapacity(self.allocator, 1) catch {
+            self.lock.unlock();
+            _ = self.submit_failures.fetchAdd(1, .monotonic);
+            return false;
+        };
+        const code_copy = self.allocator.dupe(u8, code) catch {
+            self.lock.unlock();
+            _ = self.submit_failures.fetchAdd(1, .monotonic);
+            return false;
+        };
+        self.pending.appendAssumeCapacity(.{
             .hash = spec.hash,
             .tag = spec.tag,
             .hot_tag = spec.hot_tag,
@@ -288,12 +292,7 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
             .record_ticks = spec.record_ticks,
             .record_compile_timing = spec.record_compile_timing,
             .code_copy = code_copy,
-        }) catch {
-            self.lock.unlock();
-            self.allocator.free(code_copy);
-            _ = self.submit_failures.fetchAdd(1, .monotonic);
-            return false;
-        };
+        });
         self.reserved_completed += 1;
         invariant.assert(
             self.completed.capacity - self.completed.items.len >= self.reserved_completed,
@@ -517,7 +516,8 @@ test "AsyncCompiler never makes the execution thread wait for the queue lock" {
     try std.testing.expect(pool.hasCompleted());
 
     // The test holds the lock the way a preempted worker would. Both calls
-    // must return at once: if either waited, this test would never finish.
+    // must return at once without allocating: if either waited, this test
+    // would never finish.
     AsyncCompiler.acquire(&pool.lock);
     try std.testing.expect(!pool.submit(@splat(2), 2, 2, opts, opts.bits(), 4, &code));
     try std.testing.expect(!try pool.tryDrain(allocator, &results));
@@ -551,11 +551,35 @@ test "AsyncCompiler handles OOM on submit and deinit with undrained results with
         for (0..6) |i| {
             var hash: [32]u8 = @splat(0);
             hash[0] = @intCast(i + 1);
-            try std.testing.expect(pool.submit(hash, i + 1, i + 1, opts, opts_bits, 4, &code));
+            var submitted = false;
+            for (0..1_000_000) |_| {
+                if (pool.submit(hash, i + 1, i + 1, opts, opts_bits, 4, &code)) {
+                    submitted = true;
+                    break;
+                }
+                try std.testing.expectEqual(@as(u64, 0), pool.submit_failures.load(.monotonic));
+                std.atomic.spinLoopHint();
+            }
+            try std.testing.expect(submitted);
         }
         pool.waitIdle();
         try std.testing.expect(pool.hasCompleted());
         // Intentionally do NOT drain — pool.deinit() must reclaim all results & code copies.
+    }
+
+    // 2. Contended submit performs zero allocations (fails tryLock before duping bytecode).
+    {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const pool = try AsyncCompiler.init(failing.allocator(), 1, 8);
+        defer pool.deinit();
+        const allocs_before = failing.alloc_index;
+        AsyncCompiler.acquire(&pool.lock);
+        const hash: [32]u8 = @splat(0xCC);
+        try std.testing.expect(!pool.submit(hash, 1, 1, opts, opts_bits, 1, &code));
+        pool.lock.unlock();
+        try std.testing.expectEqual(allocs_before, failing.alloc_index);
+        try std.testing.expectEqual(@as(u64, 1), pool.contended.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), pool.submit_failures.load(.acquire));
     }
 
     // 2. OOM during submit must return false, increment submit_failures, and leak zero bytes.

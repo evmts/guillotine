@@ -222,13 +222,14 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
         // Signed 64x64 -> 128 sign-extended fast path: exact for every
         // (a, b) in [INT64_MIN, INT64_MAX]^2 (covers both signed fixed-point
         // weights and unsigned values < 2^63 in one 4-instruction path).
+        // Chaining both operands through `ccmp` collapses two conditional
+        // branches into one BTB/predictor entry (`asrImm` preserves NZCV).
         try cg.e.asrImm(vstack.T.a, la[0], 63);
         try cg.e.cmp(la[1], vstack.T.a);
         if (la[2] != la[1]) try cg.e.ccmp(la[2], vstack.T.a, 0, .eq);
         if (la[3] != la[1]) try cg.e.ccmp(la[3], vstack.T.a, 0, .eq);
-        try cg.bcond(.ne, slow);
         try cg.e.asrImm(vstack.T.b, lb[0], 63);
-        try cg.e.cmp(lb[1], vstack.T.b);
+        try cg.e.ccmp(lb[1], vstack.T.b, 0, .eq);
         if (lb[2] != lb[1]) try cg.e.ccmp(lb[2], vstack.T.b, 0, .eq);
         if (lb[3] != lb[1]) try cg.e.ccmp(lb[3], vstack.T.b, 0, .eq);
         try cg.bcond(.ne, slow);

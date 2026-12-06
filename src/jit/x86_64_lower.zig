@@ -2751,6 +2751,39 @@ fn emitDynamicShift(cg: *Codegen, op: u8) Error!void {
     return st.pushMemAt(dest);
 }
 
+fn byteReg64Dyn(st: *Stack, e: *Emitter) Error!void {
+    const val_reg = st.slots.items[st.slots.items.len - 2].reg64;
+    const reuse = st.refs[@backingInt(val_reg)] == 1;
+    const r: Reg = if (reuse) blk: {
+        st.retainReg(val_reg);
+        break :blk val_reg;
+    } else try st.allocReg();
+    const top = try st.popRaw();
+    const val = try st.popRaw();
+    try loadLimb(e, r, val, 0);
+    try loadLimb(e, .rcx, top, 0);
+    try e.movImm(.rax, 31);
+    try e.aluRR(.sub, .rax, .rcx);
+    try e.movRR(.rcx, .rax);
+    try e.shlImm(.rcx, 3);
+    try e.shrCl(r);
+    try e.aluRI(.@"and", r, 0xff);
+    try e.movImm(.rdx, 0);
+    try e.aluRI(.cmp, .rax, 8);
+    try e.cmov(.ae, r, .rdx);
+    if (!top.isNarrow()) {
+        try loadLimb(e, .rax, top, 1);
+        try aluLimb(e, .@"or", .rax, top, 2);
+        try aluLimb(e, .@"or", .rax, top, 3);
+        try e.movImm(.rdx, 0);
+        try e.testRR(.rax, .rax);
+        try e.cmov(.ne, r, .rdx);
+    }
+    st.releaseSlot(top);
+    st.releaseSlot(val);
+    return st.pushSlotOwned(.{ .reg64 = r });
+}
+
 pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
     _ = instr;
     const st = &cg.st;
@@ -2782,6 +2815,9 @@ pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
         st.releaseSlot(top);
         st.releaseSlot(val);
         return st.pushSlotOwned(.{ .reg64 = r });
+    }
+    if (st.slots.items.len >= 2 and st.slots.items[st.slots.items.len - 2] == .reg64) {
+        return byteReg64Dyn(st, e);
     }
     // Inline dynamic BYTE: zero C helper call, stays in .reg64.
     const src = try st.materializeToMem(1);

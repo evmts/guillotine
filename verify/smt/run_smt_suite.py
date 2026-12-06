@@ -7203,6 +7203,183 @@ theorem(
     )
 )
 
+JIT_FAST_PATHS = "src/jit/fast_paths.zig"
+JIT_OPS = "src/jit/ops.zig"
+JIT_X86_FAST = "src/jit/x86_64_fast.zig"
+JIT_X86_LOWER = "src/jit/x86_64_lower.zig"
+JIT_TEMPLATE = "src/jit/template.zig"
+
+theorem(
+    Theorem(
+        name="jit_arm64_bounds_check_ccmp_equiv",
+        claim="""For ALL 256-bit offsets `offset = (l0, l1, l2, l3)`, 64-bit buffer lengths `len`,
+and access widths `1 <= width <= 4095`, the single-branch ARM64 `ccmp` chain in
+`src/jit/fast_paths.zig:emitLimbBoundsBranch` takes the slow path iff `offset + width > len`
+in exact unbounded 257-bit arithmetic (for both `width == 1` and `width > 1`).""",
+        logic="QF_BV",
+        decls="""(declare-const l0 (_ BitVec 64))
+(declare-const l1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(declare-const l3 (_ BitVec 64))
+(declare-const len (_ BitVec 64))
+(declare-const width (_ BitVec 64))
+(define-fun offset257 () (_ BitVec 257) (concat #b0 l3 l2 l1 l0))
+(define-fun len257 () (_ BitVec 257) ((_ zero_extend 193) len))
+(define-fun width257 () (_ BitVec 257) ((_ zero_extend 193) width))
+(define-fun ref_ok () Bool (bvule (bvadd offset257 width257) len257))
+; width > 1 path: subs len, width; ccmp l0, len-width, #0b0010, hs; ccmp l1..l3, 0, #0, ls/eq
+(define-fun hs_subs () Bool (bvuge len width))
+(define-fun rem_len () (_ BitVec 64) (bvsub len width))
+(define-fun ccmp_c () Bool (ite hs_subs (bvuge l0 rem_len) true))
+(define-fun ccmp_z () Bool (ite hs_subs (= l0 rem_len) false))
+(define-fun ls_after () Bool (or (not ccmp_c) ccmp_z))
+(define-fun z_l1 () Bool (and ls_after (= l1 #x0000000000000000)))
+(define-fun z_l2 () Bool (and z_l1 (= l2 #x0000000000000000)))
+(define-fun z_l3 () Bool (and z_l2 (= l3 #x0000000000000000)))
+; width == 1 path: cmp l0, len; ccmp l1, 0, #0, lo; ccmp l2..l3, 0, #0, eq
+(define-fun w1_ok () Bool
+  (and (bvult l0 len) (= l1 #x0000000000000000) (= l2 #x0000000000000000) (= l3 #x0000000000000000)))""",
+        hyps=[
+            ("1 <= width <= 4095", "(and (bvuge width #x0000000000000001) (bvule width #x0000000000000fff))"),
+        ],
+        goal="""(and (= z_l3 ref_ok)
+     (=> (= width #x0000000000000001) (= w1_ok ref_ok)))""",
+        sources=src(JIT_FAST_PATHS, "emitLimbBoundsBranch"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_arm64_mul_ccmp_equiv",
+        claim="""For ALL 256-bit operands `a = (a0..a3)` and `b = (b0..b3)` in
+`src/jit/ops.zig:emitBinary`, the single-branch `cmp`/`ccmp` chain accepts the signed-i64
+fast path iff both `a` and `b` are exact sign-extensions of their low 64-bit limbs.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(declare-const a3 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(declare-const b1 (_ BitVec 64))
+(declare-const b2 (_ BitVec 64))
+(declare-const b3 (_ BitVec 64))
+(define-fun sa () (_ BitVec 64) (bvashr a0 #x000000000000003f))
+(define-fun sb () (_ BitVec 64) (bvashr b0 #x000000000000003f))
+(define-fun z1 () Bool (= a1 sa))
+(define-fun z2 () Bool (ite z1 (= a2 sa) false))
+(define-fun z3 () Bool (ite z2 (= a3 sa) false))
+(define-fun z4 () Bool (ite z3 (= b1 sb) false))
+(define-fun z5 () Bool (ite z4 (= b2 sb) false))
+(define-fun z6 () Bool (ite z5 (= b3 sb) false))
+(define-fun a256 () (_ BitVec 256) (concat a3 a2 a1 a0))
+(define-fun b256 () (_ BitVec 256) (concat b3 b2 b1 b0))
+(define-fun ref_ok () Bool
+  (and (= a256 ((_ sign_extend 192) a0))
+       (= b256 ((_ sign_extend 192) b0))))""",
+        hyps=[],
+        goal="(= z6 ref_ok)",
+        sources=src(JIT_OPS, "emitBinary"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_byte_reg64_branchless_equiv",
+        claim="""For ALL 64-bit values `val64` (zero-extended to 256-bit) and ALL 256-bit
+byte indices `idx = (i0..i3)`, the branchless x86-64 `byteReg64Dyn` sequence in
+`src/jit/x86_64_lower.zig` produces the exact EVM 256-bit `BYTE(idx, zext256(val64))` result.""",
+        logic="QF_BV",
+        decls="""(declare-const val64 (_ BitVec 64))
+(declare-const i0 (_ BitVec 64))
+(declare-const i1 (_ BitVec 64))
+(declare-const i2 (_ BitVec 64))
+(declare-const i3 (_ BitVec 64))
+(define-fun idx256 () (_ BitVec 256) (concat i3 i2 i1 i0))
+(define-fun val256 () (_ BitVec 256) ((_ zero_extend 192) val64))
+; Branchless x86-64 sequence
+(define-fun le () (_ BitVec 64) (bvsub #x000000000000001f i0))
+(define-fun sh_cl () (_ BitVec 64) (bvand (bvshl le #x0000000000000003) #x000000000000003f))
+(define-fun shifted () (_ BitVec 64) (bvand (bvlshr val64 sh_cl) #x00000000000000ff))
+(define-fun after_ae () (_ BitVec 64) (ite (bvuge le #x0000000000000008) #x0000000000000000 shifted))
+(define-fun hi_nz () Bool (not (= (bvor i1 (bvor i2 i3)) #x0000000000000000)))
+(define-fun fast_res () (_ BitVec 256) ((_ zero_extend 192) (ite hi_nz #x0000000000000000 after_ae)))
+; Exact EVM BYTE(idx, val)
+(define-fun evm_shift () (_ BitVec 256)
+  (bvshl (bvsub #x000000000000000000000000000000000000000000000000000000000000001f idx256)
+         #x0000000000000000000000000000000000000000000000000000000000000003))
+(define-fun ref_res () (_ BitVec 256)
+  (ite (bvuge idx256 #x0000000000000000000000000000000000000000000000000000000000000020)
+       #x0000000000000000000000000000000000000000000000000000000000000000
+       (bvand (bvlshr val256 evm_shift)
+              #x00000000000000000000000000000000000000000000000000000000000000ff)))""",
+        hyps=[],
+        goal="(= fast_res ref_res)",
+        sources=src(JIT_X86_LOWER, "byteReg64Dyn"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_narrow_dyn_shr_branchless_equiv",
+        claim="""For ALL 64-bit values `val64` (zero-extended to 256-bit) and ALL 256-bit
+shift amounts `shift = (s0..s3)`, the branchless `CMOVcc` sequence in
+`src/jit/x86_64_fast.zig:tryNarrowDynShr` equals both EVM `SHR(shift, zext256(val64))`
+and EVM `SAR(shift, zext256(val64))`.""",
+        logic="QF_BV",
+        decls="""(declare-const val64 (_ BitVec 64))
+(declare-const s0 (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const s3 (_ BitVec 64))
+(define-fun shift256 () (_ BitVec 256) (concat s3 s2 s1 s0))
+(define-fun val256 () (_ BitVec 256) ((_ zero_extend 192) val64))
+(define-fun shr_cl () (_ BitVec 64) (bvlshr val64 (bvand s0 #x000000000000003f)))
+(define-fun hi_nz () Bool (not (= (bvor s1 (bvor s2 s3)) #x0000000000000000)))
+(define-fun after_hi () (_ BitVec 64) (ite hi_nz #x0000000000000000 shr_cl))
+(define-fun after_64 () (_ BitVec 64) (ite (bvuge s0 #x0000000000000040) #x0000000000000000 after_hi))
+(define-fun fast_res () (_ BitVec 256) ((_ zero_extend 192) after_64))
+(define-fun ref_shr () (_ BitVec 256)
+  (ite (bvuge shift256 #x0000000000000000000000000000000000000000000000000000000000000100)
+       #x0000000000000000000000000000000000000000000000000000000000000000
+       (bvlshr val256 shift256)))
+(define-fun ref_sar () (_ BitVec 256)
+  (ite (bvuge shift256 #x0000000000000000000000000000000000000000000000000000000000000100)
+       (bvashr val256 #x00000000000000000000000000000000000000000000000000000000000000ff)
+       (bvashr val256 shift256)))""",
+        hyps=[],
+        goal="(and (= fast_res ref_shr) (= fast_res ref_sar))",
+        sources=src(JIT_X86_FAST, "tryNarrowDynShr"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="template_bloom_k2_no_false_negatives",
+        claim="""For ALL 64-bit tags `tag` and prior Bloom word states `prev_word` in
+`src/jit/template.zig:bloomBit` / `mayHaveAlias`:
+1) `word < 256` (strictly in bounds for `alias_bloom`);
+2) `b1 != b2` (every tag sets 2 distinct bits in its word, zero self-collisions);
+3) after `word' = prev_word | mask`, `(word' & mask) == mask` always holds (zero false negatives).""",
+        logic="QF_BV",
+        decls="""(declare-const tag (_ BitVec 64))
+(declare-const prev_word (_ BitVec 64))
+(define-fun mixed () (_ BitVec 64) (bvxor tag (bvlshr tag #x0000000000000010)))
+(define-fun word_idx () (_ BitVec 64) (bvand (bvlshr mixed #x0000000000000006) #x00000000000000ff))
+(define-fun b1 () (_ BitVec 64) (bvand mixed #x000000000000003f))
+(define-fun delta_raw () (_ BitVec 64)
+  (bvand (bvxor (bvlshr tag #x0000000000000016) (bvlshr tag #x0000000000000026)) #x000000000000003f))
+(define-fun delta () (_ BitVec 64) (bvor delta_raw #x0000000000000001))
+(define-fun b2 () (_ BitVec 64) (bvxor b1 delta))
+(define-fun mask () (_ BitVec 64) (bvor (bvshl #x0000000000000001 b1) (bvshl #x0000000000000001 b2)))
+(define-fun next_word () (_ BitVec 64) (bvor prev_word mask))""",
+        hyps=[],
+        goal="""(and (bvult word_idx #x0000000000000100)
+     (not (= b1 b2))
+     (= (bvand next_word mask) mask))""",
+        sources=src(JIT_TEMPLATE, "bloomBit") + src(JIT_TEMPLATE, "mayHaveAlias"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

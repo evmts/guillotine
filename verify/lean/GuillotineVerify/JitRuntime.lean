@@ -524,4 +524,32 @@ theorem tier3_provenMph_tag_bijection (pc memberPc idx : Nat)
     packed / 65536 = idx := by
   omega
 
+-- ============================================================================
+-- 6. Tier 2 Single-Branch `ccmp` Bounds Check & Branchless `BYTE(.reg64)` Window
+-- ============================================================================
+
+/-- `fast_paths.zig:emitLimbBoundsBranch`: the ARM64 `subs`/`ccmp` predicate
+    (`high = 0 ∧ width ≤ len ∧ off0 ≤ len - width`) is exact for `off0 + width ≤ len`
+    with zero upper limbs, and for `width = 1` specializes to `off0 < len`. -/
+theorem arm64_boundsCheck_ccmp_iff (off0 high len width : Nat) :
+    ((high = 0 ∧ width ≤ len ∧ off0 ≤ len - width) ↔ (high = 0 ∧ off0 + width ≤ len)) ∧
+    (width = 1 → ((high = 0 ∧ off0 < len) ↔ (high = 0 ∧ off0 + width ≤ len))) := by
+  constructor <;> omega
+
+/-- `x86_64_lower.zig:byteReg64Dyn`: for any 64-bit byte index `idxLo < 2^64`,
+    the wrapping subtraction `le = (31 + 2^64 - idxLo) % 2^64` satisfies
+    `le < 8 ↔ 24 ≤ idxLo ∧ idxLo ≤ 31`, and in that window `le * 8 = (31 - idxLo) * 8 < 64`. -/
+theorem x86_byteReg64_window_iff (idxLo : Nat) (hlo : idxLo < 2 ^ 64) :
+    let le := (31 + 2 ^ 64 - idxLo) % 2 ^ 64
+    (le < 8 ↔ (24 ≤ idxLo ∧ idxLo ≤ 31)) ∧
+    (24 ≤ idxLo → idxLo ≤ 31 → le * 8 = (31 - idxLo) * 8 ∧ le * 8 < 64) := by
+  intro le
+  have hdef : le = (31 + 2 ^ 64 - idxLo) % 2 ^ 64 := rfl
+  constructor
+  · rw [hdef]
+    omega
+  · intro h24 h31
+    rw [hdef]
+    omega
+
 end GuillotineVerify.JitRuntime
