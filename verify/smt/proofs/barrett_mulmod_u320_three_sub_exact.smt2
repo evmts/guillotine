@@ -11,24 +11,29 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/barrett_mulmod.zig:152 (reduceProductBarrett)
-;;   | inline fn reduceProductBarrett(wide: u512, entry: *const CachedModulus) u256 {
-;;   |     const m = entry.modulus;
-;;   |     const s = entry.shift;
+;; --- src/core/barrett_mulmod.zig:264 (reduceProductBarrett)
+;;   | inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
 ;;   |     // X_n = wide << s < M * M_n < 2^512; q_hi = floor(X_n / 2^256).
 ;;   |     const q_hi: u256 = @truncate((wide << s) >> 256);
-;;   |     const prod_hi: u256 = @truncate((@as(u512, q_hi) * entry.mu_lo) >> 256);
+;;   |     const prod_hi: u256 = @truncate((@as(u512, q_hi) * mu_lo) >> 256);
 ;;   |     const q_hat: u256 = q_hi +% prod_hi;
 ;;   | 
-;;   |     // 0 <= wide - q_hat * m < 4 * m < 2^258 < 2^320, so low 320 bits are exact.
-;;   |     const wide_lo: u320 = @truncate(wide);
-;;   |     const qm_lo: u320 = @as(u320, q_hat) *% @as(u320, m);
-;;   |     var r: u320 = wide_lo -% qm_lo;
-;;   |     const m320: u320 = m;
-;;   |     if (r >= m320) r -= m320;
-;;   |     if (r >= m320) r -= m320;
-;;   |     if (r >= m320) r -= m320;
-;;   |     return @truncate(r);
+;;   |     // 0 <= wide - q_hat * m < 4 * m < 2^258 < 2^320, so low 5 limbs are exact.
+;;   |     const m_limbs = wide_arith.toLimbs(m);
+;;   |     const qm = mul256Low5(wide_arith.toLimbs(q_hat), m_limbs);
+;;   |     var r: [5]u64 = undefined;
+;;   |     var borrow: u1 = 0;
+;;   |     inline for (0..5) |i| {
+;;   |         const w_i: u64 = @truncate(wide >> (64 * i));
+;;   |         const d1 = @subWithOverflow(w_i, qm[i]);
+;;   |         const d2 = @subWithOverflow(d1[0], @as(u64, borrow));
+;;   |         r[i] = d2[0];
+;;   |         borrow = d1[1] | d2[1];
+;;   |     }
+;;   |     sub5Cond(&r, m_limbs);
+;;   |     sub5Cond(&r, m_limbs);
+;;   |     sub5Cond(&r, m_limbs);
+;;   |     return wide_arith.fromLimbs(.{ r[0], r[1], r[2], r[3] });
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

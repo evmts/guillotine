@@ -1542,11 +1542,11 @@ pub fn Preprocessor(FrameType: type) type {
                         const value = BytecodeType.pushValueIn(code, pc, push_size);
                         const pushes_target = push_size <= push_target_sizes and value < code.len and
                             code[@intCast(value)] == @backingInt(Opcode.JUMPDEST);
-                        if (pushes_target) {
-                            const prefetch = jump_handlers.prefetch_target[push_size - 1];
-                            items.appendAssumeCapacity(.{ .opcode_handler = prefetch });
-                        }
-                        items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
+                        const handler = if (pushes_target)
+                            jump_handlers.prefetch_target[push_size - 1]
+                        else
+                            opcode_handlers.*[opcode];
+                        items.appendAssumeCapacity(.{ .opcode_handler = handler });
                         try appendLimbs(items, allocator, value, pushLimbCount(push_size));
                         pc = @min(pc + 1 + push_size, code.len);
                     },

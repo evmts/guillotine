@@ -209,12 +209,13 @@ fn runJumpTableWorkingSet(allocator: std.mem.Allocator, count: usize, ops: u32, 
     const Ctx = struct { table: *const BenchJumpTable, mask: usize, ops: u32 };
     return ProbeTimer.measure(timer, Ctx{ .table = &table, .mask = count - 1, .ops = ops }, struct {
         fn loop(c: Ctx) !u64 {
-            var rng: u64 = 0xdeadbeefcafe0001;
-            var acc: u64 = 0;
-            for (0..c.ops) |_| {
-                const idx = @as(usize, @truncate(splitmix64(&rng))) & c.mask;
+            // Dependent index chain defeats hardware stride prefetch and MLP so
+            // L1 vs L2 vs L3/DRAM latency is cleanly exposed.
+            var acc: u64 = 0xdeadbeefcafe0001;
+            for (0..c.ops) |i| {
+                const idx = @as(usize, @truncate((acc ^ (@as(u64, i) *% 0x9e3779b97f4a7c15)) & c.mask));
                 const pc: u32 = @intCast(idx * 7 + 3);
-                acc +%= c.table.findOffset(pc) orelse 0;
+                acc +%= (c.table.findOffset(pc) orelse 0) +% 1;
             }
             return acc;
         }
@@ -230,7 +231,8 @@ fn benchCacheJumpTableL2(allocator: std.mem.Allocator, ops: u32, timer: ?*ProbeT
 }
 
 fn benchCacheJumpTableL3(allocator: std.mem.Allocator, ops: u32, timer: ?*ProbeTimer) !u64 {
-    return runJumpTableWorkingSet(allocator, 8192, ops, timer);
+    // 2,097,152 entries -> 4M buckets x 8B = 32 MiB (exceeds Apple Silicon 16 MiB L2).
+    return runJumpTableWorkingSet(allocator, 2_097_152, ops, timer);
 }
 
 fn runMemoryPointerChase(allocator: std.mem.Allocator, size_bytes: usize, ops: u32, timer: ?*ProbeTimer) !u64 {
@@ -413,44 +415,49 @@ fn benchBranchVerifiedOpsChaotic(allocator: std.mem.Allocator, ops: u32, timer: 
 // ---------------------------------------------------------------------------
 // 4. Real Guillotine EVM Execution Probes: JUMPI Branch Predictor & BTB/I-Cache
 // ---------------------------------------------------------------------------
-fn buildJumpiProbeBytecode(allocator: std.mem.Allocator, chaotic: bool, steps: usize) ![]u8 {
-    // Contract reads 1 bit per step from a deterministic sequence (all 0s then all 1s
-    // vs SplitMix64 50/50 random bits) and branches via JUMPI to taken/not-taken paths.
-    // Both paths execute identical opcodes so only branch predictability differs!
-    var code: std.ArrayList(u8) = .empty;
-    errdefer code.deinit(allocator);
-    // Push initial accumulator 1 onto stack
-    try code.appendSlice(allocator, &.{ 0x60, 0x01 });
-
-    var rng: u64 = 0x2468ace013579bdf;
-    for (0..steps) |s| {
-        const take: u8 = if (chaotic) @truncate(splitmix64(&rng) & 1) else if (s < steps / 2) 1 else 0;
-        // Emit: PUSH1 take; PUSH2 target_taken; JUMPI; PUSH1 3; ADD; PUSH2 target_join; JUMP;
-        //       JUMPDEST(taken); PUSH1 5; ADD; JUMPDEST(join);
-        const taken_pc: u16 = @intCast(code.items.len + 2 + 3 + 1 + 2 + 1 + 3 + 1);
-        const join_pc: u16 = taken_pc + 1 + 2 + 1;
-        try code.appendSlice(allocator, &.{
-            0x60,                take,
-            0x61,                @truncate(taken_pc >> 8),
-            @truncate(taken_pc),
-            0x57, // JUMPI
-            0x60,
-            0x03,
-            0x01, // ADD
-            0x61,
-            @truncate(join_pc >> 8),
-            @truncate(join_pc),
-            0x56, // JUMP
-            0x5b, // JUMPDEST (taken)
-            0x60,
-            0x05,
-            0x01, // ADD
-            0x5b, // JUMPDEST (join)
-        });
-    }
-    // Store result and RETURN 32 bytes
-    try code.appendSlice(allocator, &.{ 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 });
-    return code.toOwnedSlice(allocator);
+fn buildJumpiLoopBytecode(allocator: std.mem.Allocator) ![]u8 {
+    // Single 128-iteration EVM loop with ONE dynamic JUMPI branch site (PC 13)
+    // reading 1 bit per step from CALLDATALOAD(0). Both predictable and chaotic
+    // probes execute the exact same 49-byte bytecode; only the per-round 32-byte
+    // calldata entropy differs (64 ones then 64 zeros vs fresh SplitMix64 bits),
+    // defeating TAGE static-PC memorization so real JUMPI misprediction cost is measured.
+    const code = [_]u8{
+        0x60, 0x01, //       00: PUSH1 1          [acc=1]
+        0x60, 0x80, //       02: PUSH1 128        [rem=128, acc]
+        0x5f, 0x35, //       04: PUSH0 CALLDATALOAD [word, rem, acc]
+        0x5b, //             06: JUMPDEST (loop)
+        0x80, //             07: DUP1
+        0x60, 0x01, //       08: PUSH1 1
+        0x16, //             10: AND              [bit, word, rem, acc]
+        0x60, 22, //         11: PUSH1 22 (taken)
+        0x57, //             13: JUMPI            <-- single JUMPI site!
+        0x91, //             14: SWAP2            [acc, rem, word]
+        0x60, 0x03, //       15: PUSH1 3
+        0x01, //             17: ADD
+        0x91, //             18: SWAP2            [word, rem, acc+3]
+        0x60, 28, //         19: PUSH1 28 (join)
+        0x56, //             21: JUMP
+        0x5b, //             22: JUMPDEST (taken)
+        0x91, //             23: SWAP2
+        0x60, 0x05, //       24: PUSH1 5
+        0x01, //             26: ADD
+        0x91, //             27: SWAP2            [word, rem, acc+5]
+        0x5b, //             28: JUMPDEST (join)
+        0x60, 0x01, //       29: PUSH1 1
+        0x1c, //             31: SHR              [word >> 1, rem, acc]
+        0x90, //             32: SWAP1            [rem, word', acc]
+        0x60, 0x01, //       33: PUSH1 1
+        0x90, //             35: SWAP1
+        0x03, //             36: SUB              [rem-1, word', acc]
+        0x90, //             37: SWAP1            [word', rem', acc]
+        0x81, //             38: DUP2             [rem', word', rem', acc]
+        0x60, 0x06, //       39: PUSH1 6 (loop)
+        0x57, //             41: JUMPI
+        0x50, 0x50, //       42: POP POP          [acc]
+        0x5f, 0x52, //       44: PUSH0 MSTORE
+        0x60, 0x20, 0x5f, 0xf3, // 46: PUSH1 32 PUSH0 RETURN
+    };
+    return allocator.dupe(u8, &code);
 }
 
 fn buildDispatchProbeBytecode(allocator: std.mem.Allocator, polymorphic: bool, steps: usize) ![]u8 {
@@ -505,39 +512,138 @@ fn runEvmBytecode(allocator: std.mem.Allocator, code: []const u8, rounds: u32, t
     }, 0, caller);
     defer machine.deinit();
 
-    const Ctx = struct { allocator: std.mem.Allocator, machine: *BenchEvm, caller: Address, target: Address, rounds: u32 };
-    return ProbeTimer.measure(timer, Ctx{ .allocator = allocator, .machine = &machine, .caller = caller, .target = target, .rounds = rounds }, struct {
-        fn loop(c: Ctx) !u64 {
-            var acc: u64 = 0;
-            for (0..c.rounds) |_| {
-                var res = c.machine.call(.{ .call = .{
-                    .caller = c.caller,
-                    .to = c.target,
-                    .value = 0,
-                    .input = &.{},
-                    .gas = 16_000_000,
-                } });
-                defer res.deinit(c.allocator);
-                if (!res.success) return error.EvmProbeFailed;
-                if (res.output.len >= 32) {
-                    acc +%= std.mem.readInt(u64, res.output[24..32], .big);
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        machine: *BenchEvm,
+        caller: Address,
+        target: Address,
+        rounds: u32,
+        chaotic_calldata: ?bool,
+    };
+    return ProbeTimer.measure(
+        timer,
+        Ctx{
+            .allocator = allocator,
+            .machine = &machine,
+            .caller = caller,
+            .target = target,
+            .rounds = rounds,
+            .chaotic_calldata = null,
+        },
+        struct {
+            fn loop(c: Ctx) !u64 {
+                var acc: u64 = 0;
+                for (0..c.rounds) |_| {
+                    var res = c.machine.call(.{ .call = .{
+                        .caller = c.caller,
+                        .to = c.target,
+                        .value = 0,
+                        .input = &.{},
+                        .gas = 16_000_000,
+                    } });
+                    defer res.deinit(c.allocator);
+                    if (!res.success) return error.EvmProbeFailed;
+                    if (res.output.len >= 32) {
+                        acc +%= std.mem.readInt(u64, res.output[24..32], .big);
+                    }
                 }
+                return acc;
             }
-            return acc;
-        }
-    }.loop);
+        }.loop,
+    );
+}
+
+fn runEvmJumpiLoop(allocator: std.mem.Allocator, chaotic: bool, rounds: u32, timer: ?*ProbeTimer) !u64 {
+    const code = try buildJumpiLoopBytecode(allocator);
+    defer allocator.free(code);
+
+    var database = evm.Database.init(allocator);
+    defer database.deinit();
+
+    const caller = Address.fromU256(0x1000);
+    const target = Address.fromU256(0x1001);
+    const code_hash = try database.set_code(code);
+    try database.set_account(caller.bytes, .{
+        .balance = std.math.maxInt(u256),
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    try database.set_account(target.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    var block = evm.BlockInfo.init();
+    block.gas_limit = 16_777_216;
+    block.number = 24_000_000;
+    block.timestamp = 1_800_000_000;
+
+    var machine = try BenchEvm.init(allocator, &database, block, .{
+        .gas_limit = 16_777_216,
+        .coinbase = block.coinbase,
+        .chain_id = 1,
+    }, 0, caller);
+    defer machine.deinit();
+
+    const Ctx = struct {
+        allocator: std.mem.Allocator,
+        machine: *BenchEvm,
+        caller: Address,
+        target: Address,
+        rounds: u32,
+        chaotic: bool,
+    };
+    return ProbeTimer.measure(
+        timer,
+        Ctx{
+            .allocator = allocator,
+            .machine = &machine,
+            .caller = caller,
+            .target = target,
+            .rounds = rounds,
+            .chaotic = chaotic,
+        },
+        struct {
+            fn loop(c: Ctx) !u64 {
+                var acc: u64 = 0;
+                var rng: u64 = 0x2468ace013579bdf;
+                var input: [32]u8 = @splat(0);
+                // Predictable word: 64 low ones followed by 64 zeros (1 flip per 128 steps).
+                std.mem.writeInt(u64, input[24..32], std.math.maxInt(u64), .big);
+                for (0..c.rounds) |_| {
+                    if (c.chaotic) {
+                        // Fresh 128 random bits per round prevent TAGE pattern memorization.
+                        std.mem.writeInt(u64, input[16..24], splitmix64(&rng), .big);
+                        std.mem.writeInt(u64, input[24..32], splitmix64(&rng), .big);
+                    }
+                    var res = c.machine.call(.{ .call = .{
+                        .caller = c.caller,
+                        .to = c.target,
+                        .value = 0,
+                        .input = &input,
+                        .gas = 16_000_000,
+                    } });
+                    defer res.deinit(c.allocator);
+                    if (!res.success) return error.EvmProbeFailed;
+                    if (res.output.len >= 32) {
+                        acc +%= std.mem.readInt(u64, res.output[24..32], .big);
+                    }
+                }
+                return acc;
+            }
+        }.loop,
+    );
 }
 
 fn benchEvmJumpiPredictable(allocator: std.mem.Allocator, ops: u32, timer: ?*ProbeTimer) !u64 {
-    const code = try buildJumpiProbeBytecode(allocator, false, 128);
-    defer allocator.free(code);
-    return runEvmBytecode(allocator, code, @max(ops / 128, 1), timer);
+    return runEvmJumpiLoop(allocator, false, @max(ops / 128, 1), timer);
 }
 
 fn benchEvmJumpiChaotic(allocator: std.mem.Allocator, ops: u32, timer: ?*ProbeTimer) !u64 {
-    const code = try buildJumpiProbeBytecode(allocator, true, 128);
-    defer allocator.free(code);
-    return runEvmBytecode(allocator, code, @max(ops / 128, 1), timer);
+    return runEvmJumpiLoop(allocator, true, @max(ops / 128, 1), timer);
 }
 
 fn benchEvmDispatchMonomorphic(allocator: std.mem.Allocator, ops: u32, timer: ?*ProbeTimer) !u64 {
@@ -579,7 +685,7 @@ const cases = [_]Case{
     .{ .name = "cache/slot_store_l3_65536", .category = "cache", .ops_per_iter = 4096, .working_set_bytes = 8 * 1024 * 1024, .runFn = benchCacheSlotStoreL3 },
     .{ .name = "cache/jump_table_l1_16", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 256, .runFn = benchCacheJumpTableL1 },
     .{ .name = "cache/jump_table_l2_512", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 8 * 1024, .runFn = benchCacheJumpTableL2 },
-    .{ .name = "cache/jump_table_l3_8192", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 128 * 1024, .runFn = benchCacheJumpTableL3 },
+    .{ .name = "cache/jump_table_l3_32mb", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 32 * 1024 * 1024, .runFn = benchCacheJumpTableL3 },
     .{ .name = "cache/memory_chase_16kb", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 16 * 1024, .runFn = benchCacheMemoryL1_16KB },
     .{ .name = "cache/memory_chase_256kb", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 256 * 1024, .runFn = benchCacheMemoryL2_256KB },
     .{ .name = "cache/memory_chase_4mb", .category = "cache", .ops_per_iter = 8192, .working_set_bytes = 4 * 1024 * 1024, .runFn = benchCacheMemoryL3_4MB },
@@ -599,7 +705,7 @@ const cases = [_]Case{
 
 const derived_pairs = [_]DerivedPair{
     .{ .name = "knee/slot_store_l3_vs_l1", .kind = "cache_knee", .base_case = "cache/slot_store_l1_64", .stress_case = "cache/slot_store_l3_65536", .max_ratio_warn = 12.0 },
-    .{ .name = "knee/jump_table_l3_vs_l1", .kind = "cache_knee", .base_case = "cache/jump_table_l1_16", .stress_case = "cache/jump_table_l3_8192", .max_ratio_warn = 8.0 },
+    .{ .name = "knee/jump_table_l3_vs_l1", .kind = "cache_knee", .base_case = "cache/jump_table_l1_16", .stress_case = "cache/jump_table_l3_32mb", .max_ratio_warn = 8.0 },
     .{ .name = "knee/memory_chase_4mb_vs_16kb", .kind = "cache_knee", .base_case = "cache/memory_chase_16kb", .stress_case = "cache/memory_chase_4mb", .max_ratio_warn = 15.0 },
     .{ .name = "penalty/jump_table_branch_mispredict", .kind = "branch_penalty", .base_case = "branch/jump_table_predictable", .stress_case = "branch/jump_table_chaotic", .max_ratio_warn = 6.0 },
     .{ .name = "penalty/access_list_branch_mispredict", .kind = "branch_penalty", .base_case = "branch/access_list_predictable", .stress_case = "branch/access_list_chaotic", .max_ratio_warn = 4.0 },

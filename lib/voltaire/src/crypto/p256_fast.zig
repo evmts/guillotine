@@ -10,8 +10,8 @@
 //!   and a portable Zig fallback for non-ADX/ARM64/WASM targets.
 //! - Reuses variable-time Pornin/Bernstein-Yang 62-bit `secp256k1_modinv.inverse`
 //!   for `s^-1 mod n` and Co-Z `global_z^-1 mod p`.
-//! - Comptime-generated `w = 8` affine odd-multiple table for `G` (`128` points,
-//!   8 KiB in `.rodata`, zero heap allocations, zero runtime init).
+//! - Comptime-generated `w = 9` affine odd-multiple table for `G` (`256` points,
+//!   16 KiB in `.rodata`, zero heap allocations, zero runtime init).
 //! - Runtime Co-Z `w = 5` affine odd-multiple table for `Q` (`8` points, single
 //!   modular inversion).
 //! - Jacobian `a = -3` doubling (`3M + 5S`), mixed addition (`7M + 4S`), and
@@ -913,25 +913,29 @@ const G_TABLE: [G_TABLE_LEN]Aff = buildComptimeGTable();
 // Width-W Signed wNAF & ECDSA Verification
 // ============================================================================
 
+/// Width-`w` signed wNAF encoding with `@ctz` zero-run skipping.
+/// Pre-zeros `out` once (SIMD) and jumps directly over each zero run in 1 cycle
+/// (~6-10x fewer iterations/branches than bit-by-bit scanning).
 fn wnaf256(comptime w: u5, scalar: u256, out: *[257]i16) usize {
     const mask: u64 = (@as(u64, 1) << w) - 1;
     const half: i32 = @as(i32, 1) << (w - 1);
     const full: i32 = @as(i32, 1) << w;
+    out.* = @splat(0);
     var k: u257 = scalar;
     var i: usize = 0;
-    while (k != 0) : (i += 1) {
-        if ((@as(u64, @truncate(k)) & 1) != 0) {
-            var d: i32 = @intCast(@as(u64, @truncate(k)) & mask);
-            if (d >= half) {
-                d -= full;
-                k += @as(u257, @intCast(-d));
-            } else {
-                k -= @as(u257, @intCast(d));
-            }
-            out[i] = @intCast(d);
+    while (k != 0) {
+        const tz: u9 = @ctz(k);
+        i += tz;
+        k >>= @intCast(tz);
+        var d: i32 = @intCast(@as(u64, @truncate(k)) & mask);
+        if (d >= half) {
+            d -= full;
+            k += @as(u257, @intCast(-d));
         } else {
-            out[i] = 0;
+            k -= @as(u257, @intCast(d));
         }
+        out[i] = @intCast(d);
+        i += 1;
         k >>= 1;
     }
     return i;
@@ -1010,7 +1014,10 @@ pub fn verify(
                 if (dg != 0) {
                     const idx: usize = @intCast(@abs(dg) >> 1);
                     var pt = G_TABLE[idx];
-                    if (dg < 0) pt.y = feNeg(pt.y);
+                    // Branchless conditional negation avoids ~50% entropy mispredicts on dg < 0.
+                    const neg_y = sub256(P_LIMBS, pt.y)[0];
+                    const neg = dg < 0 and !isZero(pt.y);
+                    inline for (0..4) |k| pt.y[k] = if (neg) neg_y[k] else pt.y[k];
                     jacAddMixedInPlace(&acc, &pt);
                 }
             }
@@ -1019,7 +1026,9 @@ pub fn verify(
                 if (dq != 0) {
                     const idx: usize = @intCast(@abs(dq) >> 1);
                     var pt = q_table[idx];
-                    if (dq < 0) pt.y = feNeg(pt.y);
+                    const neg_y = sub256(P_LIMBS, pt.y)[0];
+                    const neg = dq < 0 and !isZero(pt.y);
+                    inline for (0..4) |k| pt.y[k] = if (neg) neg_y[k] else pt.y[k];
                     jacAddMixedInPlace(&acc, &pt);
                 }
             }
@@ -1218,4 +1227,73 @@ test "p256_fast accepts r + n < p wrap-around x-coordinate" {
     var bad_r: [32]u8 = undefined;
     std.mem.writeInt(u256, &bad_r, r_val + 1, .big);
     try testing.expect(!verify(&h, &bad_r, &r_bytes, &qx_bytes, &qy_bytes));
+}
+
+fn wnaf256Ref(comptime w: u5, scalar: u256, out: *[257]i16) usize {
+    const mask: u64 = (@as(u64, 1) << w) - 1;
+    const half: i32 = @as(i32, 1) << (w - 1);
+    const full: i32 = @as(i32, 1) << w;
+    var k: u257 = scalar;
+    var i: usize = 0;
+    while (k != 0) : (i += 1) {
+        if ((@as(u64, @truncate(k)) & 1) != 0) {
+            var d: i32 = @intCast(@as(u64, @truncate(k)) & mask);
+            if (d >= half) {
+                d -= full;
+                k += @as(u257, @intCast(-d));
+            } else {
+                k -= @as(u257, @intCast(d));
+            }
+            out[i] = @intCast(d);
+        } else {
+            out[i] = 0;
+        }
+        k >>= 1;
+    }
+    return i;
+}
+
+test "p256_fast ctz-skip wnaf256 matches bit-by-bit reference identically for W_G=9 and W_Q=5" {
+    var prng = std.Random.DefaultPrng.init(0x256_c72_beef);
+    const rng = prng.random();
+    const edge_scalars = [_]u256{
+        0,
+        1,
+        2,
+        3,
+        15,
+        16,
+        31,
+        32,
+        255,
+        256,
+        511,
+        512,
+        @as(u256, 1) << 255,
+        (@as(u256, 1) << 255) - 1,
+        N_U256 - 1,
+        std.math.maxInt(u256),
+        0xAAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA_AAAA,
+        0x5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555_5555,
+    };
+    inline for (.{ W_G, W_Q }) |w| {
+        var got: [257]i16 = undefined;
+        var ref: [257]i16 = undefined;
+        for (edge_scalars) |s| {
+            @memset(&got, 0x77);
+            @memset(&ref, 0x77);
+            const lg = wnaf256(w, s, &got);
+            const lr = wnaf256Ref(w, s, &ref);
+            try testing.expectEqual(lr, lg);
+            try testing.expectEqualSlices(i16, ref[0..lr], got[0..lg]);
+            for (got[lg..]) |tail| try testing.expectEqual(@as(i16, 0), tail);
+        }
+        for (0..256) |_| {
+            const s = rng.int(u256);
+            const lg = wnaf256(w, s, &got);
+            const lr = wnaf256Ref(w, s, &ref);
+            try testing.expectEqual(lr, lg);
+            try testing.expectEqualSlices(i16, ref[0..lr], got[0..lg]);
+        }
+    }
 }

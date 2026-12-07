@@ -38,10 +38,10 @@
 //! - A dynamic JUMP or JUMPI looks its target up in the table of ready blocks, as the
 //!   whole schedule looks it up in its jump table. A miss leaves to Tier 0. The
 //!   table entry of a target is rarely in the cache when the jump needs it, so a
-//!   PUSH of a JUMPDEST's PC (the return address of an internal call) has an
-//!   item before it that prefetches the entry (`prefetchTarget`): on the
-//!   1,000-block mainnet replay each dynamic JUMP otherwise waited about 100
-//!   cycles for that one load.
+//!   PUSH of a JUMPDEST's PC (the return address of an internal call) uses a fused
+//!   PUSH+prefetch handler (`prefetchTarget`) that prefetches the entry and executes
+//!   the PUSH in one dispatch step: on the 1,000-block mainnet replay each dynamic
+//!   JUMP otherwise waited about 100 cycles for that one load.
 //!
 //! A linked path therefore counts nothing: the seen bit and the table are read only
 //! on an exit that is not linked yet. Leaving is always sound, because Tier 0 can
@@ -750,42 +750,41 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             return @call(handler_abi.tail_mod, N.outlined(&jumpiToMiss), .{ frame, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
-        /// The item before a `PUSHn` of a value that is the PC of a JUMPDEST byte:
-        /// almost always the return address of an internal call. The dynamic JUMP
-        /// that returns there reads the bucket of that PC long after this push,
-        /// and no frame has touched that bucket since the code last ran. Fetch the
-        /// bucket's cache line now, then run the PUSH in the next item. No
-        /// instruction is executed here: the tracer hooks stay with the PUSH.
-        fn prefetchTarget(comptime opcode: u8) FrameType.OpcodeHandler {
-            return &struct {
-                fn handler(
-                    frame: *FrameType,
-                    cursor: [*]const Item,
-                    sp: [*]Word,
-                    gas: Gas,
-                    t0: u64,
-                    t1: u64,
-                    t2: u64,
-                    t3: u64,
-                ) callconv(handler_abi.handler_cc) ExitCode {
-                    // `emitBlock` emits this item for a value below the code
-                    // length only, and a published block has buckets.
-                    const self = of(frame);
-                    const push = cursor + 1;
-                    const key: u32 = @truncate(push[1].push_inline.value);
-                    @prefetch(&self.buckets.ptr[(key *% hash_mult) >> self.shift], .{});
-                    const next = FrameType.opcode_handlers[opcode];
-                    return @call(handler_abi.tail_mod, next, .{ frame, push, sp, gas, t0, t1, t2, t3 });
-                }
-            }.handler;
+        /// Fused `PUSH1..PUSH4` + bucket prefetch when the pushed immediate is the PC
+        /// of a JUMPDEST byte (almost always an internal-call return address). Runs the
+        /// `PUSHn` inline and tail-calls directly to `cursor + 2`, eliminating the extra
+        /// indirect tail-call hop, BTB slot, and 8-byte dispatch item. Shared across all
+        /// `PUSH1..PUSH4` (all 1 inline limb) so only one BTB entry and I-cache slot are
+        /// used. `BlockSchedule` runs only when `!tracing_enabled`, matching `jump`/`jumpi`.
+        fn prefetchTarget(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            // `emitBlock` emits this handler for a 1..4-byte PUSH whose value
+            // is below `code_len` (so it fits in 1 limb), and a published block has buckets.
+            const self = of(frame);
+            const value = cursor[1].push_inline.value;
+            const key: u32 = @truncate(value);
+            @prefetch(&self.buckets.ptr[(key *% hash_mult) >> self.shift], .{});
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            s.push_unsafe(@as(Word, @truncate(value)));
+            const next = cursor + 2;
+            const tos = handler_abi.toLimbs(Word, s.tos);
+            return @call(
+                handler_abi.tail_mod,
+                next[0].opcode_handler,
+                .{ frame, next, s.sp, gas, tos[0], tos[1], tos[2], tos[3] },
+            );
         }
 
-        const prefetch_target_handlers: [Dispatch.push_target_sizes]FrameType.OpcodeHandler = blk: {
-            var handlers: [Dispatch.push_target_sizes]FrameType.OpcodeHandler = undefined;
-            const push1 = @backingInt(opcode_data.Opcode.PUSH1);
-            for (&handlers, 0..) |*handler, index| handler.* = prefetchTarget(push1 + index);
-            break :blk handlers;
-        };
+        const prefetch_target_handlers: [Dispatch.push_target_sizes]FrameType.OpcodeHandler =
+            @splat(&prefetchTarget);
 
         /// What an item of a published block is, for tests that walk blocks.
         pub const ItemKind = enum { leave_fall, leave_static, goto, jump, jumpi, prefetch_target, other };
@@ -920,13 +919,12 @@ test "BlockSchedule prefetches the bucket of a pushed JUMPDEST PC and of nothing
     var scratch = Schedule.Scratch.init(allocator);
     defer scratch.deinit();
 
-    // Head (2 items), the prefetch item, then each PUSH1 as a handler and one inline limb.
+    // Head (2 items), fused prefetch+PUSH1 (handler + inline limb), then plain PUSH1 (handler + inline limb).
     const head = (try sched.visitEager(&scratch, &code, 0)).?;
     try std.testing.expectEqual(Schedule.ItemKind.prefetch_target, Schedule.kindOf(head[2].opcode_handler));
-    try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[3].opcode_handler));
-    try std.testing.expectEqual(@as(u64, 8), head[4].push_inline.value);
-    try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[5].opcode_handler));
-    try std.testing.expectEqual(@as(u64, 9), head[6].push_inline.value);
+    try std.testing.expectEqual(@as(u64, 8), head[3].push_inline.value);
+    try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[4].opcode_handler));
+    try std.testing.expectEqual(@as(u64, 9), head[5].push_inline.value);
     // POP2, PUSH0, POP and the fall-through stub (2 items) follow: no other prefetch.
-    try std.testing.expectEqual(@as(usize, 7 + 3 + 2), sched.published_items);
+    try std.testing.expectEqual(@as(usize, 6 + 3 + 2), sched.published_items);
 }

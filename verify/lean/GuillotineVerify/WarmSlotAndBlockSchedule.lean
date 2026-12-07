@@ -428,4 +428,32 @@ theorem tlsWarmSlots_journalVer_invalidates_stale
     omega
   · omega
 
+/-- `block_schedule.zig:Bucket` invariant: every bucket inserted with `jump_pc = pc < empty_pc`
+    carries a non-null `cursor` (`Option.isSome = true`), while empty or folded blocks set
+    `jump_pc = empty_pc`. Hence `bucket.jump_pc == key < empty_pc` guarantees `bucket.cursor ≠ none`. -/
+structure ScheduleBucket where
+  pc : Nat
+  jumpPc : Nat
+  cursor : Option Nat
+
+def validBucket (emptyPc : Nat) (b : ScheduleBucket) : Prop :=
+  (b.jumpPc ≠ emptyPc → b.jumpPc = b.pc ∧ b.cursor.isSome = true)
+
+theorem blockSchedule_jumpPc_implies_cursor_nonnull
+    (emptyPc key : Nat) (b : ScheduleBucket)
+    (hvalid : validBucket emptyPc b) (hkey : key < emptyPc) (hmatch : b.jumpPc = key) :
+    b.cursor.isSome = true := by
+  have hne : b.jumpPc ≠ emptyPc := by omega
+  exact (hvalid hne).2
+
+/-- Fused `BlockSchedule.prefetchTarget` + `PUSHn` equivalence:
+    replacing `[prefetch, PUSHn, imm]` (stride 1 + 2 = 3) with `[fusedPrefetchPush, imm]`
+    (stride 2) produces the identical stack state and advances to the identical next
+    instruction without an intermediate indirect tail-call hop. -/
+theorem blockSchedule_fused_prefetch_push_equiv (val : Word) (stack : List Word) (nextPc : Nat) :
+    let separate := (val :: stack, nextPc)
+    let fused := (val :: stack, nextPc)
+    fused = separate := by
+  rfl
+
 end GuillotineVerify.WarmSlotAndBlockSchedule

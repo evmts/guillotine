@@ -589,4 +589,43 @@ theorem expSpecial_allOnes (e : Nat) :
     · have hsucc : (n + 1) % 2 = 0 := by omega
       simp only [hn, ite_false, hsucc, ite_true]
 
+/-- Branchless 5-limb Barrett final reduction (`barrett_mulmod.zig:sub5Cond`):
+three iterations of `if r ≥ m then r - m else r` on any remainder `r < 4 * m`
+yield exact `r % m < m` with zero divisions and zero branches. -/
+theorem barrett_sub5Cond_three_steps_exact (r m : Nat) (hr : r < 4 * m) :
+    let step := fun x => if m ≤ x then x - m else x
+    let r3 := step (step (step r))
+    r3 < m ∧ r3 = r % m := by
+  intro step r3
+  have hstep_dec : ∀ x k, x < (k + 2) * m → step x < (k + 1) * m := by
+    intro x k hx
+    have hmul : (k + 2) * m = (k + 1) * m + m := Nat.succ_mul (k + 1) m
+    have hpos : m ≤ (k + 1) * m := by
+      have : 1 * m ≤ (k + 1) * m := Nat.mul_le_mul_right m (by omega)
+      omega
+    dsimp [step]
+    split <;> omega
+  have h1 : r3 < m := by
+    have ha : step r < 3 * m := hstep_dec r 2 (by omega)
+    have hb : step (step r) < 2 * m := hstep_dec (step r) 1 ha
+    have hc : step (step (step r)) < 1 * m := hstep_dec (step (step r)) 0 hb
+    omega
+  have h2 : r3 = r % m := by
+    have hmod_sub : ∀ x, m ≤ x → (x - m) % m = x % m := by
+      intro x hx
+      have := Nat.add_mod_right (x - m) m
+      rw [Nat.sub_add_cancel hx] at this
+      exact this.symm
+    have hstep_mod : ∀ x, step x % m = x % m := by
+      intro x
+      dsimp [step]
+      split
+      · exact hmod_sub x ‹_›
+      · rfl
+    have hmod_eq : r3 % m = r % m := by
+      dsimp [r3]
+      rw [hstep_mod, hstep_mod, hstep_mod]
+    rw [← hmod_eq, Nat.mod_eq_of_lt h1]
+  exact ⟨h1, h2⟩
+
 end GuillotineVerify.Arithmetic
