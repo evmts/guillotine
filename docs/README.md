@@ -103,6 +103,8 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Deep dive into dispatch | [performance/DISPATCH.md](./performance/DISPATCH.md) |
 | Build with LLVM PGO and BOLT | [performance/PGO-BOLT.md](./performance/PGO-BOLT.md) |
 | Understand opcode fusion | [performance/SYNTHETIC-OPCODES.md](./performance/SYNTHETIC-OPCODES.md) |
+| Read the research RFC on speculative parallel simulation, shared JIT code and CoW state forking (**RESEARCH ONLY — Blocked by @fucory**, issue #881) | [research/cow-speculative-simulation.md](./research/cow-speculative-simulation.md) |
+| Read the log of failed optimization experiments | [research/failed-experiments.md](./research/failed-experiments.md) |
 | Read the standalone reference EVM | [evmts/guillotine-mini](https://github.com/evmts/guillotine-mini) (separate repository) |
 
 ## Two EVM Implementations
@@ -209,15 +211,19 @@ docs/
 │   ├── TIGERSTYLE.md      Safety guarantees & ReleaseSafe
 │   └── CONTRIBUTING.md    Development workflow
 │
-└── performance/           ← Performance EVM & architecture specifications
-    ├── README.md                     Performance overview
-    ├── THREE-TIER-EXECUTION.md       Tier 0 baseline + Tier 1 dispatch + Tier 2 JIT spec
-    ├── PRECOMPILES-AND-STATE.md      Precompiles, hot-paths & account→schedule cache spec
-    ├── JIT-ARCHITECTURE.md           Native ARM64 & x86_64 JIT compiler architecture spec
-    ├── PARALLEL-BLOCK-EXECUTION.md   Opt-in Block-STM parallel block replay spec
-    ├── DISPATCH.md                   Dispatch execution model
-    ├── SYNTHETIC-OPCODES.md          Opcode fusion patterns
-    └── TRACER.md                     Execution synchronization
+├── performance/           ← Performance EVM & architecture specifications
+│   ├── README.md                     Performance overview
+│   ├── THREE-TIER-EXECUTION.md       Tier 0 baseline + Tier 1 dispatch + Tier 2 JIT spec
+│   ├── PRECOMPILES-AND-STATE.md      Precompiles, hot-paths & account→schedule cache spec
+│   ├── JIT-ARCHITECTURE.md           Native ARM64 & x86_64 JIT compiler architecture spec
+│   ├── PARALLEL-BLOCK-EXECUTION.md   Opt-in Block-STM parallel block replay spec
+│   ├── DISPATCH.md                   Dispatch execution model
+│   ├── SYNTHETIC-OPCODES.md          Opcode fusion patterns
+│   └── TRACER.md                     Execution synchronization
+│
+└── research/              ← Research RFCs and experiment logs (no runtime changes)
+    ├── cow-speculative-simulation.md  RFC, RESEARCH ONLY — Blocked by @fucory (#881)
+    └── failed-experiments.md          Dead-end optimization log
 ```
 
 ## Build Commands
