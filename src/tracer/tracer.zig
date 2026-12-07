@@ -35,6 +35,211 @@ const OPCODE_NAMES: [256][]const u8 = blk: {
     }
     break :blk names;
 };
+
+/// Comptime-built immediate byte width for every opcode (non-zero only for PUSH1..PUSH32).
+const OPCODE_PUSH_WIDTH: [256]u8 = blk: {
+    var widths: [256]u8 = @splat(0);
+    for (0x60..0x80) |op| widths[op] = @intCast(op - 0x5f);
+    break :blk widths;
+};
+
+/// Comptime-built per-hardfork static gas table for O(1) lookup per traced instruction.
+const STATIC_GAS_TABLES: [std.enums.values(primitives.Hardfork).len][256]u16 = blk: {
+    @setEvalBranchQuota(50_000);
+    var tables: [std.enums.values(primitives.Hardfork).len][256]u16 = undefined;
+    for (std.enums.values(primitives.Hardfork)) |hf| {
+        const idx = @backingInt(hf);
+        for (0..256) |op| {
+            tables[idx][op] = @intCast(fork_gas.staticGas(hf, @intCast(op), OPCODE_INFO[op].gas_cost));
+        }
+    }
+    break :blk tables;
+};
+
+/// True when `opcode` can charge dynamic gas, expand memory, or fail after `before_instruction`.
+/// Pure static-gas opcodes already have exact `gas_cost`, `gas_after`, and `memory_size_after`
+/// recorded in `recordSteps`, so `after_instruction` skips `finishSteps` for them.
+fn opcodeNeedsFinish(comptime opcode: UnifiedOpcode) bool {
+    return switch (opcode) {
+        .ADD,
+        .MUL,
+        .SUB,
+        .DIV,
+        .SDIV,
+        .MOD,
+        .SMOD,
+        .ADDMOD,
+        .MULMOD,
+        .SIGNEXTEND,
+        .LT,
+        .GT,
+        .SLT,
+        .SGT,
+        .EQ,
+        .ISZERO,
+        .AND,
+        .OR,
+        .XOR,
+        .NOT,
+        .BYTE,
+        .SHL,
+        .SHR,
+        .SAR,
+        .CLZ,
+        .ADDRESS,
+        .ORIGIN,
+        .CALLER,
+        .CALLVALUE,
+        .CALLDATALOAD,
+        .CALLDATASIZE,
+        .CODESIZE,
+        .GASPRICE,
+        .RETURNDATASIZE,
+        .COINBASE,
+        .TIMESTAMP,
+        .NUMBER,
+        .PREVRANDAO,
+        .GASLIMIT,
+        .CHAINID,
+        .SELFBALANCE,
+        .BASEFEE,
+        .BLOBHASH,
+        .BLOBBASEFEE,
+        .POP,
+        .PC,
+        .MSIZE,
+        .GAS,
+        .JUMPDEST,
+        .PUSH0,
+        .PUSH1,
+        .PUSH2,
+        .PUSH3,
+        .PUSH4,
+        .PUSH5,
+        .PUSH6,
+        .PUSH7,
+        .PUSH8,
+        .PUSH9,
+        .PUSH10,
+        .PUSH11,
+        .PUSH12,
+        .PUSH13,
+        .PUSH14,
+        .PUSH15,
+        .PUSH16,
+        .PUSH17,
+        .PUSH18,
+        .PUSH19,
+        .PUSH20,
+        .PUSH21,
+        .PUSH22,
+        .PUSH23,
+        .PUSH24,
+        .PUSH25,
+        .PUSH26,
+        .PUSH27,
+        .PUSH28,
+        .PUSH29,
+        .PUSH30,
+        .PUSH31,
+        .PUSH32,
+        .DUP1,
+        .DUP2,
+        .DUP3,
+        .DUP4,
+        .DUP5,
+        .DUP6,
+        .DUP7,
+        .DUP8,
+        .DUP9,
+        .DUP10,
+        .DUP11,
+        .DUP12,
+        .DUP13,
+        .DUP14,
+        .DUP15,
+        .DUP16,
+        .SWAP1,
+        .SWAP2,
+        .SWAP3,
+        .SWAP4,
+        .SWAP5,
+        .SWAP6,
+        .SWAP7,
+        .SWAP8,
+        .SWAP9,
+        .SWAP10,
+        .SWAP11,
+        .SWAP12,
+        .SWAP13,
+        .SWAP14,
+        .SWAP15,
+        .SWAP16,
+        .PUSH_ADD_INLINE,
+        .PUSH_MUL_INLINE,
+        .PUSH_DIV_INLINE,
+        .PUSH_SUB_INLINE,
+        .PUSH_AND_INLINE,
+        .PUSH_OR_INLINE,
+        .PUSH_XOR_INLINE,
+        .AND_MASK160,
+        .PUSH_SHL_INLINE,
+        .PUSH_SHR_INLINE,
+        .PUSH_SAR_INLINE,
+        .PUSH_SWAP1_SUB_INLINE,
+        .PUSH_SWAP1_DIV_INLINE,
+        .PUSH_SWAP1_MOD_INLINE,
+        .SWAP1_POP,
+        .SWAP2_POP,
+        .POP2,
+        .POP3,
+        .PUSH_PUSH_INLINE,
+        .CONST_FOLD3_INLINE,
+        .CONST_FOLD3_WIDE,
+        .PUSH_ADD_DUP1_INLINE,
+        .DUP_ADD,
+        .ISZERO_ISZERO,
+        .PUSH_ADD_LIMBS2,
+        .PUSH_ADD_LIMBS3,
+        .PUSH_ADD_LIMBS4,
+        .PUSH_MUL_LIMBS2,
+        .PUSH_MUL_LIMBS3,
+        .PUSH_MUL_LIMBS4,
+        .PUSH_DIV_LIMBS2,
+        .PUSH_DIV_LIMBS3,
+        .PUSH_DIV_LIMBS4,
+        .PUSH_SUB_LIMBS2,
+        .PUSH_SUB_LIMBS3,
+        .PUSH_SUB_LIMBS4,
+        .PUSH_AND_LIMBS2,
+        .PUSH_AND_LIMBS3,
+        .PUSH_AND_LIMBS4,
+        .PUSH_OR_LIMBS2,
+        .PUSH_OR_LIMBS3,
+        .PUSH_OR_LIMBS4,
+        .PUSH_XOR_LIMBS2,
+        .PUSH_XOR_LIMBS3,
+        .PUSH_XOR_LIMBS4,
+        .PUSH_ADD_DUP1_LIMBS2,
+        .PUSH_ADD_DUP1_LIMBS3,
+        .PUSH_ADD_DUP1_LIMBS4,
+        .JUMP_TO_STATIC_LOCATION,
+        .JUMPI_TO_STATIC_LOCATION,
+        .ISZERO_JUMPI,
+        .EQ_JUMPI,
+        .LT_JUMPI,
+        .GT_JUMPI,
+        .NOT_EQ_JUMPI,
+        .LT_ISZERO_JUMPI,
+        .GT_ISZERO_JUMPI,
+        .COUNTDOWN_JUMPI,
+        .DUP1_ISZERO_JUMPI,
+        .DUPN_ISZERO_JUMPI,
+        .BLOCK_BEGIN,
+        => false,
+        else => true,
+    };
+}
 const root = @import("root");
 
 /// True when this compilation is a library embedded in a host process: the root source
@@ -142,7 +347,8 @@ pub const Tracer = struct {
     /// in place when sole owner or detaches if an `ExecutionTrace` still holds a reference.
     stack_pool: ?*StackPool = null,
     stack_chunk_idx: usize = 0,
-    stack_chunk_pos: usize = 0,
+    stack_cur: [*]u256 = undefined,
+    stack_rem: usize = 0,
     allocator: std.mem.Allocator,
 
     /// Where a call frame is in its bytecode, and how much of its gas is prepaid.
@@ -164,6 +370,7 @@ pub const Tracer = struct {
         pending_first: usize = 0,
         pending_count: u32 = 0,
         pending_gas_before: i64 = 0,
+        pending_static_total: u64 = 0,
         /// Index in `Tracer.advanced_steps` of the record of the handler in flight in
         /// this frame. A nested call appends its own records after it, so the record
         /// is found by this index, never as the last one in the list.
@@ -435,10 +642,18 @@ pub const Tracer = struct {
             if (pool.count() > 1) {
                 pool.release(self.allocator);
                 self.stack_pool = null;
+                self.stack_rem = 0;
+            } else if (pool.chunks.items.len > 0) {
+                const first = pool.chunks.items[0];
+                self.stack_cur = first.ptr;
+                self.stack_rem = first.len;
+            } else {
+                self.stack_rem = 0;
             }
+        } else {
+            self.stack_rem = 0;
         }
         self.stack_chunk_idx = 0;
-        self.stack_chunk_pos = 0;
         self.steps.items.len = 0;
         // Cursors index into `steps`, so they end with it.
         self.frame_cursors.items.len = 0;
@@ -546,7 +761,9 @@ pub const Tracer = struct {
         next_cursor: [*]const @TypeOf(frame.*).Dispatch.Item,
     ) void {
         if (!self.config.enabled) return;
-        if (self.config.enable_step_capture) self.finishSteps(frame);
+        if (comptime opcodeNeedsFinish(opcode)) {
+            if (self.config.enable_step_capture) self.finishSteps(frame);
+        }
         self.schedule_index += 1;
 
         if (self.config.enable_advanced_trace) self.finishAdvancedStep(frame);
@@ -788,15 +1005,11 @@ pub const Tracer = struct {
     /// `clearSteps` rewinds the pool (when sole owner) or every `ExecutionTrace` releases it.
     inline fn allocStepStack(self: *Tracer, len: usize) ![]u256 {
         if (len == 0) return &[_]u256{};
-        if (self.stack_pool) |pool| {
-            if (self.stack_chunk_idx < pool.chunks.items.len) {
-                const chunk = pool.chunks.items[self.stack_chunk_idx];
-                if (len <= chunk.len - self.stack_chunk_pos) {
-                    const start = self.stack_chunk_pos;
-                    self.stack_chunk_pos = start + len;
-                    return chunk[start..][0..len];
-                }
-            }
+        if (len <= self.stack_rem) {
+            const p = self.stack_cur;
+            self.stack_cur = p + len;
+            self.stack_rem -= len;
+            return p[0..len];
         }
         return self.allocStepStackSlow(len);
     }
@@ -813,7 +1026,8 @@ pub const Tracer = struct {
             while (self.stack_chunk_idx < pool.chunks.items.len) : (self.stack_chunk_idx += 1) {
                 const chunk = pool.chunks.items[self.stack_chunk_idx];
                 if (len <= chunk.len) {
-                    self.stack_chunk_pos = len;
+                    self.stack_cur = chunk.ptr + len;
+                    self.stack_rem = chunk.len - len;
                     return chunk[0..len];
                 }
             }
@@ -823,7 +1037,8 @@ pub const Tracer = struct {
         const chunk = try self.allocator.alloc(u256, cap);
         pool.chunks.appendAssumeCapacity(chunk);
         self.stack_chunk_idx = pool.chunks.items.len - 1;
-        self.stack_chunk_pos = len;
+        self.stack_cur = chunk.ptr + len;
+        self.stack_rem = chunk.len - len;
         return chunk[0..len];
     }
 
@@ -837,31 +1052,64 @@ pub const Tracer = struct {
 
     /// Stack (top first) after a non-final instruction of a fused handler. Covers every
     /// prefix instruction a fusion can place before its last instruction (see
-    /// `minimal_evm_sync.instructionsCovered`).
-    fn stackAfterFusedPrefix(self: *Tracer, op: u8, immediate: u256, before: []const u256) ![]u256 {
+    /// `minimal_evm_sync.instructionsCovered`). `POP` slices zero-copy; consecutive
+    /// `PUSH`/`DUP` prefixes share the tail of `buf` via `head` when `can_prepend` holds.
+    fn advanceFusedStack(
+        self: *Tracer,
+        op: u8,
+        immediate: u256,
+        before: []u256,
+        buf: []u256,
+        head: *usize,
+        can_prepend: *bool,
+    ) ![]u256 {
         switch (op) {
             0x5f...0x7f => {
+                if (can_prepend.* and head.* > 0) {
+                    head.* -= 1;
+                    buf[head.*] = immediate;
+                    return buf[head.*..];
+                }
+                can_prepend.* = false;
                 const after = try self.allocStepStack(before.len + 1);
                 after[0] = immediate;
                 @memcpy(after[1..], before);
                 return after;
             },
+            0x80...0x8f => { // DUP1..DUP16
+                const n: usize = @as(usize, op - 0x80) + 1;
+                if (before.len < n) return error.FusedStackUnderflow;
+                const dup_val = before[n - 1];
+                if (can_prepend.* and head.* > 0) {
+                    head.* -= 1;
+                    buf[head.*] = dup_val;
+                    return buf[head.*..];
+                }
+                can_prepend.* = false;
+                const after = try self.allocStepStack(before.len + 1);
+                after[0] = dup_val;
+                @memcpy(after[1..], before);
+                return after;
+            },
+            0x50 => { // POP: zero-copy subslice; disallow further prepends into prior prefix slots.
+                if (before.len < 1) return error.FusedStackUnderflow;
+                can_prepend.* = false;
+                return before[1..];
+            },
+            else => {
+                can_prepend.* = false;
+                return self.stackAfterFusedPrefix(op, before);
+            },
+        }
+    }
+
+    /// Stack transition for in-place mutating fused prefixes (`ISZERO`, `SWAP*`, binary ALU/cmp).
+    fn stackAfterFusedPrefix(self: *Tracer, op: u8, before: []const u256) ![]u256 {
+        switch (op) {
             0x15 => { // ISZERO
                 if (before.len < 1) return error.FusedStackUnderflow;
                 const after = try self.dupeStack(before);
                 after[0] = @intFromBool(before[0] == 0);
-                return after;
-            },
-            0x50 => { // POP
-                if (before.len < 1) return error.FusedStackUnderflow;
-                return try self.dupeStack(before[1..]);
-            },
-            0x80...0x8f => { // DUP1..DUP16
-                const n: usize = @as(usize, op - 0x80) + 1;
-                if (before.len < n) return error.FusedStackUnderflow;
-                const after = try self.allocStepStack(before.len + 1);
-                after[0] = before[n - 1];
-                @memcpy(after[1..], before);
                 return after;
             },
             0x90...0x9f => { // SWAP1..SWAP16
@@ -899,13 +1147,14 @@ pub const Tracer = struct {
     ) void {
         const covered = comptime minimal_evm_sync.instructionsCovered(opcode);
         const enters_block = comptime (opcode == .JUMPDEST or opcode == .BLOCK_BEGIN);
+        const needs_finish = comptime opcodeNeedsFinish(opcode);
         const block_gas: u64 = if (enters_block) cursor[1].jump_dest.gas else 0;
         if (covered == 0) {
             self.recordBlockBegin(frame, block_gas);
         } else if (covered == 1) {
-            self.recordSingleStep(frame, enters_block, block_gas);
+            self.recordSingleStep(frame, enters_block, block_gas, needs_finish);
         } else {
-            self.recordFusedSteps(frame, covered, enters_block, block_gas, comptime @tagName(opcode));
+            self.recordFusedSteps(frame, covered, enters_block, block_gas, comptime @tagName(opcode), needs_finish);
         }
     }
 
@@ -934,7 +1183,7 @@ pub const Tracer = struct {
 
     /// Shared non-fused single-instruction capture path (one copy in code, no `pushImmediate`
     /// or `stackAfterFusedPrefix` overhead).
-    fn recordSingleStep(self: *Tracer, frame: anytype, enters_block: bool, block_gas: u64) void {
+    fn recordSingleStep(self: *Tracer, frame: anytype, enters_block: bool, block_gas: u64, needs_finish: bool) void {
         const main_evm = frame.getEvm();
         const depth: usize = main_evm.depth;
         if (depth == 0 or depth > self.frame_cursors.items.len) return;
@@ -947,7 +1196,6 @@ pub const Tracer = struct {
             fc.prepaid = if (entry > gas_now) @intCast(entry - gas_now) else 0;
             fc.entry_gas = null;
         }
-
         if (enters_block and fc.prepaid != 0) {
             self.debug(
                 "Tracer: {d} gas still prepaid at block entry (pc={d}); resynchronizing",
@@ -980,13 +1228,17 @@ pub const Tracer = struct {
         };
 
         const op = bytecode[pc];
-        const width: usize = if (op >= 0x60 and op <= 0x7f) op - 0x5f else 0;
-        const static = fork_gas.staticGas(main_evm.get_hardfork(), op, OPCODE_INFO[op].gas_cost);
+        const width: usize = OPCODE_PUSH_WIDTH[op];
+        const static: u64 = STATIC_GAS_TABLES[@backingInt(main_evm.get_hardfork())][op];
         const gas_before: i64 = gas_now + @as(i64, @intCast(@min(prepaid_before, std.math.maxInt(u32))));
         const mem_size = frame.memory.size();
 
-        fc.pending_first = self.steps.items.len;
-        fc.pending_gas_before = gas_before;
+        if (needs_finish) {
+            fc.pending_first = self.steps.items.len;
+            fc.pending_gas_before = gas_before;
+            fc.pending_static_total = static;
+            fc.pending_count = 1;
+        }
         self.steps.appendAssumeCapacity(.{
             .step_number = self.instruction_count,
             .pc = @intCast(pc),
@@ -1004,7 +1256,6 @@ pub const Tracer = struct {
             .error_msg = null,
         });
         self.captured_bytes +|= step_bytes;
-        fc.pending_count = 1;
 
         var next_pc: usize = pc + 1 + width;
         if (op == 0x56) {
@@ -1025,6 +1276,7 @@ pub const Tracer = struct {
         enters_block: bool,
         block_gas: u64,
         opcode_name: []const u8,
+        needs_finish: bool,
     ) void {
         const main_evm = frame.getEvm();
         const depth: usize = main_evm.depth;
@@ -1038,7 +1290,6 @@ pub const Tracer = struct {
             fc.prepaid = if (entry > gas_now) @intCast(entry - gas_now) else 0;
             fc.entry_gas = null;
         }
-
         if (enters_block and fc.prepaid != 0) {
             self.debug(
                 "Tracer: {d} gas still prepaid at block entry (pc={d}); resynchronizing",
@@ -1048,50 +1299,74 @@ pub const Tracer = struct {
         }
 
         const bytecode = fc.bytecode;
-        const hardfork = main_evm.get_hardfork();
+        const static_table = &STATIC_GAS_TABLES[@backingInt(main_evm.get_hardfork())];
         const prepaid_before = fc.prepaid;
         const gas_before: i64 = gas_now + @as(i64, @intCast(@min(prepaid_before, std.math.maxInt(u32))));
-        fc.pending_first = self.steps.items.len;
-        fc.pending_gas_before = gas_before;
+        const first_step_idx = self.steps.items.len;
+
+        const live_stack = frame.stack.get_slice();
+        if (!self.reserveCapture(first_step_idx, stepBytes(live_stack.len))) return;
+        self.steps.ensureUnusedCapacity(self.allocator, covered) catch |err| {
+            log.warn("Tracer: step at pc={d} not captured: {}", .{ fc.pc, err });
+            self.markTruncated(.out_of_memory);
+            return;
+        };
+
+        const prefix_pad: usize = covered - 1;
+        const buf = self.allocStepStack(live_stack.len + prefix_pad) catch |err| {
+            log.warn("Tracer: step at pc={d} not captured: {}", .{ fc.pc, err });
+            self.markTruncated(.out_of_memory);
+            return;
+        };
+        if (live_stack.len > 0) @memcpy(buf[prefix_pad..], live_stack);
+        var head: usize = prefix_pad;
+        var can_prepend: bool = true;
+        var stack: []u256 = if (live_stack.len > 0) buf[head..] else &[_]u256{};
 
         var pc: usize = fc.pc;
         var gas: i64 = gas_before;
         var static_total: u64 = 0;
-        const live_stack = frame.stack.get_slice();
-        if (!self.reserveCapture(self.steps.items.len, stepBytes(live_stack.len))) return;
-        var stack: []u256 = self.dupeStack(live_stack) catch |err| {
-            log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
-            self.markTruncated(.out_of_memory);
-            return;
-        };
+        var written: u32 = 0;
         const mem_size = frame.memory.size();
 
         var k: u8 = 0;
         while (k < covered and pc < bytecode.len) : (k += 1) {
             const op = bytecode[pc];
-            const width: usize = if (op >= 0x60 and op <= 0x7f) op - 0x5f else 0;
-            const static = fork_gas.staticGas(hardfork, op, OPCODE_INFO[op].gas_cost);
+            const width: usize = OPCODE_PUSH_WIDTH[op];
+            const static: u64 = static_table[op];
             const last = k + 1 == covered;
 
-            // Compute the next stack first, so a failure leaves no half-recorded handler.
             const next_stack: []u256 = if (last)
                 &[_]u256{}
             else blk: {
                 const immediate: u256 = if (op >= 0x5f and op <= 0x7f) pushImmediate(bytecode, pc, width) else 0;
-                break :blk self.stackAfterFusedPrefix(op, immediate, stack) catch |err| {
+                break :blk self.advanceFusedStack(op, immediate, stack, buf, &head, &can_prepend) catch |err| {
                     log.warn(
                         "Tracer: fused {s} at pc={d} not captured past opcode 0x{x:0>2}: {}",
                         .{ opcode_name, pc, op, err },
                     );
                     if (err == error.OutOfMemory) self.markTruncated(.out_of_memory);
+                    if (needs_finish and written > 0) {
+                        fc.pending_first = first_step_idx;
+                        fc.pending_gas_before = gas_before;
+                        fc.pending_static_total = static_total;
+                        fc.pending_count = written;
+                    }
                     return;
                 };
             };
             const step_bytes = stepBytes(stack.len);
-            // The first step of the handler was admitted above; later ones are checked here.
-            if (k > 0 and !self.reserveCapture(self.steps.items.len, step_bytes)) return;
+            if (k > 0 and !self.reserveCapture(self.steps.items.len, step_bytes)) {
+                if (needs_finish and written > 0) {
+                    fc.pending_first = first_step_idx;
+                    fc.pending_gas_before = gas_before;
+                    fc.pending_static_total = static_total;
+                    fc.pending_count = written;
+                }
+                return;
+            }
 
-            self.steps.append(self.allocator, .{
+            self.steps.appendAssumeCapacity(.{
                 .step_number = self.instruction_count,
                 .pc = @intCast(pc),
                 .opcode = op,
@@ -1106,20 +1381,15 @@ pub const Tracer = struct {
                 .depth = @intCast(depth),
                 .error_occurred = false,
                 .error_msg = null,
-            }) catch |err| {
-                log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
-                self.markTruncated(.out_of_memory);
-                return;
-            };
+            });
             self.captured_bytes +|= step_bytes;
-            fc.pending_count += 1;
+            written += 1;
 
-            // Where execution continues: a taken jump, or the next instruction.
             var next_pc: usize = pc + 1 + width;
             if (last) {
                 const taken: ?u256 = switch (op) {
-                    0x56 => if (stack.len >= 1) stack[0] else null, // JUMP
-                    0x57 => if (stack.len >= 2 and stack[1] != 0) stack[0] else null, // JUMPI
+                    0x56 => if (stack.len >= 1) stack[0] else null,
+                    0x57 => if (stack.len >= 2 and stack[1] != 0) stack[0] else null,
                     else => null,
                 };
                 if (taken) |dest| {
@@ -1132,6 +1402,12 @@ pub const Tracer = struct {
             static_total += static;
         }
 
+        if (needs_finish and written > 0) {
+            fc.pending_first = first_step_idx;
+            fc.pending_gas_before = gas_before;
+            fc.pending_static_total = static_total;
+            fc.pending_count = written;
+        }
         fc.pc = @intCast(@min(pc, std.math.maxInt(u32)));
         fc.prepaid = (prepaid_before + block_gas) -| static_total;
     }
@@ -1153,19 +1429,8 @@ pub const Tracer = struct {
         const gas_after: i64 = @as(i64, frame.gas_remaining) + clamped_prepaid;
         const spent: u64 = if (fc.pending_gas_before > gas_after) @intCast(fc.pending_gas_before - gas_after) else 0;
 
-        if (count == 1) {
-            const last = &self.steps.items[fc.pending_first];
-            last.gas_cost += spent -| last.gas_cost;
-            last.gas_after = @max(gas_after, 0);
-            last.memory_size_after = frame.memory.size();
-            return;
-        }
-
-        const pending = self.steps.items[fc.pending_first..end];
-        var static_total: u64 = 0;
-        for (pending) |step| static_total += step.gas_cost;
-        const last = &pending[pending.len - 1];
-        last.gas_cost += spent -| static_total;
+        const last = &self.steps.items[end - 1];
+        last.gas_cost += spent -| fc.pending_static_total;
         last.gas_after = @max(gas_after, 0);
         last.memory_size_after = frame.memory.size();
     }
@@ -1750,6 +2015,53 @@ test "Tracer: StackPool reuses hot chunks and survives clearSteps while Executio
     try testing.expectEqualSlices(u256, &sample, reused);
     try testing.expectEqualSlices(u256, &[_]u256{ 0xaa, 0xbb }, second);
     pool1.release(allocator);
+}
+
+test "Tracer: STATIC_GAS_TABLES and advanceFusedStack zero-copy immutability" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    for (std.enums.values(primitives.Hardfork)) |hf| {
+        for (0..256) |op| {
+            const expected = fork_gas.staticGas(hf, @intCast(op), OPCODE_INFO[op].gas_cost);
+            try testing.expectEqual(@as(u16, @intCast(expected)), STATIC_GAS_TABLES[@backingInt(hf)][op]);
+        }
+    }
+
+    var tracer = Tracer.init(allocator, .{
+        .enabled = true,
+        .enable_validation = false,
+        .enable_step_capture = true,
+        .enable_advanced_trace = false,
+        .enable_pc_tracking = false,
+        .enable_debug_logging = false,
+    });
+    defer tracer.deinit();
+
+    // Verify PUSH -> DUP2 -> POP -> PUSH never mutates any earlier slice.
+    const live = [_]u256{ 0x10, 0x20 };
+    const pad: usize = 3;
+    const buf = try tracer.allocStepStack(live.len + pad);
+    @memcpy(buf[pad..], &live);
+    var head: usize = pad;
+    var can_prepend = true;
+
+    const s0 = buf[head..];
+    const s1 = try tracer.advanceFusedStack(0x60, 0xaa, s0, buf, &head, &can_prepend);
+    const s2 = try tracer.advanceFusedStack(0x81, 0, s1, buf, &head, &can_prepend);
+    const s3 = try tracer.advanceFusedStack(0x50, 0, s2, buf, &head, &can_prepend);
+    const s4 = try tracer.advanceFusedStack(0x60, 0xbb, s3, buf, &head, &can_prepend);
+
+    try testing.expectEqualSlices(u256, &[_]u256{ 0x10, 0x20 }, s0);
+    try testing.expectEqualSlices(u256, &[_]u256{ 0xaa, 0x10, 0x20 }, s1);
+    try testing.expectEqualSlices(u256, &[_]u256{ 0x10, 0xaa, 0x10, 0x20 }, s2);
+    try testing.expectEqualSlices(u256, &[_]u256{ 0xaa, 0x10, 0x20 }, s3);
+    try testing.expectEqualSlices(u256, &[_]u256{ 0xbb, 0xaa, 0x10, 0x20 }, s4);
+    // s1 and s2 shared buf tail with zero copy; s3 sliced s2 zero-copy; s4 allocated fresh after POP.
+    try testing.expectEqual(s0.ptr, s1.ptr + 1);
+    try testing.expectEqual(s1.ptr, s2.ptr + 1);
+    try testing.expectEqual(s1.ptr, s3.ptr);
+    try testing.expect(s4.ptr != s2.ptr);
 }
 
 // ============================================================================
