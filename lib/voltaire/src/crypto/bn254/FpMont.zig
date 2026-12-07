@@ -6,6 +6,18 @@ const modinv = @import("../secp256k1_modinv.zig");
 const use_arm64_asm = builtin.cpu.arch == .aarch64 and
     (builtin.os.tag == .linux or builtin.os.tag == .macos);
 
+pub const use_x86_adx_asm = builtin.cpu.arch == .x86_64 and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos) and
+    std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .adx, .bmi2 });
+
+comptime {
+    if (use_x86_adx_asm) {
+        if (@sizeOf(u256) != 32 or @alignOf(u256) < @alignOf([4]u64) or builtin.cpu.arch.endian() != .little) {
+            @compileError("x86 ADX BN254 kernels require 32-byte little-endian u256 aligned to >= 8 bytes");
+        }
+    }
+}
+
 //
 // Base field: F_p where p is the BN254 prime modulus
 // We use Montgomery representation: elements are stored as a*R mod p where R = 2^256
@@ -308,7 +320,10 @@ fn fpMontRedcWideArm64Impl() callconv(.naked) void {
 }
 
 const MontMulFn = *const fn (*[4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
+const MontMulWideFn = *const fn (*[8]u64, *const [4]u64, *const [4]u64) callconv(.c) void;
 const MontRedcWideFn = *const fn (*[4]u64, *const [8]u64, *const [5]u64) callconv(.c) void;
+const Fp2MulFn = *const fn (*[2][4]u64, *const [4]u64, *const [4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
+const Fp2SqrFn = *const fn (*[2][4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
 
 inline fn fpMontMulArm64(out: *[4]u64, a: *const [4]u64, b: *const [4]u64) void {
     @as(MontMulFn, @ptrCast(&fpMontMulArm64Impl))(out, a, b, &MONT_CONSTS);
@@ -316,6 +331,463 @@ inline fn fpMontMulArm64(out: *[4]u64, a: *const [4]u64, b: *const [4]u64) void 
 
 inline fn fpMontRedcWideArm64(out: *[4]u64, wide: *const [8]u64) void {
     @as(MontRedcWideFn, @ptrCast(&fpMontRedcWideArm64Impl))(out, wide, &MONT_CONSTS);
+}
+
+fn ciosReduceX86Adx(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mov " ++ t0 ++ ", %rdx\n" ++
+        "imulq 32(%rcx), %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t0 ++ "\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t3 ++ "\n" ++
+        "adox %rbp, " ++ t4 ++ "\n" ++
+        "adcx %rax, " ++ t4 ++ "\n";
+}
+
+fn ciosStepX86Adx(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mov " ++ b_off ++ "(%r12), %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t0 ++ "\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rsi), %r13, " ++ t4 ++ "\n" ++
+        "adcx %r13, " ++ t3 ++ "\n" ++
+        "adox %rax, " ++ t4 ++ "\n" ++
+        "adcx %rax, " ++ t4 ++ "\n" ++
+        ciosReduceX86Adx(t0, t1, t2, t3, t4);
+}
+
+fn ciosCoreX86Adx(comptime o0: []const u8, comptime o1: []const u8, comptime o2: []const u8, comptime o3: []const u8) []const u8 {
+    return "mov 0(%r12), %rdx\n" ++
+        "mulx 0(%rsi), %r8, %r9\n" ++
+        "mulx 8(%rsi), %r13, %r10\n" ++
+        "add %r13, %r9\n" ++
+        "mulx 16(%rsi), %r13, %r11\n" ++
+        "adc %r13, %r10\n" ++
+        "mulx 24(%rsi), %r13, %rbx\n" ++
+        "adc %r13, %r11\n" ++
+        "adc $0, %rbx\n" ++
+        ciosReduceX86Adx("%r8", "%r9", "%r10", "%r11", "%rbx") ++
+        ciosStepX86Adx("8", "%r9", "%r10", "%r11", "%rbx", "%r8") ++
+        ciosStepX86Adx("16", "%r10", "%r11", "%rbx", "%r8", "%r9") ++
+        ciosStepX86Adx("24", "%r11", "%rbx", "%r8", "%r9", "%r10") ++
+        "mov %rbx, %rax\n" ++
+        "sub 0(%rcx), %rax\n" ++
+        "mov %r8, %rdx\n" ++
+        "sbb 8(%rcx), %rdx\n" ++
+        "mov %r9, %r13\n" ++
+        "sbb 16(%rcx), %r13\n" ++
+        "mov %r10, %rbp\n" ++
+        "sbb 24(%rcx), %rbp\n" ++
+        "cmovnc %rax, %rbx\n" ++
+        "cmovnc %rdx, %r8\n" ++
+        "cmovnc %r13, %r9\n" ++
+        "cmovnc %rbp, %r10\n" ++
+        "mov %rbx, " ++ o0 ++ "(%rdi)\n" ++
+        "mov %r8, " ++ o1 ++ "(%rdi)\n" ++
+        "mov %r9, " ++ o2 ++ "(%rdi)\n" ++
+        "mov %r10, " ++ o3 ++ "(%rdi)\n";
+}
+
+const fp_mont_mul_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\mov %rdx, %r12
+++ "\n" ++ ciosCoreX86Adx("0", "8", "16", "24") ++
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+fn mulWideRowX86Adx(comptime b_off: []const u8, comptime out_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mov " ++ b_off ++ "(%r12), %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t0 ++ "\n" ++
+        "mov " ++ t0 ++ ", " ++ out_off ++ "(%rdi)\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rsi), %r13, " ++ t4 ++ "\n" ++
+        "adcx %r13, " ++ t3 ++ "\n" ++
+        "adox %rax, " ++ t4 ++ "\n" ++
+        "adcx %rax, " ++ t4 ++ "\n";
+}
+
+const mul_wide_core_no_hi_store_x86_adx =
+    \\mov 0(%r12), %rdx
+    \\mulx 0(%rsi), %rax, %r8
+    \\mov %rax, 0(%rdi)
+    \\mulx 8(%rsi), %r13, %r9
+    \\add %r13, %r8
+    \\mulx 16(%rsi), %r13, %r10
+    \\adc %r13, %r9
+    \\mulx 24(%rsi), %r13, %r11
+    \\adc %r13, %r10
+    \\adc $0, %r11
+++ "\n" ++ mulWideRowX86Adx("8", "8", "%r8", "%r9", "%r10", "%r11", "%rbx") ++
+    mulWideRowX86Adx("16", "16", "%r9", "%r10", "%r11", "%rbx", "%r8") ++
+    mulWideRowX86Adx("24", "24", "%r10", "%r11", "%rbx", "%r8", "%r9");
+
+const fp_mont_mul_wide_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\mov %rdx, %r12
+++ "\n" ++ mul_wide_core_no_hi_store_x86_adx ++
+    \\mov %r11, 32(%rdi)
+    \\mov %rbx, 40(%rdi)
+    \\mov %r8, 48(%rdi)
+    \\mov %r9, 56(%rdi)
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+fn redcStepX86Adx(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8, comptime update_carry: bool) []const u8 {
+    return "mov " ++ t0 ++ ", %rdx\n" ++
+        "imulq 32(%rcx), %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rcx), %rsi, %rbp\n" ++
+        "adcx %rsi, " ++ t0 ++ "\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rcx), %rsi, %rbp\n" ++
+        "adcx %rsi, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rcx), %rsi, %rbp\n" ++
+        "adcx %rsi, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rcx), %rsi, %rbp\n" ++
+        "adcx %rsi, " ++ t3 ++ "\n" ++
+        "adox %rbp, " ++ t4 ++ "\n" ++
+        "adcx %r15, " ++ t4 ++ "\n" ++
+        (if (update_carry)
+            "mov %rax, %r15\n" ++
+                "adox %rax, %r15\n" ++
+                "adcx %rax, %r15\n"
+        else
+            "");
+}
+
+fn redcWideCoreX86Adx(comptime o0: []const u8, comptime o1: []const u8, comptime o2: []const u8, comptime o3: []const u8) []const u8 {
+    return "xor %r15d, %r15d\n" ++
+        redcStepX86Adx("%r8", "%r9", "%r10", "%r11", "%rbx", true) ++
+        redcStepX86Adx("%r9", "%r10", "%r11", "%rbx", "%r12", true) ++
+        redcStepX86Adx("%r10", "%r11", "%rbx", "%r12", "%r13", true) ++
+        redcStepX86Adx("%r11", "%rbx", "%r12", "%r13", "%r14", false) ++
+        "mov %rbx, %rax\n" ++
+        "sub 0(%rcx), %rax\n" ++
+        "mov %r12, %rdx\n" ++
+        "sbb 8(%rcx), %rdx\n" ++
+        "mov %r13, %rsi\n" ++
+        "sbb 16(%rcx), %rsi\n" ++
+        "mov %r14, %rbp\n" ++
+        "sbb 24(%rcx), %rbp\n" ++
+        "cmovnc %rax, %rbx\n" ++
+        "cmovnc %rdx, %r12\n" ++
+        "cmovnc %rsi, %r13\n" ++
+        "cmovnc %rbp, %r14\n" ++
+        "mov %rbx, " ++ o0 ++ "(%rdi)\n" ++
+        "mov %r12, " ++ o1 ++ "(%rdi)\n" ++
+        "mov %r13, " ++ o2 ++ "(%rdi)\n" ++
+        "mov %r14, " ++ o3 ++ "(%rdi)\n";
+}
+
+const fp_mont_redc_wide_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\push %r14
+    \\push %r15
+    \\mov %rdx, %rcx
+    \\mov 0(%rsi), %r8
+    \\mov 8(%rsi), %r9
+    \\mov 16(%rsi), %r10
+    \\mov 24(%rsi), %r11
+    \\mov 32(%rsi), %rbx
+    \\mov 40(%rsi), %r12
+    \\mov 48(%rsi), %r13
+    \\mov 56(%rsi), %r14
+++ "\n" ++ redcWideCoreX86Adx("0", "8", "16", "24") ++
+    \\pop %r15
+    \\pop %r14
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+/// Fused Fp2 Karatsuba multiplication with lazy reduction in a single ADX+BMI2 leaf:
+/// (out: *[2][4]u64, a0: *const [4]u64, a1: *const [4]u64, b0: *const [4]u64, b1: *const [4]u64, consts: *const [5]u64)
+const fp2_mont_mul_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\push %r14
+    \\push %r15
+    \\sub $264, %rsp
+    \\mov %rdi, 224(%rsp)
+    \\mov %r9, 232(%rsp)
+    \\mov %rdx, 240(%rsp)
+    \\mov %r8, 248(%rsp)
+    // sa = a0 + a1 (< 2p < 2^255) -> 128..152(%rsp)
+    \\mov 0(%rsi), %rax
+    \\add 0(%rdx), %rax
+    \\mov %rax, 128(%rsp)
+    \\mov 8(%rsi), %r10
+    \\adc 8(%rdx), %r10
+    \\mov %r10, 136(%rsp)
+    \\mov 16(%rsi), %r11
+    \\adc 16(%rdx), %r11
+    \\mov %r11, 144(%rsp)
+    \\mov 24(%rsi), %rbx
+    \\adc 24(%rdx), %rbx
+    \\mov %rbx, 152(%rsp)
+    // sb = b0 + b1 (< 2p < 2^255) -> 160..184(%rsp)
+    \\mov 0(%rcx), %rax
+    \\add 0(%r8), %rax
+    \\mov %rax, 160(%rsp)
+    \\mov 8(%rcx), %r10
+    \\adc 8(%r8), %r10
+    \\mov %r10, 168(%rsp)
+    \\mov 16(%rcx), %r11
+    \\adc 16(%r8), %r11
+    \\mov %r11, 176(%rsp)
+    \\mov 24(%rcx), %rbx
+    \\adc 24(%r8), %rbx
+    \\mov %rbx, 184(%rsp)
+    // v0 = a0 * b0 -> 0..56(%rsp)
+    \\mov %rcx, %r12
+    \\mov %rsp, %rdi
+++ "\n" ++ mul_wide_core_no_hi_store_x86_adx ++
+    \\mov %r11, 32(%rdi)
+    \\mov %rbx, 40(%rdi)
+    \\mov %r8, 48(%rdi)
+    \\mov %r9, 56(%rdi)
+    // v1 = a1 * b1 -> 64..120(%rsp)
+    \\mov 240(%rsp), %rsi
+    \\mov 248(%rsp), %r12
+    \\lea 64(%rsp), %rdi
+++ "\n" ++ mul_wide_core_no_hi_store_x86_adx ++
+    \\mov %r11, 32(%rdi)
+    \\mov %rbx, 40(%rdi)
+    \\mov %r8, 48(%rdi)
+    \\mov %r9, 56(%rdi)
+    // w0 = subWide(v0, v1) -> (%r8..%r11, %rbx, %r12..%r14), then reduce -> out[0]
+    \\mov 232(%rsp), %rcx
+    \\mov 0(%rsp), %r8
+    \\sub 64(%rsp), %r8
+    \\mov 8(%rsp), %r9
+    \\sbb 72(%rsp), %r9
+    \\mov 16(%rsp), %r10
+    \\sbb 80(%rsp), %r10
+    \\mov 24(%rsp), %r11
+    \\sbb 88(%rsp), %r11
+    \\mov 32(%rsp), %rbx
+    \\sbb 96(%rsp), %rbx
+    \\mov 40(%rsp), %r12
+    \\sbb 104(%rsp), %r12
+    \\mov 48(%rsp), %r13
+    \\sbb 112(%rsp), %r13
+    \\mov 56(%rsp), %r14
+    \\sbb 120(%rsp), %r14
+    \\sbb %rax, %rax
+    \\mov 0(%rcx), %rdx
+    \\mov 8(%rcx), %rsi
+    \\mov 16(%rcx), %rbp
+    \\mov 24(%rcx), %r15
+    \\and %rax, %rdx
+    \\and %rax, %rsi
+    \\and %rax, %rbp
+    \\and %rax, %r15
+    \\add %rdx, %rbx
+    \\adc %rsi, %r12
+    \\adc %rbp, %r13
+    \\adc %r15, %r14
+    \\mov 224(%rsp), %rdi
+++ "\n" ++ redcWideCoreX86Adx("0", "8", "16", "24") ++
+    // v2 = sa * sb; low 4 limbs -> 192..216(%rsp), hi 4 limbs in (%r11, %rbx, %r8, %r9)
+    \\lea 128(%rsp), %rsi
+    \\lea 160(%rsp), %r12
+    \\lea 192(%rsp), %rdi
+++ "\n" ++ mul_wide_core_no_hi_store_x86_adx ++
+    // w1 = v2 - v0 - v1 -> (%r8..%r11, %rbx, %r12..%r14), then reduce -> out[1]
+    \\mov %r9, %r14
+    \\mov %r8, %r13
+    \\mov %rbx, %r12
+    \\mov %r11, %rbx
+    \\mov 192(%rsp), %r8
+    \\sub 0(%rsp), %r8
+    \\mov 200(%rsp), %r9
+    \\sbb 8(%rsp), %r9
+    \\mov 208(%rsp), %r10
+    \\sbb 16(%rsp), %r10
+    \\mov 216(%rsp), %r11
+    \\sbb 24(%rsp), %r11
+    \\sbb 32(%rsp), %rbx
+    \\sbb 40(%rsp), %r12
+    \\sbb 48(%rsp), %r13
+    \\sbb 56(%rsp), %r14
+    \\sub 64(%rsp), %r8
+    \\sbb 72(%rsp), %r9
+    \\sbb 80(%rsp), %r10
+    \\sbb 88(%rsp), %r11
+    \\sbb 96(%rsp), %rbx
+    \\sbb 104(%rsp), %r12
+    \\sbb 112(%rsp), %r13
+    \\sbb 120(%rsp), %r14
+    \\mov 232(%rsp), %rcx
+    \\mov 224(%rsp), %rdi
+++ "\n" ++ redcWideCoreX86Adx("32", "40", "48", "56") ++
+    \\add $264, %rsp
+    \\pop %r15
+    \\pop %r14
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+/// Fused Fp2 squaring in a single ADX+BMI2 leaf via 2x 4-limb CIOS (no 512-bit buffer):
+/// u0 = CIOS(a0 + a1, a0 + p - a1), u1 = CIOS(2*a0, a1).
+/// Valid because BN254 p < 2^254 implies 3p < 2^256 (no 5th limb) and 4p < 2^256 (final < 2p).
+const fp2_mont_sqr_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\push %r14
+    \\push %r15
+    \\sub $72, %rsp
+    \\mov %rsi, %r15
+    \\mov %rdx, %r14
+    // sum = a0 + a1 (< 2p) -> 0..24(%rsp)
+    \\mov 0(%r15), %r8
+    \\add 0(%r14), %r8
+    \\mov %r8, 0(%rsp)
+    \\mov 8(%r15), %r9
+    \\adc 8(%r14), %r9
+    \\mov %r9, 8(%rsp)
+    \\mov 16(%r15), %r10
+    \\adc 16(%r14), %r10
+    \\mov %r10, 16(%rsp)
+    \\mov 24(%r15), %r11
+    \\adc 24(%r14), %r11
+    \\mov %r11, 24(%rsp)
+    // diff = (p - a1) + a0 (< 2p) -> 32..56(%rsp)
+    \\mov 0(%rcx), %r8
+    \\sub 0(%r14), %r8
+    \\mov 8(%rcx), %r9
+    \\sbb 8(%r14), %r9
+    \\mov 16(%rcx), %r10
+    \\sbb 16(%r14), %r10
+    \\mov 24(%rcx), %r11
+    \\sbb 24(%r14), %r11
+    \\add 0(%r15), %r8
+    \\mov %r8, 32(%rsp)
+    \\adc 8(%r15), %r9
+    \\mov %r9, 40(%rsp)
+    \\adc 16(%r15), %r10
+    \\mov %r10, 48(%rsp)
+    \\adc 24(%r15), %r11
+    \\mov %r11, 56(%rsp)
+    // out[0] = CIOS(sum, diff)
+    \\mov %rsp, %rsi
+    \\lea 32(%rsp), %r12
+++ "\n" ++ ciosCoreX86Adx("0", "8", "16", "24") ++
+    // 2*a0 (< 2p) -> 0..24(%rsp), then out[1] = CIOS(2*a0, a1)
+    \\mov 0(%r15), %r8
+    \\add %r8, %r8
+    \\mov %r8, 0(%rsp)
+    \\mov 8(%r15), %r9
+    \\adc %r9, %r9
+    \\mov %r9, 8(%rsp)
+    \\mov 16(%r15), %r10
+    \\adc %r10, %r10
+    \\mov %r10, 16(%rsp)
+    \\mov 24(%r15), %r11
+    \\adc %r11, %r11
+    \\mov %r11, 24(%rsp)
+    \\mov %rsp, %rsi
+    \\mov %r14, %r12
+++ "\n" ++ ciosCoreX86Adx("32", "40", "48", "56") ++
+    \\add $72, %rsp
+    \\pop %r15
+    \\pop %r14
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+fn fpMontMulX86AdxImpl() callconv(.naked) void {
+    asm volatile (fp_mont_mul_x86_adx_asm);
+}
+
+fn fpMontMulWideX86AdxImpl() callconv(.naked) void {
+    asm volatile (fp_mont_mul_wide_x86_adx_asm);
+}
+
+fn fpMontRedcWideX86AdxImpl() callconv(.naked) void {
+    asm volatile (fp_mont_redc_wide_x86_adx_asm);
+}
+
+fn fp2MontMulX86AdxImpl() callconv(.naked) void {
+    asm volatile (fp2_mont_mul_x86_adx_asm);
+}
+
+fn fp2MontSqrX86AdxImpl() callconv(.naked) void {
+    asm volatile (fp2_mont_sqr_x86_adx_asm);
+}
+
+inline fn fpMontMulX86Adx(out: *[4]u64, a: *const [4]u64, b: *const [4]u64) void {
+    @as(MontMulFn, @ptrCast(&fpMontMulX86AdxImpl))(out, a, b, &MONT_CONSTS);
+}
+
+inline fn fpMontMulWideX86Adx(out: *[8]u64, a: *const [4]u64, b: *const [4]u64) void {
+    @as(MontMulWideFn, @ptrCast(&fpMontMulWideX86AdxImpl))(out, a, b);
+}
+
+inline fn fpMontRedcWideX86Adx(out: *[4]u64, wide: *const [8]u64) void {
+    @as(MontRedcWideFn, @ptrCast(&fpMontRedcWideX86AdxImpl))(out, wide, &MONT_CONSTS);
+}
+
+pub inline fn fp2MulX86Adx(out: *[2][4]u64, a0: *const [4]u64, a1: *const [4]u64, b0: *const [4]u64, b1: *const [4]u64) void {
+    @as(Fp2MulFn, @ptrCast(&fp2MontMulX86AdxImpl))(out, a0, a1, b0, b1, &MONT_CONSTS);
+}
+
+pub inline fn fp2SqrX86Adx(out: *[2][4]u64, a0: *const [4]u64, a1: *const [4]u64) void {
+    @as(Fp2SqrFn, @ptrCast(&fp2MontSqrX86AdxImpl))(out, a0, a1, &MONT_CONSTS);
 }
 
 /// Montgomery multiplication: (a*R) * (b*R) * R^-1 mod p = (a*b*R) mod p.
@@ -341,6 +813,11 @@ inline fn mulBody(self: *const FpMont, other: *const FpMont) FpMont {
             var out: Limbs = undefined;
             fpMontMulArm64(&out, &a, &b);
             return FpMont{ .value = fromLimbs(out) };
+        }
+        if (comptime use_x86_adx_asm) {
+            var out: Limbs = undefined;
+            fpMontMulX86Adx(&out, @ptrCast(&self.value), @ptrCast(&other.value));
+            return FpMont{ .value = @bitCast(out) };
         }
     }
     const a = toLimbs(self.value);
@@ -392,10 +869,23 @@ pub inline fn mulWide(lhs: u256, rhs: u256) u512 {
     if (!@inComptime() and builtin.mode == .small) {
         return mulWideSmall(lhs, rhs);
     }
-    return @as(u512, lhs) * rhs;
+    return mulWideBody(lhs, rhs);
 }
 
 noinline fn mulWideSmall(lhs: u256, rhs: u256) u512 {
+    return mulWideBody(lhs, rhs);
+}
+
+inline fn mulWideBody(lhs: u256, rhs: u256) u512 {
+    if (!@inComptime()) {
+        if (comptime use_x86_adx_asm) {
+            const a: Limbs = @bitCast(lhs);
+            const b: Limbs = @bitCast(rhs);
+            var out: [8]u64 = undefined;
+            fpMontMulWideX86Adx(&out, &a, &b);
+            return @bitCast(out);
+        }
+    }
     return @as(u512, lhs) * rhs;
 }
 
@@ -434,6 +924,12 @@ inline fn redcWideBody(wide: u512) u256 {
             var out: Limbs = undefined;
             fpMontRedcWideArm64(&out, &limbs8);
             return fromLimbs(out);
+        }
+        if (comptime use_x86_adx_asm) {
+            const limbs8: [8]u64 = @bitCast(wide);
+            var out: Limbs = undefined;
+            fpMontRedcWideX86Adx(&out, &limbs8);
+            return @bitCast(out);
         }
     }
     var t: [8]u64 = undefined;
@@ -1124,18 +1620,71 @@ test "FpMont.mul and reduceWide match scalar reference on edge limbs and random 
             const b = FpMont{ .value = b_val % FP_MOD };
             const wide: u512 = @as(u512, a.value) * b.value;
             const expected: u256 = @truncate(((wide % FP_MOD) * r_inv) % FP_MOD);
+            try std.testing.expectEqual(wide, mulWide(a.value, b.value));
             try std.testing.expectEqual(expected, a.mul(&b).value);
             try std.testing.expectEqual(expected, redcWide(wide));
         }
     }
+    // Stress mulWide with full 256-bit values (including 2*p sums & all-ones limbs)
+    const wide_inputs = [_]u256{
+        0,
+        1,
+        std.math.maxInt(u64),
+        std.math.maxInt(u128),
+        FP_MOD - 1,
+        2 * FP_MOD - 1,
+        std.math.maxInt(u256),
+        std.math.maxInt(u256) - 1,
+    };
+    for (wide_inputs) |x| {
+        for (wide_inputs) |y| {
+            try std.testing.expectEqual(@as(u512, x) * y, mulWide(x, y));
+        }
+    }
+    // Stress redcWide right up to its upper bound `FP_MOD * 2^256 - 1` (forces carry_top == 2)
+    const high_wide_cases = [_]u512{
+        FP_MOD_WIDE - 1,
+        FP_MOD_WIDE - 2,
+        FP_MOD_WIDE - (@as(u512, 1) << 256),
+        (@as(u512, FP_MOD - 1) << 256) | std.math.maxInt(u256),
+        (@as(u512, FP_MOD - 1) << 256) | (@as(u512, std.math.maxInt(u64)) << 192) | std.math.maxInt(u128),
+    };
+    for (high_wide_cases) |w| {
+        const expected: u256 = @truncate(((w % FP_MOD) * r_inv) % FP_MOD);
+        try std.testing.expectEqual(expected, redcWide(w));
+    }
     var prng = std.Random.DefaultPrng.init(0x5eed_0005);
     const random = prng.random();
-    for (0..512) |_| {
-        const a = FpMont{ .value = random.int(u256) % FP_MOD };
-        const b = FpMont{ .value = random.int(u256) % FP_MOD };
+    for (0..2048) |_| {
+        const raw_a = random.int(u256);
+        const raw_b = random.int(u256);
+        try std.testing.expectEqual(@as(u512, raw_a) * raw_b, mulWide(raw_a, raw_b));
+        const a = FpMont{ .value = raw_a % FP_MOD };
+        const b = FpMont{ .value = raw_b % FP_MOD };
         const wide: u512 = @as(u512, a.value) * b.value;
         const expected: u256 = @truncate(((wide % FP_MOD) * r_inv) % FP_MOD);
         try std.testing.expectEqual(expected, a.mul(&b).value);
         try std.testing.expectEqual(expected, redcWide(wide));
+        // Also test arbitrary wide in [0, p * 2^256)
+        const wide_hi: u256 = random.int(u256) % FP_MOD;
+        const wide_lo: u256 = random.int(u256);
+        const wide_full: u512 = (@as(u512, wide_hi) << 256) | wide_lo;
+        const exp_full: u256 = @truncate(((wide_full % FP_MOD) * r_inv) % FP_MOD);
+        try std.testing.expectEqual(exp_full, redcWide(wide_full));
+    }
+    // Stress x86 ADX CIOS with unreduced < 2p inputs (used by fp2MontSqrX86AdxImpl)
+    if (comptime use_x86_adx_asm) {
+        const unreduced = [_]u256{ 0, 1, FP_MOD - 1, FP_MOD, FP_MOD + 1, 2 * FP_MOD - 2, 2 * FP_MOD - 1 };
+        for (unreduced) |ua| {
+            for (unreduced) |ub| {
+                const a_l: Limbs = @bitCast(ua);
+                const b_l: Limbs = @bitCast(ub);
+                var out_l: Limbs = undefined;
+                fpMontMulX86Adx(&out_l, &a_l, &b_l);
+                const wide: u512 = @as(u512, ua) * ub;
+                const exp: u256 = @truncate(((wide % FP_MOD) * r_inv) % FP_MOD);
+                try std.testing.expectEqual(exp, @as(u256, @bitCast(out_l)));
+            }
+        }
     }
 }

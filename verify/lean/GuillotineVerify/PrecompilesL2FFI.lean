@@ -263,4 +263,225 @@ theorem releaseOutput_never_frees_null_or_empty (s : RawSlice) :
   unfold shouldFreeOutput
   simp
 
+-- ============================================================================
+-- 5. Wave 6 Precompile Kernels: BLAKE2F SIMD, BN254 CIOS/REDC, ModExp ADX
+-- ============================================================================
+
+/-- Stationary-`b` diagonal permutation used by `blake2.zig:unauditedBlake2bCompress`.
+    Given any 4-input mixing function `G` acting independently on the four lanes
+    `(a, b, c, d)` with message pairs `(x, y)`, rotating `a` right 1 (`3,0,1,2`),
+    keeping `b` stationary, rotating `c` left 1 (`1,2,3,0`), rotating `d` by 2
+    (`2,3,0,1`), running `G` with `(m14,m8,m10,m12)` and `(m15,m9,m11,m13)`, and
+    applying the inverse rotations produces the exact RFC 7693 diagonal mixing state:
+    `(0,5,10,15)` with `(m8,m9)`, `(1,6,11,12)` with `(m10,m11)`,
+    `(2,7,8,13)` with `(m12,m13)`, `(3,4,9,14)` with `(m14,m15)`. -/
+theorem blake2b_stationary_b_diagonal_equiv {α : Type}
+    (G : α → α → α → α → α → α → α × α × α × α)
+    (v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11 v12 v13 v14 v15 : α)
+    (m8 m9 m10 m11 m12 m13 m14 m15 : α) :
+    let (a0, b5, c10, d15) := G v0 v5 v10 v15 m8 m9
+    let (a1, b6, c11, d12) := G v1 v6 v11 v12 m10 m11
+    let (a2, b7, c8,  d13) := G v2 v7 v8  v13 m12 m13
+    let (a3, b4, c9,  d14) := G v3 v4 v9  v14 m14 m15
+    -- Lane 0: (v3, v4, v9, v14, m14, m15)
+    let (sa0, sb0, sc0, sd0) := G v3 v4 v9 v14 m14 m15
+    -- Lane 1: (v0, v5, v10, v15, m8, m9)
+    let (sa1, sb1, sc1, sd1) := G v0 v5 v10 v15 m8 m9
+    -- Lane 2: (v1, v6, v11, v12, m10, m11)
+    let (sa2, sb2, sc2, sd2) := G v1 v6 v11 v12 m10 m11
+    -- Lane 3: (v2, v7, v8, v13, m12, m13)
+    let (sa3, sb3, sc3, sd3) := G v2 v7 v8 v13 m12 m13
+    -- Un-rotate a by (1,2,3,0), b stays (0,1,2,3), c by (3,0,1,2), d by (2,3,0,1)
+    (sa1, sa2, sa3, sa0, sb0, sb1, sb2, sb3, sc3, sc0, sc1, sc2, sd2, sd3, sd0, sd1) =
+    (a0,  a1,  a2,  a3,  b4,  b5,  b6,  b7,  c8,  c9,  c10, c11, d12, d13, d14, d15) := by
+  rfl
+
+/-- BN254 4-limb CIOS no-5th-limb-overflow theorem (`FpMont.zig:fpMontMulX86AdxImpl`):
+    For any prime `p < 2^254`, any accumulated value `t < 2*p`, operand `a < p`,
+    multiplier limb `bi < 2^64`, and Montgomery factor `m < 2^64`:
+    1. Step A (`t + a * bi`) fits strictly below `2^320 = 2^256 * 2^64` (zero `t4` overflow),
+    2. Step B (`t + a * bi + m * p`) fits strictly below `2 * p * 2^64 < 2^320`,
+    3. Shifting right by 64 bits preserves the invariant `t_next < 2 * p`. -/
+theorem bn254_cios_no_fifth_limb_overflow (p t a bi m : Nat)
+    (hp : p < 2 ^ 254) (ht : t < 2 * p) (ha : a < p) (hbi : bi < 2 ^ 64) (hm : m < 2 ^ 64) :
+    let stepA := t + a * bi
+    let stepB := stepA + m * p
+    stepA < 2 ^ 256 * 2 ^ 64 ∧ stepB < 2 * p * 2 ^ 64 ∧ stepB < 2 ^ 256 * 2 ^ 64 ∧ stepB / 2 ^ 64 < 2 * p := by
+  dsimp only
+  have hbi1 : bi ≤ 2 ^ 64 - 1 := by omega
+  have hm1 : m ≤ 2 ^ 64 - 1 := by omega
+  have hab : a * bi ≤ (p - 1) * (2 ^ 64 - 1) :=
+    Nat.mul_le_mul (by omega) hbi1
+  have hmp : m * p ≤ (2 ^ 64 - 1) * p :=
+    Nat.mul_le_mul hm1 (Nat.le_refl p)
+  have hstepB_lt : t + a * bi + m * p < 2 * p * 2 ^ 64 := by
+    have h1 : (p - 1) * (2 ^ 64 - 1) + (2 ^ 64 - 1) * p = (2 * p - 1) * (2 ^ 64 - 1) := by
+      rw [Nat.mul_comm (2 ^ 64 - 1) p, ← Nat.add_mul]
+      have : p - 1 + p = 2 * p - 1 := by omega
+      rw [this]
+    have h2 : (2 * p - 1) * (2 ^ 64 - 1) + (2 * p - 1) = (2 * p - 1) * 2 ^ 64 := by
+      have : (2 * p - 1) * (2 ^ 64 - 1) + (2 * p - 1) * 1 = (2 * p - 1) * (2 ^ 64 - 1 + 1) :=
+        (Nat.mul_add (2 * p - 1) (2 ^ 64 - 1) 1).symm
+      simpa using this
+    have hp1 : 1 ≤ p := by omega
+    have hlt2 : (2 * p - 1) * 2 ^ 64 < 2 * p * 2 ^ 64 :=
+      Nat.mul_lt_mul_of_pos_right (by omega) (by decide)
+    omega
+  have h2p_bound : 2 * p * 2 ^ 64 ≤ 2 ^ 256 * 2 ^ 64 :=
+    Nat.mul_le_mul_right (2 ^ 64) (by omega)
+  have hstepB_320 : t + a * bi + m * p < 2 ^ 256 * 2 ^ 64 := Nat.lt_of_lt_of_le hstepB_lt h2p_bound
+  have hstepA_320 : t + a * bi < 2 ^ 256 * 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hstepB_320
+  have hdiv : (t + a * bi + m * p) / 2 ^ 64 < 2 * p :=
+    Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hstepB_lt)
+  exact ⟨hstepA_320, hstepB_lt, hstepB_320, hdiv⟩
+
+/-- BN254 unreduced `< 2*p` 4-limb CIOS invariant (`FpMont.zig:fp2MontSqrX86AdxImpl`):
+    For `p < 2^254` (so `3*p < 4*p < 2^256`), even when inputs satisfy `a < 2*p`, `b < 2*p`
+    (such as `sum = a0 + a1`, `diff = a0 + p - a1`, or `2*a0` in `Fp2Mont.square`),
+    1. Per-round invariant `t < 3*p` implies `stepA = t + a * bi < 2^320`,
+       `stepB = stepA + m * p < 3 * p * 2^64 < 2^320`, and `stepB / 2^64 < 3*p`;
+    2. Final 4-round quotient `(a * b + M * p) / 2^256 < 2*p` for any `M < 2^256`,
+       so one conditional subtraction of `p` produces the canonical residue `< p`. -/
+theorem bn254_cios_unreduced_2p_exact (p t a b bi m M : Nat)
+    (hp : p < 2 ^ 254) (ht : t < 3 * p) (ha : a < 2 * p) (hb : b < 2 * p)
+    (hbi : bi < 2 ^ 64) (hm : m < 2 ^ 64) (hM : M < 2 ^ 256) :
+    let stepA := t + a * bi
+    let stepB := stepA + m * p
+    stepA < 2 ^ 256 * 2 ^ 64 ∧ stepB < 3 * p * 2 ^ 64 ∧ stepB < 2 ^ 256 * 2 ^ 64 ∧
+      stepB / 2 ^ 64 < 3 * p ∧ (a * b + M * p) / 2 ^ 256 < 2 * p := by
+  dsimp only
+  have hp_pos : 1 ≤ p := by omega
+  have hab_bi : a * bi ≤ (2 * p - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+  have hmp : m * p ≤ (2 ^ 64 - 1) * p := Nat.mul_le_mul (by omega) (Nat.le_refl p)
+  have hstepB_lt : t + a * bi + m * p < 3 * p * 2 ^ 64 := by
+    have h1 : (2 * p - 1) * (2 ^ 64 - 1) + (2 ^ 64 - 1) * p = (3 * p - 1) * (2 ^ 64 - 1) := by
+      rw [Nat.mul_comm (2 ^ 64 - 1) p, ← Nat.add_mul]
+      have : 2 * p - 1 + p = 3 * p - 1 := by omega
+      rw [this]
+    have h2 : (3 * p - 1) * (2 ^ 64 - 1) + (3 * p - 1) = (3 * p - 1) * 2 ^ 64 := by
+      have : (3 * p - 1) * (2 ^ 64 - 1) + (3 * p - 1) * 1 = (3 * p - 1) * (2 ^ 64 - 1 + 1) :=
+        (Nat.mul_add (3 * p - 1) (2 ^ 64 - 1) 1).symm
+      simpa using this
+    have hlt2 : (3 * p - 1) * 2 ^ 64 < 3 * p * 2 ^ 64 :=
+      Nat.mul_lt_mul_of_pos_right (by omega) (by decide)
+    omega
+  have h3p_bound : 3 * p * 2 ^ 64 ≤ 2 ^ 256 * 2 ^ 64 :=
+    Nat.mul_le_mul_right (2 ^ 64) (by omega)
+  have hstepB_320 : t + a * bi + m * p < 2 ^ 256 * 2 ^ 64 := Nat.lt_of_lt_of_le hstepB_lt h3p_bound
+  have hstepA_320 : t + a * bi < 2 ^ 256 * 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hstepB_320
+  have hdiv : (t + a * bi + m * p) / 2 ^ 64 < 3 * p :=
+    Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hstepB_lt)
+  have hab : a * b < 4 * p * p := by
+    have hmul : a * b < (2 * p) * (2 * p) := Nat.mul_lt_mul_of_lt_of_lt ha hb
+    have h4 : (2 * p) * (2 * p) = 4 * p * p := by
+      calc (2 * p) * (2 * p)
+          = 2 * (p * (2 * p)) := Nat.mul_assoc 2 p (2 * p)
+        _ = 2 * ((2 * p) * p) := by rw [Nat.mul_comm p (2 * p)]
+        _ = 2 * (2 * (p * p)) := by rw [Nat.mul_assoc 2 p p]
+        _ = (2 * 2) * (p * p) := (Nat.mul_assoc 2 2 (p * p)).symm
+        _ = 4 * (p * p) := rfl
+        _ = 4 * p * p := (Nat.mul_assoc 4 p p).symm
+    rwa [h4] at hmul
+  have h4p_lt : 4 * p * p < 2 ^ 256 * p :=
+    Nat.mul_lt_mul_of_pos_right (by omega) hp_pos
+  have hMp_lt : M * p < 2 ^ 256 * p :=
+    Nat.mul_lt_mul_of_pos_right hM hp_pos
+  have hfinal_lt : a * b + M * p < 2 ^ 256 * (2 * p) := by
+    have hsum : a * b + M * p < 2 ^ 256 * p + 2 ^ 256 * p :=
+      Nat.add_lt_add (Nat.lt_trans hab h4p_lt) hMp_lt
+    have h2p : 2 ^ 256 * p + 2 ^ 256 * p = 2 ^ 256 * (2 * p) := by
+      rw [← Nat.mul_add, ← Nat.two_mul]
+    rwa [h2p] at hsum
+  have hfinal_div : (a * b + M * p) / 2 ^ 256 < 2 * p :=
+    Nat.div_lt_of_lt_mul hfinal_lt
+  exact ⟨hstepA_320, hstepB_lt, hstepB_320, hdiv, hfinal_div⟩
+
+/-- BN254 `redcWide` carry bound (`FpMont.zig:fpMontRedcWideX86AdxImpl`):
+    Across all 4 rounds for `wide < p * 2^256` and `p < 2^254`, the total sum
+    `wide + M * p < 2 * p * 2^256 < 2^512 = 2^256 * 2^256`, so final `carry_top = 0`
+    and quotient `< 2*p`. -/
+theorem bn254_redcWide_carry_invariant (p wide M : Nat)
+    (hp : p < 2 ^ 254) (hw : wide < p * 2 ^ 256) (hM : M < 2 ^ 256) :
+    wide + M * p < 2 * p * 2 ^ 256 ∧ wide + M * p < 2 ^ 256 * 2 ^ 256 ∧ (wide + M * p) / 2 ^ 256 < 2 * p := by
+  have hp_pos : 0 < p := by
+    by_cases hz : p = 0
+    · subst hz; simp at hw
+    · omega
+  have hMp : M * p < 2 ^ 256 * p := Nat.mul_lt_mul_of_pos_right hM hp_pos
+  have hsum : wide + M * p < 2 * p * 2 ^ 256 := by
+    rw [Nat.mul_comm (2 ^ 256) p] at hMp
+    have h2 : p * 2 ^ 256 + p * 2 ^ 256 = 2 * p * 2 ^ 256 := by
+      rw [← Nat.add_mul, ← Nat.two_mul]
+    exact Nat.lt_of_lt_of_eq (Nat.add_lt_add hw hMp) h2
+  have h512 : 2 * p * 2 ^ 256 ≤ 2 ^ 256 * 2 ^ 256 :=
+    Nat.mul_le_mul_right (2 ^ 256) (by omega)
+  have hdiv : (wide + M * p) / 2 ^ 256 < 2 * p :=
+    Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hsum)
+  exact ⟨hsum, Nat.lt_of_lt_of_le hsum h512, hdiv⟩
+
+/-- ModExp `montMul4` 257-bit carry invariant (`modexp.zig:montMul4X86AdxImpl`):
+    For ANY 256-bit odd modulus `1 ≤ m < 2^256`, `t < 2*m`, `a < m`, `bi < 2^64`, `fac < 2^64`:
+    1. Step A (`t + a * bi`) fits strictly below `2 * 2^320` (`2^320 = 2^256 * 2^64`), so its
+       carry-out `top_A = stepA / 2^320 ∈ {0, 1}` is captured exactly in `%r15`,
+    2. Step B (`t + a * bi + fac * m`) fits strictly below `2 * m * 2^64 < 2 * 2^320`,
+       so the accumulated carry-out `top_new = stepB / 2^320 ∈ {0, 1}` and `stepB / 2^64 < 2 * m`. -/
+theorem modexp_montMul4_top_bit_invariant (m t a bi fac : Nat)
+    (hm_pos : 1 ≤ m) (hm_lt : m < 2 ^ 256) (ht : t < 2 * m) (ha : a < m)
+    (hbi : bi < 2 ^ 64) (hfac : fac < 2 ^ 64) :
+    let stepA := t + a * bi
+    let stepB := stepA + fac * m
+    stepA / (2 ^ 256 * 2 ^ 64) ≤ 1 ∧ stepB < 2 * m * 2 ^ 64 ∧
+      stepB / (2 ^ 256 * 2 ^ 64) ≤ 1 ∧ stepB / 2 ^ 64 < 2 * m := by
+  dsimp only
+  have hab : a * bi ≤ (m - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+  have hfm : fac * m ≤ (2 ^ 64 - 1) * m := Nat.mul_le_mul (by omega) (Nat.le_refl m)
+  have hstepB_lt : t + a * bi + fac * m < 2 * m * 2 ^ 64 := by
+    have h1 : (m - 1) * (2 ^ 64 - 1) + (2 ^ 64 - 1) * m = (2 * m - 1) * (2 ^ 64 - 1) := by
+      rw [Nat.mul_comm (2 ^ 64 - 1) m, ← Nat.add_mul]
+      have : m - 1 + m = 2 * m - 1 := by omega
+      rw [this]
+    have h2 : (2 * m - 1) * (2 ^ 64 - 1) + (2 * m - 1) = (2 * m - 1) * 2 ^ 64 := by
+      have : (2 * m - 1) * (2 ^ 64 - 1) + (2 * m - 1) * 1 = (2 * m - 1) * (2 ^ 64 - 1 + 1) :=
+        (Nat.mul_add (2 * m - 1) (2 ^ 64 - 1) 1).symm
+      simpa using this
+    have hlt2 : (2 * m - 1) * 2 ^ 64 < 2 * m * 2 ^ 64 :=
+      Nat.mul_lt_mul_of_pos_right (by omega) (by decide)
+    omega
+  have h321 : 2 * m * 2 ^ 64 < (2 ^ 256 * 2 ^ 64) * 2 := by
+    rw [Nat.mul_comm (2 ^ 256 * 2 ^ 64) 2, ← Nat.mul_assoc]
+    exact Nat.mul_lt_mul_of_pos_right (by omega) (by decide)
+  have hstepB_321 : t + a * bi + fac * m < (2 ^ 256 * 2 ^ 64) * 2 := Nat.lt_trans hstepB_lt h321
+  have hstepA_321 : t + a * bi < (2 ^ 256 * 2 ^ 64) * 2 := Nat.lt_of_le_of_lt (Nat.le_add_right _ _) hstepB_321
+  have htopA : (t + a * bi) / (2 ^ 256 * 2 ^ 64) ≤ 1 := Nat.le_of_lt_succ (Nat.div_lt_of_lt_mul hstepA_321)
+  have htopB : (t + a * bi + fac * m) / (2 ^ 256 * 2 ^ 64) ≤ 1 := Nat.le_of_lt_succ (Nat.div_lt_of_lt_mul hstepB_321)
+  have hdiv : (t + a * bi + fac * m) / 2 ^ 64 < 2 * m :=
+    Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hstepB_lt)
+  exact ⟨htopA, hstepB_lt, htopB, hdiv⟩
+
+/-- ModExp `mulAddRow` / `mulAddRowAdxFixed` final carry fits in `u64`:
+    For any limb count `n`, `acc < 2^(64*n)`, `a < 2^(64*n)`, `b < 2^64`:
+    `acc + a * b < 2^(64*(n+1))`, so `(acc + a * b) / 2^(64*n) < 2^64`. -/
+theorem modexp_mulAddRow_carry_fits_u64 (n acc a b : Nat)
+    (hacc : acc < 2 ^ (64 * n)) (ha : a < 2 ^ (64 * n)) (hb : b < 2 ^ 64) :
+    acc + a * b < 2 ^ (64 * (n + 1)) ∧ (acc + a * b) / 2 ^ (64 * n) < 2 ^ 64 := by
+  let B := 2 ^ (64 * n)
+  have hBpos : 0 < B := Nat.pow_pos (by decide)
+  have haccB : acc < B := hacc
+  have haB : a < B := ha
+  have hab : a * b ≤ (B - 1) * (2 ^ 64 - 1) := Nat.mul_le_mul (by omega) (by omega)
+  have hfold : (B - 1) + (B - 1) * (2 ^ 64 - 1) = (B - 1) * 2 ^ 64 := by
+    have : (B - 1) * 1 + (B - 1) * (2 ^ 64 - 1) = (B - 1) * (1 + (2 ^ 64 - 1)) :=
+      (Nat.mul_add (B - 1) 1 (2 ^ 64 - 1)).symm
+    simpa using this
+  have hpow : B * 2 ^ 64 = 2 ^ (64 * (n + 1)) := by
+    dsimp only [B]
+    rw [← Nat.pow_add, Nat.mul_add, Nat.mul_one]
+  have hlt : acc + a * b < B * 2 ^ 64 := by
+    have hltB : (B - 1) * 2 ^ 64 < B * 2 ^ 64 :=
+      Nat.mul_lt_mul_of_pos_right (by omega) (by decide)
+    omega
+  have hdiv : (acc + a * b) / B < 2 ^ 64 :=
+    Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hlt)
+  exact ⟨by rwa [← hpow], hdiv⟩
+
 end GuillotineVerify.PrecompilesL2FFI

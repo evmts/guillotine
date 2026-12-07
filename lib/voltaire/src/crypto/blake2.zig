@@ -60,39 +60,104 @@ pub fn unauditedBlake2bRound(v: *[16]u64, message: *const [16]u64, round: u32) v
     unauditedBlake2bG(v, 3, 4, 9, 14, message[s[14]], message[s[15]]);
 }
 
-/// BLAKE2b compression function
-/// Performs the BLAKE2b compression function F as specified in RFC 7693
-/// WARNING: UNAUDITED - Custom cryptographic implementation that has NOT been audited!
-/// This function implements core BLAKE2b compression without security review.
-/// Use at your own risk in production systems.
-pub fn unauditedBlake2bCompress(state: *[8]u64, message: *const [16]u64, offset: [2]u64, final_block: bool, rounds: u32) void {
-    // Working variables
-    var v: [16]u64 = undefined;
+const Vec4 = @Vector(4, u64);
+const ShiftVec4 = @Vector(4, u6);
 
-    // Initialize working variables
+inline fn rotrVec4(x: Vec4, comptime k: u6) Vec4 {
+    const r: ShiftVec4 = @splat(k);
+    const l: ShiftVec4 = @splat(@as(u6, @intCast(64 - @as(u7, k))));
+    return (x >> r) | (x << l);
+}
+
+inline fn blake2bGVec4(a: *Vec4, b: *Vec4, c: *Vec4, d: *Vec4, x: Vec4, y: Vec4) void {
+    a.* = a.* +% b.* +% x;
+    d.* = rotrVec4(d.* ^ a.*, 32);
+    c.* = c.* +% d.*;
+    b.* = rotrVec4(b.* ^ c.*, 24);
+    a.* = a.* +% b.* +% y;
+    d.* = rotrVec4(d.* ^ a.*, 16);
+    c.* = c.* +% d.*;
+    b.* = rotrVec4(b.* ^ c.*, 63);
+}
+
+/// Scalar RFC 7693 reference implementation retained for differential tests and fuzzing.
+pub fn unauditedBlake2bCompressScalar(state: *[8]u64, message: *const [16]u64, offset: [2]u64, final_block: bool, rounds: u32) void {
+    var v: [16]u64 = undefined;
     for (0..8) |i| {
         v[i] = state[i];
         v[i + 8] = BLAKE2B_IV[i];
     }
-
-    // Mix in offset counters
     v[12] ^= offset[0];
     v[13] ^= offset[1];
-
-    // Mix in final block flag
     if (final_block) {
         v[14] = ~v[14];
     }
-
-    // Perform compression rounds
     for (0..rounds) |round| {
         unauditedBlake2bRound(&v, message, @intCast(round));
     }
-
-    // Finalize state
     for (0..8) |i| {
         state[i] ^= v[i] ^ v[i + 8];
     }
+}
+
+/// BLAKE2b compression function (portable 4x64-bit SIMD, RFC 7693 / EIP-152).
+///
+/// The 16-word working vector lives in four `Vec4` rows (`a = v0..v3`, `b = v4..v7`,
+/// `c = v8..v11`, `d = v12..v15`). During diagonal mixing, row `b` stays stationary
+/// because it is the last value produced by each G step, keeping the lane-crossing
+/// permutation off the critical path:
+///   - `a' = (v3, v0, v1, v2)`, `b' = (v4, v5, v6, v7)`,
+///     `c' = (v9, v10, v11, v8)`, `d' = (v14, v15, v12, v13)`
+///   - Diagonal lanes run RFC 7693 diagonal G3, G0, G1, G2 in parallel with
+///     precomputed message rows `(m[s[14]], m[s[8]], m[s[10]], m[s[12]])` and
+///     `(m[s[15]], m[s[9]], m[s[11]], m[s[13]])`.
+/// WARNING: UNAUDITED - Custom cryptographic implementation that has NOT been audited!
+pub fn unauditedBlake2bCompress(state: *[8]u64, message: *const [16]u64, offset: [2]u64, final_block: bool, rounds: u32) void {
+    const h0: Vec4 = state[0..4].*;
+    const h1: Vec4 = state[4..8].*;
+    var a: Vec4 = h0;
+    var b: Vec4 = h1;
+    var c: Vec4 = BLAKE2B_IV[0..4].*;
+    var d: Vec4 = BLAKE2B_IV[4..8].*;
+    d ^= Vec4{ offset[0], offset[1], if (final_block) std.math.maxInt(u64) else 0, 0 };
+
+    // Precompute at most 10 message schedule rows (sigma repeats with period 10).
+    const row_count: usize = @min(rounds, 10);
+    var msg_rows: [10][4]Vec4 = undefined;
+    for (0..row_count) |r| {
+        const s = &BLAKE2B_SIGMA[r];
+        msg_rows[r] = .{
+            .{ message[s[0]], message[s[2]], message[s[4]], message[s[6]] },
+            .{ message[s[1]], message[s[3]], message[s[5]], message[s[7]] },
+            .{ message[s[14]], message[s[8]], message[s[10]], message[s[12]] },
+            .{ message[s[15]], message[s[9]], message[s[11]], message[s[13]] },
+        };
+    }
+
+    var row_idx: usize = 0;
+    var rem: u32 = rounds;
+    while (rem != 0) : (rem -= 1) {
+        const row = msg_rows[row_idx];
+        blake2bGVec4(&a, &b, &c, &d, row[0], row[1]);
+
+        // Align diagonals into columns while keeping row `b` stationary.
+        a = @shuffle(u64, a, undefined, [4]i32{ 3, 0, 1, 2 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 1, 2, 3, 0 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 2, 3, 0, 1 });
+
+        blake2bGVec4(&a, &b, &c, &d, row[2], row[3]);
+
+        // Restore row alignment.
+        a = @shuffle(u64, a, undefined, [4]i32{ 1, 2, 3, 0 });
+        c = @shuffle(u64, c, undefined, [4]i32{ 3, 0, 1, 2 });
+        d = @shuffle(u64, d, undefined, [4]i32{ 2, 3, 0, 1 });
+
+        row_idx += 1;
+        if (row_idx == 10) row_idx = 0;
+    }
+
+    state[0..4].* = h0 ^ a ^ c;
+    state[4..8].* = h1 ^ b ^ d;
 }
 
 /// BLAKE2F compression function wrapper
@@ -822,6 +887,33 @@ pub const Blake2 = struct {
             std.mem.writeInt(u64, bytes, h[i], .little);
         }
     }
+
+    /// Scalar RFC 7693 reference variant of `compress` for differential tests & fuzzing.
+    pub fn compressScalar(input: []const u8, output: []u8) !void {
+        if (input.len != 213) return error.InvalidInput;
+        if (output.len != 64) return error.InvalidOutput;
+        const rounds = std.mem.readInt(u32, input[0..4], .big);
+        var h: [8]u64 = undefined;
+        for (0..8) |i| {
+            const bytes: *const [8]u8 = @ptrCast(input[4 + i * 8 ..][0..8].ptr);
+            h[i] = std.mem.readInt(u64, bytes, .little);
+        }
+        var m: [16]u64 = undefined;
+        for (0..16) |i| {
+            const bytes: *const [8]u8 = @ptrCast(input[68 + i * 8 ..][0..8].ptr);
+            m[i] = std.mem.readInt(u64, bytes, .little);
+        }
+        const t = [2]u64{
+            std.mem.readInt(u64, @ptrCast(input[196..204].ptr), .little),
+            std.mem.readInt(u64, @ptrCast(input[204..212].ptr), .little),
+        };
+        if (input[212] > 1) return error.InvalidInput;
+        unauditedBlake2bCompressScalar(&h, &m, t, input[212] == 1, rounds);
+        for (0..8) |i| {
+            const bytes: *[8]u8 = @ptrCast(output[i * 8 ..][0..8].ptr);
+            std.mem.writeInt(u64, bytes, h[i], .little);
+        }
+    }
 };
 
 test "blake2b compression - multi-block sequence" {
@@ -1144,4 +1236,23 @@ test "blake2b compression - security property avalanche effect" {
     }
     // Expect at least 50% of words to differ
     try std.testing.expect(differences >= 4);
+}
+
+test "blake2b SIMD stationary-b compression matches scalar oracle across round counts" {
+    var prng = std.Random.DefaultPrng.init(0xB1A2_E2F6_2026_0606);
+    const rand = prng.random();
+    const round_counts = [_]u32{ 0, 1, 2, 3, 7, 9, 10, 11, 12, 13, 20, 25, 100, 1000 };
+    for (round_counts) |rounds| {
+        for ([_]bool{ false, true }) |final_block| {
+            var h_simd: [8]u64 = undefined;
+            for (&h_simd) |*w| w.* = rand.int(u64);
+            var h_scalar = h_simd;
+            var msg: [16]u64 = undefined;
+            for (&msg) |*w| w.* = rand.int(u64);
+            const offset = [2]u64{ rand.int(u64), rand.int(u64) };
+            unauditedBlake2bCompress(&h_simd, &msg, offset, final_block, rounds);
+            unauditedBlake2bCompressScalar(&h_scalar, &msg, offset, final_block, rounds);
+            try std.testing.expectEqualSlices(u64, &h_scalar, &h_simd);
+        }
+    }
 }

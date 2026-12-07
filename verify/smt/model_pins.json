@@ -1,7 +1,12 @@
 {
+  "lib/voltaire/src/crypto/blake2.zig::blake2bGVec4": "812b80dccd50e1a3",
+  "lib/voltaire/src/crypto/blake2.zig::unauditedBlake2bCompress": "f1b74dd411d78ee8",
   "lib/voltaire/src/crypto/bn254/FpMont.zig::mul": "c1f32659a2287a68",
+  "lib/voltaire/src/crypto/bn254/FpMont.zig::mulBody": "e2278404c9f731f6",
   "lib/voltaire/src/crypto/bn254/FpMont.zig::redcWide": "8187d87e9e12a47d",
+  "lib/voltaire/src/crypto/bn254/FpMont.zig::redcWideBody": "7153f77b535400e0",
   "lib/voltaire/src/crypto/bn254/FpMont.zig::reduceSmallMultiple": "61af56fb8832fdd0",
+  "lib/voltaire/src/crypto/modexp.zig::montMul4": "230d258337bbe7eb",
   "lib/voltaire/src/crypto/secp256k1_field.zig::feMul": "5d24896f5a153244",
   "lib/voltaire/src/crypto/secp256k1_field.zig::reduce512": "170a1af8323a0c52",
   "lib/voltaire/src/precompiles/blake2f.zig::execute": "d96cf9f08ba8d8b0",

@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const evm = @import("evm");
+const crypto = @import("crypto");
 const fuzz_alloc = @import("fuzz_alloc.zig");
 const primitives = @import("voltaire");
 const precompiles = evm.precompiles;
@@ -432,4 +433,133 @@ test "fuzz BN254 ECADD, ECMUL, ECPAIRING group homomorphism and adversarial FFI 
 
 test "fuzz ECRECOVER, BLAKE2F, and all 9 EIP-2537 BLS12-381 precompiles" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzBlake2fAndEcrecoverAndBls), .{ .corpus = seed_corpus });
+}
+
+/// Differential fuzz target for Wave 6 precompile kernels:
+/// 1. BLAKE2F portable 4x64 SIMD (`Blake2.compress`) vs scalar RFC 7693 oracle (`Blake2.compressScalar`).
+/// 2. BN254 `FpMont.{mul,mulWide,redcWide}` (x86-64 ADX+BMI2 / ARM64 asm) vs exact modular arithmetic oracle.
+/// 3. ModExp 256-bit (`montMul4` ADX) & 512/1024-bit (`mulAddRowFixed` / `mulAddRow` ADX) vs BigInt oracle.
+pub fn fuzzWave6PrecompileKernels(_: void, input: []const u8) !void {
+    if (input.len < 8) return;
+    const allocator = fuzz_alloc.get();
+
+    // 1. BLAKE2F SIMD vs scalar differential across rounds in [0..64] and f in {0, 1}
+    {
+        var b2_in: [213]u8 = undefined;
+        for (&b2_in, 0..) |*dst, idx| {
+            dst.* = input[idx % input.len] ^ @as(u8, @truncate(idx *% 37));
+        }
+        const rounds: u32 = @as(u32, input[0]) & 0x3f;
+        std.mem.writeInt(u32, b2_in[0..4], rounds, .big);
+        b2_in[212] = input[1] & 1;
+        var out_simd: [64]u8 = undefined;
+        var out_scalar: [64]u8 = undefined;
+        try crypto.Blake2.compress(&b2_in, &out_simd);
+        try crypto.Blake2.compressScalar(&b2_in, &out_scalar);
+        try std.testing.expectEqualSlices(u8, &out_scalar, &out_simd);
+    }
+
+    // 2. BN254 FpMont mul / mulWide / redcWide vs exact arithmetic oracle
+    {
+        const FpMont = crypto.bn254.FpMont;
+        const r_inv: u512 = comptime blk: {
+            var base: u512 = (@as(u512, 1) << 256) % FpMont.FP_MOD;
+            var exp: u256 = FpMont.FP_MOD - 2;
+            var acc: u512 = 1;
+            while (exp != 0) : (exp >>= 1) {
+                if ((exp & 1) != 0) acc = (acc * base) % FpMont.FP_MOD;
+                base = (base * base) % FpMont.FP_MOD;
+            }
+            break :blk acc;
+        };
+        var a_bytes: [32]u8 = undefined;
+        var b_bytes: [32]u8 = undefined;
+        for (0..32) |i| {
+            a_bytes[i] = input[(i * 3) % input.len];
+            b_bytes[i] = input[(i * 5 + 1) % input.len];
+        }
+        const raw_a = std.mem.readInt(u256, &a_bytes, .big);
+        const raw_b = std.mem.readInt(u256, &b_bytes, .big);
+        try std.testing.expectEqual(@as(u512, raw_a) * raw_b, FpMont.mulWide(raw_a, raw_b));
+
+        const a = FpMont{ .value = raw_a % FpMont.FP_MOD };
+        const b = FpMont{ .value = raw_b % FpMont.FP_MOD };
+        const prod_wide: u512 = @as(u512, a.value) * b.value;
+        const expected_mul: u256 = @truncate(((prod_wide % FpMont.FP_MOD) * r_inv) % FpMont.FP_MOD);
+        try std.testing.expectEqual(expected_mul, a.mul(&b).value);
+        try std.testing.expectEqual(expected_mul, FpMont.redcWide(prod_wide));
+
+        // Arbitrary wide in [0, p * 2^256) to stress redcWide carry_top == 2
+        const full_wide: u512 = (@as(u512, a.value) << 256) | raw_b;
+        const expected_wide: u256 = @truncate(((full_wide % FpMont.FP_MOD) * r_inv) % FpMont.FP_MOD);
+        try std.testing.expectEqual(expected_wide, FpMont.redcWide(full_wide));
+
+        // BN254 Fp2Mont mul & square (fused ADX+BMI2 leaf kernels) vs coefficient-wise oracle
+        const Fp2Mont = crypto.bn254.Fp2Mont;
+        const a2 = Fp2Mont{
+            .u0 = a,
+            .u1 = .{ .value = (raw_a ^ raw_b) % FpMont.FP_MOD },
+        };
+        const b2 = Fp2Mont{
+            .u0 = b,
+            .u1 = .{ .value = (raw_a +% raw_b) % FpMont.FP_MOD },
+        };
+        const got_mul = a2.mul(&b2);
+        const exp_mul = Fp2Mont{
+            .u0 = a2.u0.mul(&b2.u0).sub(&a2.u1.mul(&b2.u1)),
+            .u1 = a2.u0.mul(&b2.u1).add(&a2.u1.mul(&b2.u0)),
+        };
+        try std.testing.expect(exp_mul.equal(&got_mul));
+
+        const got_sq = a2.square();
+        const exp_sq = Fp2Mont{
+            .u0 = a2.u0.mul(&a2.u0).sub(&a2.u1.mul(&a2.u1)),
+            .u1 = a2.u0.mul(&a2.u1).double(),
+        };
+        try std.testing.expect(exp_sq.equal(&got_sq));
+    }
+
+    // 3. ModExp differential on 256-bit (n=4 montMul4) and 512-bit (n=8 fixed ADX) odd moduli
+    {
+        const width: usize = if ((input[2] & 1) == 0) 32 else 64;
+        var base_buf: [64]u8 = undefined;
+        var mod_buf: [64]u8 = undefined;
+        var exp_buf: [8]u8 = undefined;
+        for (0..width) |i| {
+            base_buf[i] = input[(i * 7 + 2) % input.len];
+            mod_buf[i] = input[(i * 11 + 3) % input.len];
+        }
+        for (0..exp_buf.len) |i| exp_buf[i] = input[(i * 13 + 4) % input.len];
+        // Force high-bit & odd modulus to exercise top-bit carry in montMul4 and fixed-width ADX
+        mod_buf[0] |= 0x80;
+        mod_buf[width - 1] |= 1;
+
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        var hdr: [96]u8 = @splat(0);
+        std.mem.writeInt(u64, hdr[24..32], width, .big);
+        std.mem.writeInt(u64, hdr[56..64], exp_buf.len, .big);
+        std.mem.writeInt(u64, hdr[88..96], width, .big);
+        try payload.appendSlice(allocator, &hdr);
+        try payload.appendSlice(allocator, base_buf[0..width]);
+        try payload.appendSlice(allocator, &exp_buf);
+        try payload.appendSlice(allocator, mod_buf[0..width]);
+
+        const expected = try refModExpBytes(allocator, base_buf[0..width], &exp_buf, mod_buf[0..width]);
+        defer allocator.free(expected);
+        var res = try precompiles.modexp.execute(allocator, payload.items, 10_000_000, .OSAKA);
+        defer res.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, expected, res.output);
+    }
+}
+
+test "fuzz Wave 6 precompile kernels (BLAKE2F SIMD, BN254 FpMont ADX, ModExp ADX)" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzWave6PrecompileKernels), .{
+        .corpus = &.{
+            &.{ 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff },
+            &.{ 12, 1, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee },
+            &.{ 25, 1, 1, 0x12, 0x34, 0x56, 0x78, 0x9a },
+            &.{ 63, 0, 1, 0xff, 0x00, 0xff, 0x00, 0xff },
+        },
+    });
 }

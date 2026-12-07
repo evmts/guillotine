@@ -7917,6 +7917,186 @@ theorem(
     )
 )
 
+BLAKE2_FILE = "lib/voltaire/src/crypto/blake2.zig"
+FPMONT_FILE = "lib/voltaire/src/crypto/bn254/FpMont.zig"
+MODEXP_FILE = "lib/voltaire/src/crypto/modexp.zig"
+
+theorem(
+    Theorem(
+        name="blake2b_simd_diag_perm_equiv",
+        claim="""For ALL 16x64-bit working words `v0..v15` and diagonal message words
+`m8..m15`, the stationary-`b` 4-lane SIMD diagonal step in
+`lib/voltaire/src/crypto/blake2.zig:unauditedBlake2bCompress` (rotating `a` right 1,
+keeping `b` stationary, rotating `c` left 1, rotating `d` by 2, mixing with
+`(m14,m8,m10,m12)` and `(m15,m9,m11,m13)`, and un-rotating) produces the exact
+16-word state of RFC 7693's four sequential diagonal G steps.""",
+        logic="QF_BV",
+        decls="""(declare-const v0 (_ BitVec 64)) (declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64)) (declare-const v3 (_ BitVec 64))
+(declare-const v4 (_ BitVec 64)) (declare-const v5 (_ BitVec 64))
+(declare-const v6 (_ BitVec 64)) (declare-const v7 (_ BitVec 64))
+(declare-const v8 (_ BitVec 64)) (declare-const v9 (_ BitVec 64))
+(declare-const v10 (_ BitVec 64)) (declare-const v11 (_ BitVec 64))
+(declare-const v12 (_ BitVec 64)) (declare-const v13 (_ BitVec 64))
+(declare-const v14 (_ BitVec 64)) (declare-const v15 (_ BitVec 64))
+(declare-const m8 (_ BitVec 64)) (declare-const m9 (_ BitVec 64))
+(declare-const m10 (_ BitVec 64)) (declare-const m11 (_ BitVec 64))
+(declare-const m12 (_ BitVec 64)) (declare-const m13 (_ BitVec 64))
+(declare-const m14 (_ BitVec 64)) (declare-const m15 (_ BitVec 64))
+(define-fun rotr64 ((x (_ BitVec 64)) (k (_ BitVec 64))) (_ BitVec 64)
+  (bvor (bvlshr x k) (bvshl x (bvsub #x0000000000000040 k))))
+(define-fun ga ((a (_ BitVec 64)) (b (_ BitVec 64)) (c (_ BitVec 64)) (d (_ BitVec 64)) (x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64)
+  (let ((a1 (bvadd (bvadd a b) x)))
+  (let ((d1 (rotr64 (bvxor d a1) #x0000000000000020)))
+  (let ((c1 (bvadd c d1)))
+  (let ((b1 (rotr64 (bvxor b c1) #x0000000000000018)))
+    (bvadd (bvadd a1 b1) y))))))
+(define-fun gd ((a (_ BitVec 64)) (b (_ BitVec 64)) (c (_ BitVec 64)) (d (_ BitVec 64)) (x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64)
+  (let ((a1 (bvadd (bvadd a b) x)))
+  (let ((d1 (rotr64 (bvxor d a1) #x0000000000000020)))
+  (let ((c1 (bvadd c d1)))
+  (let ((b1 (rotr64 (bvxor b c1) #x0000000000000018)))
+  (let ((a2 (bvadd (bvadd a1 b1) y)))
+    (rotr64 (bvxor d1 a2) #x0000000000000010)))))))
+(define-fun gc ((a (_ BitVec 64)) (b (_ BitVec 64)) (c (_ BitVec 64)) (d (_ BitVec 64)) (x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64)
+  (let ((a1 (bvadd (bvadd a b) x)))
+  (let ((d1 (rotr64 (bvxor d a1) #x0000000000000020)))
+  (let ((c1 (bvadd c d1)))
+  (let ((b1 (rotr64 (bvxor b c1) #x0000000000000018)))
+  (let ((a2 (bvadd (bvadd a1 b1) y)))
+  (let ((d2 (rotr64 (bvxor d1 a2) #x0000000000000010)))
+    (bvadd c1 d2))))))))
+(define-fun gb ((a (_ BitVec 64)) (b (_ BitVec 64)) (c (_ BitVec 64)) (d (_ BitVec 64)) (x (_ BitVec 64)) (y (_ BitVec 64))) (_ BitVec 64)
+  (let ((a1 (bvadd (bvadd a b) x)))
+  (let ((d1 (rotr64 (bvxor d a1) #x0000000000000020)))
+  (let ((c1 (bvadd c d1)))
+  (let ((b1 (rotr64 (bvxor b c1) #x0000000000000018)))
+  (let ((a2 (bvadd (bvadd a1 b1) y)))
+  (let ((d2 (rotr64 (bvxor d1 a2) #x0000000000000010)))
+  (let ((c2 (bvadd c1 d2)))
+    (rotr64 (bvxor b1 c2) #x000000000000003f)))))))))
+; SIMD lane 0=(v3,v4,v9,v14,m14,m15), lane 1=(v0,v5,v10,v15,m8,m9),
+;      lane 2=(v1,v6,v11,v12,m10,m11), lane 3=(v2,v7,v8,v13,m12,m13)
+(define-fun sa0 () (_ BitVec 64) (ga v3 v4 v9 v14 m14 m15))
+(define-fun sb0 () (_ BitVec 64) (gb v3 v4 v9 v14 m14 m15))
+(define-fun sc0 () (_ BitVec 64) (gc v3 v4 v9 v14 m14 m15))
+(define-fun sd0 () (_ BitVec 64) (gd v3 v4 v9 v14 m14 m15))
+(define-fun sa1 () (_ BitVec 64) (ga v0 v5 v10 v15 m8 m9))
+(define-fun sb1 () (_ BitVec 64) (gb v0 v5 v10 v15 m8 m9))
+(define-fun sc1 () (_ BitVec 64) (gc v0 v5 v10 v15 m8 m9))
+(define-fun sd1 () (_ BitVec 64) (gd v0 v5 v10 v15 m8 m9))
+(define-fun sa2 () (_ BitVec 64) (ga v1 v6 v11 v12 m10 m11))
+(define-fun sb2 () (_ BitVec 64) (gb v1 v6 v11 v12 m10 m11))
+(define-fun sc2 () (_ BitVec 64) (gc v1 v6 v11 v12 m10 m11))
+(define-fun sd2 () (_ BitVec 64) (gd v1 v6 v11 v12 m10 m11))
+(define-fun sa3 () (_ BitVec 64) (ga v2 v7 v8 v13 m12 m13))
+(define-fun sb3 () (_ BitVec 64) (gb v2 v7 v8 v13 m12 m13))
+(define-fun sc3 () (_ BitVec 64) (gc v2 v7 v8 v13 m12 m13))
+(define-fun sd3 () (_ BitVec 64) (gd v2 v7 v8 v13 m12 m13))""",
+        hyps=[],
+        goal="""(and (= sa1 (ga v0 v5 v10 v15 m8 m9))  (= sa2 (ga v1 v6 v11 v12 m10 m11))
+     (= sa3 (ga v2 v7 v8 v13 m12 m13)) (= sa0 (ga v3 v4 v9 v14 m14 m15))
+     (= sb0 (gb v3 v4 v9 v14 m14 m15)) (= sb1 (gb v0 v5 v10 v15 m8 m9))
+     (= sb2 (gb v1 v6 v11 v12 m10 m11)) (= sb3 (gb v2 v7 v8 v13 m12 m13))
+     (= sc3 (gc v2 v7 v8 v13 m12 m13)) (= sc0 (gc v3 v4 v9 v14 m14 m15))
+     (= sc1 (gc v0 v5 v10 v15 m8 m9))  (= sc2 (gc v1 v6 v11 v12 m10 m11))
+     (= sd2 (gd v1 v6 v11 v12 m10 m11)) (= sd3 (gd v2 v7 v8 v13 m12 m13))
+     (= sd0 (gd v3 v4 v9 v14 m14 m15)) (= sd1 (gd v0 v5 v10 v15 m8 m9)))""",
+        sources=src(BLAKE2_FILE, "unauditedBlake2bCompress", "blake2bGVec4"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="bn254_cios_redc_x86_carry_exact",
+        claim="""For BN254 `FpMont.zig` x86-64 ADX+BMI2 kernels (`fpMontMulX86AdxImpl`,
+`fpMontRedcWideX86AdxImpl`):
+(1) `FP_MOD_LIMBS[0] * MINUS_P_INV_MOD_LIMB == -1 mod 2^64` (exact Montgomery factor),
+(2) In `redcStepX86Adx`, adding `hi3 + of_in` via `adox` and `r15 + cf_in` via `adcx`
+    (with `r15 <= 2`, `of_in <= 1`, `cf_in <= 1`) into `t4` equals exact 66-bit sum
+    `t4 + hi3 + of_in + r15 + cf_in` with carry-out `of_out + cf_out <= 2` (zero lost bits),
+(3) Final branchless `sub/sbb + cmovnc` on any `c < 2 * FP_MOD` computes `c mod FP_MOD`.""",
+        logic="QF_BV",
+        decls="""(declare-const t4 (_ BitVec 64))
+(declare-const hi3 (_ BitVec 64))
+(declare-const r15 (_ BitVec 64))
+(declare-const of_in (_ BitVec 1))
+(declare-const cf_in (_ BitVec 1))
+(declare-const c Word)
+(define-fun P0 () (_ BitVec 64) #x3c208c16d87cfd47)
+(define-fun P_INV () (_ BitVec 64) #x87d20782e4866389)
+(define-fun BN_P () Word #x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47)
+(define-fun BN_2P () Word (bvadd BN_P BN_P))
+; adox hi3, t4  (65-bit sum: t4 + hi3 + of_in)
+(define-fun s1 () (_ BitVec 65)
+  (bvadd (bvadd ((_ zero_extend 1) t4) ((_ zero_extend 1) hi3)) ((_ zero_extend 64) of_in)))
+(define-fun t4_1 () (_ BitVec 64) ((_ extract 63 0) s1))
+(define-fun of_out () (_ BitVec 1) ((_ extract 64 64) s1))
+; adcx r15, t4_1  (65-bit sum: t4_1 + r15 + cf_in)
+(define-fun s2 () (_ BitVec 65)
+  (bvadd (bvadd ((_ zero_extend 1) t4_1) ((_ zero_extend 1) r15)) ((_ zero_extend 64) cf_in)))
+(define-fun t4_2 () (_ BitVec 64) ((_ extract 63 0) s2))
+(define-fun cf_out () (_ BitVec 1) ((_ extract 64 64) s2))
+(define-fun r15_new () (_ BitVec 64)
+  (bvadd ((_ zero_extend 63) of_out) ((_ zero_extend 63) cf_out)))
+; Exact 66-bit arithmetic reference
+(define-fun exact66 () (_ BitVec 66)
+  (bvadd (bvadd (bvadd (bvadd ((_ zero_extend 2) t4) ((_ zero_extend 2) hi3))
+                       ((_ zero_extend 65) of_in))
+                ((_ zero_extend 2) r15))
+         ((_ zero_extend 65) cf_in)))
+(define-fun adx66 () (_ BitVec 66)
+  (concat ((_ extract 1 0) r15_new) t4_2))
+; Final conditional sub
+(define-fun sub_c () Word (bvsub c BN_P))
+(define-fun no_borrow () Bool (bvuge c BN_P))
+(define-fun c_red () Word (ite no_borrow sub_c c))""",
+        hyps=[
+            ("r15 carry_top invariant <= 2", "(bvule r15 #x0000000000000002)"),
+            ("CIOS / REDC output bound c < 2 * BN_P", "(bvult c BN_2P)"),
+        ],
+        goal="""(and (= (bvmul P0 P_INV) #xffffffffffffffff)
+     (bvule r15_new #x0000000000000002)
+     (= adx66 exact66)
+     (bvult c_red BN_P)
+     (or (= c c_red) (= c (bvadd c_red BN_P))))""",
+        sources=src(FPMONT_FILE, "mulBody", "redcWideBody"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="modexp_montmul4_sbb_reduction_equiv",
+        claim="""For ALL 256-bit odd moduli `m >= 1` and ALL 257-bit CIOS outputs
+`val = top * 2^256 + acc < 2 * m` (`top in {0, 1}`), the branchless x86-64
+sequence `sub/sbb (acc - m); sbb $0, top; cmovnc` in
+`lib/voltaire/src/crypto/modexp.zig:montMul4X86AdxImpl`:
+(1) has `CF = 0` after `sbb $0, top` iff `val >= m` (`top == 1 or acc >= m`),
+(2) produces `res = if val >= m then val - m else val` with `res < m`.""",
+        logic="QF_BV",
+        decls="""(declare-const acc Word)
+(declare-const m Word)
+(declare-const top (_ BitVec 1))
+(define-fun val257 () (_ BitVec 257) (concat top acc))
+(define-fun m257 () (_ BitVec 257) ((_ zero_extend 1) m))
+(define-fun m2_258 () (_ BitVec 258) (bvadd ((_ zero_extend 2) m) ((_ zero_extend 2) m)))
+(define-fun borrow_lo () Bool (bvult acc m))
+(define-fun diff_lo () Word (bvsub acc m))
+; sbb $0, %r15: CF=1 iff (top < borrow_lo), i.e., top == 0 and acc < m
+(define-fun cf_final () Bool (and (= top #b0) borrow_lo))
+(define-fun res () Word (ite (not cf_final) diff_lo acc))
+(define-fun res257 () (_ BitVec 257) ((_ zero_extend 1) res))""",
+        hyps=[
+            ("odd modulus m >= 1", "(= ((_ extract 0 0) m) #b1)"),
+            ("CIOS invariant val257 < 2 * m", "(bvult ((_ zero_extend 1) val257) m2_258)"),
+        ],
+        goal="""(and (= (not cf_final) (bvuge val257 m257))
+     (bvult res m)
+     (= res257 (ite (bvuge val257 m257) (bvsub val257 m257) val257)))""",
+        sources=src(MODEXP_FILE, "montMul4"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

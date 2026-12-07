@@ -101,6 +101,20 @@ noinline fn mulSmall(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
 }
 
 inline fn mulBody(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and comptime FpMont.use_x86_adx_asm) {
+        var out: [2][4]u64 = undefined;
+        FpMont.fp2MulX86Adx(
+            &out,
+            @ptrCast(&self.u0.value),
+            @ptrCast(&self.u1.value),
+            @ptrCast(&other.u0.value),
+            @ptrCast(&other.u1.value),
+        );
+        return Fp2Mont{
+            .u0 = .{ .value = @bitCast(out[0]) },
+            .u1 = .{ .value = @bitCast(out[1]) },
+        };
+    }
     const v0 = FpMont.mulWide(self.u0.value, other.u0.value);
     const v1 = FpMont.mulWide(self.u1.value, other.u1.value);
     const v2 = FpMont.mulWide(self.u0.value +% self.u1.value, other.u0.value +% other.u1.value);
@@ -191,6 +205,18 @@ noinline fn squareSmall(self: *const Fp2Mont) Fp2Mont {
 }
 
 inline fn squareBody(self: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and comptime FpMont.use_x86_adx_asm) {
+        var out: [2][4]u64 = undefined;
+        FpMont.fp2SqrX86Adx(
+            &out,
+            @ptrCast(&self.u0.value),
+            @ptrCast(&self.u1.value),
+        );
+        return Fp2Mont{
+            .u0 = .{ .value = @bitCast(out[0]) },
+            .u1 = .{ .value = @bitCast(out[1]) },
+        };
+    }
     const sum = self.u0.value +% self.u1.value;
     const difference = self.u0.value +% (FpMont.FP_MOD -% self.u1.value);
     return Fp2Mont{

@@ -54,6 +54,9 @@ const has_x86_adx = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
     std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2);
 
+const has_x86_adx_sysv = has_x86_adx and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos);
+
 /// Error set for modular exponentiation operations
 pub const ModExpError = error{
     DivisionByZero,
@@ -341,7 +344,110 @@ inline fn montMulFixed(comptime n: usize, lhs: [n]u64, rhs: [n]u64, modulus: [n]
     return if (top != 0 or borrow == 0) reduced else acc;
 }
 
+fn mont4ReduceX86Adx(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mov " ++ t0 ++ ", %rdx\n" ++
+        "imulq %r14, %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t0 ++ "\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rcx), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t3 ++ "\n" ++
+        "adox %rbp, " ++ t4 ++ "\n" ++
+        "adcx %rax, " ++ t4 ++ "\n" ++
+        "adox %rax, %r15\n" ++
+        "adcx %rax, %r15\n";
+}
+
+fn mont4StepX86Adx(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mov " ++ b_off ++ "(%r12), %rdx\n" ++
+        "xor %eax, %eax\n" ++
+        "mulx 0(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t0 ++ "\n" ++
+        "adox %rbp, " ++ t1 ++ "\n" ++
+        "mulx 8(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t1 ++ "\n" ++
+        "adox %rbp, " ++ t2 ++ "\n" ++
+        "mulx 16(%rsi), %r13, %rbp\n" ++
+        "adcx %r13, " ++ t2 ++ "\n" ++
+        "adox %rbp, " ++ t3 ++ "\n" ++
+        "mulx 24(%rsi), %r13, " ++ t4 ++ "\n" ++
+        "adcx %r13, " ++ t3 ++ "\n" ++
+        "adox %r15, " ++ t4 ++ "\n" ++
+        "adcx %rax, " ++ t4 ++ "\n" ++
+        "mov %rax, %r15\n" ++
+        "adox %rax, %r15\n" ++
+        "adcx %rax, %r15\n" ++
+        mont4ReduceX86Adx(t0, t1, t2, t3, t4);
+}
+
+const mont_mul4_x86_adx_asm =
+    \\push %rbx
+    \\push %rbp
+    \\push %r12
+    \\push %r13
+    \\push %r14
+    \\push %r15
+    \\mov %rdx, %r12
+    \\mov %r8, %r14
+    \\mov 0(%r12), %rdx
+    \\mulx 0(%rsi), %r8, %r9
+    \\mulx 8(%rsi), %r13, %r10
+    \\add %r13, %r9
+    \\mulx 16(%rsi), %r13, %r11
+    \\adc %r13, %r10
+    \\mulx 24(%rsi), %r13, %rbx
+    \\adc %r13, %r11
+    \\adc $0, %rbx
+    \\xor %r15d, %r15d
+++ "\n" ++ mont4ReduceX86Adx("%r8", "%r9", "%r10", "%r11", "%rbx") ++
+    mont4StepX86Adx("8", "%r9", "%r10", "%r11", "%rbx", "%r8") ++
+    mont4StepX86Adx("16", "%r10", "%r11", "%rbx", "%r8", "%r9") ++
+    mont4StepX86Adx("24", "%r11", "%rbx", "%r8", "%r9", "%r10") ++
+    \\mov %rbx, %rax
+    \\sub 0(%rcx), %rax
+    \\mov %r8, %rdx
+    \\sbb 8(%rcx), %rdx
+    \\mov %r9, %r13
+    \\sbb 16(%rcx), %r13
+    \\mov %r10, %rbp
+    \\sbb 24(%rcx), %rbp
+    \\sbb $0, %r15
+    \\cmovnc %rax, %rbx
+    \\cmovnc %rdx, %r8
+    \\cmovnc %r13, %r9
+    \\cmovnc %rbp, %r10
+    \\mov %rbx, 0(%rdi)
+    \\mov %r8, 8(%rdi)
+    \\mov %r9, 16(%rdi)
+    \\mov %r10, 24(%rdi)
+    \\pop %r15
+    \\pop %r14
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbp
+    \\pop %rbx
+    \\ret
+;
+
+fn montMul4X86AdxImpl() callconv(.naked) void {
+    asm volatile (mont_mul4_x86_adx_asm);
+}
+
+const MontMul4Fn = *const fn (*[4]u64, *const [4]u64, *const [4]u64, *const [4]u64, u64) callconv(.c) void;
+
 inline fn montMul4(lhs: [4]u64, rhs: [4]u64, modulus: [4]u64, inv: u64) [4]u64 {
+    if (!@inComptime() and comptime has_x86_adx_sysv) {
+        var out: [4]u64 = undefined;
+        @as(MontMul4Fn, @ptrCast(&montMul4X86AdxImpl))(&out, &lhs, &rhs, &modulus, inv);
+        return out;
+    }
     return montMulFixed(4, lhs, rhs, modulus, inv);
 }
 
@@ -403,8 +509,117 @@ inline fn mulAddChunk(acc: *[4]u64, a: *const [4]u64, b: u64, carry: u64) u64 {
     return high[3] + first[1] + second[1];
 }
 
+fn buildMulAddRowAdxAsm(comptime n: usize, comptime skip_store0: bool) []const u8 {
+    comptime {
+        @setEvalBranchQuota(20_000);
+        var s: []const u8 = "xor %eax, %eax\n" ++
+            "mulx 0(%[a]), %r8, %r9\n" ++
+            "adcx 0(%[acc]), %r8\n" ++
+            (if (skip_store0) "" else "mov %r8, 0(%[acc])\n");
+        for (1..n) |k| {
+            const hi_prev = if (k % 2 == 1) "%r9" else "%r10";
+            const hi_cur = if (k % 2 == 1) "%r10" else "%r9";
+            const off = std.fmt.comptimePrint("{d}", .{8 * k});
+            s = s ++ "mulx " ++ off ++ "(%[a]), %r8, " ++ hi_cur ++ "\n" ++
+                "adox " ++ hi_prev ++ ", %r8\n" ++
+                "adcx " ++ off ++ "(%[acc]), %r8\n" ++
+                "mov %r8, " ++ off ++ "(%[acc])\n";
+        }
+        const hi_last = if (n % 2 == 1) "%r9" else "%r10";
+        s = s ++ "adox %rax, " ++ hi_last ++ "\n" ++
+            "adcx %rax, " ++ hi_last ++ "\n" ++
+            "mov " ++ hi_last ++ ", %[cout]\n";
+        return s;
+    }
+}
+
+// Continuous dual-carry-chain ADX row multiply-accumulate for fixed width n.
+// Keeps CF and OF live across all n limbs with zero intermediate flushes (4 insns/limb).
+inline fn mulAddRowAdxFixed(comptime n: usize, comptime skip_store0: bool, acc: *[n]u64, a: *const [n]u64, b: u64) u64 {
+    var out_carry: u64 = undefined;
+    asm volatile (buildMulAddRowAdxAsm(n, skip_store0)
+        : [cout] "=&r" (out_carry),
+        : [acc] "r" (acc),
+          [a] "r" (a),
+          [b] "{rdx}" (b),
+        : .{ .rax = true, .r8 = true, .r9 = true, .r10 = true, .cc = true, .memory = true });
+    return out_carry;
+}
+
+// Continuous dual-carry-chain ADX row multiply-accumulate for dynamic length >= 1.
+// Unrolls 4 limbs per iteration using flag-preserving `lea`/`jrcxz` so CF and OF
+// stay live from limb 0 to limb `len - 1`.
+fn mulAddRowAdx(acc: []u64, a: []const u64, b: u64) u64 {
+    if (a.len == 0) return 0;
+    const rem = a.len - 1;
+    var chunks: usize = rem >> 2;
+    const tail: usize = rem & 3;
+    var acc_ptr = acc.ptr;
+    var a_ptr = a.ptr;
+    var out_carry: u64 = undefined;
+    asm volatile (
+        \\xor %eax, %eax
+        \\mulx 0(%[a]), %r8, %r9
+        \\adcx 0(%[acc]), %r8
+        \\mov %r8, 0(%[acc])
+        \\lea 8(%[a]), %[a]
+        \\lea 8(%[acc]), %[acc]
+        \\jrcxz 2f
+        \\1:
+        \\mulx 0(%[a]), %r8, %r10
+        \\adox %r9, %r8
+        \\adcx 0(%[acc]), %r8
+        \\mov %r8, 0(%[acc])
+        \\mulx 8(%[a]), %r8, %r9
+        \\adox %r10, %r8
+        \\adcx 8(%[acc]), %r8
+        \\mov %r8, 8(%[acc])
+        \\mulx 16(%[a]), %r8, %r10
+        \\adox %r9, %r8
+        \\adcx 16(%[acc]), %r8
+        \\mov %r8, 16(%[acc])
+        \\mulx 24(%[a]), %r8, %r9
+        \\adox %r10, %r8
+        \\adcx 24(%[acc]), %r8
+        \\mov %r8, 24(%[acc])
+        \\lea 32(%[a]), %[a]
+        \\lea 32(%[acc]), %[acc]
+        \\lea -1(%rcx), %rcx
+        \\jrcxz 2f
+        \\jmp 1b
+        \\2:
+        \\mov %[tail], %rcx
+        \\jrcxz 4f
+        \\3:
+        \\mulx 0(%[a]), %r8, %r10
+        \\adox %r9, %r8
+        \\adcx 0(%[acc]), %r8
+        \\mov %r8, 0(%[acc])
+        \\mov %r10, %r9
+        \\lea 8(%[a]), %[a]
+        \\lea 8(%[acc]), %[acc]
+        \\lea -1(%rcx), %rcx
+        \\jrcxz 4f
+        \\jmp 3b
+        \\4:
+        \\adox %rax, %r9
+        \\adcx %rax, %r9
+        \\mov %r9, %[cout]
+        : [cout] "=&r" (out_carry),
+          [acc] "+r" (acc_ptr),
+          [a] "+r" (a_ptr),
+          [chunks] "+{rcx}" (chunks),
+        : [b] "{rdx}" (b),
+          [tail] "r" (tail),
+        : .{ .rax = true, .r8 = true, .r9 = true, .r10 = true, .cc = true, .memory = true });
+    return out_carry;
+}
+
 // acc[0..a.len] += a * b; returns the carry limb. acc must not alias a.
 fn mulAddRow(acc: []u64, a: []const u64, b: u64) u64 {
+    if (!@inComptime() and comptime has_x86_adx) {
+        return mulAddRowAdx(acc, a, b);
+    }
     var carry: u64 = 0;
     var i: usize = 0;
     while (i + 4 <= a.len) : (i += 4) {
@@ -417,8 +632,15 @@ fn mulAddRow(acc: []u64, a: []const u64, b: u64) u64 {
 // mulAddRow for a compile-time width that is a multiple of four limbs,
 // unrolled into straight-line code.
 inline fn mulAddRowFixed(comptime n: usize, acc: *[n]u64, a: *const [n]u64, b: u64) u64 {
+    return mulAddRowFixedInner(n, false, acc, a, b);
+}
+
+inline fn mulAddRowFixedInner(comptime n: usize, comptime skip_store0: bool, acc: *[n]u64, a: *const [n]u64, b: u64) u64 {
     comptime {
         if (n == 0 or n % 4 != 0) @compileError("fixed row width must be a positive multiple of 4");
+    }
+    if (!@inComptime() and comptime has_x86_adx) {
+        return mulAddRowAdxFixed(n, skip_store0, acc, a, b);
     }
     var carry: u64 = 0;
     comptime var i = 0;
@@ -433,16 +655,16 @@ const fixed_widths = [_]usize{ 8, 16, 32 };
 
 // wide[0..n] += a * b for n-limb a; returns the carry limb. A nonzero
 // `fixed` is the compile-time value of n.
-inline fn mulAddWidth(comptime fixed: usize, acc: []u64, a: []const u64, b: u64) u64 {
+inline fn mulAddWidth(comptime fixed: usize, comptime skip_store0: bool, acc: []u64, a: []const u64, b: u64) u64 {
     if (fixed == 0) return mulAddRow(acc, a, b);
-    return mulAddRowFixed(fixed, acc[0..fixed], a[0..fixed], b);
+    return mulAddRowFixedInner(fixed, skip_store0, acc[0..fixed], a[0..fixed], b);
 }
 
 // wide (2n limbs) = lhs * rhs for n-limb operands.
 fn mulWide(comptime fixed: usize, wide: []u64, lhs: []const u64, rhs: []const u64) void {
     const n = lhs.len;
     @memset(wide[0..n], 0);
-    for (rhs, 0..) |digit, i| wide[i + n] = mulAddWidth(fixed, wide[i..][0..n], lhs, digit);
+    for (rhs, 0..) |digit, i| wide[i + n] = mulAddWidth(fixed, false, wide[i..][0..n], lhs, digit);
 }
 
 fn sqrWide(wide: []u64, value: []const u64) void {
@@ -495,7 +717,7 @@ fn montReduce(comptime fixed: usize, out: []u64, wide: []u64, modulus: []const u
         // Adding factor * modulus clears limb i. Its carry joins limb i+n
         // together with the carry bit of the previous round.
         const factor = wide[i] *% inv;
-        const carry = mulAddWidth(fixed, wide[i..][0..n], modulus, factor);
+        const carry = mulAddWidth(fixed, true, wide[i..][0..n], modulus, factor);
         const folded = @as(u128, wide[i + n]) + carry + top;
         wide[i + n] = @truncate(folded);
         top = @truncate(folded >> 64);
@@ -1926,4 +2148,116 @@ test "modexp: padded trivial operands retain the modulus width" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &output);
     try std.testing.expectError(error.DivisionByZero, unauditedModexp(std.testing.failing_allocator, &.{5}, &.{0}, &.{ 0, 0, 0, 0 }, &output));
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &output);
+}
+
+test "modexp Wave 6 ADX kernels match scalar references across edge limbs and widths" {
+    var prng = std.Random.DefaultPrng.init(0xA0B1_C2D3_E4F5_6789);
+    const rand = prng.random();
+
+    // 1. montMul4 vs montMulFixed(4) on extreme odd 256-bit moduli (including 2^256 - 1 where top=1)
+    const max64 = std.math.maxInt(u64);
+    const edge_mods = [_][4]u64{
+        .{ max64, max64, max64, max64 }, // 2^256 - 1
+        .{ 1, 0, 0, @as(u64, 1) << 63 }, // 2^255 + 1
+        .{ max64, max64, max64, (@as(u64, 1) << 63) - 1 }, // 2^255 - 1
+        .{ 0xfffffffefffffc2f, max64, max64, max64 }, // secp256k1 prime
+        .{ 3, 0, 0, 0 }, // tiny odd modulus padded to 4 limbs
+    };
+    for (edge_mods) |modulus| {
+        const inv = montInverse(modulus[0]);
+        var m_minus_1 = modulus;
+        m_minus_1[0] -= 1;
+        const operands = [_][4]u64{
+            .{ 0, 0, 0, 0 },
+            .{ 1, 0, 0, 0 },
+            m_minus_1,
+            .{ max64, 0, max64, 0 },
+        };
+        for (operands) |a| {
+            if (!lessThan(&a, &modulus)) continue;
+            for (operands) |b| {
+                if (!lessThan(&b, &modulus)) continue;
+                try std.testing.expectEqual(
+                    montMulFixed(4, a, b, modulus, inv),
+                    montMul4(a, b, modulus, inv),
+                );
+            }
+        }
+        for (0..128) |_| {
+            var a: [4]u64 = undefined;
+            var b: [4]u64 = undefined;
+            for (0..4) |k| {
+                a[k] = rand.int(u64);
+                b[k] = rand.int(u64);
+            }
+            a[3] %= @max(modulus[3], 1);
+            b[3] %= @max(modulus[3], 1);
+            if (!lessThan(&a, &modulus) or !lessThan(&b, &modulus)) continue;
+            try std.testing.expectEqual(
+                montMulFixed(4, a, b, modulus, inv),
+                montMul4(a, b, modulus, inv),
+            );
+        }
+    }
+
+    // 2. mulAddRow dynamic lengths 1..36 (all chunks/tail combinations + max64 carry stress)
+    for (1..37) |len| {
+        var acc_fast: [36]u64 = undefined;
+        var acc_ref: [36]u64 = undefined;
+        var a: [36]u64 = undefined;
+        // All-ones carry stress
+        for (0..len) |k| {
+            acc_fast[k] = max64;
+            acc_ref[k] = max64;
+            a[k] = max64;
+        }
+        const c_fast_max = mulAddRow(acc_fast[0..len], a[0..len], max64);
+        var c_ref_max: u64 = 0;
+        for (0..len) |k| acc_ref[k] = mac(a[k], max64, acc_ref[k], &c_ref_max);
+        try std.testing.expectEqual(c_ref_max, c_fast_max);
+        try std.testing.expectEqualSlices(u64, acc_ref[0..len], acc_fast[0..len]);
+
+        // Random inputs
+        for (0..len) |k| {
+            const v = rand.int(u64);
+            acc_fast[k] = v;
+            acc_ref[k] = v;
+            a[k] = rand.int(u64);
+        }
+        const b = rand.int(u64);
+        const c_fast = mulAddRow(acc_fast[0..len], a[0..len], b);
+        var c_ref: u64 = 0;
+        for (0..len) |k| acc_ref[k] = mac(a[k], b, acc_ref[k], &c_ref);
+        try std.testing.expectEqual(c_ref, c_fast);
+        try std.testing.expectEqualSlices(u64, acc_ref[0..len], acc_fast[0..len]);
+    }
+
+    // 3. mulAddRowFixed(8, 16, 32) both skip_store0=false and skip_store0=true
+    inline for (fixed_widths) |w| {
+        var acc_fast: [w]u64 = @splat(max64);
+        var acc_ref: [w]u64 = @splat(max64);
+        const a_max: [w]u64 = @splat(max64);
+        const cf = mulAddRowFixedInner(w, false, &acc_fast, &a_max, max64);
+        var cr: u64 = 0;
+        for (0..w) |k| acc_ref[k] = mac(a_max[k], max64, acc_ref[k], &cr);
+        try std.testing.expectEqual(cr, cf);
+        try std.testing.expectEqualSlices(u64, &acc_ref, &acc_fast);
+
+        var acc_skip: [w]u64 = @splat(max64);
+        const cf_skip = mulAddRowFixedInner(w, true, &acc_skip, &a_max, max64);
+        try std.testing.expectEqual(cr, cf_skip);
+        try std.testing.expectEqualSlices(u64, acc_ref[1..w], acc_skip[1..w]);
+    }
+
+    // 4. End-to-end unauditedModexp vs referenceModexp on 256-bit (2^256-1) & 1024-bit moduli
+    const mod256_max: [32]u8 = @splat(0xff);
+    var base256: [32]u8 = undefined;
+    var exp256: [32]u8 = undefined;
+    rand.bytes(&base256);
+    rand.bytes(&exp256);
+    var out256: [32]u8 = undefined;
+    var exp_out256: [32]u8 = undefined;
+    try referenceModexp(&base256, &exp256, &mod256_max, &exp_out256);
+    try unauditedModexp(std.testing.failing_allocator, &base256, &exp256, &mod256_max, &out256);
+    try std.testing.expectEqualSlices(u8, &exp_out256, &out256);
 }
