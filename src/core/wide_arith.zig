@@ -270,6 +270,8 @@ pub inline fn fitsU64(x: u256) bool {
 }
 
 /// `numerator / divisor`, or 0 when `divisor` is 0.
+/// Contains zero function calls so `preserve_none` division handlers (`div_wide`,
+/// `sdiv_wide`) never spill their pinned registers on entry.
 pub inline fn div(numerator: u256, divisor: u256) u256 {
     if (divisor == 0 or numerator < divisor) return 0;
     var q: [4]u64 = undefined;
@@ -278,6 +280,8 @@ pub inline fn div(numerator: u256, divisor: u256) u256 {
 }
 
 /// `numerator % divisor`, or 0 when `divisor` is 0.
+/// Contains zero function calls so `preserve_none` modulo handlers (`mod_wide`,
+/// `smod_wide`) never spill their pinned registers on entry.
 pub inline fn rem(numerator: u256, divisor: u256) u256 {
     if (divisor == 0) return 0;
     if (numerator < divisor) return numerator;
@@ -461,6 +465,22 @@ pub inline fn div64(a: u64, b: u64) u64 {
 /// `a % b` for one-limb operands, or 0 when `b` is 0.
 pub inline fn rem64(a: u64, b: u64) u64 {
     return if (b == 0) 0 else a % b;
+}
+
+/// `(a + b) % modulus` for one-limb operands, or 0 when `modulus` is 0.
+/// Reduced inputs (`a < modulus and b < modulus`) use a branchless conditional
+/// subtraction with zero divisions even when `a + b >= 2^64`.
+pub inline fn addmod64(a: u64, b: u64, modulus: u64) u64 {
+    if (modulus <= 1) return 0;
+    if (a < modulus and b < modulus) {
+        @branchHint(.likely);
+        return verified_ops.addmod64Reduced(a, b, modulus);
+    }
+    const sum = @addWithOverflow(a, b);
+    if (sum[1] == 0) return sum[0] % modulus;
+    var r: u64 = undefined;
+    _ = divWide(u64, 1, sum[0], modulus, &r);
+    return r;
 }
 
 /// `(a * b) % modulus` for one-limb operands, or 0 when `modulus` is 0.
@@ -816,4 +836,50 @@ test "rem512By4Limbs boundary cases" {
     const u_d6_512: u512 = @as(u512, (@as(u64, 1) << 63) - 1) << 448;
     const v_d6_512: u512 = @as(u512, fromLimbs(v_d6));
     try testing.expectEqual(@as(u256, @intCast(u_d6_512 % v_d6_512)), rem512By4Limbs(u_d6, v_d6));
+}
+
+test "addmod64 matches exact 128-bit modular addition across carry and edge moduli" {
+    const max64 = std.math.maxInt(u64);
+    const edges = [_]u64{ 0, 1, 2, 3, 7, 1 << 63, (1 << 63) + 1, max64 - 1, max64 };
+    for (edges) |m| {
+        for (edges) |a| {
+            for (edges) |b| {
+                const want: u64 = if (m == 0) 0 else @intCast((@as(u128, a) + @as(u128, b)) % @as(u128, m));
+                try testing.expectEqual(want, addmod64(a, b, m));
+            }
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_add6_4000_0001);
+    const random = prng.random();
+    for (0..50_000) |_| {
+        const a = edgeLimb(random);
+        const b = edgeLimb(random);
+        const m = edgeLimb(random);
+        const want: u64 = if (m == 0) 0 else @intCast((@as(u128, a) + @as(u128, b)) % @as(u128, m));
+        try testing.expectEqual(want, addmod64(a, b, m));
+    }
+}
+
+test "div and rem power-of-two and quotient-1 fast paths match native u256" {
+    const max256 = std.math.maxInt(u256);
+    var prng = std.Random.DefaultPrng.init(0x5eed_d1f1_de00_0009);
+    const random = prng.random();
+    for (0..256) |k| {
+        const d: u256 = @as(u256, 1) << @intCast(k);
+        const n = random.int(u256);
+        try testing.expectEqual(n / d, div(n, d));
+        try testing.expectEqual(n % d, rem(n, d));
+    }
+    for (0..20_000) |_| {
+        const d = edgeWord(random);
+        if (d == 0) continue;
+        const delta = edgeWord(random) % d;
+        const n_ov = @addWithOverflow(d, delta);
+        if (n_ov[1] == 0) {
+            try testing.expectEqual(@as(u256, 1), div(n_ov[0], d));
+            try testing.expectEqual(delta, rem(n_ov[0], d));
+        }
+        try testing.expectEqual(max256 / d, div(max256, d));
+        try testing.expectEqual(max256 % d, rem(max256, d));
+    }
 }

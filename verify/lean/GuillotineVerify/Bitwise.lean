@@ -154,4 +154,58 @@ theorem evmIsZero_gt_eq_le (a b : Word) :
     (evmIsZero (evmGt a b) != 0#256) = (a ≤ b) :=
   evmIsZero_lt_eq_ge b a
 
+/-- EVM `BYTE(idx, val)` specification: extract byte `idx` (MSB = 0) or 0 if `idx ≥ 32`. -/
+def evmByteRef (idx val : Word) : Word :=
+  if idx.toNat ≥ 32 then 0
+  else (val >>> ((31 - idx.toNat) * 8)) &&& 0xFF#256
+
+/-- Limb-direct `BYTE(idx, val)` matching `verified_ops.byteFast` and the little-endian
+single-byte stack load `sp[1][31 - idx]` in `handlers_bitwise.zig` / `tco_tier0.zig`. -/
+def byteLimbFast (idx val : Word) : Word :=
+  if idx.toNat ≥ 32 then 0
+  else
+    let b := idx.toNat
+    let limbIdx := 3 - (b / 8)
+    let bitShift := (7 - (b % 8)) * 8
+    let limb : BitVec 64 := val.extractLsb' (limbIdx * 64) 64
+    ((limb >>> bitShift) &&& 0xFF#64).zeroExtend 256
+
+/-- Limb-direct and little-endian byte extraction equal the EVM `BYTE` specification
+for all 2^512 `(idx, val)` inputs. -/
+theorem byteLimbFast_eq_evmByteRef (idx val : Word) :
+    byteLimbFast idx val = evmByteRef idx val := by
+  unfold byteLimbFast evmByteRef
+  split
+  · rfl
+  · rename_i hlt
+    have hb : idx.toNat < 32 := by omega
+    have hshift : (3 - idx.toNat / 8) * 64 + (7 - idx.toNat % 8) * 8 = (31 - idx.toNat) * 8 := by
+      omega
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.zeroExtend, BitVec.getLsbD_setWidth, BitVec.getLsbD_and,
+      BitVec.getLsbD_ushiftRight, BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and]
+    by_cases hi8 : i < 8
+    · have hff64 : (0xFF#64 : BitVec 64).getLsbD i = true := by
+        rw [← BitVec.testBit_toNat]
+        have hnat : (0xFF#64 : BitVec 64).toNat = 2 ^ 8 - 1 := by decide
+        rw [hnat, Nat.testBit_two_pow_sub_one]; exact decide_eq_true hi8
+      have hff256 : (0xFF#256 : BitVec 256).getLsbD i = true := by
+        rw [← BitVec.testBit_toNat]
+        have hnat : (0xFF#256 : BitVec 256).toNat = 2 ^ 8 - 1 := by decide
+        rw [hnat, Nat.testBit_two_pow_sub_one]; exact decide_eq_true hi8
+      have hsum64 : (7 - idx.toNat % 8) * 8 + i < 64 := by omega
+      simp only [hsum64, hff64, hff256, decide_true, Bool.true_and, Bool.and_true]
+      congr 1
+      omega
+    · have hff256 : (0xFF#256 : BitVec 256).getLsbD i = false := by
+        rw [← BitVec.testBit_toNat]
+        have hnat : (0xFF#256 : BitVec 256).toNat = 2 ^ 8 - 1 := by decide
+        rw [hnat, Nat.testBit_two_pow_sub_one]; exact decide_eq_false hi8
+      have hff64 : (0xFF#64 : BitVec 64).getLsbD i = false := by
+        rw [← BitVec.testBit_toNat]
+        have hnat : (0xFF#64 : BitVec 64).toNat = 2 ^ 8 - 1 := by decide
+        rw [hnat, Nat.testBit_two_pow_sub_one]; exact decide_eq_false hi8
+      simp only [hff64, hff256, Bool.and_false]
+
 end GuillotineVerify.Bitwise

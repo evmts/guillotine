@@ -34,6 +34,9 @@ pub const CachedModulus = struct {
 
 threadlocal var mod_cache: [cache_ways]CachedModulus = @splat(.{});
 threadlocal var mod_cache_clock: u8 = 0;
+/// Second-hit admission candidate: a modulus must miss twice consecutively before
+/// paying `computeMuLo` and evicting an active cache way.
+threadlocal var last_miss_mod: u256 = 0;
 
 /// Compute `mu_lo = floor(2^512 / M_n) - 2^256` for normalized non-power-of-two
 /// `M_n in (2^255, 2^256)` using 4 exact Knuth-D quotient steps on `2^512 - 2^256 * M_n`.
@@ -133,15 +136,15 @@ fn prepareModulus(modulus: u256) CachedModulus {
     };
 }
 
-/// Look up or insert `modulus` (must have `v[3] != 0` and be non-power-of-two)
-/// in the 4-entry thread-local cache.
-inline fn getCached(modulus: u256) *const CachedModulus {
+/// Look up `modulus` (must have `v[3] != 0` and be non-power-of-two) in the
+/// 4-entry thread-local cache; returns `null` on a miss.
+inline fn findCached(modulus: u256) ?*const CachedModulus {
     inline for (0..cache_ways) |i| {
         if (mod_cache[i].valid and mod_cache[i].modulus == modulus) {
             return &mod_cache[i];
         }
     }
-    return insertCached(modulus);
+    return null;
 }
 
 noinline fn insertCached(modulus: u256) *const CachedModulus {
@@ -151,6 +154,23 @@ noinline fn insertCached(modulus: u256) *const CachedModulus {
     invariant.assert(mod_cache[slot].valid and (mod_cache[slot].vn[3] >> 63) == 1, "barrett_mulmod: unnormalized");
     invariant.assert(mod_cache[slot].mu_lo >= 1, "barrett_mulmod.insertCached: Barrett mu_lo must be >= 1");
     return &mod_cache[slot];
+}
+
+noinline fn mulmod4LimbsMiss(a: u256, b: u256, wide: u512, modulus: u256) u256 {
+    if (modulus == last_miss_mod) {
+        last_miss_mod = 0;
+        const entry = insertCached(modulus);
+        if (a < modulus and b < modulus) {
+            return reduceProductBarrett(wide, entry);
+        }
+        var product: [8]u64 = undefined;
+        inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
+        return wide_arith.rem512By4LimbsPrecomp(product, entry.vn, entry.d_inv, entry.shift);
+    }
+    last_miss_mod = modulus;
+    var product: [8]u64 = undefined;
+    inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
+    return wide_arith.rem512By4Limbs(product, wide_arith.toLimbs(modulus));
 }
 
 /// Exact `(a * b) % entry.modulus` when `a < entry.modulus` and `b < entry.modulus`.
@@ -175,13 +195,15 @@ inline fn reduceProductBarrett(wide: u512, entry: *const CachedModulus) u256 {
 }
 
 /// Fast path for 4-limb non-power-of-two `mulmod(a, b, modulus)`:
-/// - If `a < modulus and b < modulus`: division-free cached Barrett reduction.
-/// - Otherwise: Knuth-D using cached `(shift, vn, d_inv)` without recomputing `recip2by1`.
+/// - On cache hit with `a < modulus and b < modulus`: division-free cached Barrett reduction.
+/// - On cache hit with unreduced inputs: Knuth-D using cached `(shift, vn, d_inv)`.
+/// - On first cache miss: one-shot Knuth-D without paying `computeMuLo` or evicting
+///   hot cached primes; promotes into `mod_cache` on the second consecutive hit.
 pub fn mulmod4Limbs(a: u256, b: u256, wide: u512, modulus: u256) u256 {
     if ((modulus >> 192) == 0 or (modulus & (modulus - 1)) == 0) {
         return wide_arith.mulmod(a, b, modulus);
     }
-    const entry = getCached(modulus);
+    const entry = findCached(modulus) orelse return mulmod4LimbsMiss(a, b, wide, modulus);
     if (a < modulus and b < modulus) {
         return reduceProductBarrett(wide, entry);
     }
@@ -321,4 +343,38 @@ test "4-way cache thrashing across rotating moduli and maxInt(u256) modulus" {
             try std.testing.expectEqual(expected, actual);
         }
     }
+}
+
+test "second-hit admission gate preserves hot cached primes against one-shot moduli" {
+    mod_cache = @splat(.{});
+    mod_cache_clock = 0;
+    last_miss_mod = 0;
+
+    const bn254_p: u256 = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47;
+    const oneshot: u256 = (@as(u256, 1) << 250) + 1234567;
+    const repeated: u256 = (@as(u256, 1) << 251) + 7654321;
+
+    // Two consecutive hits admit bn254_p into mod_cache.
+    _ = mulmod4Limbs(7, 11, 77, bn254_p);
+    try std.testing.expect(findCached(bn254_p) == null);
+    _ = mulmod4Limbs(13, 17, 221, bn254_p);
+    try std.testing.expect(findCached(bn254_p) != null);
+
+    // One-shot modulus must NOT enter mod_cache or evict bn254_p.
+    const a: u256 = oneshot - 3;
+    const b: u256 = oneshot - 5;
+    const wide = @as(u512, a) * b;
+    var prod: [8]u64 = undefined;
+    inline for (0..8) |i| prod[i] = @truncate(wide >> (64 * i));
+    const expected = wide_arith.rem512By4Limbs(prod, wide_arith.toLimbs(oneshot));
+    try std.testing.expectEqual(expected, mulmod4Limbs(a, b, wide, oneshot));
+    try std.testing.expect(findCached(oneshot) == null);
+    try std.testing.expect(findCached(bn254_p) != null);
+
+    // Second consecutive hit on a different modulus admits it cleanly.
+    _ = mulmod4Limbs(3, 5, 15, repeated);
+    try std.testing.expect(findCached(repeated) == null);
+    _ = mulmod4Limbs(3, 5, 15, repeated);
+    try std.testing.expect(findCached(repeated) != null);
+    try std.testing.expect(findCached(bn254_p) != null);
 }

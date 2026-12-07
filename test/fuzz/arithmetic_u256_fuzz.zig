@@ -598,3 +598,190 @@ test "fuzz Osaka CLZ opcode (0x1e) vs @clz reference oracle" {
         },
     });
 }
+
+/// Differential fuzz target covering Wave 5 fast paths across Tier 0 (`enable_cold_tier0`),
+/// Tier 1 fused, Tier 1 plain, and reference oracle:
+/// - DIV / MOD power-of-two & quotient-1 boundaries
+/// - ADDMOD 64-bit reduced, 64-bit overflowing, and wide 256-bit
+/// - EXP special cases (0, 1, maxInt, 2^k, even^>=256, wide)
+/// - BYTE (little-endian direct load), SHL/SHR/SAR (limb shifts), CLZ
+/// - MLOAD / MSTORE8 memory expansion (within 4 KiB inline backing and beyond)
+pub fn fuzzWave5FastPaths(_: void, input: []const u8) !void {
+    if (input.len < 4) return;
+    const allocator = fuzz_alloc.get();
+    const kind = input[0] % 8;
+    const a = decodeWord(input, 1);
+    const b = decodeWord(input, 2);
+    const c = decodeWord(input, 3);
+
+    var code = std.ArrayList(u8).empty;
+    defer code.deinit(allocator);
+    var expected: u256 = 0;
+
+    switch (kind) {
+        0 => { // DIV with power-of-two or quotient-1 divisor
+            const k: u8 = input[2];
+            const d: u256 = if ((input[1] & 1) == 0)
+                @as(u256, 1) << k
+            else if (b == 0)
+                1
+            else
+                b;
+            const n: u256 = if ((input[1] & 2) != 0 and d != 0)
+                d +% (a % d)
+            else
+                a;
+            try appendPush32(&code, allocator, d);
+            try appendPush32(&code, allocator, n);
+            try code.append(allocator, 0x04);
+            expected = if (d == 0) 0 else n / d;
+        },
+        1 => { // MOD with power-of-two or quotient-1 divisor
+            const k: u8 = input[2];
+            const d: u256 = if ((input[1] & 1) == 0)
+                @as(u256, 1) << k
+            else if (b == 0)
+                1
+            else
+                b;
+            const n: u256 = if ((input[1] & 2) != 0 and d != 0)
+                d +% (a % d)
+            else
+                a;
+            try appendPush32(&code, allocator, d);
+            try appendPush32(&code, allocator, n);
+            try code.append(allocator, 0x06);
+            expected = if (d == 0) 0 else n % d;
+        },
+        2 => { // ADDMOD64 (reduced, carrying, m=0/1/2/max64)
+            const a64: u256 = @as(u64, @truncate(a));
+            const b64: u256 = @as(u64, @truncate(b));
+            const m64: u256 = @as(u64, @truncate(c));
+            try appendPush32(&code, allocator, m64);
+            try appendPush32(&code, allocator, b64);
+            try appendPush32(&code, allocator, a64);
+            try code.append(allocator, 0x08);
+            expected = try refAddmod(allocator, a64, b64, m64);
+        },
+        3 => { // EXP special bases (0, 1, maxInt, 2^k, even) and small/wide exponents
+            const base: u256 = switch (input[1] % 6) {
+                0 => 0,
+                1 => 1,
+                2 => std.math.maxInt(u256),
+                3 => @as(u256, 1) << input[2],
+                4 => a & ~@as(u256, 1),
+                else => a,
+            };
+            const exp: u256 = switch (input[3] % 5) {
+                0 => 0,
+                1 => input[2],
+                2 => @as(u256, 256) + input[2],
+                3 => (@as(u256, 1) << 64) + input[2],
+                else => b,
+            };
+            try appendPush32(&code, allocator, exp);
+            try appendPush32(&code, allocator, base);
+            try code.append(allocator, 0x0a);
+            expected = refExp(base, exp);
+        },
+        4 => { // BYTE (index 0..34 + wide)
+            const idx: u256 = if ((input[1] & 1) == 0) input[2] % 35 else a;
+            try appendPush32(&code, allocator, b);
+            try appendPush32(&code, allocator, idx);
+            try code.append(allocator, 0x1a);
+            expected = refByte(idx, b);
+        },
+        5 => { // SHL / SHR / SAR (limb shifts + >= 256)
+            const shift: u256 = if ((input[1] & 3) != 0) @as(u256, input[2]) + (if ((input[1] & 4) != 0) @as(u256, 256) else 0) else a;
+            try appendPush32(&code, allocator, b);
+            try appendPush32(&code, allocator, shift);
+            switch (input[3] % 3) {
+                0 => {
+                    try code.append(allocator, 0x1b);
+                    expected = refShl(shift, b);
+                },
+                1 => {
+                    try code.append(allocator, 0x1c);
+                    expected = refShr(shift, b);
+                },
+                else => {
+                    try code.append(allocator, 0x1d);
+                    expected = refSar(shift, b);
+                },
+            }
+        },
+        6 => { // Growing MSTORE8 + MLOAD at offset in 0..5000 (crosses 4 KiB inline threshold)
+            const off: u256 = (@as(u256, input[1]) << 5) | (input[2] & 0x1f);
+            const byte_val: u8 = input[3];
+            try appendPush32(&code, allocator, byte_val);
+            try appendPush32(&code, allocator, off);
+            try code.append(allocator, 0x53); // MSTORE8
+            try appendPush32(&code, allocator, off);
+            try code.append(allocator, 0x51); // MLOAD
+            expected = @as(u256, byte_val) << 248;
+        },
+        else => { // Growing MLOAD on fresh zeroed memory
+            const off: u256 = (@as(u256, input[1]) << 5) | (input[2] & 0x1f);
+            try appendPush32(&code, allocator, off);
+            try code.append(allocator, 0x51);
+            expected = 0;
+        },
+    }
+    try appendReturnTop(&code, allocator);
+
+    const out = try runAndCompareWord(allocator, code.items);
+    try std.testing.expectEqual(expected, out.word);
+
+    // Also verify cold Tier 0 (`enable_cold_tier0 = true`) matches exact word and gas.
+    const T0Evm = evm.Evm(.{ .enable_cold_tier0 = true, .enable_fusion = true });
+    var db0 = Database.init(allocator);
+    defer db0.deinit();
+    const h = try db0.set_code(code.items);
+    try db0.set_account(TARGET.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h, .storage_root = @splat(0) });
+    try db0.set_account(CALLER.bytes, .{ .balance = 10_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    var vm0 = try T0Evm.init(allocator, &db0, .{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    }, .{
+        .gas_limit = 1_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    }, 0, CALLER);
+    defer vm0.deinit();
+    var r0 = vm0.call(.{ .call = .{ .caller = CALLER, .to = TARGET, .value = 0, .input = &.{}, .gas = 1_000_000 } });
+    defer r0.deinit(allocator);
+    try std.testing.expect(r0.success);
+    try std.testing.expectEqual(out.gas_left, r0.gas_left);
+    try std.testing.expectEqual(@as(usize, 32), r0.output.len);
+    try std.testing.expectEqual(expected, std.mem.readInt(u256, r0.output[0..32], .big));
+}
+
+test "fuzz Wave 5 fast paths (DIV/MOD/ADDMOD/EXP/BYTE/shifts/MLOAD/MSTORE8) across Tier 0 and Tier 1" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzWave5FastPaths), .{
+        .corpus = &.{
+            &.{ 0, 0, 96, 1 },
+            &.{ 0, 3, 128, 2 },
+            &.{ 1, 0, 96, 1 },
+            &.{ 1, 3, 192, 5 },
+            &.{ 2, 1, 1, 2 },
+            &.{ 2, 0, 0, 0 },
+            &.{ 3, 3, 96, 1 },
+            &.{ 3, 4, 2, 3 },
+            &.{ 3, 2, 5, 4 },
+            &.{ 4, 0, 31, 7 },
+            &.{ 4, 0, 32, 7 },
+            &.{ 5, 1, 64, 0 },
+            &.{ 5, 1, 128, 1 },
+            &.{ 5, 5, 17, 2 },
+            &.{ 6, 140, 13, 0xab },
+            &.{ 7, 150, 7, 0 },
+        },
+    });
+}

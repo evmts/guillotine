@@ -265,12 +265,20 @@ pub inline fn byteRef(index: u256, value: u256) u256 {
     return (value >> shift_bits) & 0xFF;
 }
 
-/// Verified EVM BYTE opcode with `@truncate` (no panicking `@intCast`).
+/// Verified limb-direct EVM BYTE opcode: avoids a 256-bit variable shift by
+/// selecting the target 64-bit limb and shifting by a 6-bit intra-limb offset.
 pub inline fn byteFast(index: u256, value: u256) u256 {
     if (index >= 32) return 0;
     const byte_index: u8 = @truncate(index);
-    const shift_bits: u8 = (31 - byte_index) << 3;
-    return (value >> shift_bits) & 0xFF;
+    const limbs = [4]u64{
+        @truncate(value),
+        @truncate(value >> 64),
+        @truncate(value >> 128),
+        @truncate(value >> 192),
+    };
+    const limb_idx: u2 = @intCast(3 - (byte_index >> 3));
+    const bit_shift: u6 = @intCast((7 - (byte_index & 7)) << 3);
+    return (limbs[limb_idx] >> bit_shift) & 0xFF;
 }
 
 /// Reference EVM CLZ (EIP-7939).
@@ -652,6 +660,64 @@ pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
     const sum = @addWithOverflow(a, b);
     const difference = @subWithOverflow(sum[0], modulus);
     return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
+}
+
+/// 64-bit reduced ADDMOD (`a < modulus` and `b < modulus`): branchless
+/// conditional subtraction handling 64-bit sum overflow (`a + b >= 2^64`)
+/// with zero divisions.
+pub inline fn addmod64Reduced(a: u64, b: u64, modulus: u64) u64 {
+    const sum = @addWithOverflow(a, b);
+    const difference = @subWithOverflow(sum[0], modulus);
+    return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
+}
+
+/// O(1) exact `base ^ exponent mod 2^256` for high-frequency special cases:
+/// `exponent == 0`, `base == 1`, `base == 2^256 - 1`, even `base` with
+/// `exponent >= 256` (including `base == 0`), and power-of-two `base = 2^k`.
+/// Returns `null` when general square-and-multiply is required.
+pub inline fn expSpecialFast(base: u256, exponent: u256) ?u256 {
+    if (exponent == 0) return 1;
+    if (base == 1) return 1;
+    if (base == std.math.maxInt(u256)) {
+        return if ((exponent & 1) == 0) 1 else std.math.maxInt(u256);
+    }
+    if ((base & 1) == 0) {
+        if (exponent >= 256 or base == 0) return 0;
+        if ((base & (base - 1)) == 0) {
+            const bit_shift: u16 = @as(u16, @ctz(base)) * @as(u16, @truncate(exponent));
+            return if (bit_shift >= 256) 0 else @as(u256, 1) << @as(u8, @intCast(bit_shift));
+        }
+    }
+    return null;
+}
+
+/// Fast paths for 256-bit unsigned division (`numerator / divisor`, div-by-0 = 0):
+/// handles `divisor == 0`, `numerator < divisor`, power-of-two `divisor = 2^k`
+/// (including `1`, `2^96`, `2^128`), and quotient-1 (`divisor <= numerator < 2 * divisor`).
+/// Returns `null` when general Knuth-D division is required.
+pub inline fn divFastPath(numerator: u256, divisor: u256) ?u256 {
+    if (divisor == 0 or numerator < divisor) return 0;
+    if ((divisor & (divisor - 1)) == 0) {
+        return numerator >> @as(u8, @intCast(@ctz(divisor)));
+    }
+    const diff = numerator - divisor;
+    if (diff < divisor) return 1;
+    return null;
+}
+
+/// Fast paths for 256-bit unsigned remainder (`numerator % divisor`, mod-by-0 = 0):
+/// handles `divisor == 0`, `numerator < divisor`, power-of-two `divisor = 2^k`
+/// (including `1`, `2^96`, `2^128`), and quotient-1 (`divisor <= numerator < 2 * divisor`).
+/// Returns `null` when general Knuth-D division is required.
+pub inline fn remFastPath(numerator: u256, divisor: u256) ?u256 {
+    if (divisor == 0) return 0;
+    if (numerator < divisor) return numerator;
+    if ((divisor & (divisor - 1)) == 0) {
+        return numerator & (divisor - 1);
+    }
+    const diff = numerator - divisor;
+    if (diff < divisor) return diff;
+    return null;
 }
 
 /// EXP specification: right-to-left square-and-multiply over the whole 256-bit
@@ -1302,4 +1368,62 @@ test "W3-12: jumpTableInterpolationIndex is below len for every in-range target"
         const exact = (@as(u128, target_offset) * len) / pc_range;
         try testing.expectEqual(@as(u128, index), exact);
     }
+}
+
+test "verified_ops: Wave 5 addmod64Reduced, divFastPath, remFastPath, expSpecialFast, limb byteFast" {
+    // Exhaustive BYTE index 0..32 + wide index on patterned 256-bit word.
+    const word: u256 = 0x0123456789abcdef_fedcba9876543210_1122334455667788_99aabbccddeeff00;
+    for (0..35) |idx| {
+        try testing.expectEqual(byteRef(idx, word), byteFast(idx, word));
+    }
+    try testing.expectEqual(@as(u256, 0), byteFast(std.math.maxInt(u256), word));
+
+    // addmod64Reduced including a + b >= 2^64 carry cases.
+    const max64 = std.math.maxInt(u64);
+    const mod_cases = [_]u64{ 2, 3, 7, 1 << 63, max64 - 1, max64 };
+    for (mod_cases) |m| {
+        const vals = [_]u64{ 0, 1, m - 1, m >> 1 };
+        for (vals) |a| {
+            for (vals) |b| {
+                const want: u64 = @intCast((@as(u128, a) + @as(u128, b)) % @as(u128, m));
+                try testing.expectEqual(want, addmod64Reduced(a, b, m));
+            }
+        }
+    }
+
+    // divFastPath / remFastPath: every power of 2 (0..255) and quotient-1 boundaries.
+    const max256 = std.math.maxInt(u256);
+    for (0..256) |k| {
+        const d: u256 = @as(u256, 1) << @intCast(k);
+        for ([_]u256{ 0, 1, d - 1, d, d +% 1, word, max256 }) |n| {
+            try testing.expectEqual(n / d, divFastPath(n, d).?);
+            try testing.expectEqual(n % d, remFastPath(n, d).?);
+        }
+    }
+    // Quotient-1 non-power-of-two cases (including MSB-set divisors where 2*d overflows u256).
+    const q1_ds = [_]u256{ 3, 1_000_000_000_000_000_000, (@as(u256, 1) << 128) + 7, (@as(u256, 1) << 255) + 1, max256 };
+    for (q1_ds) |d| {
+        try testing.expectEqual(@as(?u256, 1), divFastPath(d, d));
+        try testing.expectEqual(@as(?u256, 0), remFastPath(d, d));
+        const hi = if (d <= (max256 >> 1)) (d * 2) - 1 else max256;
+        try testing.expectEqual(@as(?u256, 1), divFastPath(hi, d));
+        try testing.expectEqual(@as(?u256, hi - d), remFastPath(hi, d));
+        if (d <= (max256 >> 1)) {
+            try testing.expectEqual(@as(?u256, null), divFastPath(d * 2, d));
+            try testing.expectEqual(@as(?u256, null), remFastPath(d * 2, d));
+        }
+    }
+
+    // expSpecialFast: 0, 1, maxInt, 2^k, even^>=256 vs expRef.
+    const special_bases = [_]u256{ 0, 1, 2, 4, 6, 10, @as(u256, 1) << 96, @as(u256, 1) << 255, max256 - 1, max256 };
+    const special_exps = [_]u256{ 0, 1, 2, 3, 127, 128, 255, 256, 257, @as(u256, 1) << 64, max256 };
+    for (special_bases) |b| {
+        for (special_exps) |e| {
+            if (expSpecialFast(b, e)) |fast| {
+                try testing.expectEqual(expRef(b, e), fast);
+            }
+        }
+    }
+    try testing.expectEqual(@as(?u256, null), expSpecialFast(3, 5));
+    try testing.expectEqual(@as(?u256, null), expSpecialFast(10, 18));
 }

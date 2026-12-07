@@ -449,4 +449,144 @@ theorem barrett_normalized_quotient_bound (M pow2s X : Nat)
   rw [Nat.add_mul] at hX_lt
   omega
 
+/-- 64-bit reduced `ADDMOD` (`a < m` and `b < m`) matching `verified_ops.addmod64Reduced`:
+one conditional subtraction handles `a + b ≥ 2^64` with zero hardware divisions. -/
+def addmod64Reduced (a b m : BitVec 64) : BitVec 64 :=
+  let sumCarry := a.toNat + b.toNat ≥ 2 ^ 64
+  let sumLo := a + b
+  let diff := sumLo - m
+  if sumCarry || sumLo ≥ m then diff else sumLo
+
+/-- Exact equivalence of `addmod64Reduced` with `((a + b) % m)` over `ℕ` for all
+reduced 64-bit operands `a < m` and `b < m`. -/
+theorem addmod64Reduced_eq_mod (a b m : BitVec 64)
+    (ha : a < m) (hb : b < m) :
+    (addmod64Reduced a b m).toNat = (a.toNat + b.toNat) % m.toNat := by
+  unfold addmod64Reduced
+  have ham : a.toNat < m.toNat := BitVec.lt_def.mp ha
+  have hbm : b.toNat < m.toNat := BitVec.lt_def.mp hb
+  have hm_lt : m.toNat < 2 ^ 64 := m.isLt
+  by_cases hc : a.toNat + b.toNat ≥ 2 ^ 64
+  · have hcond : (decide (a.toNat + b.toNat ≥ 2 ^ 64) || decide (a + b ≥ m)) = true := by
+      simp [hc]
+    simp only [hcond, ite_true]
+    have hsum : (a + b).toNat = a.toNat + b.toNat - 2 ^ 64 := by
+      rw [BitVec.toNat_add]
+      have : a.toNat + b.toNat < 2 * 2 ^ 64 := by omega
+      omega
+    have hsub : ((a + b) - m).toNat = a.toNat + b.toNat - m.toNat := by
+      rw [BitVec.toNat_sub, hsum]
+      omega
+    rw [hsub]
+    have hlt2 : a.toNat + b.toNat - m.toNat < m.toNat := by omega
+    have heq : (a.toNat + b.toNat - m.toNat) + m.toNat = a.toNat + b.toNat := by omega
+    have hmod : ((a.toNat + b.toNat - m.toNat) + m.toNat) % m.toNat = a.toNat + b.toNat - m.toNat := by
+      rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
+    rw [heq] at hmod
+    exact hmod.symm
+  · have hsum : (a + b).toNat = a.toNat + b.toNat := by
+      rw [BitVec.toNat_add]
+      exact Nat.mod_eq_of_lt (by omega)
+    by_cases hge : a + b ≥ m
+    · have hcond : (decide (a.toNat + b.toNat ≥ 2 ^ 64) || decide (a + b ≥ m)) = true := by
+        simp [hge]
+      simp only [hcond, ite_true]
+      have hge_nat : m.toNat ≤ a.toNat + b.toNat := by
+        have := BitVec.le_def.mp hge
+        omega
+      have hsub : ((a + b) - m).toNat = a.toNat + b.toNat - m.toNat := by
+        rw [BitVec.toNat_sub, hsum]
+        omega
+      rw [hsub]
+      have hlt2 : a.toNat + b.toNat - m.toNat < m.toNat := by omega
+      have heq : (a.toNat + b.toNat - m.toNat) + m.toNat = a.toNat + b.toNat := by omega
+      have hmod : ((a.toNat + b.toNat - m.toNat) + m.toNat) % m.toNat = a.toNat + b.toNat - m.toNat := by
+        rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt2]
+      rw [heq] at hmod
+      exact hmod.symm
+    · have hcond : (decide (a.toNat + b.toNat ≥ 2 ^ 64) || decide (a + b ≥ m)) = false := by
+        simp [hc, hge]
+      simp only [hcond, Bool.false_eq_true, ite_false]
+      have hlt : a.toNat + b.toNat < m.toNat := by
+        have hnot : ¬ (m.toNat ≤ (a + b).toNat) := fun h => hge (BitVec.le_def.mpr h)
+        omega
+      rw [hsum, Nat.mod_eq_of_lt hlt]
+
+/-- Quotient-1 fast path for `wide_arith.div` / `wide_arith.rem`:
+whenever `d ≤ n` and `n - d < d`, `n / d = 1` and `n % d = n - d`. -/
+theorem div_rem_quot1_exact (n d : Nat) (hge : d ≤ n) (hlt : n - d < d) :
+    n / d = 1 ∧ n % d = n - d := by
+  have hd : 0 < d := by omega
+  have h1 : (n - d) + d = n := by omega
+  have hdiv : ((n - d) + d) / d = 1 := by
+    rw [Nat.add_div_right _ hd, Nat.div_eq_of_lt hlt]
+  have hmod : ((n - d) + d) % d = n - d := by
+    rw [Nat.add_mod_right, Nat.mod_eq_of_lt hlt]
+  rw [h1] at hdiv hmod
+  exact ⟨hdiv, hmod⟩
+
+/-- Power-of-two divisor fast path for `wide_arith.div` / `wide_arith.rem`:
+for any `k < 256` and `d = 1 <<< k`, `n / d = n >>> k` and `n % d = n &&& (d - 1)`. -/
+theorem div_rem_pow2_exact (n : Word) (k : Nat) (hk : k < 256) :
+    let d : Word := 1#256 <<< k
+    n / d = n >>> k ∧ n % d = n &&& (d - 1#256) := by
+  intro d
+  have hd_nat : d.toNat = 2 ^ k := by
+    dsimp only [d]
+    rw [BitVec.toNat_shiftLeft]
+    have h1 : (1#256 : Word).toNat = 1 := rfl
+    have hlt : 2 ^ k < 2 ^ 256 := Nat.pow_lt_pow_right (by decide) hk
+    rw [h1, Nat.shiftLeft_eq, Nat.one_mul, Nat.mod_eq_of_lt hlt]
+  have hdiv : n / d = n >>> k := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_udiv, BitVec.toNat_ushiftRight, hd_nat, Nat.shiftRight_eq_div_pow]
+  have hrem : n % d = n &&& (d - 1#256) := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    have hmod_nat : (n % d).toNat = n.toNat % 2 ^ k := by
+      rw [BitVec.toNat_umod, hd_nat]
+    have hdsub_nat : (d - 1#256).toNat = 2 ^ k - 1 := by
+      have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by decide)
+      have hlt : 2 ^ k < 2 ^ 256 := Nat.pow_lt_pow_right (by decide) hk
+      rw [BitVec.toNat_sub, hd_nat]
+      have h1 : (1#256 : Word).toNat = 1 := rfl
+      rw [h1]
+      omega
+    rw [BitVec.getLsbD_and, ← BitVec.testBit_toNat, ← BitVec.testBit_toNat, ← BitVec.testBit_toNat,
+      hmod_nat, hdsub_nat, Nat.testBit_mod_two_pow, Nat.testBit_two_pow_sub_one, Bool.and_comm]
+  exact ⟨hdiv, hrem⟩
+
+/-- Even-base exponentiation theorem for `verified_ops.expSpecialFast`:
+any even base raised to `e ≥ 256` is congruent to `0` modulo `2^256`. -/
+theorem expSpecial_even_ge_256 (m e : Nat) (he : 256 ≤ e) :
+    (2 * m) ^ e % 2 ^ 256 = 0 := by
+  rw [Nat.mul_pow]
+  have hdiv : 2 ^ 256 ∣ 2 ^ e := Nat.pow_dvd_pow 2 he
+  exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hdiv (Nat.dvd_mul_right (2 ^ e) (m ^ e)))
+
+/-- Power-of-two base exponentiation theorem for `verified_ops.expSpecialFast`:
+`(2^k)^e mod 2^256 = if k * e ≥ 256 then 0 else 2^(k * e)`. -/
+theorem expSpecial_pow2 (k e : Nat) :
+    (2 ^ k) ^ e % 2 ^ 256 = if 256 ≤ k * e then 0 else 2 ^ (k * e) := by
+  rw [← Nat.pow_mul]
+  by_cases h : 256 ≤ k * e
+  · simp only [h, ite_true]
+    exact Nat.mod_eq_zero_of_dvd (Nat.pow_dvd_pow 2 h)
+  · simp only [h, ite_false]
+    exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) (by omega))
+
+/-- All-ones (`-1 mod 2^256`) exponentiation theorem for `verified_ops.expSpecialFast`:
+`(2^256 - 1)^e mod 2^256 = if e % 2 = 0 then 1 else 2^256 - 1`. -/
+theorem expSpecial_allOnes (e : Nat) :
+    (2 ^ 256 - 1) ^ e % 2 ^ 256 = if e % 2 = 0 then 1 else 2 ^ 256 - 1 := by
+  induction e with
+  | zero => decide
+  | succ n ih =>
+    rw [Nat.pow_succ, Nat.mul_mod, ih]
+    by_cases hn : n % 2 = 0
+    · have hsucc : (n + 1) % 2 ≠ 0 := by omega
+      simp only [hn, ite_true, hsucc, ite_false]
+    · have hsucc : (n + 1) % 2 = 0 := by omega
+      simp only [hn, ite_false, hsucc, ite_true]
+
 end GuillotineVerify.Arithmetic

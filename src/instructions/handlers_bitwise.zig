@@ -16,7 +16,8 @@ pub fn Handlers(FrameType: type) type {
         const N = handler_abi.Native(FrameType);
 
         /// CLZ (0x1e), EIP-7939: replace one word with its leading-zero count.
-        /// Available from Osaka; zero produces 256. Dispatch charges five gas.
+        /// Available from Osaka; zero produces 256. Dispatch validates stack depth
+        /// (`OPCODE_INFO[0x1e].stack_inputs = 1`) and charges five gas at block entry.
         pub fn clz(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -31,11 +32,6 @@ pub fn Handlers(FrameType: type) type {
             if (comptime FrameType.config.hardfork.isBefore(.OSAKA)) {
                 N.flush(self, s, 0);
                 return .invalid_opcode;
-            }
-            if (s.size(self) < 1) {
-                @branchHint(.unlikely);
-                N.flush(self, s, 0);
-                return .stack_underflow;
             }
             N.before(self, .CLZ, cursor, s, gas);
             // `verified_ops.clzFast` is the form the proofs cover (`clz_fast_equiv`): 256 for zero.

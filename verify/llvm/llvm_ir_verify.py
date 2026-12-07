@@ -688,6 +688,16 @@ class SMTBuilder:
                         sym = self.define(self.fresh("ctlz"), f"(_ BitVec {w})", ex)
                         env[dst] = ("bv", w, sym, self.def_bool("ctlzp", op_p))
                         continue
+                    if callee.startswith("llvm.cttz.i"):
+                        w, a0, p0 = parse_typed_arg(args[0])
+                        _, izp, p1 = parse_typed_arg(args[1])
+                        op_p = smt_or(p0, p1, f"(and (= {izp} (_ bv1 1)) (= {a0} {bv_const(0, w)}))")
+                        ex = bv_const(w, w)
+                        for bit in range(w - 1, -1, -1):
+                            ex = f"(ite (= ((_ extract {bit} {bit}) {a0}) (_ bv1 1)) {bv_const(bit, w)} {ex})"
+                        sym = self.define(self.fresh("cttz"), f"(_ BitVec {w})", ex)
+                        env[dst] = ("bv", w, sym, self.def_bool("cttzp", op_p))
+                        continue
                     if callee.startswith("llvm.fshl.i"):
                         w, a0, p0 = parse_typed_arg(args[0])
                         _, a1, p1 = parse_typed_arg(args[1])
@@ -738,6 +748,25 @@ class SMTBuilder:
                         ex = f"(ite {ovf} {bv_const((1 << w) - 1, w)} (bvadd {a0} {a1}))"
                         sym = self.define(self.fresh("uaddsat"), f"(_ BitVec {w})", ex)
                         env[dst] = ("bv", w, sym, self.def_bool("uaddsatp", smt_or(p0, p1)))
+                        continue
+                    if callee.startswith("llvm.ctpop.i"):
+                        w, a0, p0 = parse_typed_arg(args[0])
+                        # Exact tree popcount over all w bits in minimal bitwidth k = bit_length(w).
+                        k = max(1, w.bit_length())
+                        leaves = [f"((_ zero_extend {k - 1}) ((_ extract {i} {i}) {a0}))" for i in range(w)]
+                        cur = leaves
+                        while len(cur) > 1:
+                            nxt: List[str] = []
+                            for idx in range(0, len(cur), 2):
+                                if idx + 1 < len(cur):
+                                    s = self.define(self.fresh("ctpop_s"), f"(_ BitVec {k})", f"(bvadd {cur[idx]} {cur[idx + 1]})")
+                                    nxt.append(s)
+                                else:
+                                    nxt.append(cur[idx])
+                            cur = nxt
+                        res_expr = cur[0] if k == w else (f"((_ zero_extend {w - k}) {cur[0]})" if k < w else f"((_ extract {w - 1} 0) {cur[0]})")
+                        sym = self.define(self.fresh("ctpop"), f"(_ BitVec {w})", res_expr)
+                        env[dst] = ("bv", w, sym, p0)
                         continue
                     if all_funcs is not None and callee in all_funcs:
                         callee_fn = all_funcs[callee]

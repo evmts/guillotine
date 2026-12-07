@@ -329,6 +329,92 @@ export fn fused_shr_limbs_hi_fast(x: U256Abi, shift: u8) u128 {
     return @truncate(limbsToWord(fused.shrLimbs(wordToLimbs(fromAbi(x)), shift)) >> 128);
 }
 
+export fn fused_sar_limbs_lo_ref(x: U256Abi, shift: u8) u128 {
+    const s: i256 = @bitCast(fromAbi(x));
+    return @truncate(@as(u256, @bitCast(s >> shift)));
+}
+export fn fused_sar_limbs_lo_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.sarLimbs(wordToLimbs(fromAbi(x)), shift)));
+}
+
+export fn fused_sar_limbs_hi_ref(x: U256Abi, shift: u8) u128 {
+    const s: i256 = @bitCast(fromAbi(x));
+    return @truncate(@as(u256, @bitCast(s >> shift)) >> 128);
+}
+export fn fused_sar_limbs_hi_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.sarLimbs(wordToLimbs(fromAbi(x)), shift)) >> 128);
+}
+
+export fn addmod64_reduced_ref(a: u64, b: u64, m: u64) u64 {
+    if (a >= m or b >= m) return 0;
+    return @intCast((@as(u128, a) + @as(u128, b)) % @as(u128, m));
+}
+export fn addmod64_reduced_fast(a: u64, b: u64, m: u64) u64 {
+    if (a >= m or b >= m) return 0;
+    return ops.addmod64Reduced(a, b, m);
+}
+
+export fn div_quot1_fast_ref(n: U256Abi, d: U256Abi) bool {
+    const nv = fromAbi(n);
+    const dv = fromAbi(d);
+    if (dv == 0 or nv < dv) return true;
+    const sum = @addWithOverflow(dv, dv);
+    const lt_2d = sum[1] != 0 or nv < sum[0];
+    if (!lt_2d) return true;
+    // Quotient must be 1 and remainder must be nv - dv < dv.
+    return (nv - dv) < dv;
+}
+export fn div_quot1_fast_fast(n: U256Abi, d: U256Abi) bool {
+    const nv = fromAbi(n);
+    const dv = fromAbi(d);
+    if (dv == 0 or nv < dv) return true;
+    const sum = @addWithOverflow(dv, dv);
+    const lt_2d = sum[1] != 0 or nv < sum[0];
+    if (!lt_2d) return true;
+    const q = ops.divFastPath(nv, dv) orelse return false;
+    const r = ops.remFastPath(nv, dv) orelse return false;
+    return q == 1 and r == (nv - dv);
+}
+
+export fn div_pow2_fast_ref(n: U256Abi, k: u8) bool {
+    const nv = fromAbi(n);
+    const d: u256 = @as(u256, 1) << k;
+    const q = nv >> k;
+    const r = nv & (d - 1);
+    return ((q << k) | r) == nv and r < d;
+}
+export fn div_pow2_fast_fast(n: U256Abi, k: u8) bool {
+    const nv = fromAbi(n);
+    const d: u256 = @as(u256, 1) << k;
+    const q = ops.divFastPath(nv, d) orelse return false;
+    const r = ops.remFastPath(nv, d) orelse return false;
+    return ((q << k) | r) == nv and r < d;
+}
+
+export fn exp_special_pow2_lo_ref(k: u8, e: u8) u128 {
+    if (k == 0 or e == 0) return 1;
+    const prod: u16 = @as(u16, k) * @as(u16, e);
+    const res: u256 = if (prod >= 256) 0 else @as(u256, 1) << @as(u8, @intCast(prod));
+    return @truncate(res);
+}
+export fn exp_special_pow2_lo_fast(k: u8, e: u8) u128 {
+    const base: u256 = @as(u256, 1) << k;
+    const res = ops.expSpecialFast(base, e) orelse return 0;
+    return @truncate(res);
+}
+
+export fn exp_special_pow2_hi_ref(k: u8, e: u8) u128 {
+    if (k == 0 or e == 0) return 0;
+    const prod: u16 = @as(u16, k) * @as(u16, e);
+    const res: u256 = if (prod >= 256) 0 else @as(u256, 1) << @as(u8, @intCast(prod));
+    return @truncate(res >> 128);
+}
+export fn exp_special_pow2_hi_fast(k: u8, e: u8) u128 {
+    const base: u256 = @as(u256, 1) << k;
+    const res = ops.expSpecialFast(base, e) orelse return 0;
+    return @truncate(res >> 128);
+}
+
 // ============================================================================
 // 9. JIT Lowering & Memory Safety Kernels (UB/Poison-Freedom in LLVM 20 IR)
 // ============================================================================

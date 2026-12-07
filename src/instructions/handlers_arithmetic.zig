@@ -405,9 +405,9 @@ pub fn Handlers(FrameType: type) type {
             const addend1 = s.tos; // Top of stack (a)
             const addend2 = s.sp[1]; // Second on stack (b)
             const modulus = s.sp[2]; // Third on stack (N)
-            // The inline path needs one-limb operands whose sum also fits one limb.
-            const sum = @addWithOverflow(@as(u64, @truncate(addend1)), @as(u64, @truncate(addend2)));
-            if (anyWide(.{ addend1, addend2, modulus }) or sum[1] != 0) {
+            // Inline path handles all one-limb operands, including overflowing sums
+            // (`a + b >= 2^64`), with branchless conditional subtraction when reduced.
+            if (anyWide(.{ addend1, addend2, modulus })) {
                 return @call(
                     handler_abi.tail_mod,
                     N.outlined(&addmod_wide),
@@ -416,7 +416,7 @@ pub fn Handlers(FrameType: type) type {
             }
 
             s.sp += 2;
-            s.tos = wide_arith.rem64(sum[0], @truncate(modulus));
+            s.tos = wide_arith.addmod64(@truncate(addend1), @truncate(addend2), @truncate(modulus));
             return N.next(self, .ADDMOD, cursor, s, gas);
         }
 
@@ -496,10 +496,13 @@ pub fn Handlers(FrameType: type) type {
         /// EIP-160 (Spurious Dragon) and 50 from then on. The 10 gas base is static and
         /// already charged with the basic block (OPCODE_INFO[EXP].gas_cost); the handler
         /// charges only the dynamic part, from the verified branchless byte length
-        /// Single-limb exponentiation (`exponent <= maxInt(u64)`) skipping the
-        /// trailing squaring after the highest set bit.
+        /// Single-limb exponentiation (`exponent <= maxInt(u64)`) with zero-bloat
+        /// special-case shortcuts (`exponent == 0`, `base <= 1`, `even^>=256`) and no
+        /// wasted trailing squaring.
         inline fn expU64(base: u256, exponent: u64) u256 {
             if (exponent == 0) return 1;
+            if (base <= 1) return base;
+            if ((base & 1) == 0 and exponent >= 256) return 0;
             var result: u256 = 1;
             var b = base;
             var e = exponent;
@@ -570,7 +573,15 @@ pub fn Handlers(FrameType: type) type {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             const base = s.pop_unsafe();
             const exponent = s.peek_unsafe();
-            const power = @call(.never_inline, verified_ops.expBySquaring, .{ base, exponent });
+            // Here `exponent >= 2^64 >= 256`, so any even base yields 0 mod 2^256.
+            const power: u256 = if ((base & 1) == 0)
+                0
+            else if (base == 1)
+                1
+            else if (base == std.math.maxInt(u256))
+                if ((exponent & 1) == 0) 1 else std.math.maxInt(u256)
+            else
+                @call(.never_inline, verified_ops.expBySquaring, .{ base, exponent });
             s.set_top_unsafe(@truncate(power));
             return N.next(self, .EXP, cursor, s, gas);
         }

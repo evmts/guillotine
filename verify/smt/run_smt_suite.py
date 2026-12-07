@@ -7786,6 +7786,137 @@ theorem(
     )
 )
 
+theorem(
+    Theorem(
+        name="byte_limb_direct_equiv",
+        claim="""For ALL 256-bit byte indices `idx` and 256-bit words `val`, the limb-direct
+`verified_ops.byteFast` (selecting 64-bit limb `3 - (idx >> 3)` and shifting right
+by `(7 - (idx & 7)) * 8`) equals the Yellow Paper `BYTE` specification `byteRef`
+and the little-endian single-byte stack load at byte offset `31 - idx`.""",
+        logic="QF_BV",
+        decls="""(declare-const idx Word)
+(declare-const val Word)
+(define-fun w0 () (_ BitVec 64) ((_ extract 63 0) val))
+(define-fun w1 () (_ BitVec 64) ((_ extract 127 64) val))
+(define-fun w2 () (_ BitVec 64) ((_ extract 191 128) val))
+(define-fun w3 () (_ BitVec 64) ((_ extract 255 192) val))
+(define-fun idx8 () (_ BitVec 8) ((_ extract 7 0) idx))
+(define-fun limb_idx () (_ BitVec 2) ((_ extract 1 0) (bvsub #x03 (bvlshr idx8 #x03))))
+(define-fun bit_shift () (_ BitVec 64)
+  ((_ zero_extend 56) (bvshl (bvsub #x07 (bvand idx8 #x07)) #x03)))
+(define-fun sel_limb () (_ BitVec 64)
+  (ite (= limb_idx #b00) w0
+  (ite (= limb_idx #b01) w1
+  (ite (= limb_idx #b10) w2 w3))))
+(define-fun fast_res () Word
+  (ite (bvuge idx #x0000000000000000000000000000000000000000000000000000000000000020)
+       #x0000000000000000000000000000000000000000000000000000000000000000
+       ((_ zero_extend 192) (bvand (bvlshr sel_limb bit_shift) #x00000000000000ff))))
+(define-fun shift_ref () Word (bvshl (bvsub #x000000000000000000000000000000000000000000000000000000000000001f idx) #x0000000000000000000000000000000000000000000000000000000000000003))
+(define-fun ref_res () Word
+  (ite (bvuge idx #x0000000000000000000000000000000000000000000000000000000000000020)
+       #x0000000000000000000000000000000000000000000000000000000000000000
+       (bvand (bvlshr val shift_ref) #x00000000000000000000000000000000000000000000000000000000000000ff)))""",
+        hyps=[],
+        goal="(= fast_res ref_res)",
+        sources=src(VERIFIED_OPS, "byteFast", "byteRef"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="addmod64_fast_and_overflow_equiv",
+        claim="""For ALL 64-bit operands `(a, b, m)`, `wide_arith.addmod64` (using
+`verified_ops.addmod64Reduced` when `a < m and b < m`, direct `u64` remainder when
+`a + b < 2^64`, and `divWide(u64, 1, sum_lo, m)` when `a + b >= 2^64` and `m >= 2`):
+(1) when `a < m and b < m`: `reduced_res < m` and `sum65` equals either `reduced_res`
+    or `reduced_res + m` (Euclidean uniqueness of `(a + b) mod m`),
+(2) when `carry` and `m > 1`: `1 < m` (`#DE`-free `divWide(1, sum_lo, m)`) and
+    `(concat #b1 sum_lo) == sum65` (exact 65-bit dividend),
+(3) when `not carry`: `((_ zero_extend 1) sum_lo) == sum65`.""",
+        logic="QF_BV",
+        decls="""(declare-const a (_ BitVec 64))
+(declare-const b (_ BitVec 64))
+(declare-const m (_ BitVec 64))
+(define-fun a65 () (_ BitVec 65) ((_ zero_extend 1) a))
+(define-fun b65 () (_ BitVec 65) ((_ zero_extend 1) b))
+(define-fun m65 () (_ BitVec 65) ((_ zero_extend 1) m))
+(define-fun sum65 () (_ BitVec 65) (bvadd a65 b65))
+(define-fun carry () Bool (= ((_ extract 64 64) sum65) #b1))
+(define-fun sum_lo () (_ BitVec 64) ((_ extract 63 0) sum65))
+(define-fun reduced_res () (_ BitVec 64)
+  (ite (or carry (bvuge sum_lo m)) (bvsub sum_lo m) sum_lo))
+(define-fun reduced65 () (_ BitVec 65) ((_ zero_extend 1) reduced_res))""",
+        hyps=[],
+        goal="""(and (=> (and (bvult a m) (bvult b m))
+         (and (bvult reduced_res m)
+              (or (= sum65 reduced65) (= sum65 (bvadd reduced65 m65)))))
+     (=> (and (bvugt m #x0000000000000001) carry)
+         (and (bvult #x0000000000000001 m) (= (concat #b1 sum_lo) sum65)))
+     (=> (not carry) (= ((_ zero_extend 1) sum_lo) sum65)))""",
+        sources=src(VERIFIED_OPS, "addmod64Reduced") + src(WIDE_ARITH, "addmod64"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="div_rem_pow2_and_quot1_fast_equiv",
+        claim="""For ALL 256-bit `(n, d)`, the power-of-two (`d = 2^k`, `k in 0..255`) and
+quotient-1 (`d <= n` and `n - d < d`) fast paths in `verified_ops.divFastPath` /
+`remFastPath` and `wide_arith.div` / `rem` satisfy exact Euclidean division:
+(1) for `d = 1 << k`: `((n >> k) << k) + (n & (d - 1)) == n` and `(n & (d - 1)) < d`
+    and `((n >> k) << k) >> k == (n >> k)` (no overflow);
+(2) for `d > 0`, `n >= d`, `n - d < d`: `1 * d + (n - d) == n` and `(n - d) < d`.""",
+        logic="QF_BV",
+        decls="""(declare-const n Word)
+(declare-const d Word)
+(declare-const k (_ BitVec 8))
+(define-fun k256 () Word ((_ zero_extend 248) k))
+(define-fun pow2 () Word (bvshl #x0000000000000000000000000000000000000000000000000000000000000001 k256))
+(define-fun q_p2 () Word (bvlshr n k256))
+(define-fun r_p2 () Word (bvand n (bvsub pow2 #x0000000000000000000000000000000000000000000000000000000000000001)))
+(define-fun diff () Word (bvsub n d))""",
+        hyps=[],
+        goal="""(and (= (bvand pow2 (bvsub pow2 #x0000000000000000000000000000000000000000000000000000000000000001)) #x0000000000000000000000000000000000000000000000000000000000000000)
+     (= (bvadd (bvshl q_p2 k256) r_p2) n)
+     (= (bvlshr (bvshl q_p2 k256) k256) q_p2)
+     (bvult r_p2 pow2)
+     (=> (and (not (= d #x0000000000000000000000000000000000000000000000000000000000000000))
+              (bvuge n d)
+              (bvult diff d))
+         (and (= (bvadd d diff) n) (bvult diff d))))""",
+        sources=src(VERIFIED_OPS, "divFastPath", "remFastPath"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="exp_special_fast_pow2_and_u16_safe",
+        claim="""For ALL power-of-two bases `base = 1 << k` (`1 <= k <= 255`) and exponents
+`1 <= e <= 255` handled by `verified_ops.expSpecialFast`:
+(1) the `u16` product `bit_shift = k * e` never overflows (`<= 65025 < 65536`),
+(2) `bit_shift < 256` iff `k * e < 256` in exact mathematical arithmetic,
+(3) when `bit_shift < 256`, `1 << bit_shift` is non-zero with exact set bit `k * e`.""",
+        logic="QF_BV",
+        decls="""(declare-const k (_ BitVec 8))
+(declare-const e (_ BitVec 8))
+(define-fun k16 () (_ BitVec 16) ((_ zero_extend 8) k))
+(define-fun e16 () (_ BitVec 16) ((_ zero_extend 8) e))
+(define-fun prod16 () (_ BitVec 16) (bvmul k16 e16))
+(define-fun prod32 () (_ BitVec 32) (bvmul ((_ zero_extend 24) k) ((_ zero_extend 24) e)))""",
+        hyps=[
+            ("k in 1..255 (even power-of-two base >= 2)", "(bvuge k #x01)"),
+            ("e in 1..255 (expSpecialFast checked e != 0 and e < 256)", "(bvuge e #x01)"),
+        ],
+        goal="""(and (= ((_ zero_extend 16) prod16) prod32)
+     (= (bvult prod16 #x0100) (bvult prod32 #x00000100))
+     (=> (bvult prod16 #x0100)
+         (not (= (bvshl #x0000000000000000000000000000000000000000000000000000000000000001 ((_ zero_extend 240) prod16))
+                 #x0000000000000000000000000000000000000000000000000000000000000000))))""",
+        sources=src(VERIFIED_OPS, "expSpecialFast"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

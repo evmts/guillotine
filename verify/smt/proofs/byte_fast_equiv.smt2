@@ -13,12 +13,19 @@
 ;;   |     const shift_bits: u8 = (31 - byte_index) * 8;
 ;;   |     return (value >> shift_bits) & 0xFF;
 ;;   | }
-;; --- src/core/verified_ops.zig:269 (byteFast)
+;; --- src/core/verified_ops.zig:270 (byteFast)
 ;;   | pub inline fn byteFast(index: u256, value: u256) u256 {
 ;;   |     if (index >= 32) return 0;
 ;;   |     const byte_index: u8 = @truncate(index);
-;;   |     const shift_bits: u8 = (31 - byte_index) << 3;
-;;   |     return (value >> shift_bits) & 0xFF;
+;;   |     const limbs = [4]u64{
+;;   |         @truncate(value),
+;;   |         @truncate(value >> 64),
+;;   |         @truncate(value >> 128),
+;;   |         @truncate(value >> 192),
+;;   |     };
+;;   |     const limb_idx: u2 = @intCast(3 - (byte_index >> 3));
+;;   |     const bit_shift: u6 = @intCast((7 - (byte_index & 7)) << 3);
+;;   |     return (limbs[limb_idx] >> bit_shift) & 0xFF;
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
