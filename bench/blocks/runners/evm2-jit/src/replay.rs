@@ -1,6 +1,8 @@
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use std::{collections::HashMap, env, fs, io::BufReader, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap, env, fs, io::BufReader, path::PathBuf, process::Command, time::Instant,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -123,18 +125,26 @@ pub struct Bundle {
 
 struct Options {
     bundle: PathBuf,
+    /// Every `--bundle`, in order. Two or more select stream mode.
+    bundles: Vec<PathBuf>,
     iterations: usize,
     warmup: usize,
     json: Option<PathBuf>,
+    realistic_warm_after: Option<usize>,
+    /// Internal: run discovery only and write the discovered seeds here (stream-mode child).
+    dump_prestate: Option<PathBuf>,
 }
 
 impl Options {
     fn parse() -> Result<Self> {
         let mut opts = Self {
             bundle: ".cache/mainnet-blocks/26498000-26498099.json".into(),
+            bundles: Vec::new(),
             iterations: 3,
             warmup: 0,
             json: None,
+            realistic_warm_after: None,
+            dump_prestate: None,
         };
         let mut args = env::args().skip(1);
         while let Some(flag) = args.next() {
@@ -142,12 +152,17 @@ impl Options {
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
-                "--bundle" => opts.bundle = value.into(),
+                "--bundle" => opts.bundles.push(value.into()),
                 "--iterations" => opts.iterations = value.parse()?,
                 "--warmup" => opts.warmup = value.parse()?,
                 "--json" => opts.json = Some(value.into()),
+                "--realistic-warm-after" => opts.realistic_warm_after = Some(value.parse()?),
+                "--dump-prestate" => opts.dump_prestate = Some(value.into()),
                 _ => return Err(format!("unknown argument: {flag}").into()),
             }
+        }
+        if let Some(first) = opts.bundles.first() {
+            opts.bundle = first.clone();
         }
         if opts.iterations == 0 {
             return Err("--iterations must be positive".into());
@@ -238,6 +253,9 @@ pub trait Replay {
     fn start_block(&mut self, index: usize, block: &Block) -> Result<()>;
     fn transact(&mut self, block: usize, tx: usize) -> Result<(bool, u64)>;
     fn finish_block(&mut self, block: &Block) -> Result<()>;
+    /// Stream mode calls this at the end of each bundle, inside the clock, so background work the
+    /// bundle queued (JIT compiles) is paid for before the untimed gap that follows.
+    fn drain_background(&mut self) {}
 }
 
 fn seed(engine: &mut impl Replay, prestate: &Seeds<'_>) -> Result<()> {
@@ -321,21 +339,7 @@ fn discover_isolated<'a, R: Replay>(
             eprintln!("Error: {err}");
             unsafe { _exit(1) };
         }
-        let mut out = Vec::new();
-        let accounts = &prestate.accounts[base_accounts..];
-        out.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
-        for account in accounts {
-            let index =
-                unsafe { (*account as *const Account).offset_from(bundle.accounts.as_ptr()) };
-            out.extend_from_slice(&(index as u64).to_le_bytes());
-        }
-        let slots = &prestate.slots[base_slots..];
-        out.extend_from_slice(&(slots.len() as u64).to_le_bytes());
-        for slot in slots {
-            out.extend_from_slice(slot.address.as_slice());
-            out.extend_from_slice(&slot.key.to_be_bytes::<32>());
-            out.extend_from_slice(&slot.value.to_be_bytes::<32>());
-        }
+        let out = encode_discovered(bundle, prestate, base_accounts, base_slots);
         let mut sent = 0;
         while sent < out.len() {
             let n = unsafe { write(fds[1], out[sent..].as_ptr(), out.len() - sent) };
@@ -365,6 +369,35 @@ fn discover_isolated<'a, R: Replay>(
     if unsafe { waitpid(pid, &mut status, 0) } != pid || status != 0 {
         return Err(format!("discovery child failed with wait status {status}").into());
     }
+    decode_discovered(bundle, prestate, &data)
+}
+
+/// Serializes the seeds discovery appended after `base_accounts` / `base_slots`.
+fn encode_discovered(
+    bundle: &Bundle,
+    prestate: &Seeds<'_>,
+    base_accounts: usize,
+    base_slots: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let accounts = &prestate.accounts[base_accounts..];
+    out.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
+    for account in accounts {
+        let index = unsafe { (*account as *const Account).offset_from(bundle.accounts.as_ptr()) };
+        out.extend_from_slice(&(index as u64).to_le_bytes());
+    }
+    let slots = &prestate.slots[base_slots..];
+    out.extend_from_slice(&(slots.len() as u64).to_le_bytes());
+    for slot in slots {
+        out.extend_from_slice(slot.address.as_slice());
+        out.extend_from_slice(&slot.key.to_be_bytes::<32>());
+        out.extend_from_slice(&slot.value.to_be_bytes::<32>());
+    }
+    out
+}
+
+/// Appends seeds written by [`encode_discovered`] to `prestate`, in discovery order.
+fn decode_discovered<'a>(bundle: &'a Bundle, prestate: &mut Seeds<'a>, data: &[u8]) -> Result<()> {
     let mut at = 0;
     let mut take = |n: usize| -> Result<&[u8]> {
         let bytes = data.get(at..at + n).ok_or("truncated discovery output")?;
@@ -511,13 +544,21 @@ struct Stats<'a> {
     total_gas_used: u64,
 }
 
+/// `prepare(bundle, stream)` builds the per-bundle engine factory. `stream` is true in stream
+/// mode, where the factory must draw on engine state that persists across bundles.
 pub fn run<R: Replay, Build: FnMut(bool) -> R>(
     name: &str,
-    prepare: impl FnOnce(&Bundle) -> Result<Build>,
+    mut prepare: impl FnMut(&Bundle, bool) -> Result<Build>,
 ) -> Result<()> {
     let opts = Options::parse()?;
+    if let Some(out) = &opts.dump_prestate {
+        return dump_prestate(&opts.bundle, out, &mut prepare);
+    }
+    if opts.bundles.len() > 1 {
+        return run_stream(name, &opts, &mut prepare);
+    }
     let bundle = Bundle::load(&opts.bundle)?;
-    let mut build = prepare(&bundle)?;
+    let mut build = prepare(&bundle, false)?;
     let (mut prestate, later) = partition_seeds(&bundle);
     if env::var("FABLE_FORK_DISCOVERY").as_deref() == Ok("0") {
         discover(&mut build(true), &bundle, &mut prestate, later)?;
@@ -572,6 +613,299 @@ pub fn run<R: Replay, Build: FnMut(bool) -> R>(
         stats.peak_rss_mib,
     );
     if let Some(path) = opts.json {
+        fs::write(path, serde_json::to_vec_pretty(&stats)?)?;
+    }
+    Ok(())
+}
+
+/// Child half of stream-mode discovery: replays `bundle_path` once on the interpreter and writes
+/// the seeds it discovered to `out`.
+fn dump_prestate<R: Replay, Build: FnMut(bool) -> R>(
+    bundle_path: &PathBuf,
+    out: &PathBuf,
+    prepare: &mut impl FnMut(&Bundle, bool) -> Result<Build>,
+) -> Result<()> {
+    let bundle = Bundle::load(bundle_path)?;
+    let mut build = prepare(&bundle, false)?;
+    let (mut prestate, later) = partition_seeds(&bundle);
+    let (base_accounts, base_slots) = (prestate.accounts.len(), prestate.slots.len());
+    discover(&mut build(true), &bundle, &mut prestate, later)?;
+    fs::write(out, encode_discovered(&bundle, &prestate, base_accounts, base_slots))?;
+    Ok(())
+}
+
+/// Runs discovery for one stream-mode bundle in a fresh child process (`--dump-prestate`), so the
+/// persistent engine's process-global caches see none of it. A child process rather than a fork:
+/// by the second bundle the JIT's worker threads exist, and forking a multithreaded process is
+/// unsafe.
+fn discover_in_child<'a>(
+    bundle_path: &PathBuf,
+    bundle: &'a Bundle,
+    prestate: &mut Seeds<'a>,
+) -> Result<()> {
+    let out = env::temp_dir().join(format!(
+        "blocks-evm2-jit-prestate-{}-{}.bin",
+        std::process::id(),
+        bundle.start_block
+    ));
+    let status = Command::new(env::current_exe()?)
+        .arg("--bundle")
+        .arg(bundle_path)
+        .arg("--dump-prestate")
+        .arg(&out)
+        .status()?;
+    if !status.success() {
+        let _ = fs::remove_file(&out);
+        return Err(format!("discovery child for {} exited with {status}", bundle_path.display()).into());
+    }
+    let data = fs::read(&out)?;
+    fs::remove_file(&out)?;
+    decode_discovered(bundle, prestate, &data)
+}
+
+/// Process CPU time (all threads, including JIT compile workers) in milliseconds.
+fn process_cpu_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+        }
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6;
+        }
+    }
+    cpu_ms()
+}
+
+/// One bundle's timed replay in stream mode.
+#[derive(Serialize)]
+struct Chunk {
+    start_block: u64,
+    end_block: u64,
+    blocks: usize,
+    transactions: usize,
+    exact_matches: usize,
+    gas: u64,
+    ms: f64,
+    cpu_ms: f64,
+    /// Load + discovery + state build before the clock starts.
+    untimed_ms: f64,
+    /// Part of `ms` spent waiting for background JIT compiles after the last block.
+    drain_ms: f64,
+}
+
+/// Replays every block of `bundle` once on a seeded engine, verifying each receipt, block gas and
+/// the bundle totals. The clock covers exactly the block loop plus the background drain.
+/// Returns wall, CPU and drain milliseconds.
+fn stream_replay(engine: &mut impl Replay, bundle: &Bundle) -> Result<(f64, f64, f64)> {
+    let cpu_start = process_cpu_ms();
+    let start = Instant::now();
+    let mut total_txs = 0;
+    let mut total_gas = 0;
+    for (bi, block) in bundle.blocks.iter().enumerate() {
+        engine.start_block(bi, block)?;
+        let mut block_gas = 0;
+        for (ti, tx) in block.transactions.iter().enumerate() {
+            let (success, gas) = engine
+                .transact(bi, ti)
+                .map_err(|err| format!("block {} tx {ti}: {err}", block.number))?;
+            if (success, gas) != (tx.expected_status, tx.expected_gas_used) {
+                return Err(format!(
+                    "receipt mismatch in block {} tx {ti}: status {success} expected {}, gas {gas} expected {}",
+                    block.number, tx.expected_status, tx.expected_gas_used
+                )
+                .into());
+            }
+            total_txs += 1;
+            block_gas += gas;
+        }
+        if block_gas != block.gas_used {
+            return Err(format!("block {} gas {block_gas} expected {}", block.number, block.gas_used).into());
+        }
+        total_gas += block_gas;
+        engine.finish_block(block)?;
+    }
+    let drain_start = Instant::now();
+    engine.drain_background();
+    let drain_ms = drain_start.elapsed().as_secs_f64() * 1000.0;
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let cpu_ms = process_cpu_ms() - cpu_start;
+    if total_txs != bundle.total_transactions || total_gas != bundle.total_gas_used {
+        return Err("replay transaction count or gas total differs from bundle metadata".into());
+    }
+    Ok((wall_ms, cpu_ms, drain_ms))
+}
+
+/// Stream mode: one cold pass over consecutive bundles, loaded and freed one at a time, on one
+/// persistent engine. State is rebuilt from each bundle's own prestate.
+fn run_stream<R: Replay, Build: FnMut(bool) -> R>(
+    name: &str,
+    opts: &Options,
+    prepare: &mut impl FnMut(&Bundle, bool) -> Result<Build>,
+) -> Result<()> {
+    let count = opts.bundles.len();
+    let width = count.to_string().len();
+    let mut chunks: Vec<Chunk> = Vec::with_capacity(count);
+    let mut previous: Option<(u64, u64)> = None;
+    let (mut done_blocks, mut done_ms, mut done_gas) = (0usize, 0.0f64, 0u64);
+    for (index, path) in opts.bundles.iter().enumerate() {
+        let untimed = Instant::now();
+        let bundle = Bundle::load(path)?;
+        if let Some((chain_id, end_block)) = previous {
+            if bundle.chain_id != chain_id {
+                return Err(format!(
+                    "{}: chain id {} differs from the previous bundle's {chain_id}",
+                    path.display(),
+                    bundle.chain_id
+                )
+                .into());
+            }
+            if bundle.start_block != end_block + 1 {
+                return Err(format!(
+                    "{}: starts at block {}, expected {} (previous bundle ended at {end_block})",
+                    path.display(),
+                    bundle.start_block,
+                    end_block + 1
+                )
+                .into());
+            }
+        }
+        previous = Some((bundle.chain_id, bundle.end_block));
+        if let Some(after) = opts.realistic_warm_after {
+            if done_blocks < after && after < done_blocks + bundle.blocks.len() {
+                return Err(format!(
+                    "--realistic-warm-after {after} falls inside bundle {} ({} blocks starting after {done_blocks}); it must be a bundle boundary",
+                    path.display(),
+                    bundle.blocks.len()
+                )
+                .into());
+            }
+        }
+        let mut build = prepare(&bundle, true)?;
+        let (mut prestate, later) = partition_seeds(&bundle);
+        if env::var("FABLE_FORK_DISCOVERY").as_deref() == Ok("0") {
+            discover(&mut build(true), &bundle, &mut prestate, later)?;
+        } else {
+            drop(later);
+            discover_in_child(path, &bundle, &mut prestate)?;
+        }
+        let mut engine = build(false);
+        seed(&mut engine, &prestate)?;
+        let untimed_ms = untimed.elapsed().as_secs_f64() * 1000.0;
+        let (ms, cpu_ms, drain_ms) = stream_replay(&mut engine, &bundle).map_err(|err| {
+            format!("chunk {}/{count} {}..{}: {err}", index + 1, bundle.start_block, bundle.end_block)
+        })?;
+        drop(engine);
+        let chunk = Chunk {
+            start_block: bundle.start_block,
+            end_block: bundle.end_block,
+            blocks: bundle.blocks.len(),
+            transactions: bundle.total_transactions,
+            exact_matches: bundle.total_transactions,
+            gas: bundle.total_gas_used,
+            ms,
+            cpu_ms,
+            untimed_ms,
+            drain_ms,
+        };
+        done_blocks += chunk.blocks;
+        done_ms += ms;
+        done_gas += chunk.gas;
+        println!(
+            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu_ms:.2} ms | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s) | drain {drain_ms:.2} ms",
+            index + 1,
+            chunk.start_block,
+            chunk.end_block,
+            chunk.blocks,
+            chunk.transactions,
+            chunk.gas,
+            chunk.gas as f64 / ms / 1000.0,
+            done_gas as f64 / done_ms / 1000.0,
+        );
+        chunks.push(chunk);
+    }
+    stream_report(name, opts, &chunks)
+}
+
+/// Prints the stream summary and writes `--json`.
+fn stream_report(name: &str, opts: &Options, chunks: &[Chunk]) -> Result<()> {
+    let after = opts.realistic_warm_after.unwrap_or(chunks[0].blocks);
+    let (mut boundary, mut on_boundary) = (0usize, after == 0);
+    let (mut warm_ms, mut warm_gas, mut warm_blocks) = (0.0f64, 0u64, 0usize);
+    for chunk in chunks {
+        if boundary >= after {
+            warm_ms += chunk.ms;
+            warm_gas += chunk.gas;
+            warm_blocks += chunk.blocks;
+        }
+        boundary += chunk.blocks;
+        on_boundary |= boundary == after;
+    }
+    if warm_blocks == 0 {
+        return Err(format!("--realistic-warm-after {after} leaves no blocks to time").into());
+    }
+    if !on_boundary {
+        return Err(format!("--realistic-warm-after {after} is not a bundle boundary").into());
+    }
+    let blocks: usize = chunks.iter().map(|c| c.blocks).sum();
+    let txs: usize = chunks.iter().map(|c| c.transactions).sum();
+    let gas: u64 = chunks.iter().map(|c| c.gas).sum();
+    let cold_ms: f64 = chunks.iter().map(|c| c.ms).sum();
+    let cold_cpu_ms: f64 = chunks.iter().map(|c| c.cpu_ms).sum();
+    let untimed_ms: f64 = chunks.iter().map(|c| c.untimed_ms).sum();
+    let cold_mgas = gas as f64 / cold_ms / 1000.0;
+    let warm_mgas = warm_gas as f64 / warm_ms / 1000.0;
+    let (start_block, end_block) = (chunks[0].start_block, chunks[chunks.len() - 1].end_block);
+    let peak = peak_rss_mib();
+    println!(
+        "{name} stream: {} bundles, blocks {start_block}..{end_block} ({blocks} blocks), {txs}/{txs} exact receipts, {gas} gas",
+        chunks.len()
+    );
+    println!("Cold:           {cold_ms:.2} ms ({cold_mgas:.1} MGas/s)");
+    println!("CPU time:     cold {cold_cpu_ms:.2} ms");
+    println!(
+        "Realistic Warm: {warm_ms:.2} ms ({warm_mgas:.1} MGas/s), {warm_blocks} blocks after the first {after}"
+    );
+    println!("Untimed:        {untimed_ms:.2} ms (load, discovery, state build)");
+    println!("Peak RSS:       {peak:.1} MiB");
+    if let Some(path) = &opts.json {
+        let stats = serde_json::json!({
+            "engine": name,
+            "mode": "stream",
+            "bundles": chunks.len(),
+            "start_block": start_block,
+            "end_block": end_block,
+            "blocks": blocks,
+            "transactions": txs,
+            "exact_matches": txs,
+            "status_matches": txs,
+            "gas_matches": txs,
+            "actual_gas_total": gas,
+            "expected_gas_total": gas,
+            "cold_ms": cold_ms,
+            "cold_cpu_ms": cold_cpu_ms,
+            "realistic_warm_after_blocks": after,
+            "realistic_warm_blocks": warm_blocks,
+            "realistic_warm_ms": warm_ms,
+            "realistic_warm_gas": warm_gas,
+            "realistic_warm_mgas": warm_mgas,
+            "untimed_ms": untimed_ms,
+            "chunks": chunks,
+            "cold_total_ms": cold_ms,
+            "cold_mgas_per_sec": cold_mgas,
+            "realistic_warm_mgas_per_sec": warm_mgas,
+            "peak_rss_mib": peak,
+            "verified_txs": txs,
+            "total_txs": txs,
+            "total_gas_used": gas,
+        });
         fs::write(path, serde_json::to_vec_pretty(&stats)?)?;
     }
     Ok(())

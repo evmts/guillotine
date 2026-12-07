@@ -1,5 +1,5 @@
 use revm::{
-    ExecuteCommitEvm, MainBuilder, MainContext, SystemCallCommitEvm,
+    Database, DatabaseCommit, ExecuteCommitEvm, MainBuilder, MainContext, SystemCallCommitEvm,
     context::{BlockEnv, CfgEnv, Context, ContextTr, TxEnv},
     context_interface::{
         block::BlobExcessGasAndPrice,
@@ -7,8 +7,9 @@ use revm::{
         transaction::{AccessList, AccessListItem, Authorization, SignedAuthorization},
     },
     database::InMemoryDB,
-    primitives::{Address, B256, Bytes, TxKind, U256, address, hardfork::SpecId},
-    state::{AccountInfo, Bytecode},
+    handler::{MainnetContext, MainnetEvm},
+    primitives::{Address, AddressMap, B256, Bytes, TxKind, U256, address, hardfork::SpecId},
+    state::{Account, AccountInfo, Bytecode},
 };
 use serde::Deserialize;
 use std::{
@@ -121,6 +122,8 @@ struct JsonBundle {
     chain_id: u64,
     start_block: u64,
     end_block: u64,
+    total_transactions: Option<usize>,
+    total_gas_used: Option<u64>,
     ancestor_hashes: HashMap<String, String>,
     codes: Vec<String>,
     accounts: Vec<JsonAccount>,
@@ -171,6 +174,8 @@ struct Bundle {
     chain_id: u64,
     start_block: u64,
     end_block: u64,
+    total_transactions: Option<usize>,
+    total_gas_used: Option<u64>,
     ancestor_hashes: Vec<(u64, B256)>,
     raw_codes: Vec<Bytes>,
     accounts: Vec<PreAccount>,
@@ -185,6 +190,9 @@ struct TruePrestate {
 
 struct CliOpts {
     bundle_path: String,
+    /// Every `--bundle`, in order. Two or more select stream mode.
+    bundle_paths: Vec<String>,
+    realistic_warm_after: Option<usize>,
     iterations: usize,
     warmup: usize,
     blob_update_fraction: u64,
@@ -196,6 +204,8 @@ fn parse_args() -> CliOpts {
     let args: Vec<String> = env::args().collect();
     let mut opts = CliOpts {
         bundle_path: ".cache/mainnet-blocks/26498000-26498099.json".into(),
+        bundle_paths: Vec::new(),
+        realistic_warm_after: None,
         iterations: 5,
         warmup: 1,
         blob_update_fraction: 11684671,
@@ -205,7 +215,8 @@ fn parse_args() -> CliOpts {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--bundle" => { i += 1; opts.bundle_path = args[i].clone(); }
+            "--bundle" => { i += 1; opts.bundle_paths.push(args[i].clone()); }
+            "--realistic-warm-after" => { i += 1; opts.realistic_warm_after = Some(args[i].parse().unwrap()); }
             "--iterations" => { i += 1; opts.iterations = args[i].parse().unwrap(); }
             "--warmup" => { i += 1; opts.warmup = args[i].parse().unwrap(); }
             "--blob-fraction" => { i += 1; opts.blob_update_fraction = args[i].parse().unwrap(); }
@@ -214,6 +225,9 @@ fn parse_args() -> CliOpts {
             other => panic!("unknown argument: {other}"),
         }
         i += 1;
+    }
+    if let Some(first) = opts.bundle_paths.first() {
+        opts.bundle_path = first.clone();
     }
     opts
 }
@@ -264,7 +278,11 @@ fn parse_bytes(s: &str) -> Bytes {
 }
 
 fn load_bundle(opts: &CliOpts) -> Bundle {
-    let raw = fs::read_to_string(&opts.bundle_path).expect("read bundle");
+    load_bundle_path(&opts.bundle_path, opts)
+}
+
+fn load_bundle_path(path: &str, opts: &CliOpts) -> Bundle {
+    let raw = fs::read_to_string(path).expect("read bundle");
     let jb: JsonBundle = serde_json::from_str(&raw).expect("parse bundle json");
 
     let mut ancestor_hashes = Vec::with_capacity(jb.ancestor_hashes.len());
@@ -419,6 +437,8 @@ fn load_bundle(opts: &CliOpts) -> Bundle {
         chain_id: jb.chain_id,
         start_block: jb.start_block,
         end_block: jb.end_block,
+        total_transactions: jb.total_transactions,
+        total_gas_used: jb.total_gas_used,
         ancestor_hashes,
         raw_codes,
         accounts,
@@ -440,6 +460,65 @@ fn make_bytecodes(raw_codes: &[Bytes]) -> Vec<(B256, Bytecode)> {
             (hash, bc)
         })
         .collect()
+}
+
+/// `InMemoryDB` with EIP-161 state clearing on read.
+///
+/// `CacheDB::commit` keeps a touched account that ended its transaction empty, and `basic` then
+/// reports it as an existing account. Mainnet deletes such an account. The difference is
+/// observable: EIP-7702 refunds 12,500 gas for an authority that already exists, so mainnet
+/// 26,494,255 tx 197 replayed 12,500 gas short on the plain `InMemoryDB`. An empty account reads
+/// as absent here, which is what the state trie holds.
+#[derive(Default)]
+struct StateClearDb(InMemoryDB);
+
+impl std::ops::Deref for StateClearDb {
+    type Target = InMemoryDB;
+    fn deref(&self) -> &InMemoryDB {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StateClearDb {
+    fn deref_mut(&mut self) -> &mut InMemoryDB {
+        &mut self.0
+    }
+}
+
+impl Database for StateClearDb {
+    type Error = <InMemoryDB as Database>::Error;
+
+    #[inline]
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        Ok(self.0.basic(address)?.filter(|info| !info.is_empty()))
+    }
+
+    #[inline]
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        self.0.code_by_hash(code_hash)
+    }
+
+    #[inline]
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        self.0.storage(address, index)
+    }
+
+    #[inline]
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        self.0.block_hash(number)
+    }
+}
+
+impl DatabaseCommit for StateClearDb {
+    #[inline]
+    fn commit(&mut self, changes: AddressMap<Account>) {
+        self.0.commit(changes)
+    }
+
+    #[inline]
+    fn commit_iter(&mut self, changes: &mut dyn Iterator<Item = (Address, Account)>) {
+        self.0.commit_iter(changes)
+    }
 }
 
 fn insert_pre_account(db: &mut InMemoryDB, codes: &[(B256, Bytecode)], acc: &PreAccount) {
@@ -472,7 +551,7 @@ fn make_cfg(chain_id: u64) -> CfgEnv {
 
 fn discover_true_prestate(bundle: &Bundle) -> TruePrestate {
     let codes = make_bytecodes(&bundle.raw_codes);
-    let mut db = InMemoryDB::default();
+    let mut db = StateClearDb::default();
     for &(bnum, bhash) in &bundle.ancestor_hashes {
         db.cache.block_hashes.insert(U256::from(bnum), bhash);
     }
@@ -575,8 +654,8 @@ fn discover_true_prestate(bundle: &Bundle) -> TruePrestate {
     }
 }
 
-fn populate_db(bundle: &Bundle, pre: &TruePrestate, codes: &[(B256, Bytecode)]) -> InMemoryDB {
-    let mut db = InMemoryDB::default();
+fn populate_db(bundle: &Bundle, pre: &TruePrestate, codes: &[(B256, Bytecode)]) -> StateClearDb {
+    let mut db = StateClearDb::default();
     for &(bnum, bhash) in &bundle.ancestor_hashes {
         db.cache.block_hashes.insert(U256::from(bnum), bhash);
     }
@@ -602,9 +681,11 @@ struct ReplayStats {
     expected_gas_total: u64,
 }
 
+type Evm = MainnetEvm<MainnetContext<StateClearDb>>;
+
 fn replay_all_blocks(
     bundle: &Bundle,
-    db: InMemoryDB,
+    db: StateClearDb,
     log_mismatches: usize,
 ) -> ReplayStats {
     let mut evm = Context::mainnet()
@@ -612,7 +693,12 @@ fn replay_all_blocks(
         .with_cfg(make_cfg(bundle.chain_id))
         .with_block(bundle.blocks[0].block_env.clone())
         .build_mainnet();
+    replay_blocks(&mut evm, bundle, log_mismatches)
+}
 
+/// Replays every block of `bundle` on `evm`, whose database already holds the bundle's prestate.
+/// The clock covers exactly the block loop.
+fn replay_blocks(evm: &mut Evm, bundle: &Bundle, log_mismatches: usize) -> ReplayStats {
     let mut status_matches = 0usize;
     let mut gas_matches = 0usize;
     let mut exact_matches = 0usize;
@@ -692,6 +778,13 @@ fn replay_all_blocks(
 
 fn main() {
     let opts = parse_args();
+    if opts.bundle_paths.len() > 1 {
+        if let Err(err) = run_stream(&opts) {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let bundle = load_bundle(&opts);
     let true_pre = discover_true_prestate(&bundle);
 
@@ -784,4 +877,245 @@ fn main() {
         );
         fs::write(path, json).expect("write json");
     }
+}
+
+/// Stream mode: bytecode objects (and the analysis cached inside them) persist across bundles,
+/// keyed by code hash, like a node's code cache.
+fn cached_bytecodes(raw_codes: &[Bytes], cache: &mut HashMap<B256, Bytecode>) -> Vec<(B256, Bytecode)> {
+    raw_codes
+        .iter()
+        .map(|raw| {
+            let bc = if raw.is_empty() {
+                Bytecode::default()
+            } else {
+                Bytecode::new_raw(raw.clone())
+            };
+            let hash = bc.hash_slow();
+            (hash, cache.entry(hash).or_insert(bc).clone())
+        })
+        .collect()
+}
+
+/// Process CPU time (all threads) in milliseconds.
+fn process_cpu_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Timespec {
+            sec: i64,
+            nsec: i64,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
+        }
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6;
+        }
+    }
+    0.0
+}
+
+fn peak_rss_mib() -> f64 {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+        })
+        .map_or(0.0, |kb| kb / 1024.0)
+}
+
+/// One bundle's timed replay in stream mode.
+#[derive(serde::Serialize)]
+struct Chunk {
+    start_block: u64,
+    end_block: u64,
+    blocks: usize,
+    transactions: usize,
+    exact_matches: usize,
+    gas: u64,
+    ms: f64,
+    cpu_ms: f64,
+    /// Load + discovery + state build before the clock starts.
+    untimed_ms: f64,
+}
+
+/// Stream mode: one cold pass over consecutive bundles, loaded and freed one at a time, on one
+/// persistent EVM whose database is replaced by each bundle's own prestate.
+fn run_stream(opts: &CliOpts) -> Result<(), String> {
+    let count = opts.bundle_paths.len();
+    let width = count.to_string().len();
+    let mut chunks: Vec<Chunk> = Vec::with_capacity(count);
+    let mut code_cache: HashMap<B256, Bytecode> = HashMap::new();
+    let mut evm: Option<Evm> = None;
+    let mut previous: Option<(u64, u64)> = None;
+    let (mut done_blocks, mut done_ms, mut done_gas) = (0usize, 0.0f64, 0u64);
+    for (index, path) in opts.bundle_paths.iter().enumerate() {
+        let untimed = Instant::now();
+        let bundle = load_bundle_path(path, opts);
+        if let Some((chain_id, end_block)) = previous {
+            if bundle.chain_id != chain_id {
+                return Err(format!("{path}: chain id {} differs from the previous bundle's {chain_id}", bundle.chain_id));
+            }
+            if bundle.start_block != end_block + 1 {
+                return Err(format!(
+                    "{path}: starts at block {}, expected {} (previous bundle ended at {end_block})",
+                    bundle.start_block,
+                    end_block + 1
+                ));
+            }
+        }
+        previous = Some((bundle.chain_id, bundle.end_block));
+        if let Some(after) = opts.realistic_warm_after {
+            if done_blocks < after && after < done_blocks + bundle.blocks.len() {
+                return Err(format!(
+                    "--realistic-warm-after {after} falls inside bundle {path} ({} blocks starting after {done_blocks}); it must be a bundle boundary",
+                    bundle.blocks.len()
+                ));
+            }
+        }
+        let true_pre = discover_true_prestate(&bundle);
+        let codes = cached_bytecodes(&bundle.raw_codes, &mut code_cache);
+        let db = populate_db(&bundle, &true_pre, &codes);
+        drop(codes);
+        let evm = match &mut evm {
+            Some(evm) => {
+                *evm.ctx.db_mut() = db;
+                evm
+            }
+            None => evm.insert(
+                Context::mainnet()
+                    .with_db(db)
+                    .with_cfg(make_cfg(bundle.chain_id))
+                    .with_block(bundle.blocks[0].block_env.clone())
+                    .build_mainnet(),
+            ),
+        };
+        let untimed_ms = untimed.elapsed().as_secs_f64() * 1000.0;
+        let cpu_start = process_cpu_ms();
+        let st = replay_blocks(evm, &bundle, opts.verbose_mismatches);
+        let cpu_ms = process_cpu_ms() - cpu_start;
+        let ms = st.elapsed_ns as f64 / 1_000_000.0;
+        let label = format!("chunk {}/{count} {}..{}", index + 1, bundle.start_block, bundle.end_block);
+        if st.exact_matches != st.tx_count {
+            return Err(format!(
+                "{label}: {} of {} transactions differ (status {}/{}, gas {}/{}); mismatches above",
+                st.tx_count - st.exact_matches,
+                st.tx_count,
+                st.status_matches,
+                st.tx_count,
+                st.gas_matches,
+                st.tx_count
+            ));
+        }
+        if st.actual_gas_total != st.expected_gas_total
+            || bundle.total_transactions.is_some_and(|n| n != st.tx_count)
+            || bundle.total_gas_used.is_some_and(|g| g != st.actual_gas_total)
+        {
+            return Err(format!(
+                "{label}: totals differ: {} txs / {} gas replayed, bundle says {:?} txs / {:?} gas",
+                st.tx_count, st.actual_gas_total, bundle.total_transactions, bundle.total_gas_used
+            ));
+        }
+        let chunk = Chunk {
+            start_block: bundle.start_block,
+            end_block: bundle.end_block,
+            blocks: bundle.blocks.len(),
+            transactions: st.tx_count,
+            exact_matches: st.exact_matches,
+            gas: st.actual_gas_total,
+            ms,
+            cpu_ms,
+            untimed_ms,
+        };
+        done_blocks += chunk.blocks;
+        done_ms += ms;
+        done_gas += chunk.gas;
+        println!(
+            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu_ms:.2} ms | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s)",
+            index + 1,
+            chunk.start_block,
+            chunk.end_block,
+            chunk.blocks,
+            chunk.transactions,
+            chunk.gas,
+            chunk.gas as f64 / ms / 1000.0,
+            done_gas as f64 / done_ms / 1000.0,
+        );
+        chunks.push(chunk);
+    }
+    stream_report(opts, &chunks)
+}
+
+/// Prints the stream summary and writes `--json`.
+fn stream_report(opts: &CliOpts, chunks: &[Chunk]) -> Result<(), String> {
+    let after = opts.realistic_warm_after.unwrap_or(chunks[0].blocks);
+    let (mut boundary, mut on_boundary) = (0usize, after == 0);
+    let (mut warm_ms, mut warm_gas, mut warm_blocks) = (0.0f64, 0u64, 0usize);
+    for chunk in chunks {
+        if boundary >= after {
+            warm_ms += chunk.ms;
+            warm_gas += chunk.gas;
+            warm_blocks += chunk.blocks;
+        }
+        boundary += chunk.blocks;
+        on_boundary |= boundary == after;
+    }
+    if warm_blocks == 0 {
+        return Err(format!("--realistic-warm-after {after} leaves no blocks to time"));
+    }
+    if !on_boundary {
+        return Err(format!("--realistic-warm-after {after} is not a bundle boundary"));
+    }
+    let blocks: usize = chunks.iter().map(|c| c.blocks).sum();
+    let txs: usize = chunks.iter().map(|c| c.transactions).sum();
+    let gas: u64 = chunks.iter().map(|c| c.gas).sum();
+    let cold_ms: f64 = chunks.iter().map(|c| c.ms).sum();
+    let cold_cpu_ms: f64 = chunks.iter().map(|c| c.cpu_ms).sum();
+    let untimed_ms: f64 = chunks.iter().map(|c| c.untimed_ms).sum();
+    let cold_mgas = gas as f64 / cold_ms / 1000.0;
+    let warm_mgas = warm_gas as f64 / warm_ms / 1000.0;
+    let (start_block, end_block) = (chunks[0].start_block, chunks[chunks.len() - 1].end_block);
+    let peak = peak_rss_mib();
+    println!("=== revm {blocks}-Block Ethereum Mainnet Stream Replay ===");
+    println!("Range:        {start_block}..{end_block} ({blocks} blocks, {} bundles, Osaka)", chunks.len());
+    println!("Transactions: {txs} (exact status+gas match: {txs}/{txs})");
+    println!("Total gas:    {gas}");
+    println!("Cold run:     {cold_ms:.2} ms ({cold_mgas:.2} MGas/s)");
+    println!("CPU time:     cold {cold_cpu_ms:.2} ms");
+    println!("Realistic Warm: {warm_ms:.2} ms ({warm_mgas:.2} MGas/s), {warm_blocks} blocks after the first {after}");
+    println!("Untimed:      {untimed_ms:.2} ms (load, discovery, state build)");
+    println!("Peak RSS:     {peak:.1} MiB");
+    if let Some(path) = &opts.json_out {
+        let stats = serde_json::json!({
+            "engine": "revm",
+            "mode": "stream",
+            "bundles": chunks.len(),
+            "start_block": start_block,
+            "end_block": end_block,
+            "blocks": blocks,
+            "transactions": txs,
+            "exact_matches": txs,
+            "status_matches": txs,
+            "gas_matches": txs,
+            "actual_gas_total": gas,
+            "expected_gas_total": gas,
+            "cold_ms": cold_ms,
+            "cold_cpu_ms": cold_cpu_ms,
+            "realistic_warm_after_blocks": after,
+            "realistic_warm_blocks": warm_blocks,
+            "realistic_warm_ms": warm_ms,
+            "realistic_warm_gas": warm_gas,
+            "realistic_warm_mgas": warm_mgas,
+            "untimed_ms": untimed_ms,
+            "chunks": chunks,
+            "cold_mgas": cold_mgas,
+            "peak_rss_mib": peak,
+        });
+        fs::write(path, serde_json::to_vec_pretty(&stats).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

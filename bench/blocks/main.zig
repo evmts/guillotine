@@ -459,8 +459,18 @@ pub const Bundle = struct {
     }
 };
 
+/// Most `--bundle` arguments one run accepts.
+pub const max_bundles = 256;
+
 pub const CliOpts = struct {
+    /// The bundle to load: the last `--bundle`, or the stream's current one.
     bundle_path: []const u8 = ".cache/mainnet-blocks/26498000-26498099.json",
+    /// Every `--bundle` in argument order. Two or more select the stream replay.
+    bundle_paths: [max_bundles][]const u8 = @splat(""),
+    bundle_count: usize = 0,
+    /// Stream replay: leading blocks left out of the Realistic Warm window
+    /// (null means the first bundle's blocks).
+    realistic_warm_after: ?usize = null,
     iterations: usize = 3,
     threads: usize = 1,
     /// Microseconds an idle Block-STM worker polls before it parks (null keeps the pool default).
@@ -591,7 +601,14 @@ fn parseCli(args: []const []const u8) !CliOpts {
         if (std.mem.eql(u8, a, "--bundle")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
+            if (opts.bundle_count == max_bundles) return error.TooManyBundles;
             opts.bundle_path = args[i];
+            opts.bundle_paths[opts.bundle_count] = args[i];
+            opts.bundle_count += 1;
+        } else if (std.mem.eql(u8, a, "--realistic-warm-after")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.realistic_warm_after = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, a, "--threads")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -2124,23 +2141,29 @@ pub fn main(init: std.process.Init) void {
 const WorkerCtx = struct {
     io: std.Io,
     opts: CliOpts,
-    bundle: *Bundle,
+    /// The loaded bundle, or null for a stream replay, which loads its own.
+    bundle: ?*Bundle,
     err: ?anyerror = null,
 };
 
+fn runSelected(comptime Vm: type, comptime W: type, ctx: *WorkerCtx) !void {
+    if (ctx.bundle) |bundle| return runBenchOnLargeStack(Vm, W, ctx.io, ctx.opts, bundle);
+    return runStreamOnLargeStack(Vm, W, ctx.io, ctx.opts);
+}
+
 fn workerEntry(ctx: *WorkerCtx) void {
     const result = if (ctx.opts.jit and ctx.opts.keccak_cache)
-        runBenchOnLargeStack(JitKcEvmType, JitKcWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+        runSelected(JitKcEvmType, JitKcWorkerEvm, ctx)
     else if (ctx.opts.jit)
-        runBenchOnLargeStack(JitEvmType, JitWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+        runSelected(JitEvmType, JitWorkerEvm, ctx)
     else if (ctx.opts.keccak_cache)
-        runBenchOnLargeStack(KcEvmType, KcWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+        runSelected(KcEvmType, KcWorkerEvm, ctx)
     else if (ctx.opts.no_fusion)
-        runBenchOnLargeStack(NoFusionEvmType, NoFusionWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+        runSelected(NoFusionEvmType, NoFusionWorkerEvm, ctx)
     else if (ctx.opts.no_tier0)
-        runBenchOnLargeStack(Tier1OnlyEvmType, Tier1OnlyWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+        runSelected(Tier1OnlyEvmType, Tier1OnlyWorkerEvm, ctx)
     else
-        runBenchOnLargeStack(EvmType, WorkerEvm, ctx.io, ctx.opts, ctx.bundle);
+        runSelected(EvmType, WorkerEvm, ctx);
     result catch |err| {
         ctx.err = err;
     };
@@ -2236,6 +2259,107 @@ fn printPhases(out: *std.Io.Writer, label: []const u8, stats: *const ReplayStats
             @as(f64, @floatFromInt(w.join_ns)) / 1e6,
         },
     );
+}
+
+/// Print the DispatchCache and JIT counters of `vm` and its workers. Returns the
+/// DispatchCache misses summed over `vm` and the workers.
+fn printEngineStats(comptime Vm: type, comptime W: type, out: *std.Io.Writer, opts: CliOpts, vm: *Vm, workers: []const ?*W) !u64 {
+    var hits = vm.dispatch_cache.hits;
+    var misses = vm.dispatch_cache.misses;
+    var evictions = vm.dispatch_cache.evictions;
+    var bytes = vm.dispatch_cache.bytes;
+    for (workers) |slot| {
+        if (slot) |worker| {
+            hits += worker.dispatch_cache.hits;
+            misses += worker.dispatch_cache.misses;
+            evictions += worker.dispatch_cache.evictions;
+            bytes += worker.dispatch_cache.bytes;
+        }
+    }
+    try out.print("DispatchCache: hits={d} misses={d} evictions={d} bytes={d}\n", .{ hits, misses, evictions, bytes });
+    if (comptime Vm.JitBridge != void) {
+        var jit = vm.jit_bridge.stats;
+        var compiled_count: usize = if (vm.jit_bridge.cache) |*c| c.compiled_count else 0;
+        var compiles: u64 = if (vm.jit_bridge.cache) |*c| c.compiles else 0;
+        var jit_evictions: u64 = if (vm.jit_bridge.cache) |*c| c.evictions else 0;
+        var rejects: u64 = if (vm.jit_bridge.cache) |*c| c.admission_rejects else 0;
+        var active_bg: usize = if (vm.jit_bridge.cache) |*c| c.active_bg_workers else 0;
+        var async_failures: u64 = if (vm.jit_bridge.cache) |*c| c.async_compile_failures else 0;
+        var tpl_compiles: u64 = if (vm.jit_bridge.cache) |*c| c.template_compiles else 0;
+        var tpl_binds: u64 = if (vm.jit_bridge.cache) |*c| c.template_binds else 0;
+        var tpl_widens: u64 = if (vm.jit_bridge.cache) |*c| c.template_widens else 0;
+        var async_subs: u64 = if (vm.jit_bridge.cache) |*c| c.async_submissions else 0;
+        var async_done: u64 = if (vm.jit_bridge.cache) |*c| c.async_completions else 0;
+        for (workers) |slot| {
+            if (slot) |worker| {
+                jit.native_frames += worker.jit_bridge.stats.native_frames;
+                jit.interpreted_frames += worker.jit_bridge.stats.interpreted_frames;
+                jit.unhashed_frames += worker.jit_bridge.stats.unhashed_frames;
+                jit.compile_failures += worker.jit_bridge.stats.compile_failures;
+                if (worker.jit_bridge.cache) |*c| {
+                    compiled_count += c.compiled_count;
+                    compiles += c.compiles;
+                    jit_evictions += c.evictions;
+                    rejects += c.admission_rejects;
+                    active_bg = @max(active_bg, c.active_bg_workers);
+                    async_failures += c.async_compile_failures;
+                    tpl_compiles += c.template_compiles;
+                    tpl_binds += c.template_binds;
+                    tpl_widens += c.template_widens;
+                    async_subs += c.async_submissions;
+                    async_done += c.async_completions;
+                }
+            }
+        }
+        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} tpl_compiles={d} tpl_binds={d} tpl_widens={d} async_q={d}/{d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
+            @tagName(if (opts.jit_cfg.policy.call_threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.policy.admission),
+            opts.jit_cfg.policy.cache_capacity,
+            @max(opts.jit_cfg.policy.call_threshold, 1),
+            if (opts.jit_cfg.policy.call_threshold <= 1) @as(u32, 0) else opts.jit_cfg.policy.min_code_bytes,
+            active_bg,
+            opts.jit_max_mb,
+            opts.jit_cfg.policy.gas_weight_shift,
+            opts.keccak_cache,
+            compiled_count,
+            compiles,
+            tpl_compiles,
+            tpl_binds,
+            tpl_widens,
+            async_done,
+            async_subs,
+            jit_evictions,
+            rejects,
+            jit.native_frames,
+            jit.interpreted_frames,
+            jit.unhashed_frames,
+            jit.compile_failures + async_failures,
+        });
+        if (vm.jit_bridge.cache) |*cache| {
+            if (cache.tier3) |service| {
+                cache.settleTier3();
+                const t3 = cache.tier3_stats;
+                const eng = service.stats();
+                try out.print("Tier 3 LLVM: mode={s} standalone={} threshold={d} workers={d} opt={s} installed={d} failed={d} stale={d} deferred={d} compiles={d} emit_ms={d:.1} opt_ms={d:.1} codegen_ms={d:.1} object_bytes={d} bytecode_bytes={d}\n", .{
+                    @tagName(service.config.mode),
+                    service.config.standalone,
+                    service.config.threshold,
+                    service.config.workers,
+                    opts.jit_cfg.tier3.pipeline orelse opts.jit_cfg.tier3.opt,
+                    t3.installed,
+                    t3.failed,
+                    t3.stale,
+                    t3.deferred,
+                    eng.compiles,
+                    @as(f64, @floatFromInt(eng.emit_ns)) / 1e6,
+                    @as(f64, @floatFromInt(eng.opt_ns)) / 1e6,
+                    @as(f64, @floatFromInt(eng.codegen_ns)) / 1e6,
+                    eng.object_bytes,
+                    eng.bytecode_bytes,
+                });
+            }
+        }
+    }
+    return misses;
 }
 
 /// Replay the bundle on `Vm` (serial) and, with `--threads` above one, on
@@ -2392,101 +2516,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
 
     try out.print("Threads: {d}   Re-executions: {d} ({d:.2}% of transactions)\n", .{ opts.threads, last_stats.reexecutions, reexec_pct });
     if (verify_oracle) try out.writeAll("Post-state matches serial replay (accounts, storage and code).\n");
-    var hits = vm.dispatch_cache.hits;
-    var misses = vm.dispatch_cache.misses;
-    var evictions = vm.dispatch_cache.evictions;
-    var bytes = vm.dispatch_cache.bytes;
-    for (workers) |slot| {
-        if (slot) |worker| {
-            hits += worker.dispatch_cache.hits;
-            misses += worker.dispatch_cache.misses;
-            evictions += worker.dispatch_cache.evictions;
-            bytes += worker.dispatch_cache.bytes;
-        }
-    }
-    try out.print("DispatchCache: hits={d} misses={d} evictions={d} bytes={d}\n", .{ hits, misses, evictions, bytes });
-    if (comptime Vm.JitBridge != void) {
-        var jit = vm.jit_bridge.stats;
-        var compiled_count: usize = if (vm.jit_bridge.cache) |*c| c.compiled_count else 0;
-        var compiles: u64 = if (vm.jit_bridge.cache) |*c| c.compiles else 0;
-        var jit_evictions: u64 = if (vm.jit_bridge.cache) |*c| c.evictions else 0;
-        var rejects: u64 = if (vm.jit_bridge.cache) |*c| c.admission_rejects else 0;
-        var active_bg: usize = if (vm.jit_bridge.cache) |*c| c.active_bg_workers else 0;
-        var async_failures: u64 = if (vm.jit_bridge.cache) |*c| c.async_compile_failures else 0;
-        var tpl_compiles: u64 = if (vm.jit_bridge.cache) |*c| c.template_compiles else 0;
-        var tpl_binds: u64 = if (vm.jit_bridge.cache) |*c| c.template_binds else 0;
-        var tpl_widens: u64 = if (vm.jit_bridge.cache) |*c| c.template_widens else 0;
-        var async_subs: u64 = if (vm.jit_bridge.cache) |*c| c.async_submissions else 0;
-        var async_done: u64 = if (vm.jit_bridge.cache) |*c| c.async_completions else 0;
-        for (workers) |slot| {
-            if (slot) |worker| {
-                jit.native_frames += worker.jit_bridge.stats.native_frames;
-                jit.interpreted_frames += worker.jit_bridge.stats.interpreted_frames;
-                jit.unhashed_frames += worker.jit_bridge.stats.unhashed_frames;
-                jit.compile_failures += worker.jit_bridge.stats.compile_failures;
-                if (worker.jit_bridge.cache) |*c| {
-                    compiled_count += c.compiled_count;
-                    compiles += c.compiles;
-                    jit_evictions += c.evictions;
-                    rejects += c.admission_rejects;
-                    active_bg = @max(active_bg, c.active_bg_workers);
-                    async_failures += c.async_compile_failures;
-                    tpl_compiles += c.template_compiles;
-                    tpl_binds += c.template_binds;
-                    tpl_widens += c.template_widens;
-                    async_subs += c.async_submissions;
-                    async_done += c.async_completions;
-                }
-            }
-        }
-        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} tpl_compiles={d} tpl_binds={d} tpl_widens={d} async_q={d}/{d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
-            @tagName(if (opts.jit_cfg.policy.call_threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.policy.admission),
-            opts.jit_cfg.policy.cache_capacity,
-            @max(opts.jit_cfg.policy.call_threshold, 1),
-            if (opts.jit_cfg.policy.call_threshold <= 1) @as(u32, 0) else opts.jit_cfg.policy.min_code_bytes,
-            active_bg,
-            opts.jit_max_mb,
-            opts.jit_cfg.policy.gas_weight_shift,
-            opts.keccak_cache,
-            compiled_count,
-            compiles,
-            tpl_compiles,
-            tpl_binds,
-            tpl_widens,
-            async_done,
-            async_subs,
-            jit_evictions,
-            rejects,
-            jit.native_frames,
-            jit.interpreted_frames,
-            jit.unhashed_frames,
-            jit.compile_failures + async_failures,
-        });
-        if (vm.jit_bridge.cache) |*cache| {
-            if (cache.tier3) |service| {
-                cache.settleTier3();
-                const t3 = cache.tier3_stats;
-                const eng = service.stats();
-                try out.print("Tier 3 LLVM: mode={s} standalone={} threshold={d} workers={d} opt={s} installed={d} failed={d} stale={d} deferred={d} compiles={d} emit_ms={d:.1} opt_ms={d:.1} codegen_ms={d:.1} object_bytes={d} bytecode_bytes={d}\n", .{
-                    @tagName(service.config.mode),
-                    service.config.standalone,
-                    service.config.threshold,
-                    service.config.workers,
-                    opts.jit_cfg.tier3.pipeline orelse opts.jit_cfg.tier3.opt,
-                    t3.installed,
-                    t3.failed,
-                    t3.stale,
-                    t3.deferred,
-                    eng.compiles,
-                    @as(f64, @floatFromInt(eng.emit_ns)) / 1e6,
-                    @as(f64, @floatFromInt(eng.opt_ns)) / 1e6,
-                    @as(f64, @floatFromInt(eng.codegen_ns)) / 1e6,
-                    eng.object_bytes,
-                    eng.bytecode_bytes,
-                });
-            }
-        }
-    }
+    const misses = try printEngineStats(Vm, W, out, opts, vm, workers);
     if (pool != null) {
         if (have_cold) try printPhases(out, "cold run", &cold_stats, workers.len);
         try printPhases(out, "last run", &last_stats, workers.len);
@@ -2581,6 +2611,357 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     }
 }
 
+/// One bundle's timed replay in a stream.
+pub const Chunk = struct {
+    start_block: u64,
+    end_block: u64,
+    blocks: usize,
+    transactions: usize,
+    exact_matches: usize,
+    status_matches: usize,
+    gas_matches: usize,
+    gas: u64,
+    expected_gas: u64,
+    reexecutions: u64 = 0,
+    /// Wall time including `settle_ns`.
+    elapsed_ns: u64,
+    cpu_ns: u64,
+    /// Part of `elapsed_ns` spent after the last block waiting for background
+    /// JIT compilations the bundle queued.
+    settle_ns: u64 = 0,
+};
+
+/// Running totals of a stream replay. The Realistic Warm window is every
+/// bundle that starts `warm_after` blocks or more into the stream.
+pub const StreamTotals = struct {
+    /// Null until the first bundle, which then sets it to its own block count.
+    warm_after: ?usize = null,
+    chunks: usize = 0,
+    start_block: u64 = 0,
+    end_block: u64 = 0,
+    blocks: usize = 0,
+    transactions: usize = 0,
+    exact_matches: usize = 0,
+    status_matches: usize = 0,
+    gas_matches: usize = 0,
+    gas: u64 = 0,
+    expected_gas: u64 = 0,
+    reexecutions: u64 = 0,
+    elapsed_ns: u64 = 0,
+    cpu_ns: u64 = 0,
+    warm_blocks: usize = 0,
+    warm_gas: u64 = 0,
+    warm_ns: u64 = 0,
+
+    /// Whether a bundle of `blocks` blocks starting at `start_block` may come
+    /// next: it must continue the chain, and the Realistic Warm boundary must
+    /// not fall inside it. Checked before the bundle is replayed.
+    pub fn admit(self: *const StreamTotals, start_block: u64, blocks: usize) !void {
+        if (self.chunks == 0) return;
+        if (start_block != self.end_block + 1) return error.BundlesNotContiguous;
+        const boundary = self.warm_after.?;
+        if (self.blocks < boundary and self.blocks + blocks > boundary) return error.WarmBoundaryInsideBundle;
+    }
+
+    pub fn add(self: *StreamTotals, chunk: Chunk) !void {
+        try self.admit(chunk.start_block, chunk.blocks);
+        if (self.chunks == 0) {
+            self.start_block = chunk.start_block;
+            const boundary = self.warm_after orelse chunk.blocks;
+            if (boundary != 0 and boundary < chunk.blocks) return error.WarmBoundaryInsideBundle;
+            self.warm_after = boundary;
+        }
+        if (self.blocks >= self.warm_after.?) {
+            self.warm_blocks += chunk.blocks;
+            self.warm_gas += chunk.gas;
+            self.warm_ns += chunk.elapsed_ns;
+        }
+        self.chunks += 1;
+        self.end_block = chunk.end_block;
+        self.blocks += chunk.blocks;
+        self.transactions += chunk.transactions;
+        self.exact_matches += chunk.exact_matches;
+        self.status_matches += chunk.status_matches;
+        self.gas_matches += chunk.gas_matches;
+        self.gas += chunk.gas;
+        self.expected_gas += chunk.expected_gas;
+        self.reexecutions += chunk.reexecutions;
+        self.elapsed_ns += chunk.elapsed_ns;
+        self.cpu_ns += chunk.cpu_ns;
+    }
+};
+
+/// Contract code that outlives its bundle. A stream replay frees each bundle
+/// after its replay, while the persistent VM's caches may still serve frames
+/// of that code, so every distinct code is kept once for the whole run.
+pub const CodeStore = struct {
+    arena: std.heap.ArenaAllocator,
+    by_hash: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
+    bytes: usize = 0,
+
+    pub fn init(backing: std.mem.Allocator) CodeStore {
+        return .{ .arena = std.heap.ArenaAllocator.init(backing) };
+    }
+
+    pub fn deinit(self: *CodeStore) void {
+        self.arena.deinit();
+    }
+
+    /// Point every entry of `codes` at the stored copy of the same code,
+    /// adding the copy (padded as `Database.set_code_borrowed` needs) when the
+    /// code is new. `hashes[i]` is the keccak256 of `codes[i]`.
+    pub fn intern(self: *CodeStore, codes: [][]u8, hashes: []const [32]u8) !void {
+        const allocator = self.arena.allocator();
+        for (codes, hashes) |*code, hash| {
+            if (code.len == 0) continue;
+            const slot = try self.by_hash.getOrPut(allocator, hash);
+            if (!slot.found_existing) {
+                errdefer self.by_hash.removeByPtr(slot.key_ptr);
+                const copy = try allocator.alloc(u8, code.len + evm.Database.code_pad_len);
+                @memcpy(copy[0..code.len], code.*);
+                @memset(copy[code.len..], 0);
+                slot.value_ptr.* = copy[0..code.len];
+                self.bytes += code.len;
+            }
+            code.* = slot.value_ptr.*;
+        }
+    }
+};
+
+fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+}
+
+fn mgasPerSec(gas: u64, ns: u64) f64 {
+    return if (ns > 0) (@as(f64, @floatFromInt(gas)) * 1_000.0) / @as(f64, @floatFromInt(ns)) else 0.0;
+}
+
+/// Wait for every background compilation the replay queued and install the
+/// results, on `vm` and on each worker.
+fn settleJit(comptime Vm: type, comptime W: type, vm: *Vm, workers: []const ?*W) void {
+    if (comptime Vm.JitBridge == void) return;
+    if (vm.jit_bridge.cache) |*cache| {
+        cache.waitIdle();
+        cache.settleTier3();
+    }
+    for (workers) |slot| {
+        const worker = slot orelse continue;
+        if (worker.jit_bridge.cache) |*cache| {
+            cache.waitIdle();
+            cache.settleTier3();
+        }
+    }
+}
+
+/// Replay `opts.bundle_paths` in order as one cold pass over a contiguous
+/// block range, holding one bundle in memory at a time.
+///
+/// One `Vm`, its DispatchCache, JIT cache, Keccak cache, worker pool and worker
+/// VMs serve every bundle. Each bundle is loaded, has its true prestate
+/// discovered on a separate thread and VM, is replayed once on a fresh
+/// `Database` built from that prestate, is verified, and is freed. Only the
+/// replay is timed. Background compilations are settled inside the timed
+/// window of the bundle that queued them, so none of them runs for free
+/// while the next bundle loads.
+fn runStreamOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts) !void {
+    var huge_pages = evm.HugePageAllocator.init(std.heap.smp_allocator);
+    const allocator = huge_pages.allocator();
+    var dummy_db = evm.Database.init(allocator);
+    defer dummy_db.deinit();
+
+    var out_buf: [16384]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &out_buf);
+    const out = &stdout.interface;
+
+    const paths = opts.bundle_paths[0..opts.bundle_count];
+    var codes = CodeStore.init(allocator);
+    defer codes.deinit();
+    const chunks = try allocator.alloc(Chunk, paths.len);
+    defer allocator.free(chunks);
+    var totals = StreamTotals{ .warm_after = opts.realistic_warm_after };
+
+    var vm_slot: ?*Vm = null;
+    defer if (vm_slot) |vm| {
+        vm.deinit();
+        allocator.destroy(vm);
+    };
+    const workers = try allocator.alloc(?*W, if (opts.threads > 1) opts.threads else 0);
+    defer allocator.free(workers);
+    @memset(workers, null);
+    defer for (workers) |slot| {
+        if (slot) |worker| {
+            const owner = worker.allocator;
+            worker.deinit();
+            owner.destroy(worker);
+        }
+    };
+    // The pool and worker VMs use the C allocator, as in `runBenchOnLargeStack`.
+    const pool: ?*Executor.WorkerPool = if (workers.len > 1) try Executor.WorkerPool.init(std.heap.c_allocator, io, workers.len) else null;
+    defer if (pool) |p| p.deinit();
+    if (pool) |p| {
+        if (opts.spin_us) |us| p.spin_ns = std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument;
+    }
+    const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
+    var chain_id: u64 = 0;
+
+    for (paths, chunks, 0..) |path, *chunk, index| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var one = opts;
+        one.bundle_path = path;
+        var bundle = try loadBundleSplit(arena.allocator(), std.heap.smp_allocator, io, one);
+        defer bundle.releasePrestate();
+        if (bundle.blocks.len == 0) return error.InvalidBundle;
+        if (index == 0) chain_id = bundle.chain_id;
+        if (bundle.chain_id != chain_id) return error.BundleChainMismatch;
+        try totals.admit(bundle.start_block, bundle.blocks.len);
+
+        const true_pre = try discoverOnOwnThread(allocator, &bundle, &dummy_db);
+        defer allocator.free(true_pre.code_hashes);
+        defer allocator.free(true_pre.accounts);
+        defer allocator.free(true_pre.slots);
+        bundle.releasePrestate();
+        try codes.intern(bundle.codes[1..], true_pre.code_hashes[1..]);
+
+        if (vm_slot == null) {
+            const fresh = try allocator.create(Vm);
+            errdefer allocator.destroy(fresh);
+            fresh.* = try Vm.init(
+                allocator,
+                &dummy_db,
+                .{
+                    .chain_id = bundle.chain_id,
+                    .number = bundle.start_block,
+                    .timestamp = bundle.blocks[0].timestamp,
+                    .difficulty = 0,
+                    .gas_limit = bundle.blocks[0].gas_limit,
+                    .coinbase = bundle.blocks[0].coinbase,
+                    .base_fee = bundle.blocks[0].base_fee,
+                    .prev_randao = bundle.blocks[0].prev_randao,
+                },
+                .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
+                0,
+                voltaire.ZERO_ADDRESS,
+            );
+            errdefer fresh.deinit();
+            try configureJitEx(Vm, fresh, opts.jit_cfg);
+            vm_slot = fresh;
+        }
+        const vm = vm_slot.?;
+
+        var expected_digest: ?StateDigest = null;
+        if (verify_oracle) {
+            var oracle = evm.Database.init(allocator);
+            defer oracle.deinit();
+            try runSerialOracle(io, allocator, &bundle, &true_pre, &oracle, opts.verbose_mismatches);
+            expected_digest = computeStateDigest(&oracle);
+        }
+
+        var db = evm.Database.init(allocator);
+        defer db.deinit();
+        try populateFromTruePrestate(&db, &bundle, &true_pre);
+        vm.database = &db;
+        defer vm.database = &dummy_db;
+        const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, &bundle, workers, opts.jit_cfg, pool, opts.verbose_mismatches, opts.validating_tx);
+        const settle_t0 = nowNs(io);
+        const settle_cpu0 = cpuNs(io);
+        settleJit(Vm, W, vm, workers);
+        const settle_ns = nowNs(io) -| settle_t0;
+        const settle_cpu_ns = cpuNs(io) -| settle_cpu0;
+        if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
+        if (expected_digest) |digest| try verifyStateDigest(io, allocator, &bundle, &true_pre, digest, &db, opts.verbose_mismatches);
+
+        chunk.* = .{
+            .start_block = bundle.start_block,
+            .end_block = bundle.end_block,
+            .blocks = bundle.blocks.len,
+            .transactions = st.tx_count,
+            .exact_matches = st.exact_matches,
+            .status_matches = st.status_matches,
+            .gas_matches = st.gas_matches,
+            .gas = st.actual_gas_total,
+            .expected_gas = st.expected_gas_total,
+            .reexecutions = st.reexecutions,
+            .elapsed_ns = st.elapsed_ns + settle_ns,
+            .cpu_ns = st.cpu_ns + settle_cpu_ns,
+            .settle_ns = settle_ns,
+        };
+        try totals.add(chunk.*);
+        try out.print(
+            "Chunk {d:>2}/{d} {d}..{d}: {d} blocks, {d} txs, {d} gas, {d:.2} ms ({d:.1} MGas/s), cpu {d:.2} ms | cumulative {d} blocks, {d:.2} ms ({d:.1} MGas/s) | settle {d:.2} ms\n",
+            .{
+                index + 1,                                 paths.len,                chunk.start_block,
+                chunk.end_block,                           chunk.blocks,             chunk.transactions,
+                chunk.gas,                                 nsToMs(chunk.elapsed_ns), mgasPerSec(chunk.gas, chunk.elapsed_ns),
+                nsToMs(chunk.cpu_ns),                      totals.blocks,            nsToMs(totals.elapsed_ns),
+                mgasPerSec(totals.gas, totals.elapsed_ns), nsToMs(chunk.settle_ns),
+            },
+        );
+        try out.flush();
+    }
+
+    const vm = vm_slot orelse return error.InvalidBundle;
+    const warm_after = totals.warm_after orelse 0;
+    // A boundary at or past the last bundle leaves nothing to time.
+    if (totals.warm_blocks == 0) return error.WarmWindowEmpty;
+    const cold_ms = nsToMs(totals.elapsed_ns);
+    const cold_mgas = mgasPerSec(totals.gas, totals.elapsed_ns);
+    const warm_ms = nsToMs(totals.warm_ns);
+    const warm_mgas = mgasPerSec(totals.warm_gas, totals.warm_ns);
+    const reexec_pct: f64 = if (totals.transactions > 0) 100.0 * @as(f64, @floatFromInt(totals.reexecutions)) / @as(f64, @floatFromInt(totals.transactions)) else 0.0;
+
+    try out.print("Threads: {d}   Re-executions: {d} ({d:.2}% of transactions)\n", .{ opts.threads, totals.reexecutions, reexec_pct });
+    if (verify_oracle) try out.writeAll("Post-state of every bundle matches its serial replay (accounts, storage and code).\n");
+    _ = try printEngineStats(Vm, W, out, opts, vm, workers);
+    try out.print(
+        \\=== Guillotine {d}-Block Ethereum Mainnet Stream Replay ===
+        \\Range:        {d}..{d} ({d} blocks in {d} bundles, Osaka)
+        \\Contracts:    {d} distinct codes, {d} bytes
+        \\Transactions: {d} (exact status+gas match: {d}/{d}, status: {d}/{d}, gas: {d}/{d})
+        \\Total gas:    {d} (expected mainnet: {d})
+        \\Cold run:     {d:.2} ms ({d:.2} MGas/s)
+        \\RealWarm:     {d:.2} ms ({d:.2} MGas/s) over the {d} blocks after the first {d}
+        \\CPU time:     cold {d:.2} ms
+        \\
+    , .{
+        totals.blocks,         totals.start_block,  totals.end_block,      totals.blocks,        totals.chunks,
+        codes.by_hash.count(), codes.bytes,         totals.transactions,   totals.exact_matches, totals.transactions,
+        totals.status_matches, totals.transactions, totals.gas_matches,    totals.transactions,  totals.gas,
+        totals.expected_gas,   cold_ms,             cold_mgas,             warm_ms,              warm_mgas,
+        totals.warm_blocks,    warm_after,          nsToMs(totals.cpu_ns),
+    });
+    try out.flush();
+
+    const path = opts.json_out orelse return;
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(allocator);
+    const head = try std.fmt.allocPrint(
+        allocator,
+        "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"keccak_cache\":{},\"reexecutions\":{d},\"bundles\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"cold_cpu_ms\":{d:.2},\"cold_mgas\":{d:.2},\"realistic_warm_after_blocks\":{d},\"realistic_warm_blocks\":{d},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"distinct_codes\":{d},\"code_bytes\":{d},\"chunks\":[",
+        .{
+            opts.threads,        opts.jit,             opts.keccak_cache,     totals.reexecutions,
+            totals.chunks,       totals.start_block,   totals.end_block,      totals.blocks,
+            totals.transactions, totals.exact_matches, totals.status_matches, totals.gas_matches,
+            totals.gas,          totals.expected_gas,  cold_ms,               nsToMs(totals.cpu_ns),
+            cold_mgas,           warm_after,           totals.warm_blocks,    warm_ms,
+            totals.warm_gas,     warm_mgas,            codes.by_hash.count(), codes.bytes,
+        },
+    );
+    defer allocator.free(head);
+    try json.appendSlice(allocator, head);
+    for (chunks, 0..) |chunk, index| {
+        const item = try std.fmt.allocPrint(
+            allocator,
+            "{s}{{\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"gas\":{d},\"ms\":{d:.2},\"cpu_ms\":{d:.2},\"settle_ms\":{d:.2}}}",
+            .{ if (index == 0) "" else ",", chunk.start_block, chunk.end_block, chunk.blocks, chunk.transactions, chunk.exact_matches, chunk.gas, nsToMs(chunk.elapsed_ns), nsToMs(chunk.cpu_ns), nsToMs(chunk.settle_ns) },
+        );
+        defer allocator.free(item);
+        try json.appendSlice(allocator, item);
+    }
+    try json.appendSlice(allocator, "]}\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json.items });
+}
+
 fn runMain(io: std.Io, process_args: std.process.Args) !void {
     if (builtin.mode != .fast) return error.ReleaseFastRequired;
     var huge_arena_backing = evm.HugePageAllocator.init(std.heap.smp_allocator);
@@ -2589,9 +2970,9 @@ fn runMain(io: std.Io, process_args: std.process.Args) !void {
     const args = try process_args.toSlice(arena.allocator());
     const opts = try parseCli(args);
 
-    var bundle = try loadBundleSplit(arena.allocator(), std.heap.smp_allocator, io, opts);
-    defer bundle.releasePrestate();
-    var ctx = WorkerCtx{ .io = io, .opts = opts, .bundle = &bundle };
+    var bundle: ?Bundle = if (opts.bundle_count > 1) null else try loadBundleSplit(arena.allocator(), std.heap.smp_allocator, io, opts);
+    defer if (bundle) |*loaded| loaded.releasePrestate();
+    var ctx = WorkerCtx{ .io = io, .opts = opts, .bundle = if (bundle) |*loaded| loaded else null };
     const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, workerEntry, .{&ctx});
     thread.join();
     if (ctx.err) |err| return err;
@@ -2821,4 +3202,102 @@ test "computeStateDigest is order-independent and detects single-bit mutations i
     // Single-bit transient mutation must change the digest.
     try db2.set_transient_storage(addr_a, 7, 124);
     try std.testing.expect(!d1.eql(computeStateDigest(&db2)));
+}
+
+fn testChunk(start_block: u64, blocks: usize, gas: u64, elapsed_ns: u64) Chunk {
+    return .{
+        .start_block = start_block,
+        .end_block = start_block + blocks - 1,
+        .blocks = blocks,
+        .transactions = blocks,
+        .exact_matches = blocks,
+        .status_matches = blocks,
+        .gas_matches = blocks,
+        .gas = gas,
+        .expected_gas = gas,
+        .elapsed_ns = elapsed_ns,
+        .cpu_ns = elapsed_ns,
+    };
+}
+
+test "StreamTotals sums bundles and times the blocks after the warmup prefix" {
+    var totals = StreamTotals{ .warm_after = 1000 };
+    try totals.add(testChunk(100, 500, 10, 7));
+    try totals.add(testChunk(600, 500, 20, 11));
+    try totals.add(testChunk(1100, 1000, 30, 13));
+    try totals.add(testChunk(2100, 500, 40, 17));
+
+    try std.testing.expectEqual(@as(u64, 100), totals.start_block);
+    try std.testing.expectEqual(@as(u64, 2599), totals.end_block);
+    try std.testing.expectEqual(@as(usize, 2500), totals.blocks);
+    try std.testing.expectEqual(@as(u64, 100), totals.gas);
+    try std.testing.expectEqual(@as(u64, 48), totals.elapsed_ns);
+    try std.testing.expectEqual(@as(usize, 1500), totals.warm_blocks);
+    try std.testing.expectEqual(@as(u64, 70), totals.warm_gas);
+    try std.testing.expectEqual(@as(u64, 30), totals.warm_ns);
+}
+
+test "StreamTotals warmup prefix defaults to the first bundle" {
+    var totals = StreamTotals{};
+    try totals.add(testChunk(0, 500, 10, 7));
+    try totals.add(testChunk(500, 500, 20, 11));
+    try std.testing.expectEqual(@as(?usize, 500), totals.warm_after);
+    try std.testing.expectEqual(@as(usize, 500), totals.warm_blocks);
+    try std.testing.expectEqual(@as(u64, 11), totals.warm_ns);
+}
+
+test "StreamTotals rejects a gap, an overlap and a warmup boundary inside a bundle" {
+    var gap = StreamTotals{};
+    try gap.add(testChunk(0, 500, 1, 1));
+    try std.testing.expectError(error.BundlesNotContiguous, gap.admit(501, 500));
+    try std.testing.expectError(error.BundlesNotContiguous, gap.admit(400, 500));
+    try gap.admit(500, 500);
+
+    var inside = StreamTotals{ .warm_after = 750 };
+    try inside.add(testChunk(0, 500, 1, 1));
+    try std.testing.expectError(error.WarmBoundaryInsideBundle, inside.add(testChunk(500, 500, 1, 1)));
+
+    var first = StreamTotals{ .warm_after = 100 };
+    try std.testing.expectError(error.WarmBoundaryInsideBundle, first.add(testChunk(0, 500, 1, 1)));
+}
+
+test "CodeStore keeps one padded copy per code hash across bundles" {
+    var store = CodeStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    var a1 = [_]u8{ 0x60, 0x01, 0x00 };
+    var b1 = [_]u8{0x00};
+    var empty = [_]u8{};
+    var first = [_][]u8{ &a1, &empty, &b1 };
+    const hash_a: [32]u8 = @splat(0xaa);
+    const hash_b: [32]u8 = @splat(0xbb);
+    try store.intern(&first, &.{ hash_a, @splat(0), hash_b });
+
+    // The stored copy is not the bundle's buffer, and it carries the padding.
+    try std.testing.expect(first[0].ptr != &a1);
+    try std.testing.expectEqualSlices(u8, &a1, first[0]);
+    for (first[0].ptr[first[0].len..][0..evm.Database.code_pad_len]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    try std.testing.expectEqual(@as(usize, 0), first[1].len);
+
+    // A later bundle with the same code gets the same copy.
+    var a2 = [_]u8{ 0x60, 0x01, 0x00 };
+    var second = [_][]u8{&a2};
+    try store.intern(&second, &.{hash_a});
+    try std.testing.expect(second[0].ptr == first[0].ptr);
+    try std.testing.expectEqual(@as(u32, 2), store.by_hash.count());
+    try std.testing.expectEqual(@as(usize, 4), store.bytes);
+}
+
+test "parseCli collects every --bundle in order" {
+    const one = try parseCli(&.{ "bench", "--bundle", "a.json" });
+    try std.testing.expectEqual(@as(usize, 1), one.bundle_count);
+    try std.testing.expectEqualStrings("a.json", one.bundle_path);
+
+    const many = try parseCli(&.{ "bench", "--bundle", "a.json", "--bundle", "b.json", "--realistic-warm-after", "1000" });
+    try std.testing.expectEqual(@as(usize, 2), many.bundle_count);
+    try std.testing.expectEqualStrings("a.json", many.bundle_paths[0]);
+    try std.testing.expectEqualStrings("b.json", many.bundle_paths[1]);
+    try std.testing.expectEqual(@as(?usize, 1000), many.realistic_warm_after);
+
+    try std.testing.expectEqual(@as(usize, 0), (try parseCli(&.{"bench"})).bundle_count);
 }

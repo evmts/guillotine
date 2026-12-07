@@ -22,7 +22,7 @@ use evm2::{
     },
 };
 use replay::{Account, Block, Bundle, EngineOpts, Replay, Result, Slot, Transaction};
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 #[cfg(feature = "jit")]
 use alloy_primitives::map::B256Map;
@@ -164,6 +164,49 @@ fn prepare_tx(tx: &Transaction) -> Result<RecoveredTxEnvelope> {
     Ok(Recovered::new_unchecked(envelope, tx.from))
 }
 
+/// Stream mode: bytecode objects (and the analysis cached inside them) persist across bundles,
+/// keyed by code hash, like a node's code cache.
+fn cached_bytecodes(raw_codes: &[Bytes], cache: &mut HashMap<B256, Bytecode>) -> Rc<[(B256, Bytecode)]> {
+    raw_codes
+        .iter()
+        .map(|raw| {
+            let code = Bytecode::from_stored(raw.clone());
+            let hash = code.hash_slow();
+            (hash, cache.entry(hash).or_insert(code).clone())
+        })
+        .collect()
+}
+
+/// Engine state that outlives one bundle in stream mode.
+#[derive(Default)]
+struct Persistent {
+    codes: HashMap<B256, Bytecode>,
+    #[cfg(feature = "jit")]
+    jit_backend: Option<JitBackend>,
+}
+
+/// Blocks until the JIT backend has no queued lookup events, control commands or in-flight
+/// compiles, observed idle for 2 ms in a row (longer than evm2-jit's event-drain tick at 1 ms, so
+/// an event popped but not yet dispatched cannot read as idle). evm2-jit has no wait-for-idle
+/// API; this polls its stats.
+#[cfg(feature = "jit")]
+fn wait_jit_idle(backend: &JitBackend) {
+    use std::time::{Duration, Instant};
+    let mut idle_since: Option<Instant> = None;
+    loop {
+        let s = backend.stats();
+        if s.pending_jobs == 0 && s.events_queued == 0 && s.command_queue_len == 0 {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(2) {
+                return;
+            }
+        } else {
+            idle_since = None;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
 fn bytecodes(raw_codes: &[Bytes]) -> Rc<[(B256, Bytecode)]> {
     raw_codes
         .iter()
@@ -227,6 +270,8 @@ struct Engine {
     evm: Evm<'static, BaseEvmTypes>,
     blocks: Rc<[PreparedBlock]>,
     codes: Rc<[(B256, Bytecode)]>,
+    #[cfg(feature = "jit")]
+    jit: Option<JitBackend>,
 }
 
 impl Engine {
@@ -315,16 +360,32 @@ impl Replay for Engine {
         self.system_call(replay::CONSOLIDATION_QUEUE, Bytes::new(), true)?;
         Ok(())
     }
+
+    fn drain_background(&mut self) {
+        #[cfg(feature = "jit")]
+        if let Some(backend) = &self.jit {
+            wait_jit_idle(backend);
+        }
+    }
 }
 
-fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Engine + use<>> {
+fn prepare(
+    bundle: &Bundle,
+    opts: &EngineOpts,
+    persistent: &mut Persistent,
+    stream: bool,
+) -> Result<impl FnMut(bool) -> Engine + use<>> {
     let blocks: Rc<[PreparedBlock]> = bundle
         .blocks
         .iter()
         .map(prepare_block)
         .collect::<Result<_>>()?;
     let discovery_codes = bytecodes(&bundle.codes);
-    let timed_codes = bytecodes(&bundle.codes);
+    let timed_codes = if stream {
+        cached_bytecodes(&bundle.codes, &mut persistent.codes)
+    } else {
+        bytecodes(&bundle.codes)
+    };
     let ancestor_hashes: Rc<[(U256, B256)]> = bundle
         .ancestor_hashes
         .iter()
@@ -339,7 +400,11 @@ fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Eng
     }
 
     #[cfg(feature = "jit")]
-    let jit_backend: Option<JitBackend> = if opts.jit {
+    let jit_backend: Option<JitBackend> = if !opts.jit {
+        None
+    } else if let Some(backend) = &persistent.jit_backend {
+        Some(backend.clone())
+    } else {
         let mut tuning = RuntimeTuning::default();
         tuning.jit_hot_threshold = opts.jit_threshold;
         tuning.jit_worker_count = opts.jit_workers;
@@ -355,9 +420,9 @@ fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Eng
             ..Default::default()
         }
         .with_env_overrides()?;
-        Some(JitBackend::new(config)?)
-    } else {
-        None
+        let backend = JitBackend::new(config)?;
+        persistent.jit_backend = Some(backend.clone());
+        Some(backend)
     };
 
     #[cfg(feature = "jit")]
@@ -426,6 +491,8 @@ fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Eng
             }
         }
         #[cfg(feature = "jit")]
+        let timed_jit = if discovery { None } else { jit_backend.clone() };
+        #[cfg(feature = "jit")]
         if !discovery {
             match (&aot_functions, &jit_backend) {
                 (Some(funcs), Some(backend)) => {
@@ -455,6 +522,8 @@ fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Eng
             } else {
                 &timed_codes
             }),
+            #[cfg(feature = "jit")]
+            jit: timed_jit,
         }
     })
 }
@@ -466,5 +535,6 @@ fn main() -> Result<()> {
     {
         return Ok(());
     }
-    replay::run("evm2", prepare)
+    let mut persistent = Persistent::default();
+    replay::run("evm2", |bundle, opts, stream| prepare(bundle, opts, &mut persistent, stream))
 }

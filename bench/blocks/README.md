@@ -97,6 +97,37 @@ $ ./zig-out/bin/guillotine-bench-tier3 --iterations 15
 
 A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.
 
+## Stream replay over several bundles
+
+Pass `--bundle` more than once to replay a long contiguous range as one cold pass while holding one bundle in memory:
+
+```console
+$ node bench/blocks/fetch.mjs --start 26490000 --count 500   # repeat per chunk
+$ ./zig-out/bin/guillotine-bench-blocks --jit --jit-threshold 256 --keccak-cache \
+    --bundle .cache/mainnet-blocks/26490000-26490499.json \
+    --bundle .cache/mainnet-blocks/26490500-26490999.json \
+    --bundle .cache/mainnet-blocks/26491000-26491499.json \
+    --realistic-warm-after 1000 --json stream.json
+```
+
+```
+                 one Vm, DispatchCache, JIT cache, Keccak cache, worker pool
+                 ───────────────────────────────────────────────────────────▶
+bundle 1   load │ discover │ fresh Database │ TIMED replay + settle │ verify │ free
+bundle 2                     load │ discover │ fresh Database │ TIMED replay + settle │ verify │ free
+...
+```
+
+- Each bundle must start at the block after the previous bundle's last block, on the same chain (`BundlesNotContiguous`, `BundleChainMismatch`).
+- The engine persists across bundles. Account and storage state does not: every bundle replays on a fresh `Database` built from its own prestate, so the result does not depend on state carried from earlier bundles.
+- Only the replay is timed. Loading, prestate discovery (own thread, own VM) and the serial oracle are not. Background JIT compilations are settled inside the timed window of the bundle that queued them, so no compile runs for free while the next bundle loads.
+- Every bundle must reproduce all of its receipts (status and gas) and, for JIT, Keccak-cache and `--threads` runs, the post-state of a serial interpreter replay of that bundle.
+- `Cold run` is the sum of the timed windows. `RealWarm` is the same sum without the bundles in the first `--realistic-warm-after` blocks (default: the first bundle). The boundary must lie between two bundles (`WarmBoundaryInsideBundle`).
+- One line is printed per bundle with its own and the cumulative time. `--json` adds `bundles`, `cold_cpu_ms`, `realistic_warm_after_blocks`, `realistic_warm_blocks` and a `chunks` array (`start_block`, `end_block`, `blocks`, `transactions`, `exact_matches`, `gas`, `ms`, `cpu_ms`, and `settle_ms`, the part of `ms` spent waiting for background compilations after the last block) to the single-bundle fields.
+- `--iterations` and `--warmup` do not apply: a stream is one pass, so the JSON has no cached or warm-median fields. A warmup prefix that leaves no blocks to time is an error (`WarmWindowEmpty`).
+
+The `revm`, `evm2` and `evm2-jit` runners accept the same repeated `--bundle` and `--realistic-warm-after` arguments and follow the same protocol; `evm2-jit` reports the wait as `drain_ms`. The `revm` runner reads an empty account as absent (EIP-161), which `CacheDB` alone does not: without it mainnet 26,494,255 transaction 197 replays 12,500 gas short.
+
 ## PGO and BOLT builds
 
 Both Guillotine and `evm2` compile optimized by default (`ReleaseFast` + Fat-LTO + native CPU crypto for Guillotine benchmark steps; Fat-LTO + nightly TCO + `mimalloc` + tuned `RuntimeTuning` for `evm2`).

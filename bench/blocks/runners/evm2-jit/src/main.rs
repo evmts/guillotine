@@ -31,8 +31,7 @@ use evm2_jit_runtime::{
     runtime::{JitBackend, RuntimeConfig, RuntimeTuning},
 };
 use replay::{Account, Block, Bundle, Replay, Result, Slot, Transaction};
-use std::rc::Rc;
-use std::time::Duration;
+use std::{collections::HashMap, rc::Rc, time::Duration};
 
 static BACKEND: std::sync::Mutex<Option<JitBackend>> = std::sync::Mutex::new(None);
 
@@ -94,6 +93,27 @@ fn jit_backend() -> JitBackend {
         JitBackend::new(config).expect("jit backend")
     })
     .clone()
+}
+
+/// Blocks until the JIT backend has no queued lookup events, control commands or in-flight
+/// compiles, observed idle for 2 ms in a row (longer than the 1 ms default event-drain tick, so an
+/// event popped but not yet dispatched cannot read as idle). evm2-jit has no wait-for-idle API;
+/// this polls its stats.
+fn wait_jit_idle() {
+    let Some(backend) = BACKEND.lock().unwrap().clone() else { return };
+    let mut idle_since: Option<std::time::Instant> = None;
+    loop {
+        let s = backend.stats();
+        if s.pending_jobs == 0 && s.events_queued == 0 && s.command_queue_len == 0 {
+            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= Duration::from_millis(2) {
+                return;
+            }
+        } else {
+            idle_since = None;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
 }
 
 pub fn on_pass_end(pass_idx: usize) {
@@ -241,6 +261,19 @@ fn prepare_tx(tx: &Transaction) -> Result<RecoveredTxEnvelope> {
     Ok(Recovered::new_unchecked(envelope, tx.from))
 }
 
+/// Stream mode: bytecode objects (and the analysis cached inside them) persist across bundles,
+/// keyed by code hash, like a node's code cache.
+fn cached_bytecodes(raw_codes: &[Bytes], cache: &mut HashMap<B256, Bytecode>) -> Rc<[(B256, Bytecode)]> {
+    raw_codes
+        .iter()
+        .map(|raw| {
+            let code = Bytecode::from_stored(raw.clone());
+            let hash = code.hash_slow();
+            (hash, cache.entry(hash).or_insert(code).clone())
+        })
+        .collect()
+}
+
 fn bytecodes(raw_codes: &[Bytes]) -> Rc<[(B256, Bytecode)]> {
     raw_codes
         .iter()
@@ -255,6 +288,7 @@ struct Engine {
     evm: Evm<'static, BaseEvmTypes>,
     blocks: Rc<[PreparedBlock]>,
     codes: Rc<[(B256, Bytecode)]>,
+    jit: bool,
 }
 
 impl Engine {
@@ -343,16 +377,28 @@ impl Replay for Engine {
         self.system_call(replay::CONSOLIDATION_QUEUE, Bytes::new(), true)?;
         Ok(())
     }
+
+    fn drain_background(&mut self) {
+        if self.jit {
+            wait_jit_idle();
+        }
+    }
 }
 
-fn prepare(bundle: &Bundle) -> Result<impl FnMut(bool) -> Engine + use<>> {
+fn prepare(
+    bundle: &Bundle,
+    code_cache: Option<&mut HashMap<B256, Bytecode>>,
+) -> Result<impl FnMut(bool) -> Engine + use<>> {
     let blocks: Rc<[PreparedBlock]> = bundle
         .blocks
         .iter()
         .map(prepare_block)
         .collect::<Result<_>>()?;
     let discovery_codes = bytecodes(&bundle.codes);
-    let timed_codes = bytecodes(&bundle.codes);
+    let timed_codes = match code_cache {
+        Some(cache) => cached_bytecodes(&bundle.codes, cache),
+        None => bytecodes(&bundle.codes),
+    };
     let ancestors: Vec<(U256, B256)> = bundle
         .ancestor_hashes
         .iter()
@@ -383,13 +429,15 @@ fn prepare(bundle: &Bundle) -> Result<impl FnMut(bool) -> Engine + use<>> {
             evm
         };
         // Discovery runs on the interpreter so the first timed pass pays every JIT compile.
-        if !discovery && !disable_jit {
+        let jit = !discovery && !disable_jit;
+        if jit {
             evm.set_interpreter_runner(JitInterpreterRunner::new(jit_backend()));
         }
         Engine {
             evm,
             blocks: Rc::clone(&blocks),
             codes: Rc::clone(if discovery { &discovery_codes } else { &timed_codes }),
+            jit,
         }
     })
 }
@@ -412,7 +460,9 @@ fn main() -> Result<()> {
             assert!(alloy_primitives::utils::init_keccak_cache(1usize << log2));
         }
     }
-    let result = replay::run("evm2", prepare);
+    // Stream mode's persistent bytecode cache; single-bundle mode never touches it.
+    let mut code_cache = HashMap::new();
+    let result = replay::run("evm2", |bundle, stream| prepare(bundle, stream.then_some(&mut code_cache)));
     if let Some(backend) = BACKEND.lock().unwrap().take() {
         eprintln!("jit stats: {:?}", backend.stats());
         drop(backend);
