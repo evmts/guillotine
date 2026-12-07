@@ -307,6 +307,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun scripts/copy-native.ts
+          bun scripts/stage-prebuild.ts
           bun run build
           bun run typecheck
           bun test
@@ -318,8 +319,10 @@ jobs:
         run: |
           set -euo pipefail
           tarball_name=$(npm pack ./sdks/typescript --pack-destination /tmp | tail -n 1)
-          trap 'rm -f "/tmp/$tarball_name"' EXIT
-          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name"
+          target=$(node -p 'process.platform + "-" + process.arch + (process.platform === "linux" ? "-gnu" : "")')
+          platform_tarball=$(npm pack "./sdks/typescript/npm/$target" --ignore-scripts --pack-destination /tmp | tail -n 1)
+          trap 'rm -f "/tmp/$tarball_name" "/tmp/$platform_tarball"' EXIT
+          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name" "/tmp/$platform_tarball"
 
   # Keep macOS to a single hosted runner per CI run so it never queues out under
   # GitHub's macOS arm64 concurrency cap; Linux runs SDKs in parallel.
@@ -386,6 +389,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun scripts/copy-native.ts
+          bun scripts/stage-prebuild.ts
           bun run build
           bun run typecheck
           bun test
@@ -397,8 +401,10 @@ jobs:
         run: |
           set -euo pipefail
           tarball_name=$(npm pack ./sdks/typescript --pack-destination /tmp | tail -n 1)
-          trap 'rm -f "/tmp/$tarball_name"' EXIT
-          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name"
+          target=$(node -p 'process.platform + "-" + process.arch + (process.platform === "linux" ? "-gnu" : "")')
+          platform_tarball=$(npm pack "./sdks/typescript/npm/$target" --ignore-scripts --pack-destination /tmp | tail -n 1)
+          trap 'rm -f "/tmp/$tarball_name" "/tmp/$platform_tarball"' EXIT
+          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name" "/tmp/$platform_tarball"
 
   # Linux Debug compiles the opcode suite in five bounded shards (omitting DWARF
   # while retaining all Debug safety checks) so each runner stays well below

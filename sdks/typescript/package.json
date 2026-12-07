@@ -41,7 +41,6 @@
 	"types": "./dist/index.d.ts",
 	"files": [
 		"dist",
-		"prebuilds",
 		"README.md"
 	],
 	"engines": {
@@ -50,19 +49,21 @@
 	},
 	"scripts": {
 		"build": "tsup",
-		"build:native": "cd ../.. && zig build shared napi -Doptimize=ReleaseFast -Dstrip=true && cd sdks/typescript && bun scripts/copy-native.ts",
+		"build:native": "cd ../.. && zig build shared napi -Doptimize=ReleaseFast -Dstrip=true && cd sdks/typescript && bun scripts/copy-native.ts && bun scripts/stage-prebuild.ts",
 		"clean": "rm -rf dist prebuilds",
 		"format": "biome format . --write",
 		"lint": "biome check .",
 		"lint:package": "publint --strict && attw --pack --profile esm-only",
-		"prepublishOnly": "bun run build:native && bun run build && bun run typecheck && bun test && npm run test:node && bun run lint:package",
+		"prepublishOnly": "bun run build && bun run typecheck && bun run lint:package",
 		"test": "bun test",
 		"test:node": "node --test test/node.e2e.mjs",
 		"test:napi": "bun test ./test/napi-backend.parity.ts",
 		"test:coverage": "bun test --coverage",
 		"test:fuzz": "bun test test/fuzz/",
 		"fuzz": "bun --preload ./test/setup.ts test/fuzz/campaign.ts",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"sync-prebuild-versions": "bun scripts/sync-prebuild-versions.ts",
+		"stage-prebuild": "bun scripts/stage-prebuild.ts"
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "^0.18.5",
@@ -77,5 +78,12 @@
 	},
 	"dependencies": {
 		"@noble/hashes": "1.8.0"
+	},
+	"optionalDependencies": {
+		"@tevm/guillotine-darwin-arm64": "0.1.1",
+		"@tevm/guillotine-darwin-x64": "0.1.1",
+		"@tevm/guillotine-linux-x64-gnu": "0.1.1",
+		"@tevm/guillotine-linux-arm64-gnu": "0.1.1",
+		"@tevm/guillotine-win32-x64-msvc": "0.1.1"
 	}
 }

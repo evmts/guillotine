@@ -1,21 +1,8 @@
 name: Release & Docs Publish
 
-# Automated release and documentation publishing when changes land on `main`
-# (mirrored from Smithers Cloud) or when a `v*` tag is pushed:
-#
-# 1. Version bump on `main` (or `v*` tag): builds C FFI shared libraries and
-#    Node-API native addons (`guillotine.node`) on macOS arm64 and Linux x86_64
-#    (glibc >= 2.28), packs `@tevm/guillotine` once, smoke-tests that exact
-#    tarball in clean consumer projects on both platforms (Node 20 + Bun N-API
-#    + Bun FFI + native JIT), then creates the GitHub Release with
-#    libguillotine_ffi.so, libguillotine_ffi.dylib, guillotine.h and
-#    SHA256SUMS.txt, and publishes the tested tarball to npm with provenance.
-# 2. Docs, wiki, audit, or factory changes on `main` (or `v*` tag): rebuilds
-#    docs/public/wiki.html, docs/public/audit.html, and Vocs docs (including
-#    llms.txt), deploys to Vercel when VERCEL_TOKEN is configured, and pushes
-#    fresh feeds to Smithers Cloud when SMITHERS_FEED_KEY is configured.
-# 3. `workflow_dispatch` lets maintainers force a docs deploy or run a full
-#    release dry-run (build + pack + cross-platform tarball smoke) on demand.
+# Build platform npm packages and C/EVMC bundles, smoke-test the packed artifacts,
+# then publish optional dependencies before the JavaScript package using npm OIDC.
+# Windows MSVC is explicitly gated: vendored Voltaire currently forces GNU Rust.
 
 on:
   push:
@@ -129,16 +116,26 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-14
             platform: darwin-arm64
             machine: arm64
             shared: libguillotine_ffi.dylib
             zig_target: ''
-          - os: ubuntu-latest
-            platform: linux-x64
+          - os: ubuntu-24.04
+            platform: linux-x64-gnu
             machine: x86_64
             shared: libguillotine_ffi.so
             zig_target: x86_64-linux-gnu.2.28
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64-gnu
+            machine: aarch64
+            shared: libguillotine_ffi.so
+            zig_target: aarch64-linux-gnu.2.28
+          - os: macos-15-intel
+            platform: darwin-x64
+            machine: x86_64
+            shared: libguillotine_ffi.dylib
+            zig_target: ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
@@ -147,6 +144,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       VERSION: ${{ needs.plan.outputs.version }}
       ZIG_TARGET: ${{ matrix.zig_target }}
+      GUILLOTINE_PORTABLE_RUST: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -178,6 +176,9 @@ jobs:
           done
           echo "::error::No installed Xcode has a macOS SDK that Zig 0.17.1 can link against." >&2
           exit 1
+      - name: Install Linux linker dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libunwind-dev
       - name: Runner architecture is ${{ matrix.machine }}
         shell: bash
         run: |
@@ -186,14 +187,14 @@ jobs:
           cargo --version
           uname -sm
           test "$(uname -m)" = "${{ matrix.machine }}"
-      - name: Build the C shared library and Node addon (ReleaseSafe, stripped)
+      - name: Build C, EVMC, Node-API and bundled static libraries (ReleaseFast, stripped)
         shell: bash
         run: |
           set -euo pipefail
           if [ -n "$ZIG_TARGET" ]; then
-            zig build shared napi -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dtarget="$ZIG_TARGET"
+            zig build shared napi evmc bundle-static -j1 -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$ZIG_TARGET"
           else
-            zig build shared napi -j1 -Doptimize=ReleaseSafe -Dstrip=true
+            zig build shared napi evmc bundle-static -j1 -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true
           fi
       - name: glibc symbol versions stay at or below 2.28
         if: runner.os == 'Linux'
@@ -202,11 +203,13 @@ jobs:
           SHARED: ${{ matrix.shared }}
         run: |
           set -euo pipefail
-          for binary in "zig-out/lib/$SHARED" zig-out/lib/guillotine.node; do
+          for binary in "zig-out/lib/$SHARED" zig-out/lib/guillotine.node zig-out/lib/libguillotine_evmc.so; do
             newest="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
             echo "$binary: newest GLIBC symbol version $newest"
             test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = "2.28"
           done
+      - name: Verify standalone static linking
+        run: bash scripts/test-static-bundle.sh
       - name: C SDK tests
         run: make -f sdks/c/Makefile -o build-core test
       - name: Setup Node.js
@@ -222,17 +225,53 @@ jobs:
           set -euo pipefail
           bun install --frozen-lockfile
           bun scripts/copy-native.ts
-          test -s "prebuilds/${{ matrix.platform }}/${{ matrix.shared }}"
-          test -s "prebuilds/${{ matrix.platform }}/guillotine.node"
+          bun scripts/sync-prebuild-versions.ts --check
+          bun scripts/stage-prebuild.ts "${{ matrix.platform }}"
+          test -s "npm/${{ matrix.platform }}/${{ matrix.shared }}"
+          test -s "npm/${{ matrix.platform }}/guillotine.node"
           bun run build
-          GUILLOTINE_LIB_PATH="$PWD/prebuilds/${{ matrix.platform }}/${{ matrix.shared }}" bun test
-          GUILLOTINE_NAPI_PATH="$PWD/prebuilds/${{ matrix.platform }}/guillotine.node" npm run test:node
+          GUILLOTINE_LIB_PATH="$PWD/npm/${{ matrix.platform }}/${{ matrix.shared }}" bun test
+          GUILLOTINE_NAPI_PATH="$PWD/npm/${{ matrix.platform }}/guillotine.node" npm run test:node
       - name: Upload the ${{ matrix.platform }} native prebuilds
         uses: actions/upload-artifact@v7
         with:
           name: prebuild-${{ matrix.platform }}
-          path: sdks/typescript/prebuilds/${{ matrix.platform }}/
+          path: sdks/typescript/npm/${{ matrix.platform }}/
           if-no-files-found: error
+
+      - name: Bundle C and EVMC release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/guillotine-${{ matrix.platform }}"
+          mkdir -p "$bundle"
+          cp zig-out/lib/guillotine.node zig-out/lib/libguillotine_ffi.* zig-out/lib/libguillotine_evmc.* zig-out/lib/libguillotine_ffi_bundle.a "$bundle/"
+          cp sdks/c/include/guillotine.h sdks/c/include/evmc_guillotine.h "$bundle/"
+          python3 scripts/prebuild-checksums.py "$bundle"
+          tar -czf "$RUNNER_TEMP/guillotine-${{ matrix.platform }}.tar.gz" -C "$bundle" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.platform }}
+          path: ${{ runner.temp }}/guillotine-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  windows-constraint:
+    name: Verify Windows MSVC release constraint
+    needs: plan
+    if: ${{ needs.plan.outputs.should_release == 'true' }}
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Do not publish GNU Rust archives as MSVC binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q 'force GNU toolchain' lib/voltaire/lib/build.zig
+          echo "::notice::Windows MSVC binaries are unavailable while Voltaire forces GNU Rust. Use WSL2. Remove this constraint gate and add a tested native build before publishing win32-x64-msvc."
 
   verify-release:
     name: Release verification gate (check + core + JIT + EEST)
@@ -256,7 +295,7 @@ jobs:
         with:
           version: 0.17.1
       - name: Static checks, memory audit, C ABI parity, and workflow hygiene
-        run: zig build check
+        run: zig build check check-memory-audit
       - name: Core unit, opcode, JIT, precompile, chain, layer2, and integration suites (ReleaseSafe)
         run: |
           set -euo pipefail
@@ -291,7 +330,7 @@ jobs:
 
   pack:
     name: Pack @tevm/guillotine
-    needs: [plan, build, verify-release]
+    needs: [plan, build, verify-release, windows-constraint]
     if: ${{ needs.plan.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -306,18 +345,14 @@ jobs:
         with:
           pattern: prebuild-*
           path: artifacts/prebuilds
-      - name: Combine prebuilds into sdks/typescript/prebuilds
+      - name: Stage all platform packages
         shell: bash
         run: |
           set -euo pipefail
-          for platform in darwin-arm64 linux-x64; do
-            mkdir -p "sdks/typescript/prebuilds/$platform"
-            cp "artifacts/prebuilds/prebuild-$platform/"* "sdks/typescript/prebuilds/$platform/"
-            test -s "sdks/typescript/prebuilds/$platform/guillotine.node"
+          for platform in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
+            cp artifacts/prebuilds/prebuild-$platform/* "sdks/typescript/npm/$platform/"
+            test -s "sdks/typescript/npm/$platform/guillotine.node"
           done
-          test -s sdks/typescript/prebuilds/darwin-arm64/libguillotine_ffi.dylib
-          test -s sdks/typescript/prebuilds/linux-x64/libguillotine_ffi.so
-          ls -l sdks/typescript/prebuilds/*
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
       - name: Setup Node for npm
@@ -330,12 +365,18 @@ jobs:
           bun install --frozen-lockfile
           bun run build
           bun run typecheck
-          GUILLOTINE_LIB_PATH="$PWD/prebuilds/linux-x64/libguillotine_ffi.so" bun test
-          GUILLOTINE_NAPI_PATH="$PWD/prebuilds/linux-x64/guillotine.node" npm run test:node
+          GUILLOTINE_LIB_PATH="$PWD/npm/linux-x64-gnu/libguillotine_ffi.so" bun test
+          GUILLOTINE_NAPI_PATH="$PWD/npm/linux-x64-gnu/guillotine.node" npm run test:node
           bun run lint:package
       - name: Pack the release tarball
         working-directory: sdks/typescript
-        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+        run: |
+          set -euo pipefail
+          bun scripts/sync-prebuild-versions.ts --check
+          for platform in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
+            npm pack "./npm/$platform" --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          done
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP" 
       - uses: actions/upload-artifact@v7
         with:
           name: npm-tarball
@@ -348,7 +389,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        include:
+          - os: macos-14
+            platform: darwin-arm64
+          - os: macos-15-intel
+            platform: darwin-x64
+          - os: ubuntu-24.04
+            platform: linux-x64-gnu
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64-gnu
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     permissions:
@@ -366,7 +415,7 @@ jobs:
           node-version: 20
       - uses: oven-sh/setup-bun@v2
       - name: Exercise Node-API and Bun FFI from an empty consumer project
-        run: bash sdks/typescript/scripts/test-tarball.sh "$RUNNER_TEMP"/packed/*.tgz
+        run: bash sdks/typescript/scripts/test-tarball.sh "$RUNNER_TEMP"/packed/tevm-guillotine-[0-9]*.tgz "$RUNNER_TEMP"/packed/tevm-guillotine-${{ matrix.platform }}-*.tgz
 
   github-release:
     name: GitHub Release
@@ -385,22 +434,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Download shared libraries
+      - name: Download native bundles
         uses: actions/download-artifact@v8
         with:
-          pattern: prebuild-*
-          path: artifacts/prebuilds
-      - name: Collect release assets and write SHA256SUMS.txt
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          cp artifacts/prebuilds/prebuild-darwin-arm64/libguillotine_ffi.dylib release/
-          cp artifacts/prebuilds/prebuild-linux-x64/libguillotine_ffi.so release/
-          cp sdks/c/include/guillotine.h release/
-          (cd release && sha256sum libguillotine_ffi.so libguillotine_ffi.dylib guillotine.h > SHA256SUMS.txt)
-          cat release/SHA256SUMS.txt
-          ls -l release
+          pattern: native-*
+          path: release
+          merge-multiple: true
+      - name: Write archive checksums
+        run: python3 scripts/prebuild-checksums.py release
       - name: Upload release assets (workflow artifact)
         uses: actions/upload-artifact@v7
         with:
@@ -448,10 +489,7 @@ jobs:
             "${target_args[@]}" \
             --title "Guillotine $TAG" \
             --notes-file notes.md \
-            release/libguillotine_ffi.so \
-            release/libguillotine_ffi.dylib \
-            release/guillotine.h \
-            release/SHA256SUMS.txt
+            release/*
 
   npm:
     name: Publish tested tarball
@@ -473,20 +511,17 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Publish @tevm/guillotine to npm
-        working-directory: sdks/typescript
+      - name: Publish platform packages before @tevm/guillotine (OIDC)
+        shell: bash
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_USERCONFIG: /dev/null
         run: |
           set -euo pipefail
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            env "npm_config_//registry.npmjs.org/:_authToken=$NPM_TOKEN" \
-              npm publish "$RUNNER_TEMP"/packed/*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
-          else
-            # Pure npm OIDC Trusted Publishing (requires Node 24 / npm >= 11.5.1 and no blank _authToken in .npmrc).
-            NPM_CONFIG_USERCONFIG=/dev/null env -u NODE_AUTH_TOKEN -u NPM_TOKEN \
-              npm publish "$RUNNER_TEMP"/packed/*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
-          fi
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          for platform in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
+            npm publish "$RUNNER_TEMP"/packed/tevm-guillotine-$platform-*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
+          done
+          npm publish "$RUNNER_TEMP"/packed/tevm-guillotine-[0-9]*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
 
   docs-publish:
     name: Build & Publish Docs, Audit & Wiki

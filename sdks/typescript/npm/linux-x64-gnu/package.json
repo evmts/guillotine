@@ -1,0 +1,35 @@
+{
+  "name": "@tevm/guillotine-linux-x64-gnu",
+  "version": "0.1.1",
+  "description": "Guillotine native binaries for linux-x64-gnu",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "*.node",
+    "*.dylib",
+    "*.so",
+    "*.dll",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./guillotine.node": "./guillotine.node",
+    "./libguillotine_ffi.so": "./libguillotine_ffi.so"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evmts/guillotine.git",
+    "directory": "sdks/typescript/npm/linux-x64-gnu"
+  },
+  "libc": [
+    "glibc"
+  ]
+}

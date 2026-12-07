@@ -16,12 +16,22 @@ npm install @tevm/guillotine
 bun add @tevm/guillotine
 ```
 
+The matching optional platform package supplies the binaries: no Zig, Rust, or
+node-gyp is needed. Prebuilds cover macOS arm64/x64 and Linux glibc arm64/x64.
+Linux requires glibc >= 2.28 and the system libunwind runtime. Keep optional
+dependencies enabled (npm install --include=optional).
+
+Windows MSVC and Alpine/musl prebuilds are not published. The vendored Windows
+crypto build currently forces GNU Rust ABI; Windows users can use WSL2.
+
 The package resolves the native binary in order:
 
 1. `GuillotineEvm.create(block, { libraryPath })`
 2. `GUILLOTINE_NAPI_PATH` (for `guillotine.node`)
 3. `GUILLOTINE_LIB_PATH` (for `libguillotine_ffi.<dylib|so|dll>` on Bun)
-4. `prebuilds/<platform>-<arch>/guillotine.node` (or `libguillotine_ffi.<dylib|so|dll>`)
+4. Installed `@tevm/guillotine-<platform>-<arch>[-gnu|-msvc]` optional package
+5. Local `prebuilds/<platform>-<arch>/`
+6. Repository `zig-out/lib/`
 
 ## Use
 
@@ -131,7 +141,7 @@ bun run test:napi      # the Node-API addon under Bun: tiers and parallel blocks
 bun run lint:package   # publint --strict + attw
 ```
 
-`bun run build:native` builds both `libguillotine_ffi` and `guillotine.node` in ReleaseFast and copies them into `prebuilds/<platform>-<arch>/`.
+`bun run build:native` builds both `libguillotine_ffi` and `guillotine.node` in ReleaseFast and copies them into `prebuilds/<platform>-<arch>/` and the matching `npm/<target>/` package.
 
 ## License
 

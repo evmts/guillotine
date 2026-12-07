@@ -2,3 +2,8 @@ prebuilds/
 dist/
 *.tsbuildinfo
 !bun.lock
+
+npm/**/*.node
+npm/**/*.dylib
+npm/**/*.so
+npm/**/*.dll

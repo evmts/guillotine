@@ -275,11 +275,12 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 
 		const h = asPointer(handle)
 		let resultPtr: Pointer | null
+		const previousPins = activeFfiPins
 		activeFfiPins = [inputBuf, block]
 		try {
 			resultPtr = toPointer(isSimulate ? sym.guillotine_simulate(h, block) : sym.guillotine_call(h, block))
 		} finally {
-			activeFfiPins = null
+			activeFfiPins = previousPins
 		}
 		if (resultPtr === null) return null
 		try {
@@ -409,11 +410,12 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 			buf[224] = disableBalanceCheck ? 1 : 0
 
 			let resultPtr: Pointer | null
+			const previousPins = activeFfiPins
 			activeFfiPins = [inputBuf, buf]
 			try {
 				resultPtr = toPointer(sym.guillotine_execute_tx(asPointer(handle), buf))
 			} finally {
-				activeFfiPins = null
+				activeFfiPins = previousPins
 			}
 			if (resultPtr === null) return null
 			try {
@@ -461,6 +463,7 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 				txs.fill(0, base + TX_PARAMS_SIZE, base + BLOCK_TX_SIZE)
 			})
 			let resultPtr: Pointer | null
+			const previousPins = activeFfiPins
 			activeFfiPins = [txs, inputs]
 			try {
 				resultPtr = toPointer(
@@ -472,7 +475,7 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 					),
 				)
 			} finally {
-				activeFfiPins = null
+				activeFfiPins = previousPins
 			}
 			if (resultPtr === null) return null
 			try {

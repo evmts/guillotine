@@ -161,6 +161,32 @@ pub fn build(b: *std.Build) void {
     const static_lib_step = b.step("static", "Build static library for FFI");
     static_lib_step.dependOn(&b.addInstallArtifact(static_lib, .{}).step);
 
+    const bundle_step = b.step("bundle-static", "Build a self-contained C FFI static archive (macOS/Linux)");
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+        // Flatten exact dependency outputs; never select archives by searching a cache.
+        const bundle = b.addSystemCommand(&.{"bash"});
+        bundle.addFileArg(b.path("scripts/bundle-static-lib.sh"));
+        const bundled = bundle.addOutputFileArg("libguillotine_ffi_bundle.a");
+        bundle.addFileArg(static_lib.getEmittedBin());
+        bundle.addFileArg(primitives_dep.artifact("blst").getEmittedBin());
+        bundle.addFileArg(primitives_dep.artifact("c-kzg-4844").getEmittedBin());
+        // Voltaire installs static and dynamic artifacts with the same name.
+        for (primitives_dep.builder.install_tls.step.dependencies.items) |step| {
+            const install = step.cast(std.Build.Step.InstallArtifact) orelse continue;
+            const artifact = install.artifact;
+            if (!std.mem.eql(u8, artifact.name, "primitives_c") or artifact.linkage != .static) continue;
+            for (artifact.root_module.link_objects.items) |object| {
+                switch (object) {
+                    .static_path => |path| bundle.addFileArg(path),
+                    else => {},
+                }
+            }
+        }
+        bundle_step.dependOn(&b.addInstallFileWithDir(bundled, .lib, "libguillotine_ffi_bundle.a").step);
+    } else {
+        bundle_step.dependOn(&b.addFail("bundle-static requires macOS or Linux").step);
+    }
+
     // EVMC ABI v12 shared library (`libguillotine_evmc`) for drop-in client integration
     // (Erigon, Nethermind, Silkworm, Besu, evmc-vmtester).
     const evmc_mod = b.createModule(.{

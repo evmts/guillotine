@@ -5,104 +5,82 @@ description: How a v* tag builds the C FFI libraries, creates the GitHub Release
 
 # Publishing and releases
 
-One semver tag publishes four surfaces:
+A release publishes the JavaScript SDK, separate native npm packages, and
+architecture-qualified C/EVMC archives. Installing the SDK never invokes Zig,
+Cargo, node-gyp, or an install script.
 
-| Surface | Artifact | Trigger |
+## Supported prebuilds
+
+| Runner | npm package suffix | Native archive |
 | --- | --- | --- |
-| GitHub Releases | `libguillotine_ffi.so`, `libguillotine_ffi.dylib`, `guillotine.h`, `SHA256SUMS.txt` | Push to `main` with a new untagged version + `CHANGELOG.md` entry, or push tag `v*` |
-| npm (`@tevm/guillotine`) | ESM package with `darwin-arm64` and `linux-x64` prebuilds, signed with npm OIDC provenance | Same release trigger (pure OIDC Trusted Publishing on Node 24, or `NPM_TOKEN` fallback) |
-| Zig package | Source archive `refs/tags/v<version>.tar.gz` for `zig fetch --save` | GitHub Release tag `v<version>` |
-| Docs (`guillotine.tevm.sh`) | Vocs site (incl. `llms.txt`), `wiki.html`, `audit.html` | Push to `main` touching docs/wiki/audit/factory/changelog, or `v*` tag, or `workflow_dispatch` |
+| macos-14 | darwin-arm64 | guillotine-darwin-arm64.tar.gz |
+| macos-15-intel | darwin-x64 | guillotine-darwin-x64.tar.gz |
+| ubuntu-24.04 | linux-x64-gnu | guillotine-linux-x64-gnu.tar.gz |
+| ubuntu-24.04-arm | linux-arm64-gnu | guillotine-linux-arm64-gnu.tar.gz |
 
-## Release assets
+Every npm package is named `@tevm/guillotine-<suffix>` and has the same exact
+version as @tevm/guillotine. Linux packages require glibc >= 2.28. The Ubuntu 24.04 build jobs check
+symbol requirements for all shared binaries.
+musl/Alpine is unsupported. Release CI sets Zig to the baseline CPU and
+GUILLOTINE_PORTABLE_RUST=1 so binaries do not assume runner-specific CPU features.
 
-| Asset | Contents |
-| --- | --- |
-| `libguillotine_ffi.so` | C FFI shared library, Linux x86_64, glibc >= 2.28 |
-| `libguillotine_ffi.dylib` | C FFI shared library, macOS arm64 |
-| `guillotine.h` | C header (`sdks/c/include/guillotine.h`) |
-| `SHA256SUMS.txt` | SHA-256 checksums of the three files above |
+The win32-x64-msvc manifest is reserved but **not published**. Voltaire's
+vendored build explicitly forces the GNU Rust target on Windows; these archives
+cannot be represented as tested MSVC artifacts. A windows-latest constraint
+job checks that limitation. Use WSL2 until the dependency ABI and native loader
+have been validated on Windows. Do not publish an empty platform package.
 
-Verify a download:
+Each native archive contains guillotine.node, libguillotine_ffi,
+libguillotine_evmc, libguillotine_ffi_bundle.a, guillotine.h,
+evmc_guillotine.h, and SHA256SUMS.txt. Shared libraries use the host
+extension (.dylib or .so). The release also includes checksums for the compressed
+archives. Verify with `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux
+or `shasum -a 256 -c SHA256SUMS.txt --ignore-missing` on macOS before extracting,
+then verify the contents.
 
-```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing        # Linux
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing    # macOS
-```
-
-The static archive (`zig build static`) is not a release asset. It does not
-bundle `libblst`, `libcrypto_wrappers` or `libckzg`, so a consumer cannot link
-it alone.
+The static bundle includes the core and crypto dependency objects. Consumers
+need a C linker and platform system libraries, but no Zig or Rust installation.
+The unbundled `zig build static` output remains available for advanced builds.
 
 ## Cutting a release
 
-1. Set the same version in `build.zig.zon` (`.version`) and
-   `sdks/typescript/package.json` (`"version"`), without a leading `v`.
-2. Add a `## [<version>] - <date>` section to `CHANGELOG.md`. The release
-   workflow uses that section as the GitHub Release notes; without it, GitHub
-   generates notes.
-3. Land the change on `main` (which triggers `.github/workflows/release.yml`
-   automatically when `v<version>` does not exist yet), or push tag `v<version>`.
+1. Set the same version in build.zig.zon and sdks/typescript/package.json.
+2. Run `bun sdks/typescript/scripts/sync-prebuild-versions.ts` and refresh
+   sdks/typescript/bun.lock. CI checks exact version parity.
+3. Add the matching version section in CHANGELOG.md.
+4. Land on main or push a matching version tag. A workflow dispatch with
+   run_release_build enabled exercises build, pack and smoke without publishing.
 
-Run `workflow_dispatch` on the Release workflow with `run_release_build: true`
-to rehearse: it runs every build and test, packs the npm tarball, uploads the
-release assets as a workflow artifact, and publishes nothing. Set
-`force_docs_deploy: true` to force a docs, wiki, and Lighthouse audit rebuild.
+To stage a local build from the repository root, run
+`zig build shared napi evmc bundle-static -Doptimize=ReleaseFast -Dstrip=true`,
+then `bun sdks/typescript/scripts/stage-prebuild.ts darwin-arm64`.
+The staging script accepts an optional second argument naming a directory of
+native binaries. Only stage binaries built for the named target.
 
-## Release workflow (`.github/workflows/release.yml`)
+## Verification and publishing order
 
-The workflow sets `permissions: {}` at the top level. Each job requests only
-what it needs.
+The release matrix runs C and TypeScript suites, builds the ESM SDK, packs all
+platform packages, and tests the exact parent and matching platform tarballs in
+empty consumer projects on all four supported runners. These smoke tests run
+Node-API, Bun Node-API, Bun FFI and native JIT without a local build fallback.
+The independent release gate runs static checks, the memory audit, core suites,
+and the pinned EEST corpus.
 
-### 1. `plan`
+The publish job uses Node 24 and npm OIDC Trusted Publishing with
+id-token: write. It publishes the four tested platform tarballs first and
+only then publishes the parent tarball. There is no token fallback.
+Configure a trusted publisher for **each** package on npm: organization
+evmts, repository guillotine, workflow release.yml, permitting direct
+publishing. New package names require registry setup before the first release;
+this repository does not configure npm account permissions.
+See [npm's trusted publisher setup](https://docs.npmjs.com/trusted-publishers/).
 
-`contents: read`. Fails unless `build.zig.zon` and `sdks/typescript/package.json`
-agree (and match the tag name on `refs/tags/v*`), then computes whether to run
-the release build/publish jobs and/or `docs-publish`.
+A partially published version must be reconciled before rerunning publication:
+npm versions are immutable. Do not replace an existing tarball or bypass smoke
+verification.
 
-### 2. `build` (matrix)
-
-`contents: read`. Builds with stock Zig 0.17.1 and recursive submodules:
-
-| Runner | Platform | Build command | Library |
-| --- | --- | --- | --- |
-| `macos-latest` (arm64) | `darwin-arm64` | `zig build shared -Doptimize=ReleaseFast -Dstrip=true` | `libguillotine_ffi.dylib` |
-| `ubuntu-latest` (x86_64) | `linux-x64` | `zig build shared -Doptimize=ReleaseFast -Dstrip=true -Dtarget=x86_64-linux-gnu.2.28` | `libguillotine_ffi.so` |
-
-The Linux leg targets glibc 2.28 so the library loads on older distributions,
-then checks with `objdump -T` that no symbol needs a newer glibc. The macOS leg
-first runs the same Xcode SDK probe as `.github/workflows/ci.yml`. Each leg runs
-the C SDK tests and the TypeScript SDK tests against the library it built, then
-uploads the library as a workflow artifact.
-
-### 3. `github-release`
-
-`contents: write`; the only job that can write to the repository. It downloads
-both libraries, copies `sdks/c/include/guillotine.h`, writes `SHA256SUMS.txt`
-with `sha256sum`, extracts the version's `CHANGELOG.md` section, and creates the
-GitHub Release (skipping safely if the tag already has a release).
-
-### 4. `npm`
-
-`contents: read` and `id-token: write`; the OIDC token signs
-[npm provenance](https://docs.npmjs.com/generating-provenance-statements).
-
-1. Combines both prebuilds into `sdks/typescript/prebuilds/`.
-2. Runs `bun run build`, `bun run typecheck`, `bun test`, and
-   `bun run lint:package`, then `npm pack --dry-run --ignore-scripts`.
-3. Publishes `@tevm/guillotine` with `--provenance --access public --ignore-scripts`
-   using `NPM_TOKEN` when configured, or pure **npm OIDC Trusted Publishing**
-   (Node 24 / npm ≥ 11.5.1, with `NPM_CONFIG_USERCONFIG=/dev/null`) when
-   `NPM_TOKEN` is unset.
-
-### 5. `docs-publish`
-
-`contents: read`. Verifies `.smithers/wiki/build-feed.mjs --write --check` and
-`.smithers/reports/audit.mjs --check`, builds the Vocs site (verifying
-`dist/public/llms.txt`, `audit.html`, and `wiki.html`), deploys to Vercel when
-`VERCEL_TOKEN` is configured (falling back to Vercel Git integration otherwise),
-and pushes fresh wiki/audit feeds to Smithers Cloud when `SMITHERS_FEED_KEY` is
-set.
+The docs job builds Vocs and the wiki/audit feeds, deploying through the
+configured Vercel and Smithers integrations.
 
 ## Zig package
 

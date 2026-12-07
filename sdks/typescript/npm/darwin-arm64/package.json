@@ -1,0 +1,32 @@
+{
+  "name": "@tevm/guillotine-darwin-arm64",
+  "version": "0.1.1",
+  "description": "Guillotine native binaries for darwin-arm64",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "*.node",
+    "*.dylib",
+    "*.so",
+    "*.dll",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./guillotine.node": "./guillotine.node",
+    "./libguillotine_ffi.dylib": "./libguillotine_ffi.dylib"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evmts/guillotine.git",
+    "directory": "sdks/typescript/npm/darwin-arm64"
+  }
+}

@@ -30,16 +30,17 @@ Build a linkable library first:
 zig build shared    # dynamic library for FFI (`libguillotine_ffi`)
 zig build napi      # zero-node-gyp Node-API addon (`guillotine.node`)
 zig build evmc      # EVMC ABI v12 shared library (`libguillotine_evmc`)
-zig build static    # static library; links only with extra archives, see below
+zig build bundle-static # self-contained static library (macOS/Linux)
 ```
 
-All four install to `zig-out/lib/`: `libguillotine_ffi.dylib` on macOS or
-`libguillotine_ffi.so` on Linux, `guillotine.node`, `libguillotine_evmc.{dylib,so}`,
-and `libguillotine_ffi_static.a`. Releases ship `libguillotine_ffi.so`
-(x86_64, glibc >= 2.28), `libguillotine_ffi.dylib` (arm64), `guillotine.h`, and
-`SHA256SUMS.txt` on [GitHub Releases](https://github.com/evmts/guillotine/releases)
-(the static archive does not bundle `libblst`, `libcrypto_wrappers`, or
-`libckzg`, so it cannot be linked alone). Check the header and run all C suites
+All four install to zig-out/lib/. Download the matching architecture archive
+from [GitHub Releases](https://github.com/evmts/guillotine/releases) to link
+without Zig or Rust. It contains C/EVMC shared libraries, headers,
+the Node addon and libguillotine_ffi_bundle.a. The bundle merges the core,
+blst, c-kzg and Rust crypto objects; no manual crypto archive list is required.
+Link it with the system C runtime (on Linux also -lunwind -lpthread -ldl -lm).
+Release Linux binaries require glibc >= 2.28; Windows MSVC and musl are not yet
+published. Check the header and run all C suites
 (`simple`, `basic`, `v2`, `v4`, `safety`) with:
 
 ```bash
@@ -224,6 +225,8 @@ repository builds its own WASM module with its own C exports.
 The TypeScript SDK (`sdks/typescript/package.json`) runs natively in **Node.js ≥ 20**
 (via the zero-`node-gyp` Node-API addon `guillotine.node`) and **Bun ≥ 1.1**
 (via either `guillotine.node` or Bun FFI over `libguillotine_ffi`).
+Install with `npm install @tevm/guillotine`; the matching optional platform
+package supplies both native binaries without a compiler. For source development,
 `bun run build:native` builds both artifacts in ReleaseFast with `-Dstrip=true`
 and copies them into `prebuilds/<platform>-<arch>/`. For custom paths, set
 `GUILLOTINE_NAPI_PATH` (for `guillotine.node`) or `GUILLOTINE_LIB_PATH` (for

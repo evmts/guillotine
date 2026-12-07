@@ -5,49 +5,45 @@ import { GuillotineError } from '../errors.js'
 import type { NativeBackend } from './backend.js'
 import { loadBunBackend } from './bun-backend.js'
 import { loadNapiBackend } from './napi-backend.js'
+import { resolvePrebuild } from './prebuild.js'
 
 export const LIBRARY_ENV = 'GUILLOTINE_LIB_PATH'
 export const NAPI_ENV = 'GUILLOTINE_NAPI_PATH'
 
-function sharedLibSuffix(): string {
-	if (process.platform === 'darwin') return 'dylib'
-	if (process.platform === 'win32') return 'dll'
-	return 'so'
-}
-
-const LIBRARY_FILE = `libguillotine_ffi.${sharedLibSuffix()}`
 const NAPI_FILE = 'guillotine.node'
 
 function isBunRuntime(): boolean {
 	return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
 }
 
-function prebuildDir(): string {
+function resolvePath(napi: boolean): string {
 	const here = dirname(fileURLToPath(import.meta.url))
-	// dist/index.js is one level below the package root; src/native/library.ts is two.
 	const root = existsSync(join(here, '..', 'package.json')) ? join(here, '..') : join(here, '..', '..')
-	return join(root, 'prebuilds', `${process.platform}-${process.arch}`)
+	const report = process.platform === 'linux' ? process.report?.getReport() : undefined
+	const glibc =
+		report &&
+		typeof report === 'object' &&
+		'header' in report &&
+		(report.header as { glibcVersionRuntime?: string }).glibcVersionRuntime
+	return resolvePrebuild({
+		root,
+		platform: process.platform,
+		arch: process.arch,
+		libc: process.platform === 'linux' && !glibc ? 'musl' : 'glibc',
+		env: process.env,
+		bun: isBunRuntime(),
+		napi,
+	})
 }
 
-/** Resolve the native shared library (`libguillotine_ffi`) or Node-API addon (`guillotine.node`). */
+/** Explicit path, environment, platform package, local prebuild, then repository build. */
 export function resolveLibraryPath(explicit?: string): string {
-	if (explicit !== undefined) return explicit
-	const fromNapi = process.env[NAPI_ENV]
-	if (fromNapi !== undefined && fromNapi !== '') return fromNapi
-	const fromEnv = process.env[LIBRARY_ENV]
-	if (fromEnv !== undefined && fromEnv !== '') return fromEnv
-	const dir = prebuildDir()
-	const napiCandidate = join(dir, NAPI_FILE)
-	if (!isBunRuntime() || existsSync(napiCandidate)) return napiCandidate
-	return join(dir, LIBRARY_FILE)
+	return explicit ?? resolvePath(false)
 }
 
-/** Resolve the Node-API addon path (`guillotine.node`). */
+/** Resolve only Node-API binaries; a shared-library override applies to the FFI loader. */
 export function resolveNapiPath(explicit?: string): string {
-	if (explicit !== undefined) return explicit
-	const fromNapi = process.env[NAPI_ENV]
-	if (fromNapi !== undefined && fromNapi !== '') return fromNapi
-	return join(prebuildDir(), NAPI_FILE)
+	return explicit ?? resolvePath(true)
 }
 
 let loaded: NativeBackend | null = null
@@ -58,6 +54,7 @@ let loaded: NativeBackend | null = null
  * - On Bun with a shared library (`.dylib`/`.so`/`.dll`): loads `libguillotine_ffi` via `bun:ffi`.
  */
 export async function loadNativeBackend(libraryPath?: string): Promise<NativeBackend> {
+	if (loaded !== null && libraryPath === undefined) return loaded
 	let path = resolveLibraryPath(libraryPath)
 	if (loaded !== null) {
 		if (libraryPath !== undefined && loaded.path !== path) {

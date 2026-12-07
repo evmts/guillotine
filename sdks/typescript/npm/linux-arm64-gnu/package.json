@@ -1,0 +1,35 @@
+{
+  "name": "@tevm/guillotine-linux-arm64-gnu",
+  "version": "0.1.1",
+  "description": "Guillotine native binaries for linux-arm64-gnu",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "*.node",
+    "*.dylib",
+    "*.so",
+    "*.dll",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./guillotine.node": "./guillotine.node",
+    "./libguillotine_ffi.so": "./libguillotine_ffi.so"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evmts/guillotine.git",
+    "directory": "sdks/typescript/npm/linux-arm64-gnu"
+  },
+  "libc": [
+    "glibc"
+  ]
+}

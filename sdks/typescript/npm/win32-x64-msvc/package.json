@@ -1,0 +1,32 @@
+{
+  "name": "@tevm/guillotine-win32-x64-msvc",
+  "version": "0.1.1",
+  "description": "Guillotine native binaries for win32-x64-msvc",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "*.node",
+    "*.dylib",
+    "*.so",
+    "*.dll",
+    "README.md"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./guillotine.node": "./guillotine.node",
+    "./libguillotine_ffi.dll": "./libguillotine_ffi.dll"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evmts/guillotine.git",
+    "directory": "sdks/typescript/npm/win32-x64-msvc"
+  }
+}
