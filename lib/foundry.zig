@@ -8,6 +8,8 @@ pub fn createFoundryLibrary(
     requested: ?[]const u8,
 ) ?*std.Build.Step.Compile {
     _ = requested;
+    // Rust has no foundry-compilers build for WebAssembly: it shells out to solc.
+    if (target.result.cpu.arch.isWasm()) return null;
     const rust_target = rustTarget(b, target);
     // Check if the Rust source exists
     b.root.access(b.graph.io, "lib/foundry-compilers/src/lib.rs", .{}) catch |err| {
@@ -138,6 +140,10 @@ pub fn createCargoBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std
 
 pub fn createRustBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step {
     const rust_build = b.step("build-rust-workspace", "Build Rust workspace libraries");
+    // WebAssembly builds link no Rust archive (`createFoundryLibrary` and
+    // `createBn254Library` return null; Voltaire stubs its native FFI on
+    // wasm32), so the step exists but runs no Cargo command.
+    if (selectedTarget(b).result.cpu.arch.isWasm()) return rust_build;
     rust_build.dependOn(createCargoBuildStep(b, requested, optimize, null));
     return rust_build;
 }

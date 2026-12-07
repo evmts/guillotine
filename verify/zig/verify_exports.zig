@@ -618,27 +618,51 @@ export fn fast_lz_match_u32_fast(l_raw: u32, size: u32) u32 {
 // 12. Wave 3 Perf Kernels: JIT Options/InlineReturn/SIGNEXTEND/ExpPow2 & BN254 FpMont
 // ============================================================================
 
-export fn jit_options_bits_pack_ref(flags: u16, exp_byte_gas: u8) u64 {
-    return (@as(u64, flags) << 8) | @as(u64, exp_byte_gas);
+/// `flags` carries one bit per `bool` field of `jit.Options` in declaration
+/// order, most significant first: bit 18 is `call_scan`, bit 0 is
+/// `inline_storage`. The reference is the closed form of the packing; the fast
+/// side runs the production `Options.bits`. The comptime check fails the build
+/// when `Options` gains, loses, or retypes a field, so this pair cannot go
+/// stale silently.
+const jit_options_flag_count = 19;
+comptime {
+    const info = @typeInfo(jit_options.Options).@"struct";
+    var bools: usize = 0;
+    for (info.field_types) |Field| {
+        if (Field == bool) bools += 1;
+    }
+    if (bools != jit_options_flag_count or info.field_names.len != jit_options_flag_count + 1 or
+        @FieldType(jit_options.Options, "exp_byte_gas") != u8 or
+        !std.mem.eql(u8, info.field_names[info.field_names.len - 1], "exp_byte_gas"))
+    {
+        @compileError("jit.Options changed: update jit_options_bits_pack_ref/_fast in verify/zig/verify_exports.zig");
+    }
 }
-export fn jit_options_bits_pack_fast(flags: u16, exp_byte_gas: u8) u64 {
+export fn jit_options_bits_pack_ref(flags: u32, exp_byte_gas: u8) u64 {
+    const mask: u64 = (1 << jit_options_flag_count) - 1;
+    return ((@as(u64, flags) & mask) << 8) | @as(u64, exp_byte_gas);
+}
+export fn jit_options_bits_pack_fast(flags: u32, exp_byte_gas: u8) u64 {
     const opts = jit_options.Options{
-        .push0 = ((flags >> 15) & 1) != 0,
-        .mcopy = ((flags >> 14) & 1) != 0,
-        .clz = ((flags >> 13) & 1) != 0,
-        .shifts = ((flags >> 12) & 1) != 0,
-        .revert = ((flags >> 11) & 1) != 0,
-        .delegatecall = ((flags >> 10) & 1) != 0,
-        .byzantium_stateful = ((flags >> 9) & 1) != 0,
-        .constantinople_stateful = ((flags >> 8) & 1) != 0,
-        .istanbul_stateful = ((flags >> 7) & 1) != 0,
-        .london_stateful = ((flags >> 6) & 1) != 0,
-        .cancun_stateful = ((flags >> 5) & 1) != 0,
-        .keccak256 = ((flags >> 4) & 1) != 0,
-        .replay_exceptional_halts = ((flags >> 3) & 1) != 0,
-        .stateful = ((flags >> 2) & 1) != 0,
-        .instruction_budget = ((flags >> 1) & 1) != 0,
-        .inline_return = (flags & 1) != 0,
+        .call_scan = ((flags >> 18) & 1) != 0,
+        .push0 = ((flags >> 17) & 1) != 0,
+        .mcopy = ((flags >> 16) & 1) != 0,
+        .clz = ((flags >> 15) & 1) != 0,
+        .shifts = ((flags >> 14) & 1) != 0,
+        .revert = ((flags >> 13) & 1) != 0,
+        .delegatecall = ((flags >> 12) & 1) != 0,
+        .byzantium_stateful = ((flags >> 11) & 1) != 0,
+        .constantinople_stateful = ((flags >> 10) & 1) != 0,
+        .istanbul_stateful = ((flags >> 9) & 1) != 0,
+        .london_stateful = ((flags >> 8) & 1) != 0,
+        .cancun_stateful = ((flags >> 7) & 1) != 0,
+        .bogota_frame = ((flags >> 6) & 1) != 0,
+        .keccak256 = ((flags >> 5) & 1) != 0,
+        .replay_exceptional_halts = ((flags >> 4) & 1) != 0,
+        .stateful = ((flags >> 3) & 1) != 0,
+        .instruction_budget = ((flags >> 2) & 1) != 0,
+        .inline_return = ((flags >> 1) & 1) != 0,
+        .inline_storage = (flags & 1) != 0,
         .exp_byte_gas = exp_byte_gas,
     };
     return opts.bits();

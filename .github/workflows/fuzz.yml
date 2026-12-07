@@ -30,6 +30,10 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -132,6 +136,10 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
     steps:
       - uses: actions/checkout@v7
         with:

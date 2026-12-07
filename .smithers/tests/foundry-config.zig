@@ -39,3 +39,13 @@ test "Foundry macOS wrapper preserves default linker selection" {
     const library = foundry.createFoundryLibrary(b, target, .Debug, cargo, "aarch64-apple-darwin") orelse return error.MissingFoundrySource;
     try std.testing.expectEqual(@as(?bool, null), library.use_lld);
 }
+
+test "Foundry wrapper is absent on wasm32, where no Rust archive is built" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const b = try makeTestBuild(arena.allocator());
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const cargo = b.step("cargo", "Cargo prerequisite");
+    try std.testing.expectEqual(@as(?*std.Build.Step.Compile, null), foundry.createFoundryLibrary(b, target, .Debug, cargo, null));
+    try std.testing.expectEqual(@as(usize, 0), cargo.dependencies.items.len);
+}

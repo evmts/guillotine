@@ -11,6 +11,8 @@ pub fn createBn254Library(
 ) ?*std.Build.Step.Compile {
     _ = config;
     _ = requested;
+    // Voltaire stubs the arkworks BN254 FFI on wasm32, so there is no archive to link.
+    if (target.result.cpu.arch.isWasm()) return null;
     const triple = foundry.rustTarget(b, target);
     const profile = switch (optimize) {
         .debug => "debug",

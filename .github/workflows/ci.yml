@@ -103,6 +103,9 @@ jobs:
         run: node .smithers/wiki/build-feed.mjs --check
       - name: Validate Lighthouse backpressure audit report
         run: node .smithers/reports/audit.mjs --check
+      - name: Install Smithers factory dependencies
+        # The compiled VibeLang CLI imports `effect`, and the factory targets need @smthrs/*.
+        run: npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
       - name: Verify VibeLang workflows, compiled artifacts, and self-improving factory analyzer
         run: |
           node .smithers/vibelang/check-vibe.mjs --check
@@ -115,7 +118,6 @@ jobs:
         run: node bench/evm2-publish.mjs --check
       - name: Verify Smithers factory projection, eval suites, and Arbitrum documentation freshness
         run: |
-          npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
           scripts/smthrs target //.smithers:factory-check
           scripts/smthrs test //.smithers:arbitrum-docs-check
           scripts/smthrs docs //.smithers:arbitrum-status-fresh
@@ -153,6 +155,10 @@ jobs:
       # build.zig links (lib/bn254.zig, lib/foundry.zig). Voltaire's
       # libcrypto_wrappers.a is built by `zig build` itself into the Zig cache.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
       SMITHERS_CACHE_ENDPOINT: https://build.smithers.sh
       SMITHERS_CACHE_READ_TOKEN: ${{ secrets.SMITHERS_CACHE_READ_TOKEN }}
       # Never pass cache write credentials to pull_request runs.
@@ -325,6 +331,10 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -410,6 +420,10 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -477,6 +491,10 @@ jobs:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # `target/` is cached across runners with different CPUs. Host-tuned Rust
+      # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
+      # build script die with SIGILL on a runner that lacks those instructions.
+      GUILLOTINE_PORTABLE_RUST: "1"
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # Every case of the pinned release (Frontier through Osaka) must pass.
       EEST_EXPECTED_CASES: 66652
