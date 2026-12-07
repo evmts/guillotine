@@ -218,6 +218,7 @@ zig build bench
 - [Three-Tier Adaptive Execution](./THREE-TIER-EXECUTION.md) - Tier 0 cold baseline + OSR, Tier 1 single-pass fused dispatch, Tier 2 native JIT
 - [Precompiles & State Hot-Paths](./PRECOMPILES-AND-STATE.md) - Fast native crypto backends, `STATICCALL`, 21k transfers, account→schedule caching
 - [Native JIT Architecture](./JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 codegen, stateful host trampolines, `Evm` integration
+- [Two-Tier JIT Design](./TWO-TIER-JIT-DESIGN.md) - Synthesized Tier 2-Fast and Tier 2-Opt design, phases, gates and measured results
 - [Parallel Block Execution (Block-STM)](./PARALLEL-BLOCK-EXECUTION.md) - Opt-in multi-threaded deterministic block replay
 - [Dispatch System](./DISPATCH.md) - Deep dive into dispatch execution
 - [Synthetic Opcodes](./SYNTHETIC-OPCODES.md) - Opcode fusion patterns

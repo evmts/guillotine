@@ -216,7 +216,8 @@ pub const NativeBytes = struct {
 /// code is ineligible.
 fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) AssembleError!?Built {
     if (code.len == 0 or code.len > max_code_size) return null;
-    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes)) return null;
+    // The AArch64 backend does not read block-entry constants.
+    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes, false)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
         // Code whose native form outgrows a branch range, or a block that
         // needs more registers than exist, is left to the interpreter.
@@ -300,7 +301,7 @@ pub const X86_64Assembly = struct {
 /// when the code is ineligible.
 fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Codegen) AssembleError!?Built {
     if (code.len == 0 or code.len > max_code_size) return null;
-    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes)) return null;
+    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes, true)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
         // Code whose native form outgrows a rel32 branch is left to the
         // interpreter.

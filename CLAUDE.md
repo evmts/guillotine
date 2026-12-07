@@ -438,6 +438,7 @@ Detailed documentation is available in `docs/` and repo root:
   - [THREE-TIER-EXECUTION.md](docs/performance/THREE-TIER-EXECUTION.md) - Tier 0 cold baseline + Tier 1 fused dispatch + Tier 2 native JIT
   - [PRECOMPILES-AND-STATE.md](docs/performance/PRECOMPILES-AND-STATE.md) - Fast native precompiles, `STATICCALL`, 21k transfers & account→schedule cache
   - [JIT-ARCHITECTURE.md](docs/performance/JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 JIT compiler, Ski-Rental admission & `Evm` integration
+  - [TWO-TIER-JIT-DESIGN.md](docs/performance/TWO-TIER-JIT-DESIGN.md) - Tier 2-Fast + Tier 2-Opt design, phased gates and measured results
   - [PARALLEL-BLOCK-EXECUTION.md](docs/performance/PARALLEL-BLOCK-EXECUTION.md) - Opt-in deterministic Block-STM parallel block replay
   - [PGO-BOLT.md](docs/performance/PGO-BOLT.md) - Out-of-sample LLVM PGO + BOLT build of `guillotine-bench-blocks` (`scripts/build-pgo-bolt.sh`)
 - **[bench/site/METHODOLOGY.md](bench/site/METHODOLOGY.md)** - 3-regime 1000-block & Ultra-Realistic benchmark methodology

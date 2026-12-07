@@ -99,6 +99,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Deep dive into precompiles, state & hot-paths | [performance/PRECOMPILES-AND-STATE.md](./performance/PRECOMPILES-AND-STATE.md) |
 | Follow a contract call through the native JIT | [How the native JIT works](https://guillotine.tevm.sh/concepts/native-jit) |
 | Deep dive into native JIT architecture (ARM64 + x86_64) | [performance/JIT-ARCHITECTURE.md](./performance/JIT-ARCHITECTURE.md) |
+| Two-tier zero-LLVM JIT design (Tier 2-Fast and Tier 2-Opt), phases and gates | [performance/TWO-TIER-JIT-DESIGN.md](./performance/TWO-TIER-JIT-DESIGN.md) |
 | Deep dive into opt-in parallel block execution (Block-STM) | [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Deep dive into dispatch | [performance/DISPATCH.md](./performance/DISPATCH.md) |
 | Build with LLVM PGO and BOLT | [performance/PGO-BOLT.md](./performance/PGO-BOLT.md) |
@@ -214,6 +215,7 @@ docs/
     ├── THREE-TIER-EXECUTION.md       Tier 0 baseline + Tier 1 dispatch + Tier 2 JIT spec
     ├── PRECOMPILES-AND-STATE.md      Precompiles, hot-paths & account→schedule cache spec
     ├── JIT-ARCHITECTURE.md           Native ARM64 & x86_64 JIT compiler architecture spec
+    ├── TWO-TIER-JIT-DESIGN.md        Tier 2-Fast + Tier 2-Opt design, phases, gates & results
     ├── PARALLEL-BLOCK-EXECUTION.md   Opt-in Block-STM parallel block replay spec
     ├── DISPATCH.md                   Dispatch execution model
     ├── SYNTHETIC-OPCODES.md          Opcode fusion patterns

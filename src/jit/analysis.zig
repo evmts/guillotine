@@ -977,17 +977,22 @@ pub fn analyze(
     kinds: *const KindTable,
     out: *Analysis,
 ) error{OutOfMemory}!bool {
-    return analyzeWithParams(allocator, code, kinds, out, null);
+    return analyzeWithParams(allocator, code, kinds, out, null, true);
 }
 
 /// Like `analyze`, treating any `PUSH32` in `param_pushes` as an unknown
 /// runtime value so template compilations never specialize jump targets on it.
+/// `entry_consts` selects the block-entry constant pass that fills
+/// `block_consts`. Only the x86-64 backend reads that table. The pass costs
+/// 28% of an AArch64 compile (geomean over the 38 `bench/compare` JIT
+/// workloads), so the AArch64 build turns it off.
 pub fn analyzeWithParams(
     allocator: std.mem.Allocator,
     code: []const u8,
     kinds: *const KindTable,
     out: *Analysis,
     param_pushes: ?*const template.ParamMask,
+    entry_consts: bool,
 ) error{OutOfMemory}!bool {
     if (code.len > max_code_size) return false;
     // Pass 1: record every JUMPDEST a jump can reach (including hoisted DUPk
@@ -1084,7 +1089,7 @@ pub fn analyzeWithParams(
     for (out.blocks.items) |*blk| {
         if (blk.carry > 0) blk.is_cold = false;
     }
-    try propagateBlockConstants(allocator, code, kinds, out, param_pushes);
+    if (entry_consts) try propagateBlockConstants(allocator, code, kinds, out, param_pushes);
     return true;
 }
 
@@ -1665,6 +1670,33 @@ test "propagateBlockConstants preserves hoisted masks/shifts across loops and wi
     const dconsts = an_d.blockEntryConsts(merge_blk).?;
     try std.testing.expectEqual(@as(?u256, null), dconsts[0]);
     try std.testing.expectEqual(@as(?u256, 0xAA), dconsts[1]);
+}
+
+test "analyzeWithParams without entry constants yields the same blocks and an empty constant table" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(Options.forFork(.osaka));
+    // The hoisted mask and shift loop of the test above.
+    const code = [_]u8{
+        0x60, 0x01, 0x60, 0x01, 0x60, 0x40, 0x1B, 0x03,
+        0x60, 0x10, 0x60, 0x08, 0x5B, 0x80, 0x83, 0x16,
+        0x82, 0x1C, 0x50, 0x60, 0x01, 0x90, 0x03, 0x80,
+        0x60, 0x0C, 0x57, 0x00,
+    };
+    var with: Analysis = .{};
+    defer with.deinit(allocator);
+    try std.testing.expect(try analyzeWithParams(allocator, &code, &kinds, &with, null, true));
+    var without: Analysis = .{};
+    defer without.deinit(allocator);
+    try std.testing.expect(try analyzeWithParams(allocator, &code, &kinds, &without, null, false));
+
+    try std.testing.expect(with.block_consts.count() > 0);
+    try std.testing.expectEqual(@as(u32, 0), without.block_consts.count());
+    try std.testing.expectEqual(@as(?*const EntryConsts, null), without.blockEntryConsts(with.destBlock(12).?));
+    try std.testing.expectEqualSlices(Block, with.blocks.items, without.blocks.items);
+    try std.testing.expectEqual(with.table_len, without.table_len);
+    try std.testing.expectEqual(with.has_dynamic_jump, without.has_dynamic_jump);
+    try std.testing.expectEqual(with.live_instrs, without.live_instrs);
+    try std.testing.expectEqual(with.resolved_jumps.count(), without.resolved_jumps.count());
 }
 
 test "a JUMPDEST run in a loop body is one block charged once" {

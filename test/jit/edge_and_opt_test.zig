@@ -740,3 +740,153 @@ test "arm64/x86_64: single-branch ccmp boundsCheck and signed MUL edge matrix" {
         }
     }
 }
+
+/// Entry slots of `code` that the block-entry constant pass proves constant
+/// on every path into a block, below the items a loop header carries in
+/// registers. The x86-64 backend turns them into constants; AArch64 compiles
+/// without the pass.
+fn appliedEntryConsts(allocator: std.mem.Allocator, code: []const u8, options: Options) !usize {
+    const kinds = jit.analysis.kindTable(options);
+    var an: jit.analysis.Analysis = .{};
+    defer an.deinit(allocator);
+    if (!try jit.analysis.analyze(allocator, code, &kinds, &an)) return error.NotCompiled;
+    var applied: usize = 0;
+    for (an.blocks.items, 0..) |block, index| {
+        const consts = an.blockEntryConsts(index) orelse continue;
+        const limit = @min(block.min_stack, jit.analysis.const_depth);
+        if (block.carry >= limit) continue;
+        for (consts[block.carry..limit]) |slot| {
+            if (slot != null) applied += 1;
+        }
+    }
+    return applied;
+}
+
+test "block-entry constants: hoisted loop mask below the register carry on both backends" {
+    const allocator = testing.allocator;
+    // mask = 2^64 - 1; shift = 16; acc = calldata[0]; n = 2
+    // loop: acc = ((acc >> shift) & mask) + 3; n -= 1; until n == 0
+    // Two rounds keep the result sensitive to the mask for wide seeds.
+    const code = [_]u8{
+        0x60, 0x01, 0x60, 0x01, 0x60, 0x40, 0x1B, 0x03, // 0..7   mask
+        0x60, 0x10, // 8..9   shift
+        0x5F, 0x35, // 10..11 acc
+        0x60, 0x02, // 12..13 n
+        0x5B, // 14     loop header: [mask, shift, acc, n]
+        0x90, 0x82, 0x1C, // SWAP1; DUP3; SHR
+        0x83, 0x16, // DUP4; AND
+        0x60, 0x03, 0x01, 0x90, // PUSH1 3; ADD; SWAP1
+        0x60, 0x01, 0x90, 0x03, // PUSH1 1; SWAP1; SUB
+        0x80, 0x60, 0x0E, 0x57, // DUP1; PUSH1 14; JUMPI
+        0x00,
+    };
+    try testing.expect(try appliedEntryConsts(allocator, &code, .{}) > 0);
+    const mask: u256 = std.math.maxInt(u64);
+    for ([_]u256{ 0, 1, ~@as(u256, 0), @as(u256, 0xDEAD_BEEF) << 200, mask << 16 }) |seed| {
+        var want = seed;
+        for (0..2) |_| want = ((want >> 16) & mask) + 3;
+        const cd = word(seed);
+        var out = try expectAllBackends(allocator, &code, 100_000, &cd, .{});
+        defer out.deinit(allocator);
+        try testing.expectEqual(ExitCode.stop, out.code);
+        // The captured stack reads top first.
+        try testing.expectEqualSlices(u256, &.{ 0, want, 16, mask }, out.stack);
+    }
+    // Every gas limit up to the full cost exits the same way on every backend.
+    const cd = word(0x1234_5678_9ABC_DEF0);
+    var gas: i64 = 0;
+    while (gas < 240) : (gas += 3) {
+        var out = try expectAllBackends(allocator, &code, gas, &cd, .{});
+        defer out.deinit(allocator);
+    }
+}
+
+test "block-entry constants: constant return address four deep resolves the callee's JUMP" {
+    const allocator = testing.allocator;
+    // PUSH ret; a; b; c; PUSH f; JUMP   ret: MSTORE(0, y); RETURN(0, 32)
+    // f: [ret, a, b, c] -> y = (c + b) * a; SWAP1; JUMP
+    const code = [_]u8{
+        0x60, 0x0D, // 0..1   PUSH1 ret
+        0x5F, 0x35, // 2..3   a
+        0x60, 0x20, 0x35, // 4..6   b
+        0x60, 0x40, 0x35, // 7..9   c
+        0x60, 0x15, 0x56, // 10..12 PUSH1 f; JUMP
+        0x5B, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 13..19 ret
+        0x00, // 20
+        0x5B, 0x01, 0x02, 0x90, 0x56, // 21..25 f
+    };
+    try testing.expect(try appliedEntryConsts(allocator, &code, .{}) > 0);
+    const vals = [_]u256{ 0, 1, 7, ~@as(u256, 0), @as(u256, 1) << 255 };
+    for (vals) |a| {
+        for (vals) |b| {
+            var cd: [96]u8 = undefined;
+            std.mem.writeInt(u256, cd[0..32], a, .big);
+            std.mem.writeInt(u256, cd[32..64], b, .big);
+            std.mem.writeInt(u256, cd[64..96], 5, .big);
+            var out = try expectAllBackends(allocator, &code, 100_000, &cd, .{});
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            try testing.expectEqualSlices(u8, &word((5 +% b) *% a), out.output);
+        }
+    }
+}
+
+test "block-entry constants: diamond keeps the agreed slot, widens the other, and a moved constant is stored" {
+    const allocator = testing.allocator;
+    // [0xAA, a, b] then k = 1 or 2 by calldata[0]; merge: SWAP3 moves 0xAA to the
+    // top and k to the bottom, then a second block subtracts all four in order.
+    const code = [_]u8{
+        0x60, 0xAA, // 0..1
+        0x5F, 0x35, // 2..3   a
+        0x60, 0x20, 0x35, // 4..6   b
+        0x5F, 0x35, // 7..8   a again, as the condition
+        0x60, 0x11, 0x57, // 9..11  PUSH1 17; JUMPI
+        0x60, 0x01, 0x60, 0x14, 0x56, // 12..16 PUSH1 1; PUSH1 20; JUMP
+        0x5B, 0x60, 0x02, // 17..19 JUMPDEST; PUSH1 2
+        0x5B, 0x92, // 20..21 merge: [0xAA, a, b, k] -> SWAP3 -> [k, a, b, 0xAA]
+        0x60, 0x19, 0x56, // 22..24 PUSH1 25; JUMP
+        0x5B, 0x03, 0x03, 0x03, // 25..28 ((0xAA - b) - a) - k
+        0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 29..34
+    };
+    try testing.expect(try appliedEntryConsts(allocator, &code, .{}) > 0);
+    for ([_]u256{ 0, 1, 9, ~@as(u256, 0) }) |a| {
+        for ([_]u256{ 0, 3, @as(u256, 1) << 200 }) |b| {
+            var cd: [64]u8 = undefined;
+            std.mem.writeInt(u256, cd[0..32], a, .big);
+            std.mem.writeInt(u256, cd[32..64], b, .big);
+            const k: u256 = if (a == 0) 1 else 2;
+            var out = try expectAllBackends(allocator, &code, 100_000, &cd, .{});
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            try testing.expectEqualSlices(u8, &word(((0xAA -% b) -% a) -% k), out.output);
+        }
+    }
+}
+
+test "block-entry constants: a dynamic jump target never inherits a constant" {
+    const allocator = testing.allocator;
+    // [0xAA]; JUMP calldata[0]. 5: POP; PUSH 0xBB; jump 12. 12: return the top.
+    const code = [_]u8{
+        0x60, 0xAA, 0x5F, 0x35, 0x56, // 0..4
+        0x5B, 0x50, 0x60, 0xBB, 0x60, 0x0C, 0x56, // 5..11
+        0x5B, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 12..18
+    };
+    try testing.expectEqual(@as(usize, 0), try appliedEntryConsts(allocator, &code, .{}));
+    const cases = [_]struct { target: u256, want: ?u256 }{
+        .{ .target = 5, .want = 0xBB },
+        .{ .target = 12, .want = 0xAA },
+        .{ .target = 7, .want = null },
+        .{ .target = 1 << 64, .want = null },
+    };
+    for (cases) |case| {
+        const cd = word(case.target);
+        var out = try expectAllBackends(allocator, &code, 100_000, &cd, .{});
+        defer out.deinit(allocator);
+        if (case.want) |want| {
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            try testing.expectEqualSlices(u8, &word(want), out.output);
+        } else {
+            try testing.expect(out.code.isExceptional());
+        }
+    }
+}
