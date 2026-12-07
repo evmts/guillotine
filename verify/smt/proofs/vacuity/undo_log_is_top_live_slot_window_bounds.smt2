@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/undo_log.zig:148 (isTopLiveSlot)
+;; --- src/storage/undo_log.zig:155 (isTopLiveSlot)
 ;;   |     pub inline fn isTopLiveSlot(self: *const UndoLog, min_len: usize, comptime kind: Kind, layer: Layer, key: SlotKey) bool {
 ;;   |         var tag_idx = self.tags.items.len;
 ;;   |         var slot_idx = self.slots.items.len;

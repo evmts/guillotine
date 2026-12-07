@@ -17,7 +17,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:680 (expBySquaring)
+;; --- src/core/verified_ops.zig:746 (expBySquaring)
 ;;   | pub fn expBySquaring(base: u256, exponent: u256) u256 {
 ;;   |     const limbs = [4]u64{
 ;;   |         @truncate(exponent),
@@ -48,7 +48,7 @@
 ;;   |     }
 ;;   |     return result;
 ;;   | }
-;; --- src/core/verified_ops.zig:660 (expRef)
+;; --- src/core/verified_ops.zig:726 (expRef)
 ;;   | pub inline fn expRef(base: u256, exponent: u256) u256 {
 ;;   |     var result: u256 = 1;
 ;;   |     var power = base;

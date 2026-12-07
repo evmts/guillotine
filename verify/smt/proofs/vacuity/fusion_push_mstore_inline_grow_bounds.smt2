@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_memory_synthetic.zig:26 (push_mload_inline)
+;; --- src/instructions/handlers_memory_synthetic.zig:29 (push_mload_inline)
 ;;   |         pub fn push_mload_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -31,7 +31,7 @@
 ;;   |             }
 ;;   |             return @call(handler_abi.tail_mod, push_mload_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
 ;;   |         }
-;; --- src/instructions/handlers_memory_synthetic.zig:48 (push_mstore_inline)
+;; --- src/instructions/handlers_memory_synthetic.zig:51 (push_mstore_inline)
 ;;   |         pub fn push_mstore_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -52,7 +52,7 @@
 ;;   |             }
 ;;   |             return @call(handler_abi.tail_mod, N.outlined(&push_mstore_inline_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
 ;;   |         }
-;; --- src/instructions/handlers_memory_synthetic.zig:71 (push_mstore_inline_grow)
+;; --- src/instructions/handlers_memory_synthetic.zig:74 (push_mstore_inline_grow)
 ;;   |         fn push_mstore_inline_grow(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -83,7 +83,7 @@
 ;;   |             }
 ;;   |             return @call(handler_abi.tail_mod, push_mstore_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
 ;;   |         }
-;; --- src/instructions/handlers_memory_synthetic.zig:103 (push_mstore8_inline)
+;; --- src/instructions/handlers_memory_synthetic.zig:106 (push_mstore8_inline)
 ;;   |         pub fn push_mstore8_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

@@ -8,13 +8,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/frame/tco_tier0.zig:154 (underflows)
+;; --- src/frame/tco_tier0.zig:177 (underflows)
 ;;   |         inline fn underflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
 ;;   |             const need_bytes = comptime @as(usize, op_table[op].need) * @sizeOf(Word);
 ;;   |             if (comptime need_bytes == 0) return false;
 ;;   |             return @intFromPtr(ctx.stack_base) - @intFromPtr(sp) < need_bytes;
 ;;   |         }
-;; --- src/frame/tco_tier0.zig:160 (overflows)
+;; --- src/frame/tco_tier0.zig:183 (overflows)
 ;;   |         inline fn overflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
 ;;   |             if (comptime op_table[op].grow == 0) return false;
 ;;   |             return @intFromPtr(sp) <= @intFromPtr(ctx.stack_limit);

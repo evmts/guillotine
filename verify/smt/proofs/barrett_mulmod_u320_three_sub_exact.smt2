@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/barrett_mulmod.zig:264 (reduceProductBarrett)
+;; --- src/core/barrett_mulmod.zig:265 (reduceProductBarrett)
 ;;   | inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
 ;;   |     // X_n = wide << s < M * M_n < 2^512; q_hi = floor(X_n / 2^256).
 ;;   |     const q_hi: u256 = @truncate((wide << s) >> 256);

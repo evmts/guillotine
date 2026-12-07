@@ -32,7 +32,7 @@
 ;;   |     std.mem.writeInt(u64, word[24..32], @truncate(stored), .big);
 ;;   |     return context.writeWord(word);
 ;;   | }
-;; --- src/layer2/base/native/b20_token.zig:937 (permit)
+;; --- src/layer2/base/native/b20_token.zig:1187 (permit)
 ;;   | fn permit(context: *Context, args: *const Arguments) Error!void {
 ;;   |     const owner = args.address(0);
 ;;   |     const deadline = args.uint256(3);

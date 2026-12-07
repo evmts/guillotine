@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_keccak.zig:32 (keccak)
+;; --- src/instructions/handlers_keccak.zig:33 (keccak)
 ;;   |         pub fn keccak(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

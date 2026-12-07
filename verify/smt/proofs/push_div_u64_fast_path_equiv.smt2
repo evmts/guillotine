@@ -15,14 +15,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:488 (pushDivU64)
+;; --- src/core/verified_ops.zig:496 (pushDivU64)
 ;;   | pub inline fn pushDivU64(dividend: u64, divisor: u256) u64 {
 ;;   |     if ((divisor >> 64) != 0) return 0;
 ;;   |     const narrow: u64 = @truncate(divisor);
 ;;   |     if (narrow == 0 or narrow > dividend) return 0;
 ;;   |     return dividend / narrow;
 ;;   | }
-;; --- src/core/verified_ops.zig:476 (pushDivRef)
+;; --- src/core/verified_ops.zig:484 (pushDivRef)
 ;;   | pub inline fn pushDivRef(dividend: u64, divisor: u256) u256 {
 ;;   |     if (divisor == 0) return 0;
 ;;   |     return @as(u256, dividend) / divisor;

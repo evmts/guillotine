@@ -34,7 +34,7 @@
 ;;   |             try info.operatorFeeRefund(gas_limit, gas_used, spec),
 ;;   |     };
 ;;   | }
-;; --- src/layer2/optimism/l1_block_info.zig:195 (operatorFeeRefund)
+;; --- src/layer2/optimism/l1_block_info.zig:209 (operatorFeeRefund)
 ;;   |     pub fn operatorFeeRefund(
 ;;   |         self: L1BlockInfo,
 ;;   |         gas_limit: u64,

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/lru_cache.zig:104 (put)
+;; --- src/storage/lru_cache.zig:105 (put)
 ;;   |         pub fn put(self: *Self, key: K, value: V) Error!?EvictedItem {
 ;;   |             // Update existing entry
 ;;   |             if (self.map.get(key)) |idx| {

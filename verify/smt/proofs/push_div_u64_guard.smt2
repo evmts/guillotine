@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:488 (pushDivU64)
+;; --- src/core/verified_ops.zig:496 (pushDivU64)
 ;;   | pub inline fn pushDivU64(dividend: u64, divisor: u256) u64 {
 ;;   |     if ((divisor >> 64) != 0) return 0;
 ;;   |     const narrow: u64 = @truncate(divisor);

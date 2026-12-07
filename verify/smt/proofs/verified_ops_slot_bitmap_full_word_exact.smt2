@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:520 (slotBitmapFullWord)
+;; --- src/core/verified_ops.zig:528 (slotBitmapFullWord)
 ;;   | pub inline fn slotBitmapFullWord(slot_count: usize, word_index: usize) u64 {
 ;;   |     const first = word_index * 64;
 ;;   |     if (slot_count <= first) return 0;

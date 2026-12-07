@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/undo_log.zig:230 (discardLayer)
+;; --- src/storage/undo_log.zig:261 (discardLayer)
 ;;   |     pub fn discardLayer(self: *UndoLog, layer: Layer) void {
 ;;   |         for (self.tags.items) |*tag| {
 ;;   |             if (tag.layer == layer) tag.live = false;

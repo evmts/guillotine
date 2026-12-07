@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_mem.zig:47 (mappedLen)
+;; --- src/jit/jit_mem.zig:50 (mappedLen)
 ;;   | fn mappedLen(code_len: usize, page: usize) error{OutOfMemory}
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

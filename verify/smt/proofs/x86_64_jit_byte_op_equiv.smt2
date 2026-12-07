@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:2607 (byteOp)
+;; --- src/jit/x86_64_lower.zig:2961 (byteOp)
 ;;   | pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
 ;;   |     _ = instr;
 ;;   |     const st = &cg.st;
@@ -41,6 +41,9 @@
 ;;   |         st.releaseSlot(top);
 ;;   |         st.releaseSlot(val);
 ;;   |         return st.pushSlotOwned(.{ .reg64 = r });
+;;   |     }
+;;   |     if (st.slots.items.len >= 2 and st.slots.items[st.slots.items.len - 2] == .reg64) {
+;;   |         return byteReg64Dyn(st, e);
 ;;   |     }
 ;;   |     // Inline dynamic BYTE: zero C helper call, stays in .reg64.
 ;;   |     const src = try st.materializeToMem(1);

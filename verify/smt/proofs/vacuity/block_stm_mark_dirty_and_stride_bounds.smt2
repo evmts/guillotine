@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block/scheduler.zig:329 (markDirty)
+;; --- src/block/scheduler.zig:331 (markDirty)
 ;;   |         fn markDirty(self: *Self, index: u32, mask: []const u64) void {
 ;;   |             const first = index / 64;
 ;;   |             const own = @as(u64, 1) << @intCast(index % 64);
@@ -23,7 +23,7 @@
 ;;   |             _ = self.decreases.fetchAdd(1, .seq_cst);
 ;;   |             self.notify();
 ;;   |         }
-;; --- src/block/mv_memory.zig:271 (reset)
+;; --- src/block/mv_memory.zig:277 (reset)
 ;;   |     pub fn reset(self: *MVMemory, rows: usize) !void {
 ;;   |         const padded = std.math.add(usize, rows, 63) catch return error.OutOfMemory;
 ;;   |         const stride = padded / 64;

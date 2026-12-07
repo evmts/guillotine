@@ -9,26 +9,9 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/slot_store.zig:292 (restore)
+;; --- src/storage/slot_store.zig:303 (restore)
 ;;   |     pub fn restore(self: *SlotStore, key: SlotKey, previous: ?u256) void {
-;;   |         // The `put` being undone created the index entry and nothing removes it.
-;;   |         const account = self.findAccountIndex(key.address) orelse return;
-;;   |         const value = previous orelse {
-;;   |             const removed = self.slots.fetchRemove(key) orelse return;
-;;   |             if (removed.value != 0) account.non_zero -= 1;
-;;   |             removeKey(&account.keys, key.key);
-;;   |             return;
-;;   |         };
-;;   |         if (self.slots.getPtr(key)) |current| {
-;;   |             const before = current.*;
-;;   |             current.* = value;
-;;   |             if (before == 0 and value != 0) account.non_zero += 1;
-;;   |             if (before != 0 and value == 0) account.non_zero -= 1;
-;;   |             return;
-;;   |         }
-;;   |         self.slots.putAssumeCapacity(key, value);
-;;   |         account.keys.appendAssumeCapacity(key.key);
-;;   |         if (value != 0) account.non_zero += 1;
+;;   |         self.restoreHashed(key, key.hash(), previous);
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

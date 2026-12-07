@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:536 (pcTypeWidthBits)
+;; --- src/core/verified_ops.zig:544 (pcTypeWidthBits)
 ;;   | pub inline fn pcTypeWidthBits(max_code: u32, unbounded_initcode: bool) u8 {
 ;;   |     if (unbounded_initcode) return 32;
 ;;   |     const needed: u64 = @as(u64, max_code) + pc_headroom;

@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:422 (mulmod)
+;; --- src/core/wide_arith.zig:430 (mulmod)
 ;;   | pub inline fn mulmod(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus <= 1 or a == 0 or b == 0) return 0;
 ;;   |     // Fast path for `modulus == 2^256 - 1` (Uniswap V3 FullMath.mulDiv):

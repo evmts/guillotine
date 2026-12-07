@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:41 (push_mul_inline)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:42 (push_mul_inline)
 ;;   |         pub fn push_mul_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

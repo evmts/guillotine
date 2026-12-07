@@ -17,7 +17,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:611 (requestTypeFollows)
+;; --- src/core/verified_ops.zig:619 (requestTypeFollows)
 ;;   | pub inline fn requestTypeFollows(previous: u8, current: u8) bool {
 ;;   |     return previous < current;
 ;;   | }

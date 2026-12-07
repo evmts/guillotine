@@ -46,7 +46,12 @@ pub fn emit(e: *Emitter, instr: Instr) Error!void {
             const field = ir.bytePtr(e.ctx_arg, helper);
             try st.push(ir.load(ir.i256, field, 8, .frame_const));
         },
-        .env_u64 => try pushU64(e, ir.load(ir.i64, ir.bytePtr(e.ctx_arg, helper), 8, .frame_const)),
+        .env_u64 => {
+            // `RETURNDATASIZE` (0x3D) reads `ctx.returndata_len`, which child calls/creates
+            // mutate via host trampolines; never tag it `.frame_const` / `!invariant.load`.
+            const region: ir_mod.Region = if (instr.op == 0x3D) .context else .frame_const;
+            try pushU64(e, ir.load(ir.i64, ir.bytePtr(e.ctx_arg, helper), 8, region));
+        },
         .add, .sub, .mul, .and_, .or_, .xor => try binary(e, instr.kind),
         .lt, .gt, .slt, .sgt, .eq => try compare(e, instr.kind),
         .iszero => {

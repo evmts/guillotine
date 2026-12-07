@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:470 (mulmodFitsU64)
+;; --- src/core/verified_ops.zig:478 (mulmodFitsU64)
 ;;   | pub inline fn mulmodFitsU64(a: u256, b: u256, modulus: u256) bool {
 ;;   |     return ((a | b | modulus) >> 64) == 0;
 ;;   | }

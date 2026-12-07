@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/barrett_mulmod.zig:241 (sub5Cond)
+;; --- src/core/barrett_mulmod.zig:242 (sub5Cond)
 ;;   | inline fn sub5Cond(r: *[5]u64, m: [4]u64) void {
 ;;   |     const d0 = @subWithOverflow(r[0], m[0]);
 ;;   |     const d1a = @subWithOverflow(r[1], m[1]);
@@ -30,7 +30,7 @@
 ;;   |     r[3] = if (keep_sub) d3[0] else r[3];
 ;;   |     r[4] = if (keep_sub) d4[0] else r[4];
 ;;   | }
-;; --- src/core/barrett_mulmod.zig:264 (reduceProductBarrett)
+;; --- src/core/barrett_mulmod.zig:265 (reduceProductBarrett)
 ;;   | inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
 ;;   |     // X_n = wide << s < M * M_n < 2^512; q_hi = floor(X_n / 2^256).
 ;;   |     const q_hi: u256 = @truncate((wide << s) >> 256);

@@ -12,11 +12,11 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/async_compiler.zig:129 (submit)
+;; --- src/jit/async_compiler.zig:130 (submit)
 ;;   |     pub fn submit(_: *@This(), _: [32]u8, _: u64, _: u64, _: Options, _: u64, _: u32, _: []const u8) bool {
 ;;   |         return false;
 ;;   |     }
-;; --- src/jit/async_compiler.zig:361 (pushResult)
+;; --- src/jit/async_compiler.zig:369 (pushResult)
 ;;   |     fn pushResult(self: *Self, result: Result) void {
 ;;   |         acquire(&self.lock);
 ;;   |         self.reserved_completed -= 1;
@@ -24,7 +24,7 @@
 ;;   |         self.completed_ready.store(true, .release);
 ;;   |         self.lock.unlock();
 ;;   |     }
-;; --- src/jit/async_compiler.zig:138 (drain)
+;; --- src/jit/async_compiler.zig:139 (drain)
 ;;   |     pub fn drain(_: *@This(), _: std.mem.Allocator, _: *std.ArrayList(Result)) !void {}
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

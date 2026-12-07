@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/fused_limb_ops.zig:61 (eqLimbs)
+;; --- src/instructions/fused_limb_ops.zig:80 (eqLimbs)
 ;;   | pub fn eqLimbs(top: Limbs, second: Limbs) bool {
 ;;   |     const difference = (top[0] ^ second[0]) | (top[1] ^ second[1]) |
 ;;   |         (top[2] ^ second[2]) | (top[3] ^ second[3]);

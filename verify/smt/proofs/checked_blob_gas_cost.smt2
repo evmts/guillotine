@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:429 (checkedBlobGasCost)
+;; --- src/core/verified_ops.zig:437 (checkedBlobGasCost)
 ;;   | pub inline fn checkedBlobGasCost(blob_gas: u64, fee_per_blob_gas: u256) ?u256 {
 ;;   |     const product = @mulWithOverflow(@as(u256, blob_gas), fee_per_blob_gas);
 ;;   |     if (product[1] != 0) return null;

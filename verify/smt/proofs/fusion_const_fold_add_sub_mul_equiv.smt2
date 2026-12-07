@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/bytecode/bytecode_analyze.zig:92 (constantFold)
+;; --- src/bytecode/bytecode_analyze.zig:96 (constantFold)
 ;;   | fn constantFold(comptime FusionInfo: type, code: []const u8, position: usize) ?FusionInfo {
 ;;   |     if (code.len - position < 5) return null;
 ;;   |     if (code[position] != op_push1 or code[position + 2] != op_push1) return null;

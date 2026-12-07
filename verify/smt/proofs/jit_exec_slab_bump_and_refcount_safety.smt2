@@ -10,12 +10,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_mem.zig:80 (release)
+;; --- src/jit/jit_mem.zig:85 (release)
 ;;   |     fn release(self: *ExecSlab) void {
 ;;   |         self.live -= 1;
 ;;   |         if (self.live == 0 and self.retired) self.destroy();
 ;;   |     }
-;; --- src/jit/jit_mem.zig:85 (retire)
+;; --- src/jit/jit_mem.zig:90 (retire)
 ;;   |     fn retire(self: *ExecSlab) void {
 ;;   |         if (self.write_bytes) |rw| {
 ;;   |             std.posix.munmap(rw);

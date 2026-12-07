@@ -8,9 +8,9 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/layer2/base/native/b20_factory.zig:222 (padded32)
+;; --- src/layer2/base/native/b20_factory.zig:241 (padded32)
 ;;   | fn padded32(len: usize) error{OutOfMemory}
-;; --- src/layer2/base/native/b20_factory.zig:227 (revertString)
+;; --- src/layer2/base/native/b20_factory.zig:246 (revertString)
 ;;   | fn revertString(context: *Context, selector: [4]u8, text: []const u8) Error!void {
 ;;   |     const padded = try padded32(text.len);
 ;;   |     const total_len = std.math.add(usize, 68, padded) catch return error.OutOfMemory;
@@ -22,7 +22,7 @@
 ;;   |     @memcpy(out[68..][0..text.len], text);
 ;;   |     return context.revert(out[0..total_len]);
 ;;   | }
-;; --- src/layer2/base/native/b20_factory.zig:239 (emitCreated)
+;; --- src/layer2/base/native/b20_factory.zig:258 (emitCreated)
 ;;   | fn emitCreated(context: *Context, token: [20]u8, variant: ctx_mod.B20Variant, params: *const Params) Error!void {
 ;;   |     const name_pad = try padded32(params.name.len);
 ;;   |     const sym_pad = try padded32(params.symbol.len);

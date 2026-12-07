@@ -19,7 +19,7 @@
 ;;   |     const difference = @subWithOverflow(sum[0], modulus);
 ;;   |     return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
 ;;   | }
-;; --- src/core/wide_arith.zig:472 (addmod64)
+;; --- src/core/wide_arith.zig:473 (addmod64)
 ;;   | pub inline fn addmod64(a: u64, b: u64, modulus: u64) u64 {
 ;;   |     if (modulus <= 1) return 0;
 ;;   |     if (a < modulus and b < modulus) {

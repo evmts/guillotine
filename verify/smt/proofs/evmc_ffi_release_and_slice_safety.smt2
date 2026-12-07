@@ -11,13 +11,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/evmc_c_api.zig:78 (releaseOutput)
+;; --- src/evmc_c_api.zig:83 (releaseOutput)
 ;;   | fn releaseOutput(res: *const EvmcResult) callconv(.c) void {
 ;;   |     if (res.output_data) |ptr| {
 ;;   |         if (res.output_size > 0) c_alloc.free(ptr[0..res.output_size]);
 ;;   |     }
 ;;   | }
-;; --- src/evmc_host_db.zig:179 (clearLogsIfCommitted)
+;; --- src/evmc_host_db.zig:181 (clearLogsIfCommitted)
 ;;   |     fn clearLogsIfCommitted(self: *EvmcHostDb) void {
 ;;   |         if (self.snap_marks.items.len == 0) {
 ;;   |             self.loaded_account_log.clearRetainingCapacity();

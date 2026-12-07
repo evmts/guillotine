@@ -12,14 +12,14 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:325 (mul)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:797 (mul)
 ;;   | pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
 ;;   |     if (!@inComptime() and builtin.mode == .small) {
 ;;   |         return mulSmall(self, other);
 ;;   |     }
 ;;   |     return mulBody(self, other);
 ;;   | }
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:418 (redcWide)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:908 (redcWide)
 ;;   | pub inline fn redcWide(wide: u512) u256 {
 ;;   |     if (!@inComptime() and builtin.mode == .small) {
 ;;   |         return redcWideSmall(wide);

@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:2754 (byteReg64Dyn)
+;; --- src/jit/x86_64_lower.zig:2928 (byteReg64Dyn)
 ;;   | fn byteReg64Dyn(st: *Stack, e: *Emitter) Error!void {
 ;;   |     const val_reg = st.slots.items[st.slots.items.len - 2].reg64;
 ;;   |     const reuse = st.refs[@backingInt(val_reg)] == 1;

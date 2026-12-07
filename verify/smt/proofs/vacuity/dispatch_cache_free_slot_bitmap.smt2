@@ -19,20 +19,20 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:496 (slotBitmapMask)
+;; --- src/core/verified_ops.zig:504 (slotBitmapMask)
 ;;   | pub inline fn slotBitmapMask(slot: usize) u64 {
 ;;   |     return @as(u64, 1) << @as(u6, @truncate(slot));
 ;;   | }
-;; --- src/core/verified_ops.zig:502 (slotBitmapLowest)
+;; --- src/core/verified_ops.zig:510 (slotBitmapLowest)
 ;;   | pub inline fn slotBitmapLowest(word: u64) ?u6 {
 ;;   |     if (word == 0) return null;
 ;;   |     return @intCast(@ctz(word));
 ;;   | }
-;; --- src/core/verified_ops.zig:508 (slotBitmapTake)
+;; --- src/core/verified_ops.zig:516 (slotBitmapTake)
 ;;   | pub inline fn slotBitmapTake(word: u64, slot: usize) u64 {
 ;;   |     return word & ~slotBitmapMask(slot);
 ;;   | }
-;; --- src/core/verified_ops.zig:513 (slotBitmapRelease)
+;; --- src/core/verified_ops.zig:521 (slotBitmapRelease)
 ;;   | pub inline fn slotBitmapRelease(word: u64, slot: usize) u64 {
 ;;   |     return word | slotBitmapMask(slot);
 ;;   | }

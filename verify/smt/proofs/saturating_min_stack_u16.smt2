@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:556 (saturatingMinStackU16)
+;; --- src/core/verified_ops.zig:564 (saturatingMinStackU16)
 ;;   | pub inline fn saturatingMinStackU16(min_stack: i32) u16 {
 ;;   |     if (min_stack >= 0) return 0;
 ;;   |     const needed: u32 = @intCast(-@as(i64, min_stack));

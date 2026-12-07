@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch.zig:89 (appendLimbs)
+;; --- src/preprocessor/dispatch.zig:107 (appendLimbs)
 ;;   |         fn appendLimbs(schedule_items: anytype, schedule_allocator: std.mem.Allocator, value: u256, limbs: u8) !void {
 ;;   |             var limb: u8 = 0;
 ;;   |             while (limb < limbs) : (limb += 1) {
@@ -18,7 +18,7 @@
 ;;   |                 try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = limb_value } });
 ;;   |             }
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1230 (handleFusionOperation)
+;; --- src/preprocessor/dispatch.zig:1705 (handleFusionOperation)
 ;;   |         fn handleFusionOperation(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -29,7 +29,7 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, getSyntheticOpcode(fusion_type, limbs));
 ;;   |             try appendLimbs(schedule_items, schedule_allocator, value, limbs);
 ;;   |         }
-;; --- src/preprocessor/handler_abi.zig:296 (inlineOperand)
+;; --- src/preprocessor/handler_abi.zig:304 (inlineOperand)
 ;;   |         pub inline fn inlineOperand(comptime limbs: u8, cursor: [*]const Item) Word {
 ;;   |             comptime if (limbs < 1 or limbs > tos_limb_count) {
 ;;   |                 @compileError("a fused operand occupies 1 to 4 inline limbs");

@@ -17,7 +17,7 @@
 ;;   | pub fn maskAddressLimbs(word: Limbs) Limbs {
 ;;   |     return .{ word[0], word[1], word[2] & address_limb2_mask, 0 };
 ;;   | }
-;; --- src/instructions/handlers_bitwise_synthetic.zig:145 (and_mask160)
+;; --- src/instructions/handlers_bitwise_synthetic.zig:146 (and_mask160)
 ;;   |         pub fn and_mask160(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch_jump_table.zig:49 (bucketCapacityChecked)
+;; --- src/preprocessor/dispatch_jump_table.zig:51 (bucketCapacityChecked)
 ;;   |         pub fn bucketCapacityChecked(jumpdest_count: usize) std.mem.Allocator.Error!usize {
 ;;   |             if (jumpdest_count == 0) return 0;
 ;;   |             const with_slack = std.math.add(usize, jumpdest_count, jumpdest_count / 2) catch return error.OutOfMemory;

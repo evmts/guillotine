@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/layer2/arbitrum/gas_model.zig:168 (settle)
+;; --- src/layer2/arbitrum/gas_model.zig:184 (settle)
 ;;   | pub fn settle(
 ;;   |     gas_limit: u64,
 ;;   |     l1_poster_gas: u64,

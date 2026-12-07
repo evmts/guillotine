@@ -10,12 +10,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch.zig:82 (operandLimbCount)
+;; --- src/preprocessor/dispatch.zig:100 (operandLimbCount)
 ;;   |         pub fn operandLimbCount(value: u256) u8 {
 ;;   |             const bits: u16 = 256 - @as(u16, @clz(value));
 ;;   |             return @intCast(@max(1, (bits + 63) / 64));
 ;;   |         }
-;; --- src/opcodes/fusion_profile.zig:85 (variant)
+;; --- src/opcodes/fusion_profile.zig:86 (variant)
 ;;   | pub fn variant(fusion_type: Family, limbs: u8) OpcodeSynthetic {
 ;;   |     const variants: [4]OpcodeSynthetic = switch (fusion_type) {
 ;;   |         .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },

@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/slot_store.zig:279 (adjustNonZero)
+;; --- src/storage/slot_store.zig:290 (adjustNonZero)
 ;;   |     fn adjustNonZero(self: *SlotStore, address: [20]u8, before: u256, after: u256) void {
 ;;   |         if ((before == 0) == (after == 0)) return;
 ;;   |         // Every held slot has an index entry: `putHashed` creates it first.

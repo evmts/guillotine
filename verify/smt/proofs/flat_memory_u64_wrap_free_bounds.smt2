@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_keccak.zig:32 (keccak)
+;; --- src/instructions/handlers_keccak.zig:33 (keccak)
 ;;   |         pub fn keccak(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

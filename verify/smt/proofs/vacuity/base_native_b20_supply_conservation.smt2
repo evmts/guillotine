@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/layer2/base/native/b20_token.zig:645 (mint)
+;; --- src/layer2/base/native/b20_token.zig:891 (mint)
 ;;   | fn mint(context: *Context, to: [20]u8, amount: u256) Error!void {
 ;;   |     if (b20.receiverRejected(context, to)) return context.revertWord(b20.ERROR_INVALID_RECEIVER, addressWord(to));
 ;;   |     try b20.ensurePolicy(context, .mint_receiver, to);
@@ -28,7 +28,7 @@
 ;;   |     try context.sstore(b20.balanceSlot(to), updated);
 ;;   |     try b20.emitTransfer(context, ZERO_ADDRESS, to, amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:347 (burnInner)
+;; --- src/layer2/base/native/b20_core.zig:350 (burnInner)
 ;;   | pub fn burnInner(context: *Context, from: [20]u8, amount: u256) Error!void {
 ;;   |     const balance = try balanceOf(context, from);
 ;;   |     if (balance < amount) {
@@ -40,7 +40,7 @@
 ;;   |     try context.sstore(SLOT_TOTAL_SUPPLY, supply - amount);
 ;;   |     try emitTransfer(context, from, ZERO_ADDRESS, amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:277 (moveBalance)
+;; --- src/layer2/base/native/b20_core.zig:280 (moveBalance)
 ;;   | pub fn moveBalance(context: *Context, from: [20]u8, to: [20]u8, amount: u256) Error!void {
 ;;   |     const from_balance = try balanceOf(context, from);
 ;;   |     if (from_balance < amount) {

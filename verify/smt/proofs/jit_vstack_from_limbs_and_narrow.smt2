@@ -8,14 +8,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/vstack.zig:98 (fromLimbs)
+;; --- src/jit/vstack.zig:99 (fromLimbs)
 ;;   |     pub fn fromLimbs(limbs: Limbs) VVal {
 ;;   |         if (limbs[1] == zr and limbs[2] == zr and limbs[3] == zr) {
 ;;   |             return if (limbs[0] == zr) .{ .const_u256 = 0 } else .{ .reg64 = limbs[0] };
 ;;   |         }
 ;;   |         return .{ .reg256 = limbs };
 ;;   |     }
-;; --- src/jit/vstack.zig:106 (isNarrow)
+;; --- src/jit/vstack.zig:107 (isNarrow)
 ;;   |     pub fn isNarrow(self: VVal) bool {
 ;;   |         return switch (self) {
 ;;   |             .const_u256 => |value| value <= std.math.maxInt(u64),

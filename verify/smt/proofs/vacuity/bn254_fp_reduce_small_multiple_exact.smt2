@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:134 (reduceSmallMultiple)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:146 (reduceSmallMultiple)
 ;;   | pub fn reduceSmallMultiple(wide: u320) FpMont {
 ;;   |     const top: usize = @as(u8, @truncate(wide >> 252));
 ;;   |     const partial = @as(u256, @truncate(wide)) -% SMALL_MULTIPLE_TABLE[@min(top, SMALL_MULTIPLE_TABLE.len - 1)];

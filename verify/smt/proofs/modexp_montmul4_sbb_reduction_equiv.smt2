@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/modexp.zig:442 (montMul4)
+;; --- lib/voltaire/src/crypto/modexp.zig:445 (montMul4)
 ;;   | inline fn montMul4(lhs: [4]u64, rhs: [4]u64, modulus: [4]u64, inv: u64) [4]u64 {
 ;;   |     if (!@inComptime() and comptime has_x86_adx_sysv) {
 ;;   |         var out: [4]u64 = undefined;

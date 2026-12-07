@@ -26,7 +26,7 @@
 ;;   |     if (@as(u64, size) + @as(u64, max_stack) > @as(u64, stack_capacity)) return 2;
 ;;   |     return 0;
 ;;   | }
-;; --- src/core/verified_ops.zig:715 (blockEntrySpan)
+;; --- src/core/verified_ops.zig:781 (blockEntrySpan)
 ;;   | pub inline fn blockEntrySpan(min_stack: u16, max_stack: u16, comptime stack_capacity: u32) u16 {
 ;;   |     comptime {
 ;;   |         if (stack_capacity >= std.math.maxInt(u16)) @compileError("stack_capacity + 1 must fit in u16");
@@ -35,7 +35,7 @@
 ;;   |     if (needed > stack_capacity) return 0;
 ;;   |     return @intCast(stack_capacity - needed + 1);
 ;;   | }
-;; --- src/core/verified_ops.zig:730 (blockStackGuardSpanCode)
+;; --- src/core/verified_ops.zig:796 (blockStackGuardSpanCode)
 ;;   | pub inline fn blockStackGuardSpanCode(size: u32, min_stack: u16, span: u16) u8 {
 ;;   |     if (size -% @as(u32, min_stack) < @as(u32, span)) {
 ;;   |         @branchHint(.likely);
@@ -43,11 +43,11 @@
 ;;   |     }
 ;;   |     return if (size < min_stack) 1 else 2;
 ;;   | }
-;; --- src/core/verified_ops.zig:739 (blockStackGuardSpan)
+;; --- src/core/verified_ops.zig:805 (blockStackGuardSpan)
 ;;   | pub inline fn blockStackGuardSpan(size: u32, min_stack: u16, span: u16) BlockStackResult {
 ;;   |     return @fromBackingInt(@intCast(blockStackGuardSpanCode(size, min_stack, span)));
 ;;   | }
-;; --- src/preprocessor/dispatch_metadata.zig:36 (init)
+;; --- src/preprocessor/dispatch_metadata.zig:37 (init)
 ;;   |             pub fn init(gas: u32, min_stack: i16, max_stack: i16) JumpDestMetadata {
 ;;   |                 const min_u: u16 = if (min_stack > 0) @intCast(min_stack) else 0;
 ;;   |                 const max_u: u16 = if (max_stack > 0) @intCast(max_stack) else 0;
@@ -57,7 +57,7 @@
 ;;   |                     .entry_span = verified_ops.blockEntrySpan(min_u, max_u, stack_capacity),
 ;;   |                 };
 ;;   |             }
-;; --- src/instructions/handlers_jump.zig:87 (checkBlock)
+;; --- src/instructions/handlers_jump.zig:94 (checkBlock)
 ;;   |         pub inline fn checkBlock(
 ;;   |             self: *FrameType,
 ;;   |             meta: Dispatch.JumpDestMetadata,

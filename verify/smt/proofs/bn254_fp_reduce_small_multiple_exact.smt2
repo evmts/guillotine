@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:134 (reduceSmallMultiple)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:146 (reduceSmallMultiple)
 ;;   | pub fn reduceSmallMultiple(wide: u320) FpMont {
 ;;   |     const top: usize = @as(u8, @truncate(wide >> 252));
 ;;   |     const partial = @as(u256, @truncate(wide)) -% SMALL_MULTIPLE_TABLE[@min(top, SMALL_MULTIPLE_TABLE.len - 1)];

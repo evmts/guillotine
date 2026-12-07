@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/layer2/optimism/eip1559.zig:133 (nextBaseFee)
+;; --- src/layer2/optimism/eip1559.zig:142 (nextBaseFee)
 ;;   | pub fn nextBaseFee(constants: Constants, parent_spec: OpSpecId, child_spec: OpSpecId, parent: Parent) Error!u256 {
 ;;   |     var elasticity = constants.elasticity;
 ;;   |     var denominator = constants.denominatorFor(child_spec);

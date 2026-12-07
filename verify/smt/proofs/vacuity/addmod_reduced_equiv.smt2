@@ -17,13 +17,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:651 (addmodReduced)
+;; --- src/core/verified_ops.zig:659 (addmodReduced)
 ;;   | pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     const sum = @addWithOverflow(a, b);
 ;;   |     const difference = @subWithOverflow(sum[0], modulus);
 ;;   |     return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
 ;;   | }
-;; --- src/core/verified_ops.zig:638 (addmodOperandsReduced)
+;; --- src/core/verified_ops.zig:646 (addmodOperandsReduced)
 ;;   | pub inline fn addmodOperandsReduced(a: u256, b: u256, modulus: u256) bool {
 ;;   |     return a < modulus and b < modulus;
 ;;   | }

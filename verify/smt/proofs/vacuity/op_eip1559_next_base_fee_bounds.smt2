@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/layer2/optimism/eip1559.zig:133 (nextBaseFee)
+;; --- src/layer2/optimism/eip1559.zig:142 (nextBaseFee)
 ;;   | pub fn nextBaseFee(constants: Constants, parent_spec: OpSpecId, child_spec: OpSpecId, parent: Parent) Error!u256 {
 ;;   |     var elasticity = constants.elasticity;
 ;;   |     var denominator = constants.denominatorFor(child_spec);

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/tx_runner.zig:809 (applyWithdrawals)
+;; --- src/tx_runner.zig:822 (applyWithdrawals)
 ;;   | pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
 ;;   |     for (withdrawals) |w| {
 ;;   |         if (w.amount_wei == 0) continue;

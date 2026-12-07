@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:548 (codeFitsPc)
+;; --- src/core/verified_ops.zig:556 (codeFitsPc)
 ;;   | pub inline fn codeFitsPc(code_len: u64, pc_max: u64) bool {
 ;;   |     if (pc_max < pc_headroom) return false;
 ;;   |     return code_len <= pc_max - pc_headroom;

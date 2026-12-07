@@ -8,15 +8,15 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:496 (slotBitmapMask)
+;; --- src/core/verified_ops.zig:504 (slotBitmapMask)
 ;;   | pub inline fn slotBitmapMask(slot: usize) u64 {
 ;;   |     return @as(u64, 1) << @as(u6, @truncate(slot));
 ;;   | }
-;; --- src/core/verified_ops.zig:508 (slotBitmapTake)
+;; --- src/core/verified_ops.zig:516 (slotBitmapTake)
 ;;   | pub inline fn slotBitmapTake(word: u64, slot: usize) u64 {
 ;;   |     return word & ~slotBitmapMask(slot);
 ;;   | }
-;; --- src/core/verified_ops.zig:513 (slotBitmapRelease)
+;; --- src/core/verified_ops.zig:521 (slotBitmapRelease)
 ;;   | pub inline fn slotBitmapRelease(word: u64, slot: usize) u64 {
 ;;   |     return word | slotBitmapMask(slot);
 ;;   | }

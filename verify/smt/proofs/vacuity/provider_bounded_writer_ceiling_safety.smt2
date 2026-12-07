@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/provider/transport/http_simple.zig:49 (appendBounded)
+;; --- src/provider/transport/http_simple.zig:50 (appendBounded)
 ;;   |     fn appendBounded(self: *BoundedAllocatingWriter, slice: []const u8) std.Io.Writer.Error!void {
 ;;   |         if (slice.len > self.max_bytes - self.buf.items.len) {
 ;;   |             self.exceeded = true;
@@ -19,7 +19,7 @@
 ;;   |             return error.WriteFailed;
 ;;   |         };
 ;;   |     }
-;; --- src/provider/transport/http_simple.zig:80 (computeBackoffMs)
+;; --- src/provider/transport/http_simple.zig:81 (computeBackoffMs)
 ;;   | pub fn computeBackoffMs(retry_delay_ms: u32, retry_num: u8) u64 {
 ;;   |     const shift: u5 = @intCast(@min(retry_num -| 1, 31));
 ;;   |     return @as(u64, retry_delay_ms) *| (@as(u64, 1) << shift);

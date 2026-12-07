@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:573 (stackEffectStep)
+;; --- src/core/verified_ops.zig:581 (stackEffectStep)
 ;;   | pub inline fn stackEffectStep(height: i32, inputs: u8, outputs: u8) struct { low: i32, high: i32 }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

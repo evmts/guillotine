@@ -14,13 +14,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:463 (mulmodU64)
+;; --- src/core/verified_ops.zig:471 (mulmodU64)
 ;;   | pub inline fn mulmodU64(a: u64, b: u64, modulus: u64) u64 {
 ;;   |     if (modulus == 0) return 0;
 ;;   |     const product = @as(u128, a) * @as(u128, b);
 ;;   |     return @intCast(product % modulus);
 ;;   | }
-;; --- src/core/verified_ops.zig:455 (mulmodDirect)
+;; --- src/core/verified_ops.zig:463 (mulmodDirect)
 ;;   | pub inline fn mulmodDirect(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus == 0) return 0;
 ;;   |     const product = @as(u512, a) * @as(u512, b);

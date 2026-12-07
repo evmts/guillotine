@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_advanced_synthetic.zig:138 (push_add_dup1)
+;; --- src/instructions/handlers_advanced_synthetic.zig:369 (push_add_dup1)
 ;;   |         inline fn push_add_dup1(s: *N.StackView, push_value: WordType) void {
 ;;   |             const result = s.peek_unsafe() +% push_value;
 ;;   |             s.set_top_unsafe(result);

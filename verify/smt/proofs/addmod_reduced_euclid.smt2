@@ -13,17 +13,17 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:651 (addmodReduced)
+;; --- src/core/verified_ops.zig:659 (addmodReduced)
 ;;   | pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     const sum = @addWithOverflow(a, b);
 ;;   |     const difference = @subWithOverflow(sum[0], modulus);
 ;;   |     return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
 ;;   | }
-;; --- src/core/verified_ops.zig:638 (addmodOperandsReduced)
+;; --- src/core/verified_ops.zig:646 (addmodOperandsReduced)
 ;;   | pub inline fn addmodOperandsReduced(a: u256, b: u256, modulus: u256) bool {
 ;;   |     return a < modulus and b < modulus;
 ;;   | }
-;; --- src/core/verified_ops.zig:630 (addmodRef)
+;; --- src/core/verified_ops.zig:638 (addmodRef)
 ;;   | pub inline fn addmodRef(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus == 0) return 0;
 ;;   |     const sum = @as(u512, a) + @as(u512, b);

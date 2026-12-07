@@ -12,20 +12,20 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/layer2/base/native/policy.zig:210 (idType)
+;; --- src/layer2/base/native/policy.zig:319 (idType)
 ;;   | fn idType(id: u64) u8 {
 ;;   |     return @intCast(id >> 56);
 ;;   | }
-;; --- src/layer2/base/native/policy.zig:214 (baseId)
+;; --- src/layer2/base/native/policy.zig:323 (baseId)
 ;;   | fn baseId(version: Version, id: u64) u64 {
 ;;   |     return if (version == .v3) id & ~INVERTED_BIT else id;
 ;;   | }
-;; --- src/layer2/base/native/policy.zig:218 (isWellFormed)
+;; --- src/layer2/base/native/policy.zig:327 (isWellFormed)
 ;;   | fn isWellFormed(version: Version, id: u64) bool {
 ;;   |     const type_max = if (version == .v1) TYPE_ALLOWLIST else TYPE_INTERSECT;
 ;;   |     return idType(id) <= type_max;
 ;;   | }
-;; --- src/layer2/base/native/policy.zig:153 (route)
+;; --- src/layer2/base/native/policy.zig:262 (route)
 ;;   | fn route(context: *Context, tag: Tag, args: *const Arguments) Error![]const u8 {
 ;;   |     const id = args.uint64(0);
 ;;   |     const version = versionOf(context);

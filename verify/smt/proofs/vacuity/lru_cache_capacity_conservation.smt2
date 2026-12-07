@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/lru_cache.zig:104 (put)
+;; --- src/storage/lru_cache.zig:105 (put)
 ;;   |         pub fn put(self: *Self, key: K, value: V) Error!?EvictedItem {
 ;;   |             // Update existing entry
 ;;   |             if (self.map.get(key)) |idx| {

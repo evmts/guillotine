@@ -9,14 +9,14 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/internal/slab_pool.zig:71 (alignForwardChecked)
+;; --- src/internal/slab_pool.zig:77 (alignForwardChecked)
 ;;   |     inline fn alignForwardChecked(addr: usize, alignment: usize) ?usize {
 ;;   |         const mask = alignment - 1;
 ;;   |         const sum, const ov = @addWithOverflow(addr, mask);
 ;;   |         if (ov != 0) return null;
 ;;   |         return sum & ~mask;
 ;;   |     }
-;; --- src/internal/slab_pool.zig:78 (tryBump)
+;; --- src/internal/slab_pool.zig:84 (tryBump)
 ;;   |     inline fn tryBump(slab: *Slab, len: usize, eff_align: usize) ?[*]u8 {
 ;;   |         const base = @intFromPtr(slab.mem.ptr);
 ;;   |         const cur, const ov0 = @addWithOverflow(base, slab.offset);
@@ -32,7 +32,7 @@
 ;;   |         slab.live += 1;
 ;;   |         return @ptrFromInt(start);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:135 (alloc)
+;; --- src/internal/slab_pool.zig:145 (alloc)
 ;;   |     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
 ;;   |         _ = ra;
 ;;   |         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -43,7 +43,7 @@
 ;;   |         }
 ;;   |         return self.allocSlow(len, eff_align);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:146 (resize)
+;; --- src/internal/slab_pool.zig:156 (resize)
 ;;   |     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
 ;;   |         _ = ctx;
 ;;   |         _ = alignment;
@@ -62,7 +62,7 @@
 ;;   |         }
 ;;   |         return new_len <= memory.len;
 ;;   |     }
-;; --- src/internal/slab_pool.zig:170 (free)
+;; --- src/internal/slab_pool.zig:180 (free)
 ;;   |     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
 ;;   |         _ = alignment;
 ;;   |         _ = ra;

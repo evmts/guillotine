@@ -21,13 +21,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:455 (mulmodDirect)
+;; --- src/core/verified_ops.zig:463 (mulmodDirect)
 ;;   | pub inline fn mulmodDirect(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus == 0) return 0;
 ;;   |     const product = @as(u512, a) * @as(u512, b);
 ;;   |     return @intCast(product % modulus);
 ;;   | }
-;; --- src/core/verified_ops.zig:441 (mulmodRef)
+;; --- src/core/verified_ops.zig:449 (mulmodRef)
 ;;   | pub inline fn mulmodRef(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus == 0) return 0;
 ;;   |     const reduced_a: u512 = a % modulus;

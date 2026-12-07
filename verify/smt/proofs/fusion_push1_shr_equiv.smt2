@@ -48,7 +48,7 @@
 ;;   |             const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
 ;;   |             return N.next(self, .PUSH_SHR_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1663 (handleShiftFusion)
+;; --- src/preprocessor/dispatch.zig:1719 (handleShiftFusion)
 ;;   |         fn handleShiftFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -59,7 +59,7 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, synthetic);
 ;;   |             try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(shift) } });
 ;;   |         }
-;; --- src/bytecode/bytecode.zig:538 (fusesAfterPush)
+;; --- src/bytecode/bytecode.zig:545 (fusesAfterPush)
 ;;   |         pub fn fusesAfterPush(push_size: u8, opcode: u8) bool {
 ;;   |             return switch (opcode) {
 ;;   |                 0x01 => comptime profile.widths(.push_add) != 0 or profile.widths(.push_add_dup1) != 0,

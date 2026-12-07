@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_fast.zig:356 (tryEmitExpPow2)
+;; --- src/jit/x86_64_fast.zig:530 (tryEmitExpPow2)
 ;;   | pub fn tryEmitExpPow2(cg: *Codegen, base_val: u256) Error!bool {
 ;;   |     const k = ops.powerOfTwo(base_val) orelse return false;
 ;;   |     if (k == 0) return false;

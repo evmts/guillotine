@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/fused_limb_ops.zig:70 (ltLimbs)
+;; --- src/instructions/fused_limb_ops.zig:89 (ltLimbs)
 ;;   | pub fn ltLimbs(top: Limbs, second: Limbs) bool {
 ;;   |     var borrow: u1 = 0;
 ;;   |     inline for (0..4) |index| {

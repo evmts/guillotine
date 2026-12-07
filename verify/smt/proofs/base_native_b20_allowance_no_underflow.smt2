@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/layer2/base/native/b20_token.zig:575 (movement)
+;; --- src/layer2/base/native/b20_token.zig:821 (movement)
 ;;   | fn movement(context: *Context, tag: Tag, args: *const Arguments, privileged: bool) Error!?[]const u8 {
 ;;   |     const caller = context.caller;
 ;;   |     switch (tag) {
@@ -64,7 +64,7 @@
 ;;   |     }
 ;;   |     return &.{};
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:324 (transferFrom)
+;; --- src/layer2/base/native/b20_core.zig:327 (transferFrom)
 ;;   | pub fn transferFrom(context: *Context, from: [20]u8, to: [20]u8, amount: u256, privileged: bool) Error!void {
 ;;   |     try ensureNotPaused(context, .transfer);
 ;;   |     if (isZero(to)) return context.revertWord(ERROR_INVALID_RECEIVER, addressWord(to));
@@ -79,7 +79,7 @@
 ;;   |     try transferInner(context, from, to, amount, privileged);
 ;;   |     if (!is_infinite) try context.sstore(allowanceSlot(from, caller), allowance - amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:309 (transferFromV2)
+;; --- src/layer2/base/native/b20_core.zig:312 (transferFromV2)
 ;;   | pub fn transferFromV2(context: *Context, from: [20]u8, to: [20]u8, amount: u256, privileged: bool) Error!void {
 ;;   |     try ensureNotPaused(context, .transfer);
 ;;   |     if (receiverRejected(context, to)) return context.revertWord(ERROR_INVALID_RECEIVER, addressWord(to));

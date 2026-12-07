@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:378 (stackPushSubTop)
+;; --- src/core/verified_ops.zig:386 (stackPushSubTop)
 ;;   | pub inline fn stackPushSubTop(top: *u256, imm: u256) void {
 ;;   |     top.* = imm -% top.*;
 ;;   | }

@@ -22,7 +22,7 @@
 ;;   |             }
 ;;   |             self.flat = .{ .data = items.ptr + checkpoint_usize, .len = items.len - checkpoint_usize };
 ;;   |         }
-;; --- src/memory/memory.zig:623 (word_in_bounds)
+;; --- src/memory/memory.zig:576 (word_in_bounds)
 ;;   |         pub inline fn word_in_bounds(self: *const Self, offset: u256) bool {
 ;;   |             if (comptime is_flat) return offset < self.flat.len -| (WORD_SIZE - 1);
 ;;   |             const items = self.buffer_ptr.*.items;
@@ -30,7 +30,7 @@
 ;;   |             if (items.len < checkpoint_usize + WORD_SIZE) return false;
 ;;   |             return offset <= items.len - checkpoint_usize - WORD_SIZE;
 ;;   |         }
-;; --- src/memory/memory.zig:642 (byte_in_bounds)
+;; --- src/memory/memory.zig:595 (byte_in_bounds)
 ;;   |         pub inline fn byte_in_bounds(self: *const Self, offset: u256) bool {
 ;;   |             if (comptime is_flat) return offset < self.flat.len;
 ;;   |             const items = self.buffer_ptr.*.items;
@@ -38,7 +38,7 @@
 ;;   |             if (items.len <= checkpoint_usize) return false;
 ;;   |             return offset < items.len - checkpoint_usize;
 ;;   |         }
-;; --- src/memory/memory.zig:284 (growWithinCapacityForWordWrite)
+;; --- src/memory/memory.zig:295 (growWithinCapacityForWordWrite)
 ;;   |         pub inline fn growWithinCapacityForWordWrite(self: *Self, offset: usize) bool {
 ;;   |             if (comptime !is_flat) return false;
 ;;   |             if (self.checkpoint != 0) return false;
@@ -51,17 +51,19 @@
 ;;   |             const old_len = self.flat.len;
 ;;   |             if (new_len > old_len) {
 ;;   |                 const data = self.flat.data;
-;;   |                 if (offset > old_len) {
-;;   |                     const gap = offset - old_len;
+;;   |                 const hz = self.zeroHorizon(new_len);
+;;   |                 const gap_end = @min(offset, hz);
+;;   |                 if (gap_end > old_len) {
+;;   |                     const gap = gap_end - old_len;
 ;;   |                     if (gap == 32) {
 ;;   |                         @memset(data[old_len..][0..32], 0);
 ;;   |                     } else if (gap == 64) {
 ;;   |                         @memset(data[old_len..][0..64], 0);
 ;;   |                     } else {
-;;   |                         @memset(data[old_len..offset], 0);
+;;   |                         @memset(data[old_len..gap_end], 0);
 ;;   |                     }
 ;;   |                 }
-;;   |                 if (end < new_len) @memset(data[end..new_len], 0);
+;;   |                 if (end < hz) @memset(data[end..hz], 0);
 ;;   |                 self.buffer_ptr.items.len = new_len;
 ;;   |                 self.flat.len = new_len;
 ;;   |             }

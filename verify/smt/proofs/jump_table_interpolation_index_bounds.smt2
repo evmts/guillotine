@@ -19,7 +19,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:621 (jumpTableInterpolationIndex)
+;; --- src/core/verified_ops.zig:629 (jumpTableInterpolationIndex)
 ;;   | pub inline fn jumpTableInterpolationIndex(target_offset: u32, len: u32, pc_range: u32) u64 {
 ;;   |     if (len == 0) return 0;
 ;;   |     const last: u64 = @as(u64, len) - 1;

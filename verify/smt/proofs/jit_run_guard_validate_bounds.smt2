@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/compiler.zig:68 (validate)
+;; --- src/jit/compiler.zig:69 (validate)
 ;;   |     fn validate(ctx: *const JitContext) RunError!void {
 ;;   |         const limit = @intFromPtr(ctx.stack_limit);
 ;;   |         const base = @intFromPtr(ctx.stack_base);

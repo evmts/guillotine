@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/tracer/inspectors.zig:71 (onCallEnter)
+;; --- src/tracer/inspectors.zig:76 (onCallEnter)
 ;;   |     pub fn onCallEnter(self: *CallTracer, depth: u11, params: anytype) void {
 ;;   |         if (self.skipped_depth > 0) {
 ;;   |             self.skipped_depth += 1;
@@ -54,7 +54,7 @@
 ;;   |             self.skipped_depth = 1;
 ;;   |         };
 ;;   |     }
-;; --- src/tracer/inspectors.zig:117 (onCallExit)
+;; --- src/tracer/inspectors.zig:122 (onCallExit)
 ;;   |     pub fn onCallExit(self: *CallTracer, _: u11, _: anytype, result: anytype) void {
 ;;   |         if (self.skipped_depth > 0) {
 ;;   |             self.skipped_depth -= 1;

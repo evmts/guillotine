@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/bytecode/bytecode_analyze.zig:92 (constantFold)
+;; --- src/bytecode/bytecode_analyze.zig:96 (constantFold)
 ;;   | fn constantFold(comptime FusionInfo: type, code: []const u8, position: usize) ?FusionInfo {
 ;;   |     if (code.len - position < 5) return null;
 ;;   |     if (code[position] != op_push1 or code[position + 2] != op_push1) return null;
@@ -34,7 +34,7 @@
 ;;   |     };
 ;;   |     return .{ .fusion_type = .constant_fold, .original_length = @intCast(length), .folded_value = folded };
 ;;   | }
-;; --- src/instructions/address_utils.zig:5 (toWord)
+;; --- src/instructions/address_utils.zig:6 (toWord)
 ;;   | pub fn toWord(comptime WordType: type, addr: Address) WordType {
 ;;   |     // Three big-endian limb loads (4 + 8 + 8 bytes) instead of a 20-step shift chain:
 ;;   |     // LLVM lowers these to byte-swapped loads, where the u256 loop becomes byte shuffling.
@@ -45,7 +45,7 @@
 ;;   |     const value = (high << 128) | (middle << 64) | low;
 ;;   |     return @as(WordType, @truncate(value));
 ;;   | }
-;; --- src/instructions/address_utils.zig:17 (fromWord)
+;; --- src/instructions/address_utils.zig:18 (fromWord)
 ;;   | pub fn fromWord(comptime WordType: type, value: WordType) Address {
 ;;   |     // If WordType is smaller than u256, just zero-extend
 ;;   |     const value_u256: u256 = if (@bitSizeOf(WordType) < 256) @as(u256, value) else value;

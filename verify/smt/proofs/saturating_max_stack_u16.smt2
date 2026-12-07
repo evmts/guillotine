@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:564 (saturatingMaxStackU16)
+;; --- src/core/verified_ops.zig:572 (saturatingMaxStackU16)
 ;;   | pub inline fn saturatingMaxStackU16(max_stack: i32) u16 {
 ;;   |     if (max_stack <= 0) return 0;
 ;;   |     const headroom: u32 = @intCast(max_stack);

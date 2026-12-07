@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch.zig:1259 (handleMemoryFusion)
+;; --- src/preprocessor/dispatch.zig:1734 (handleMemoryFusion)
 ;;   |         fn handleMemoryFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -31,7 +31,7 @@
 ;;   |             });
 ;;   |             try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(value) } });
 ;;   |         }
-;; --- src/instructions/handlers_memory_synthetic.zig:130 (push_memory_out_of_bounds)
+;; --- src/instructions/handlers_memory_synthetic.zig:133 (push_memory_out_of_bounds)
 ;;   |         pub fn push_memory_out_of_bounds(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -46,7 +46,7 @@
 ;;   |             N.before(self, .PUSH_MEMORY_OUT_OF_BOUNDS, cursor, s, gas);
 ;;   |             return N.exit(self, .PUSH_MEMORY_OUT_OF_BOUNDS, s, gas, .out_of_bounds);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:177 (mload_general)
+;; --- src/instructions/handlers_memory.zig:207 (mload_general)
 ;;   |         pub fn mload_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
 ;;   |             self.beforeInstruction(.MLOAD, cursor);
 ;;   |             self.validateOpcodeHandler(.MLOAD, cursor);
@@ -99,7 +99,7 @@
 ;;   | 
 ;;   |             return dispatch_next.nextInstruction(FrameType, self, cursor, .MLOAD);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:232 (mstore_general)
+;; --- src/instructions/handlers_memory.zig:262 (mstore_general)
 ;;   |         pub fn mstore_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
 ;;   |             self.beforeInstruction(.MSTORE, cursor);
 ;;   |             // MSTORE stores a 32-byte word to memory
@@ -150,7 +150,7 @@
 ;;   | 
 ;;   |             return dispatch_next.nextInstruction(FrameType, self, cursor, .MSTORE);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:285 (mstore8_general)
+;; --- src/instructions/handlers_memory.zig:315 (mstore8_general)
 ;;   |         pub fn mstore8_general(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

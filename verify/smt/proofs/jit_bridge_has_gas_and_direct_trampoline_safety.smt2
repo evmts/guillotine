@@ -12,11 +12,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/evm_bridge.zig:230 (hasGas)
+;; --- src/jit/evm_bridge.zig:231 (hasGas)
 ;;   |         inline fn hasGas(gas: i64, cost: u64) bool {
 ;;   |             return gas >= 0 and @as(u64, @intCast(gas)) >= cost;
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1277 (extcodesizeDirect)
+;; --- src/jit/evm_bridge.zig:1288 (extcodesizeDirect)
 ;;   |         fn extcodesizeDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
@@ -48,7 +48,7 @@
 ;;   |             }
 ;;   |             return runOp(ctx, 0x3B, true);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1309 (extcodehashDirect)
+;; --- src/jit/evm_bridge.zig:1320 (extcodehashDirect)
 ;;   |         fn extcodehashDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
@@ -95,7 +95,7 @@
 ;;   |             }
 ;;   |             return runOp(ctx, 0x3F, true);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1356 (balanceDirect)
+;; --- src/jit/evm_bridge.zig:1367 (balanceDirect)
 ;;   |         fn balanceDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
@@ -127,7 +127,7 @@
 ;;   |             }
 ;;   |             return runOp(ctx, 0x31, true);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1388 (selfbalanceDirect)
+;; --- src/jit/evm_bridge.zig:1399 (selfbalanceDirect)
 ;;   |         fn selfbalanceDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.ISTANBUL)) {

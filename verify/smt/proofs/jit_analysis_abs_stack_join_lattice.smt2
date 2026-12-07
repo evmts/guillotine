@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:688 (joinInto)
+;; --- src/jit/analysis.zig:692 (joinInto)
 ;;   |     fn joinInto(dst: *AbsStack, src: AbsStack) bool {
 ;;   |         var changed = false;
 ;;   |         for (&dst.vals, src.vals) |*d, s| {
@@ -22,7 +22,7 @@
 ;;   |         }
 ;;   |         return changed;
 ;;   |     }
-;; --- src/jit/analysis.zig:711 (enqueueDest)
+;; --- src/jit/analysis.zig:715 (enqueueDest)
 ;;   | fn enqueueDest(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     states: *std.AutoHashMapUnmanaged(u16, AbsStack),

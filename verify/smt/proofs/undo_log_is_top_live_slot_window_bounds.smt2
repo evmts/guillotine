@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/undo_log.zig:148 (isTopLiveSlot)
+;; --- src/storage/undo_log.zig:155 (isTopLiveSlot)
 ;;   |     pub inline fn isTopLiveSlot(self: *const UndoLog, min_len: usize, comptime kind: Kind, layer: Layer, key: SlotKey) bool {
 ;;   |         var tag_idx = self.tags.items.len;
 ;;   |         var slot_idx = self.slots.items.len;

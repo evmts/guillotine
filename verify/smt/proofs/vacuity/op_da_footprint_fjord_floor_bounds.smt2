@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/layer2/optimism/l1_block_info.zig:233 (estimatedSizeFjord)
+;; --- src/layer2/optimism/l1_block_info.zig:247 (estimatedSizeFjord)
 ;;   | pub fn estimatedSizeFjord(tx: []const u8) u64 {
 ;;   |     const fastlz_size: u64 = fast_lz.flzCompressLen(tx);
 ;;   |     const estimate = (fastlz_size *| constants.FJORD_FASTLZ_COEF) -| constants.FJORD_INTERCEPT;

@@ -19,14 +19,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:580 (checkedDupIndex)
+;; --- src/core/verified_ops.zig:588 (checkedDupIndex)
 ;;   | pub inline fn checkedDupIndex(n: u8, height: usize) ?usize {
 ;;   |     if (n == 0) return null;
 ;;   |     const depth: usize = n;
 ;;   |     if (depth > height) return null;
 ;;   |     return depth - 1;
 ;;   | }
-;; --- src/core/verified_ops.zig:591 (checkedSwapIndex)
+;; --- src/core/verified_ops.zig:599 (checkedSwapIndex)
 ;;   | pub inline fn checkedSwapIndex(n: u8, height: usize) ?usize {
 ;;   |     if (n == 0) return null;
 ;;   |     const depth: usize = n;

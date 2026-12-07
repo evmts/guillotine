@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block/mv_memory.zig:271 (reset)
+;; --- src/block/mv_memory.zig:277 (reset)
 ;;   |     pub fn reset(self: *MVMemory, rows: usize) !void {
 ;;   |         const padded = std.math.add(usize, rows, 63) catch return error.OutOfMemory;
 ;;   |         const stride = padded / 64;
@@ -26,7 +26,7 @@
 ;;   |         }
 ;;   |         for (&self.filter) |*word| word.store(0, .monotonic);
 ;;   |     }
-;; --- src/block/mv_memory.zig:290 (note)
+;; --- src/block/mv_memory.zig:296 (note)
 ;;   |     pub fn note(self: *MVMemory, hash: u64, reader: u32) void {
 ;;   |         if (reader / 64 >= self.stride) return;
 ;;   |         const word = &self.readers[(hash % reader_columns) * self.stride + reader / 64];

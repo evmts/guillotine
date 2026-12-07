@@ -532,3 +532,37 @@ test "llvm: multi-caller internal subroutine emits proven_mph dense jump table a
     try testing.expectEqual(root.ExitCode.return_ok, full.code);
     try testing.expectEqual(@as(u256, num_calls * 7), std.mem.readInt(u256, full.output[0..32], .big));
 }
+
+test "llvm: RETURNDATASIZE is mutable context load without invariant.load while TIMESTAMP stays invariant" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // Pre-opt IR check: RETURNDATASIZE (0x3D) must NOT attach `!invariant.load`, while
+    // TIMESTAMP (0x42) MUST attach `!invariant.load`.
+    const rds_code = [_]u8{ 0x3D, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const rds_ir = (try engine.printIr(testing.allocator, &rds_code, .{ .stateful = true, .clz = true }, false)).?;
+    defer testing.allocator.free(rds_ir);
+    // Look up the GEP/load for `returndata_len` offset and verify that line has no `!invariant.load`.
+    var off_buf: [32]u8 = undefined;
+    const rds_off = try std.fmt.bufPrint(&off_buf, "i64 {d}", .{@offsetOf(root.JitContext, "returndata_len")});
+    try testing.expect(std.mem.indexOf(u8, rds_ir, rds_off) != null);
+    var lines = std.mem.splitScalar(u8, rds_ir, '\n');
+    var saw_rds_gep = false;
+    var checked_rds_load = false;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, rds_off) != null) {
+            saw_rds_gep = true;
+            continue;
+        }
+        if (saw_rds_gep and std.mem.indexOf(u8, line, "load i64,") != null) {
+            try testing.expect(std.mem.indexOf(u8, line, "!invariant.load") == null);
+            checked_rds_load = true;
+            break;
+        }
+    }
+    try testing.expect(checked_rds_load);
+
+    const ts_code = [_]u8{ 0x42, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const ts_ir = (try engine.printIr(testing.allocator, &ts_code, .{ .stateful = true, .clz = true }, false)).?;
+    defer testing.allocator.free(ts_ir);
+    try testing.expect(std.mem.indexOf(u8, ts_ir, "!invariant.load") != null);
+}

@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:23 (push_add_inline)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:24 (push_add_inline)
 ;;   |         pub fn push_add_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -28,11 +28,11 @@
 ;;   |             s.set_top_unsafe(op_data.metadata.value +% s.peek_unsafe());
 ;;   |             return N.next(self, .PUSH_ADD_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:117 (pushAddWide)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:212 (pushAddWide)
 ;;   |         fn pushAddWide(pushed: WordType, top: WordType) WordType {
 ;;   |             return pushed +% top;
 ;;   |         }
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:142 (wide)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:237 (wide)
 ;;   |         pub fn wide(comptime synthetic: OpcodeSynthetic) FrameType.OpcodeHandler {
 ;;   |             const limbs = comptime synthetic.wideLimbCount() orelse
 ;;   |                 @compileError(@tagName(synthetic) ++ " is not a wide PUSH + op fusion");

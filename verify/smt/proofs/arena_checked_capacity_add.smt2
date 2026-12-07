@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:601 (checkedCapacityAdd)
+;; --- src/core/verified_ops.zig:609 (checkedCapacityAdd)
 ;;   | pub inline fn checkedCapacityAdd(used: usize, len: usize, limit: usize) ?usize {
 ;;   |     const sum = @addWithOverflow(used, len);
 ;;   |     if (sum[1] != 0) return null;

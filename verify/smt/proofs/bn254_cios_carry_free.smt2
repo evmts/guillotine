@@ -12,14 +12,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:325 (mul)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:797 (mul)
 ;;   | pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
 ;;   |     if (!@inComptime() and builtin.mode == .small) {
 ;;   |         return mulSmall(self, other);
 ;;   |     }
 ;;   |     return mulBody(self, other);
 ;;   | }
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:418 (redcWide)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:908 (redcWide)
 ;;   | pub inline fn redcWide(wide: u512) u256 {
 ;;   |     if (!@inComptime() and builtin.mode == .small) {
 ;;   |         return redcWideSmall(wide);

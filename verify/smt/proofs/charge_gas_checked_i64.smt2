@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/verified_ops.zig:414 (chargeGasChecked)
+;; --- src/core/verified_ops.zig:422 (chargeGasChecked)
 ;;   | pub inline fn chargeGasChecked(comptime GasType: type, gas_remaining: GasType, cost: u64) ?GasType {
 ;;   |     if (gas_remaining < 0) return null;
 ;;   |     const available: u64 = @intCast(gas_remaining);
