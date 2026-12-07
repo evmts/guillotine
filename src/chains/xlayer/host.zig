@@ -395,21 +395,11 @@ pub fn XLayerHost(comptime chain: XLayerChain, comptime spec: OpSpecId, comptime
             return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
         }
 
-        /// EIP-2929 warm set: sender, destination, coinbase, this spec's precompiles
-        /// with the OP Stack overrides, then the EIP-2930 access list.
+        /// EIP-2929 warm set: fork precompiles + OP Stack overrides (via zero-spill
+        /// `vm.warmPrecompiles()`), sender, destination, coinbase, then EIP-2930 list.
         fn warmAccess(self: *Self, tx: Transaction) !void {
+            try self.vm.warmPrecompiles();
             try config.eips.pre_warm_transaction_addresses(&self.vm.access_list, tx.sender, tx.to, self.block.coinbase);
-            const last = comptime evm.precompiles.lastContiguousPrecompile(chain_spec.hardfork);
-            var index: u16 = 0x01;
-            while (index <= last) : (index += 1) {
-                const addr = Address.fromU256(index);
-                if (EvmType.isBuiltinPrecompileActive(addr)) {
-                    try self.vm.access_list.pre_warm_addresses(&[_]Address{addr});
-                }
-            }
-            inline for (config.precompile_overrides) |override| {
-                try self.vm.access_list.pre_warm_addresses(&[_]Address{override.address});
-            }
             for (tx.access_list) |entry| {
                 try self.vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
                 for (entry.storage_keys) |key| _ = try self.vm.access_list.access_storage_slot(entry.address, key);

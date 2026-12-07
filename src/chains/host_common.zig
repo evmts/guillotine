@@ -270,28 +270,16 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
         }
 
         pub fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
+            // Delegate precompile warming (0x01..last, OSAKA P256VERIFY, and
+            // precompile_overrides) to Evm.warmPrecompiles(), which is O(1) zero-spill
+            // under fast_access_list (inline cap 8) and bulk-warmed when tracing/dumping.
+            try self.vm.warmPrecompiles();
             try config.eips.pre_warm_transaction_addresses(
                 &self.vm.access_list,
                 tx.sender,
                 tx.to,
                 self.block.coinbase,
             );
-            const last_pre = comptime evm.precompiles.lastContiguousPrecompile(spec.hardfork);
-            var idx: u16 = 0x01;
-            while (idx <= last_pre) : (idx += 1) {
-                const addr = Address.fromU256(idx);
-                if (EvmType.isBuiltinPrecompileActive(addr)) {
-                    try self.vm.access_list.pre_warm_addresses(&[_]Address{addr});
-                }
-            }
-            if (comptime spec.hardfork.isAtLeast(.OSAKA)) {
-                if (EvmType.isBuiltinPrecompileActive(evm.precompiles.P256VERIFY_ADDRESS)) {
-                    try self.vm.access_list.pre_warm_addresses(&[_]Address{evm.precompiles.P256VERIFY_ADDRESS});
-                }
-            }
-            inline for (config.precompile_overrides) |override| {
-                try self.vm.access_list.pre_warm_addresses(&[_]Address{override.address});
-            }
             inline for (spec.warm_addresses) |warm| {
                 try self.vm.access_list.pre_warm_addresses(&[_]Address{warm});
             }
@@ -582,4 +570,45 @@ test "ChainHost rejects fee below base_fee and enforces nonce" {
         .gas_limit = 21_000,
         .fee = .{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 1 } },
     }));
+}
+
+test "ChainHost warmTransactionAccess stays inline zero-spill while precompiles remain warm" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    const to = Address.fromU256(0x2222);
+    const Host = ChainHost(evm.chains.registry.ETHEREUM_SPEC, .optimized);
+    var host = try Host.init(testing.allocator, &db, .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 100,
+    });
+    defer host.deinit();
+
+    try host.warmTransactionAccess(.{
+        .kind = .eip1559,
+        .sender = sender,
+        .to = to,
+        .nonce = 0,
+        .gas_limit = 21_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 1 } },
+    });
+    // Inline fast access list (cap 8) must NOT spill to heap on a standard transfer.
+    try testing.expect(!host.vm.access_list.inline_state.spilled);
+    try testing.expectEqual(@as(usize, 0), host.vm.access_list.addresses.count());
+    try testing.expect(host.vm.access_list.inline_state.len <= 3);
+
+    // Every active precompile (0x01..last + Osaka P256VERIFY) still charges warm cost (100 gas).
+    const warm_cost = Host.Evm.AccessList.WARM_ACCOUNT_ACCESS_COST;
+    const cold_cost = Host.Evm.AccessList.COLD_ACCOUNT_ACCESS_COST;
+    try testing.expectEqual(warm_cost, try host.vm.access_address(Address.fromU256(0x01)));
+    try testing.expectEqual(warm_cost, try host.vm.access_address(Address.fromU256(0x0a)));
+    try testing.expectEqual(warm_cost, try host.vm.access_address(evm.precompiles.P256VERIFY_ADDRESS));
+    try testing.expectEqual(warm_cost, try host.vm.access_address(sender));
+    try testing.expectEqual(warm_cost, try host.vm.access_address(to));
+    // Cold non-precompile address still charges cold cost (2600 gas) on first touch.
+    try testing.expectEqual(cold_cost, try host.vm.access_address(Address.fromU256(0xBEEF)));
 }

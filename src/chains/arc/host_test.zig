@@ -278,10 +278,10 @@ test "E2E Arc: NativeCoinAuthority mint, failed mint rollback, and out-of-gas tr
     try testing.expectEqual(intrinsic + before_log + 1_756, moved.gas_used);
     try testing.expectEqual(2 * USDC, try balanceOf(&db, SENDER));
     try testing.expectEqual(USDC + 500, try balanceOf(&db, RECIPIENT));
-    const logs = host.inner.vm.logs.items;
-    try testing.expectEqual(@as(usize, 1), logs.len);
-    try testing.expect(logs[0].address.equals(contracts.SYSTEM_ADDRESS));
-    try testing.expectEqual(contracts.TRANSFER_TOPIC, logs[0].topics[0]);
+    try testing.expectEqual(@as(usize, 1), host.inner.vm.logs.items.len);
+    const log0 = host.inner.vm.logAt(0);
+    try testing.expect(log0.address.equals(contracts.SYSTEM_ADDRESS));
+    try testing.expectEqual(contracts.TRANSFER_TOPIC, log0.topics[0]);
 }
 
 test "E2E Arc: unmodeled precompiles and frame-level transfer rules fail loudly" {

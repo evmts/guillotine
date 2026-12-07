@@ -55,7 +55,8 @@ pub fn GnosisHost(comptime net: gnosis.Network, comptime fork: evm.Hardfork, com
             const previous = self.deposits.items.len;
             errdefer self.deposits.shrinkRetainingCapacity(previous);
             if (spec.enable_validator_deposits and receipt.success) {
-                for (self.inner.vm.logs.items) |entry| {
+                for (0..self.inner.vm.logs.items.len) |i| {
+                    const entry = self.inner.vm.logAt(i);
                     if (!std.meta.eql(entry.address, net.deposits()) or entry.topics.len == 0) continue;
                     const deposits = evm.validator_deposits;
                     if (entry.topics[0] != std.mem.readInt(

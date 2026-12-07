@@ -345,19 +345,13 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
             return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
         }
 
-        /// EIP-2929 warm set: sender, destination, coinbase (EIP-3651), the fork's
-        /// precompiles, the OP overrides, then the EIP-2930 access list.
+        /// EIP-2929 warm set: fork precompiles + OP overrides (via zero-spill
+        /// `vm.warmPrecompiles()`), sender, destination, coinbase (EIP-3651),
+        /// then the EIP-2930 access list.
         fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
             const list = &self.vm.access_list;
+            try self.vm.warmPrecompiles();
             try config.eips.pre_warm_transaction_addresses(list, tx.sender, tx.to, self.block.coinbase);
-            const last = comptime evm.precompiles.lastContiguousPrecompile(hardfork);
-            var index: u16 = 0x01;
-            while (index <= last) : (index += 1) {
-                try list.pre_warm_addresses(&[_]Address{Address.fromU256(index)});
-            }
-            inline for (config.precompile_overrides) |override| {
-                try list.pre_warm_addresses(&[_]Address{override.address});
-            }
             for (tx.access_list) |entry| {
                 try list.pre_warm_addresses(&[_]Address{entry.address});
                 for (entry.storage_keys) |key| _ = try list.access_storage_slot(entry.address, key);

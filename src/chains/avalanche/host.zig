@@ -153,7 +153,7 @@ test "Avalanche Warp event, indexed predicate and failed verification" {
         std.mem.readInt(u256, sent.output[0..32], .big),
     );
     try std.testing.expectEqual(1, host.inner.vm.logs.items.len);
-    const log = host.inner.vm.logs.items[0];
+    const log = host.inner.vm.logAt(0);
     try std.testing.expectEqual(sender.toU256(), log.topics[1]);
     try std.testing.expectEqual(std.mem.readInt(u256, sent.output[0..32], .big), log.topics[2]);
     var signed: [192]u8 = @splat(0);

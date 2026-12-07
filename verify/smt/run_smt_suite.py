@@ -8097,6 +8097,46 @@ sequence `sub/sbb (acc - m); sbb $0, top; cmovnc` in
     )
 )
 
+theorem(
+    Theorem(
+        name="database_transient_inline_soa_tag_soundness",
+        claim="""For ALL `(addr, key)` and stored slot `(s_addr, s_key)` in `src/storage/database.zig`
+(`transientTag`, `TransientInlineStore.find`, `restoreTransientInline`):
+1) equal `(addr, key)` ALWAYS produce equal `transientTag` (zero false negatives on tag pre-filter);
+2) the guarded predicate `(tag == s_tag && key == s_key && addr == s_addr)` is identically
+   equivalent to `(key == s_key && addr == s_addr)` (tag collisions can never cause false positives).""",
+        logic="QF_BV",
+        decls="""(declare-const k0 (_ BitVec 64))
+(declare-const k1 (_ BitVec 64))
+(declare-const k2 (_ BitVec 64))
+(declare-const k3 (_ BitVec 64))
+(declare-const a0 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 32))
+(declare-const sk0 (_ BitVec 64))
+(declare-const sk1 (_ BitVec 64))
+(declare-const sk2 (_ BitVec 64))
+(declare-const sk3 (_ BitVec 64))
+(declare-const sa0 (_ BitVec 64))
+(declare-const sa1 (_ BitVec 64))
+(declare-const sa2 (_ BitVec 32))
+(define-fun ttag ((x0 (_ BitVec 64)) (x1 (_ BitVec 64)) (x2 (_ BitVec 64)) (x3 (_ BitVec 64))
+                  (y0 (_ BitVec 64)) (y1 (_ BitVec 64)) (y2 (_ BitVec 32))) (_ BitVec 64)
+  (let ((h (bvadd (bvxor x0 y0)
+                  (bvadd (bvmul (bvxor x1 y1) #x9e3779b97f4a7c15)
+                         (bvmul (bvxor x2 (bvxor x3 ((_ zero_extend 32) y2))) #xbf58476d1ce4e5b9)))))
+    (bvxor h (bvlshr h #x0000000000000020))))
+(define-fun exact_eq () Bool
+  (and (= k0 sk0) (= k1 sk1) (= k2 sk2) (= k3 sk3) (= a0 sa0) (= a1 sa1) (= a2 sa2)))
+(define-fun tag_eq () Bool
+  (= (ttag k0 k1 k2 k3 a0 a1 a2) (ttag sk0 sk1 sk2 sk3 sa0 sa1 sa2)))""",
+        hyps=[],
+        goal="""(and (=> exact_eq tag_eq)
+     (= (and tag_eq exact_eq) exact_eq))""",
+        sources=src(DATABASE, "transientTag", "restoreTransientInline"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

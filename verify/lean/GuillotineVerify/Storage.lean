@@ -90,4 +90,32 @@ theorem undoLog_rewind_length (log extra : List α) :
     (warmSetRevert (log ++ extra) log.length).length = log.length := by
   rw [warmSetRevert_after_append]
 
+-- ============================================================================
+-- Inline Transient Storage SoA (`database.zig:TransientInlineStore`)
+-- ============================================================================
+
+/-- For any deterministic tag hash `tag : α → UInt64`, pre-filtering an inline SoA
+    slot scan by `tag k == tag s` before checking `k == s` is exact: equal keys
+    never miss, and hash collisions can never produce false hits. -/
+theorem transientInline_tagFilter_iff (tag : α → UInt64) (k s : α) :
+    (tag k = tag s ∧ k = s) ↔ k = s := by
+  constructor
+  · intro ⟨_, hks⟩; exact hks
+  · intro hks; subst hks; exact ⟨rfl, rfl⟩
+
+/-- Swap-remove model for `restoreTransientInline`: deleting index `i < len` by
+    overwriting it with `last = len - 1` keeps every other live index `j ≠ i`
+    reachable in `0 .. len - 2` with its identical value. -/
+theorem transientInline_swapRemove_preserves (a : Nat → α) (len i j : Nat)
+    (hi : i < len) (hj : j < len) (hne : j ≠ i) :
+    let last := len - 1
+    let a' : Nat → α := fun idx => if idx = i then a last else a idx
+    ∃ j' < last, a' j' = a j := by
+  intro last a'
+  by_cases hlast : j = last
+  · refine ⟨i, by omega, ?_⟩
+    simp [a', hlast]
+  · refine ⟨j, by omega, ?_⟩
+    simp [a', hne]
+
 end GuillotineVerify.Storage

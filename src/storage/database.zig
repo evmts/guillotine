@@ -191,11 +191,11 @@ pub const Database = struct {
     /// Active slot count and spill flag for the 8-slot inline overlay transient store.
     overlay_transient_inline_len: u8 = 0,
     overlay_transient_spilled: bool = false,
-    /// 8-slot inline backing store for base EIP-1153 transient storage (kept at
+    /// 8-slot inline SoA backing store for base EIP-1153 transient storage (kept at
     /// the tail of `Database` so `storage` / `overlay_active` cache layout is unchanged).
-    transient_inline: [8]TransientInlineSlot = undefined,
-    /// 8-slot inline backing store for overlay EIP-1153 transient storage (`simulate()`).
-    overlay_transient_inline: [8]TransientInlineSlot = undefined,
+    transient_inline: TransientInlineStore = .{},
+    /// 8-slot inline SoA backing store for overlay EIP-1153 transient storage (`simulate()`).
+    overlay_transient_inline: TransientInlineStore = .{},
 
     /// Overlay tables written since the last `clearOverlay`. A clean table holds
     /// nothing and no undo entry points into it.
@@ -707,12 +707,36 @@ pub const Database = struct {
         value_ptr: ?*u256 = null,
     };
 
-    const TransientInlineSlot = struct {
-        key: u256 = 0,
-        value: u256 = 0,
-        undo_epoch: u64 = 0,
-        address: [20]u8 = @splat(0),
+    /// 8-slot Structure-of-Arrays inline transient store. Scanning `tags[0..len]`
+    /// touches at most one 64-byte cache line on misses instead of 12 lines for AoS.
+    const TransientInlineStore = struct {
+        tags: [8]u64 = undefined,
+        keys: [8]u256 = undefined,
+        values: [8]u256 = undefined,
+        undo_epochs: [8]u64 = undefined,
+        addresses: [8][20]u8 = undefined,
+
+        inline fn find(self: *const TransientInlineStore, len: usize, tag: u64, address: [20]u8, key: u256) ?usize {
+            for (self.tags[0..len], 0..) |t, i| {
+                if (t == tag and self.keys[i] == key and slot_key.bytesEqual(20, &self.addresses[i], &address)) {
+                    return i;
+                }
+            }
+            return null;
+        }
     };
+
+    inline fn transientTag(address: [20]u8, key: u256) u64 {
+        const k0: u64 = @truncate(key);
+        const k1: u64 = @truncate(key >> 64);
+        const k2: u64 = @truncate(key >> 128);
+        const k3: u64 = @truncate(key >> 192);
+        const a0 = std.mem.readInt(u64, address[0..8], .little);
+        const a1 = std.mem.readInt(u64, address[8..16], .little);
+        const a2: u64 = std.mem.readInt(u32, address[16..20], .little);
+        const h = (k0 ^ a0) +% ((k1 ^ a1) *% 0x9E37_79B9_7F4A_7C15) +% ((k2 ^ k3 ^ a2) *% 0xBF58_476D_1CE4_E5B9);
+        return h ^ (h >> 32);
+    }
 
     inline fn transientCacheIndex(address: [20]u8, key: u256) usize {
         const k0: u64 = @truncate(key);
@@ -726,11 +750,12 @@ pub const Database = struct {
 
     noinline fn spillTransientInline(self: *Database) Error!void {
         errdefer self.noteAllocationFailure();
+        const len: usize = self.transient_inline_len;
         try self.transient_storage.ensureUnusedCapacity(@as(u32, self.transient_inline_len) + 1);
-        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
+        for (0..len) |i| {
             self.transient_storage.putAssumeCapacity(
-                .{ .address = slot.address, .key = slot.key },
-                .{ .value = slot.value, .undo_epoch = slot.undo_epoch },
+                .{ .address = self.transient_inline.addresses[i], .key = self.transient_inline.keys[i] },
+                .{ .value = self.transient_inline.values[i], .undo_epoch = self.transient_inline.undo_epochs[i] },
             );
         }
         self.transient_inline_len = 0;
@@ -740,11 +765,12 @@ pub const Database = struct {
 
     noinline fn spillOverlayTransientInline(self: *Database) Error!void {
         errdefer self.noteAllocationFailure();
+        const len: usize = self.overlay_transient_inline_len;
         try self.overlay_transient.ensureUnusedCapacity(@as(u32, self.overlay_transient_inline_len) + 1);
-        for (self.overlay_transient_inline[0..self.overlay_transient_inline_len]) |slot| {
+        for (0..len) |i| {
             self.overlay_transient.putAssumeCapacity(
-                .{ .address = slot.address, .key = slot.key },
-                .{ .value = slot.value, .undo_epoch = slot.undo_epoch },
+                .{ .address = self.overlay_transient_inline.addresses[i], .key = self.overlay_transient_inline.keys[i] },
+                .{ .value = self.overlay_transient_inline.values[i], .undo_epoch = self.overlay_transient_inline.undo_epochs[i] },
             );
         }
         self.overlay_transient_inline_len = 0;
@@ -765,33 +791,37 @@ pub const Database = struct {
     }
 
     fn restoreTransientInline(
-        slots: *[8]TransientInlineSlot,
+        store: *TransientInlineStore,
         len_ptr: *u8,
         key: StorageKey,
         previous: ?u256,
     ) void {
         const len: usize = len_ptr.*;
-        for (slots[0..len], 0..) |*slot, i| {
-            if (slot.key == key.key and slot_key.bytesEqual(20, &slot.address, &key.address)) {
-                if (previous) |val| {
-                    slot.value = val;
-                    slot.undo_epoch = 0;
-                } else {
-                    const last = len - 1;
-                    if (i < last) slots[i] = slots[last];
-                    len_ptr.* = @intCast(last);
+        const tag = transientTag(key.address, key.key);
+        if (store.find(len, tag, key.address, key.key)) |i| {
+            if (previous) |val| {
+                store.values[i] = val;
+                store.undo_epochs[i] = 0;
+            } else {
+                const last = len - 1;
+                if (i < last) {
+                    store.tags[i] = store.tags[last];
+                    store.keys[i] = store.keys[last];
+                    store.values[i] = store.values[last];
+                    store.undo_epochs[i] = store.undo_epochs[last];
+                    store.addresses[i] = store.addresses[last];
                 }
-                return;
+                len_ptr.* = @intCast(last);
             }
+            return;
         }
         if (previous) |val| {
-            if (len < slots.len) {
-                slots[len] = .{
-                    .key = key.key,
-                    .value = val,
-                    .undo_epoch = 0,
-                    .address = key.address,
-                };
+            if (len < store.tags.len) {
+                store.tags[len] = tag;
+                store.keys[len] = key.key;
+                store.values[len] = val;
+                store.undo_epochs[len] = 0;
+                store.addresses[len] = key.address;
                 len_ptr.* = @intCast(len + 1);
             }
         }
@@ -1312,21 +1342,20 @@ pub const Database = struct {
 
     noinline fn getTransientSlow(self: *Database, address: [20]u8, key: u256, entry: *TransientCacheEntry) u256 {
         const storage_key = StorageKey{ .address = address, .key = key };
+        const tag = transientTag(address, key);
         if (self.overlay_active) {
             if (self.overlay_dirty.transient) {
                 if (!self.overlay_transient_spilled) {
-                    for (self.overlay_transient_inline[0..self.overlay_transient_inline_len]) |*slot| {
-                        if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) {
-                            entry.* = .{
-                                .epoch = self.transient_epoch,
-                                .undo_snap_ver = slot.undo_epoch,
-                                .key = key,
-                                .address = address,
-                                .is_overlay = true,
-                                .value_ptr = &slot.value,
-                            };
-                            return slot.value;
-                        }
+                    if (self.overlay_transient_inline.find(self.overlay_transient_inline_len, tag, address, key)) |i| {
+                        entry.* = .{
+                            .epoch = self.transient_epoch,
+                            .undo_snap_ver = self.overlay_transient_inline.undo_epochs[i],
+                            .key = key,
+                            .address = address,
+                            .is_overlay = true,
+                            .value_ptr = &self.overlay_transient_inline.values[i],
+                        };
+                        return self.overlay_transient_inline.values[i];
                     }
                 } else if (self.overlay_transient.getPtr(storage_key)) |slot_ptr| {
                     entry.* = .{
@@ -1352,8 +1381,8 @@ pub const Database = struct {
                 return 0;
             }
             if (!self.transient_spilled) {
-                for (self.transient_inline[0..self.transient_inline_len]) |slot| {
-                    if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) return slot.value;
+                if (self.transient_inline.find(self.transient_inline_len, tag, address, key)) |i| {
+                    return self.transient_inline.values[i];
                 }
                 entry.* = .{
                     .epoch = self.transient_epoch,
@@ -1377,18 +1406,16 @@ pub const Database = struct {
             return 0;
         }
         if (!self.transient_spilled) {
-            for (self.transient_inline[0..self.transient_inline_len]) |*slot| {
-                if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) {
-                    entry.* = .{
-                        .epoch = self.transient_epoch,
-                        .undo_snap_ver = slot.undo_epoch,
-                        .key = key,
-                        .address = address,
-                        .is_overlay = false,
-                        .value_ptr = &slot.value,
-                    };
-                    return slot.value;
-                }
+            if (self.transient_inline.find(self.transient_inline_len, tag, address, key)) |i| {
+                entry.* = .{
+                    .epoch = self.transient_epoch,
+                    .undo_snap_ver = self.transient_inline.undo_epochs[i],
+                    .key = key,
+                    .address = address,
+                    .is_overlay = false,
+                    .value_ptr = &self.transient_inline.values[i],
+                };
+                return self.transient_inline.values[i];
             }
             entry.* = .{
                 .epoch = self.transient_epoch,
@@ -1476,7 +1503,7 @@ pub const Database = struct {
         }
     }
 
-    /// Write into the 8-slot inline transient array for `layer` with per-slot `undo_epoch`
+    /// Write into the 8-slot inline SoA transient store for `layer` with per-slot `undo_epoch`
     /// deduplication. Returns false only when all 8 slots are occupied by other keys.
     fn writeTransientInline(
         self: *Database,
@@ -1486,39 +1513,41 @@ pub const Database = struct {
         value: u256,
         entry: *TransientCacheEntry,
     ) Error!bool {
-        const slots = if (layer == .overlay) &self.overlay_transient_inline else &self.transient_inline;
+        const store = if (layer == .overlay) &self.overlay_transient_inline else &self.transient_inline;
         const len_ptr = if (layer == .overlay) &self.overlay_transient_inline_len else &self.transient_inline_len;
         const len: usize = len_ptr.*;
-        for (slots[0..len]) |*slot| {
-            if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) {
-                if (slot.value != value) {
-                    if (self.recording() and slot.undo_epoch != self.snapshot_epoch) {
-                        try self.undo_log.reserve(self.allocator, .transient);
-                        self.undo_log.pushSlot(.transient, layer, .{ .address = address, .key = key }, slot.value);
-                        slot.undo_epoch = self.snapshot_epoch;
-                    }
-                    slot.value = value;
-                    if (layer == .overlay) self.overlay_dirty.transient = true else self.transient_dirty = true;
+        const tag = transientTag(address, key);
+        if (store.find(len, tag, address, key)) |i| {
+            if (store.values[i] != value) {
+                if (self.recording() and store.undo_epochs[i] != self.snapshot_epoch) {
+                    try self.undo_log.reserve(self.allocator, .transient);
+                    self.undo_log.pushSlot(.transient, layer, .{ .address = address, .key = key }, store.values[i]);
+                    store.undo_epochs[i] = self.snapshot_epoch;
                 }
-                entry.* = .{
-                    .epoch = self.transient_epoch,
-                    .undo_snap_ver = slot.undo_epoch,
-                    .key = key,
-                    .address = address,
-                    .is_overlay = (layer == .overlay),
-                    .value_ptr = &slot.value,
-                };
-                return true;
+                store.values[i] = value;
+                if (layer == .overlay) self.overlay_dirty.transient = true else self.transient_dirty = true;
             }
+            entry.* = .{
+                .epoch = self.transient_epoch,
+                .undo_snap_ver = store.undo_epochs[i],
+                .key = key,
+                .address = address,
+                .is_overlay = (layer == .overlay),
+                .value_ptr = &store.values[i],
+            };
+            return true;
         }
         if (value == 0 and (layer == .base or self.overlay_dirty.transient_cleared or !self.transient_dirty)) {
             return true;
         }
-        if (len >= slots.len) return false;
+        if (len >= store.tags.len) return false;
         try self.reserveUndo(.transient);
-        const slot = &slots[len];
         const snap = if (self.recording()) self.snapshot_epoch else 0;
-        slot.* = .{ .key = key, .value = value, .undo_epoch = snap, .address = address };
+        store.tags[len] = tag;
+        store.keys[len] = key;
+        store.values[len] = value;
+        store.undo_epochs[len] = snap;
+        store.addresses[len] = address;
         len_ptr.* = @intCast(len + 1);
         if (layer == .overlay) self.overlay_dirty.transient = true else self.transient_dirty = true;
         self.recordSlotUndo(.transient, layer, .{ .address = address, .key = key }, null);
@@ -1528,7 +1557,7 @@ pub const Database = struct {
             .key = key,
             .address = address,
             .is_overlay = (layer == .overlay),
-            .value_ptr = &slot.value,
+            .value_ptr = &store.values[len],
         };
         return true;
     }
@@ -1543,8 +1572,9 @@ pub const Database = struct {
         if (self.transient_spilled) {
             return if (self.transient_storage.get(key)) |slot| slot.value else null;
         }
-        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
-            if (slot.key == key.key and slot_key.bytesEqual(20, &slot.address, &key.address)) return slot.value;
+        const tag = transientTag(key.address, key.key);
+        if (self.transient_inline.find(self.transient_inline_len, tag, key.address, key.key)) |i| {
+            return self.transient_inline.values[i];
         }
         return null;
     }
@@ -1559,9 +1589,9 @@ pub const Database = struct {
             }
             return true;
         }
-        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
-            const k = StorageKey{ .address = slot.address, .key = slot.key };
-            if ((other.findBaseTransientSlot(k) orelse return false) != slot.value) return false;
+        for (0..self.transient_inline_len) |i| {
+            const k = StorageKey{ .address = self.transient_inline.addresses[i], .key = self.transient_inline.keys[i] };
+            if ((other.findBaseTransientSlot(k) orelse return false) != self.transient_inline.values[i]) return false;
         }
         return true;
     }
@@ -4684,4 +4714,38 @@ test "overlay inline transient storage, spill, zero-shadowing, and undo_epoch pr
     try testing.expectEqual(@as(u8, 0), db.overlay_transient_inline_len);
     try testing.expectEqual(@as(u256, 777), try db.get_transient_storage(addr, 100));
     try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr, 1));
+}
+
+test "TransientInlineStore SoA packs tags into one 64B cache line, handles swap-remove revert and tag collisions" {
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Database.TransientInlineStore, "tags") % 64);
+    try testing.expectEqual(@as(usize, 64), @sizeOf(@FieldType(Database.TransientInlineStore, "tags")));
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const addr_a: [20]u8 = @splat(0xA1);
+    const addr_b: [20]u8 = @splat(0xB2);
+
+    // Fill 4 base slots, take snapshot, add 4 more (full 8 inline slots), revert middle & tail.
+    for (0..4) |i| try db.set_transient_storage(addr_a, i + 1, (i + 1) * 111);
+    const snap = try db.create_snapshot();
+    for (4..8) |i| try db.set_transient_storage(addr_b, i + 1, (i + 1) * 222);
+    try testing.expectEqual(@as(u8, 8), db.transient_inline_len);
+    try testing.expect(!db.transient_spilled);
+
+    // Force tag-collision scenario in TransientInlineStore.find: matching tag with different key/addr must NOT hit.
+    const t0 = db.transient_inline.tags[0];
+    try testing.expectEqual(@as(?usize, null), db.transient_inline.find(db.transient_inline_len, t0, addr_b, 1));
+    try testing.expectEqual(@as(?usize, null), db.transient_inline.find(db.transient_inline_len, t0, addr_a, 999));
+    try testing.expectEqual(@as(?usize, 0), db.transient_inline.find(db.transient_inline_len, t0, addr_a, 1));
+
+    // Revert removes slots 4..7 via swap-remove and preserves slots 0..3 with exact tags and values.
+    try db.revert_to_snapshot(snap);
+    try testing.expectEqual(@as(u8, 4), db.transient_inline_len);
+    db.bumpTransientEpoch(); // Force cache miss so every read exercises SoA tag scan.
+    for (0..4) |i| {
+        try testing.expectEqual(@as(u256, (i + 1) * 111), try db.get_transient_storage(addr_a, i + 1));
+    }
+    for (4..8) |i| {
+        try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr_b, i + 1));
+    }
 }

@@ -122,17 +122,18 @@ test "E2E Arc: replay of Mainnet USDC transfer 0x0efdcf7b... matches gas, logs a
     try testing.expectEqual(try usdc.toNative(amount), try balanceOf(&db, to));
 
     // Receipt logs: the 18-decimal system Transfer, then the 6-decimal token Transfer.
-    const logs = host.inner.vm.logs.items;
-    try testing.expectEqual(@as(usize, 2), logs.len);
-    try testing.expect(logs[0].address.equals(contracts.SYSTEM_ADDRESS));
-    try testing.expect(logs[1].address.equals(TOKEN));
-    for (logs) |log| {
+    try testing.expectEqual(@as(usize, 2), host.inner.vm.logs.items.len);
+    const log0 = host.inner.vm.logAt(0);
+    const log1 = host.inner.vm.logAt(1);
+    try testing.expect(log0.address.equals(contracts.SYSTEM_ADDRESS));
+    try testing.expect(log1.address.equals(TOKEN));
+    for ([_]@TypeOf(log0){ log0, log1 }) |log| {
         try testing.expectEqual(contracts.TRANSFER_TOPIC, log.topics[0]);
         try testing.expectEqual(from.toU256(), log.topics[1]);
         try testing.expectEqual(to.toU256(), log.topics[2]);
     }
-    try testing.expectEqual(@as(u256, 0x1fc16b3e111a4000), std.mem.readInt(u256, logs[0].data[0..32], .big));
-    try testing.expectEqual(amount, std.mem.readInt(u256, logs[1].data[0..32], .big));
+    try testing.expectEqual(@as(u256, 0x1fc16b3e111a4000), std.mem.readInt(u256, log0.data[0..32], .big));
+    try testing.expectEqual(amount, std.mem.readInt(u256, log1.data[0..32], .big));
 
     // The block's extra_data (0x00000004a817c800) is the next base fee it computed.
     const values = try host.finishBlock(receipt.gas_used);

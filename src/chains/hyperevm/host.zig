@@ -61,14 +61,14 @@ pub fn installHypeSystemContract(database: *Database) !void {
 }
 
 /// Iterator over the CoreWriter `RawAction` events of the last executed transaction.
-pub fn RawActionIterator(comptime Log: type) type {
+pub fn RawActionIterator(comptime EvmType: type) type {
     return struct {
-        logs: []const Log,
+        vm: *const EvmType,
         index: usize = 0,
 
         pub fn next(self: *@This()) ?RawAction {
-            while (self.index < self.logs.len) {
-                const log = self.logs[self.index];
+            while (self.index < self.vm.logs.items.len) {
+                const log = self.vm.logAt(self.index);
                 self.index += 1;
                 if (hyper.core_writer.parseRawActionLog(log.address, log.topics, log.data)) |action| {
                     return action;
@@ -101,8 +101,6 @@ pub fn HyperEvmHost(
 ) type {
     const spec = comptime hyper.chainSpec(chain, hl_spec);
     const BaseHost = host_common.ChainHost(spec, profile);
-    const LogSlice = @FieldType(@FieldType(BaseHost.Evm, "logs"), "items");
-    const Log = @typeInfo(LogSlice).pointer.child;
 
     return struct {
         const Self = @This();
@@ -111,7 +109,7 @@ pub fn HyperEvmHost(
         pub const Profile = profile;
         pub const Spec = spec;
         pub const Inner = BaseHost;
-        pub const RawActions = RawActionIterator(Log);
+        pub const RawActions = RawActionIterator(BaseHost.Evm);
 
         inner: BaseHost,
 
@@ -178,7 +176,7 @@ pub fn HyperEvmHost(
         /// CoreWriter `RawAction` events emitted by the last executed transaction. The
         /// iterator borrows the EVM's log buffer and is invalidated by the next execution.
         pub fn rawActions(self: *const Self) RawActions {
-            return .{ .logs = self.inner.vm.logs.items };
+            return .{ .vm = &self.inner.vm };
         }
     };
 }
