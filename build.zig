@@ -81,6 +81,57 @@ pub fn build(b: *std.Build) void {
     modules.lib_mod.addImport("nitro_brotli", encoder);
     if (llvm_link) |link| link.apply(modules.evm_mod);
 
+    const kernel = b.createModule(.{
+        .root_source_file = b.path("src/core/fault_kernel.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fault_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/fault_proof_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    fault_tests.root_module.addImport("kernel", kernel);
+    const fault_test_step = b.step("test-fault-proof", "Run witness and guest tests");
+    fault_test_step.dependOn(&b.addRunArtifact(fault_tests).step);
+    @import("src/fault_proof/build.zig").add(b);
+
+    const shadow_kernel = b.createModule(.{
+        .root_source_file = b.path("src/shadow_verifier/kernel.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    shadow_kernel.addImport("evm", modules.evm_mod);
+    const shadow_guest = b.createModule(.{
+        .root_source_file = b.path("src/fault_proof/guest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    shadow_guest.addImport("kernel", shadow_kernel);
+    const shadow = b.createModule(.{
+        .root_source_file = b.path("src/shadow_verifier/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    shadow.addImport("evm", modules.evm_mod);
+    shadow.addImport("voltaire", modules.primitives_mod);
+    shadow.addImport("guest", shadow_guest);
+    shadow.link_libc = true;
+    if (target.result.os.tag == .linux) shadow.linkSystemLibrary("unwind", .{});
+    if (bn254_lib) |lib| shadow.linkLibrary(lib);
+    const appliance = b.addExecutable(.{ .name = "shadow-verify", .root_module = shadow, .use_llvm = true });
+    b.step("shadow-verify", "Build fail-closed witnessed-frame shadow verifier").dependOn(
+        &b.addInstallArtifact(appliance, .{}).step,
+    );
+    const shadow_tests = b.addTest(.{ .root_module = shadow, .use_llvm = true });
+    const shadow_test_step = b.step("test-shadow-verify", "Test shadow parity and injected divergence");
+    shadow_test_step.dependOn(
+        &b.addRunArtifact(shadow_tests).step,
+    );
+
     // Test configuration options
     const test_filters = b.option([]const []const u8, "test-filter", "Filter tests by pattern (repeatable; applies to all test types)") orelse &.{};
     const test_verbose = b.option(bool, "test-verbose", "Print every EEST state-test failure (state-tests)") orelse false;
@@ -436,6 +487,8 @@ pub fn build(b: *std.Build) void {
     // `test` runs every suite that is self-contained in this repository; see the
     // end of this function. `specs` and `state-tests` need fetched fixtures.
     const test_step = b.step("test", "Run unit, opcode, integration, layer 2, precompile, fusion, ModExp, fuzz and JIT tests");
+    test_step.dependOn(fault_test_step);
+    test_step.dependOn(shadow_test_step);
 
     // Native JIT (src/jit): depends only on std. Three suites: the inline unit
     // tests, the execution tests (emitted AArch64 code runs in a simulator on
@@ -1613,7 +1666,7 @@ pub fn build(b: *std.Build) void {
         const verified_evm_unit = b.addTest(.{
             .name = "verified-evm-unit",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/core/verified_evm.zig"),
+                .root_source_file = b.path("src/core/fault_kernel.zig"),
                 .target = target,
                 .optimize = .safe,
             }),

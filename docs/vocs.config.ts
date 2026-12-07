@@ -90,6 +90,7 @@ export default defineConfig({
         { text: 'Multi-chain EVMs (Polygon PoS & profiles)', link: '/guides/multi-chain' },
         { text: 'Tracing and debugging', link: '/guides/tracing' },
         { text: 'Testing and verification', link: '/guides/testing-and-verification' },
+        { text: 'Fault proofs and shadow verification', link: '/guides/fault-proofs-and-shadow-verify' },
         { text: 'Memory safety and audit', link: '/guides/memory-safety' },
         { text: 'TigerStyle and safety guarantees', link: '/guides/tigerstyle' },
         { text: 'Benchmarks and native JIT', link: '/guides/benchmarks-and-jit' },

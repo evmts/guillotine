@@ -102,6 +102,8 @@ pub const StateReader = struct {
 
 /// Call result type
 pub const CallResult = struct {
+    logs_hash: [32]u8 = @splat(0),
+    log_count: u64 = 0,
     success: bool,
     gas_left: u64,
     output: []const u8,

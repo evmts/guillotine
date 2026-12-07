@@ -146,6 +146,8 @@ pub const MinimalEvm = struct {
         warm_addresses: usize,
         warm_storage_slots: usize,
         gas_refund: u64,
+        logs_hash: [32]u8,
+        log_count: u64,
     };
 
     /// One undoable state change. `previous == null` means the local map had no entry.
@@ -187,8 +189,10 @@ pub const MinimalEvm = struct {
     /// Undo log of state changes, replayed backwards when a frame reverts or halts.
     journal: std.ArrayList(JournalEntry),
 
-    // Transaction-scoped gas refund counter
+    // Transaction-scoped gas refund counter and rollback-aware log commitment.
     gas_refund: u64,
+    logs_hash: [32]u8 = @splat(0),
+    log_count: u64 = 0,
 
     // Active hardfork configuration for gas rules
     hardfork: Hardfork,
@@ -461,6 +465,8 @@ pub const MinimalEvm = struct {
             .warm_addresses = self.warm_addresses.count(),
             .warm_storage_slots = self.warm_storage_slots.count(),
             .gas_refund = self.gas_refund,
+            .logs_hash = self.logs_hash,
+            .log_count = self.log_count,
         };
     }
 
@@ -487,6 +493,8 @@ pub const MinimalEvm = struct {
             self.warm_storage_slots.shrinkRetainingCapacity(mark.warm_storage_slots);
         }
         self.gas_refund = mark.gas_refund;
+        self.logs_hash = mark.logs_hash;
+        self.log_count = mark.log_count;
     }
 
     /// Put `previous` back into `map`, or drop the entry when there was none.
@@ -509,6 +517,8 @@ pub const MinimalEvm = struct {
         self.original_storage.clearRetainingCapacity();
         self.journal.clearRetainingCapacity();
         self.gas_refund = 0;
+        self.logs_hash = @splat(0);
+        self.log_count = 0;
     }
 
     /// Pre-warm addresses for transaction initialization
@@ -619,7 +629,17 @@ pub const MinimalEvm = struct {
         const refund_quotient: u64 = if (self.hardfork.isBefore(.LONDON)) 2 else 5;
         gas_left += @min(self.gas_refund, total_gas_used / refund_quotient);
 
-        return CallResult{ .success = true, .gas_left = gas_left, .output = output };
+        return self.loggedResult(gas_left, output);
+    }
+
+    fn loggedResult(self: *const Self, gas: u64, output: []const u8) CallResult {
+        return .{
+            .success = true,
+            .gas_left = gas,
+            .output = output,
+            .logs_hash = self.logs_hash,
+            .log_count = self.log_count,
+        };
     }
 
     /// Execute a precompile call

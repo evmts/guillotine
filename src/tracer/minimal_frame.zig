@@ -1436,10 +1436,10 @@ pub const MinimalFrame = struct {
                 const offset = try self.popStack();
                 const length = try self.popStack();
 
-                // Pop topics
+                var topics: [4]u256 = undefined;
                 var i: u8 = 0;
                 while (i < topic_count) : (i += 1) {
-                    _ = try self.popStack();
+                    topics[i] = try self.popStack();
                 }
 
                 // Gas cost: static + per-topic + per-byte, plus memory expansion over the
@@ -1457,9 +1457,16 @@ pub const MinimalFrame = struct {
                     try self.expandMemoryTo(end);
                 }
 
-                // EIP-214: LOG fails in a static context. MinimalFrame keeps no log
-                // records; only the gas, memory and static rules are modeled.
                 if (self.is_static) return error.WriteProtection;
+                @import("minimal_logs.zig").foldMemory(
+                    &evm.logs_hash,
+                    self.address.bytes,
+                    topics[0..topic_count],
+                    &self.memory,
+                    offset,
+                    length_u32,
+                );
+                evm.log_count += 1;
                 self.pc += 1;
             },
 
