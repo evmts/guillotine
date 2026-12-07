@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/block/mv_memory.zig:277 (reset)
+;; --- src/block/mv_memory.zig:287 (reset)
 ;;   |     pub fn reset(self: *MVMemory, rows: usize) !void {
 ;;   |         const padded = std.math.add(usize, rows, 63) catch return error.OutOfMemory;
 ;;   |         const stride = padded / 64;
@@ -18,15 +18,27 @@
 ;;   |             self.allocator.free(self.readers);
 ;;   |             self.readers = grown;
 ;;   |         }
+;;   |         if (self.reward_writers.len < stride) {
+;;   |             const grown = try self.allocator.alloc(std.atomic.Value(u64), stride);
+;;   |             self.allocator.free(self.reward_writers);
+;;   |             self.reward_writers = grown;
+;;   |         }
+;;   |         if (self.storage_key_writers.len < stride) {
+;;   |             const grown = try self.allocator.alloc(std.atomic.Value(u64), stride);
+;;   |             self.allocator.free(self.storage_key_writers);
+;;   |             self.storage_key_writers = grown;
+;;   |         }
 ;;   |         self.stride = stride;
 ;;   |         @memset(self.readers[0..needed], .init(0));
+;;   |         @memset(self.reward_writers[0..stride], .init(0));
+;;   |         @memset(self.storage_key_writers[0..stride], .init(0));
 ;;   |         for (&self.shards) |*part| {
 ;;   |             if (part.histories.count() != 0) part.histories.clearRetainingCapacity();
 ;;   |             if (part.arena.state.used_list != null) _ = part.arena.reset(.retain_capacity);
 ;;   |         }
 ;;   |         for (&self.filter) |*word| word.store(0, .monotonic);
 ;;   |     }
-;; --- src/block/mv_memory.zig:296 (note)
+;; --- src/block/mv_memory.zig:318 (note)
 ;;   |     pub fn note(self: *MVMemory, hash: u64, reader: u32) void {
 ;;   |         if (reader / 64 >= self.stride) return;
 ;;   |         const word = &self.readers[(hash % reader_columns) * self.stride + reader / 64];

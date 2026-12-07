@@ -615,6 +615,90 @@ pub fn Evm(config: EvmConfig) type {
         /// If the host calls `kzg_setup.deinit()` afterwards, `0x0A` reports
         /// `error.TrustedSetupNotLoaded` instead of silently reloading it.
         kzg_deinit_gen: u64 = 0,
+        /// EIP-8037 (Amsterdam+): dedicated state-creation gas reservoir funded when
+        /// `tx.gas_limit > EIP8037_RESERVOIR_THRESHOLD`. Drawn before spilling into `gas_left`.
+        state_gas_reservoir: u64 = 0,
+        /// EIP-8037 (Amsterdam+): state-creation gas spilled from regular `gas_left` after
+        /// `state_gas_reservoir` was exhausted (for LIFO refill on slot clears / sub-call reverts).
+        state_gas_from_gas_left: u64 = 0,
+
+        pub const eip8037_active = config.eips.is_eip_active(8037);
+
+        pub const StateGasCheckpoint = struct {
+            reservoir: u64,
+            from_gas_left: u64,
+        };
+
+        pub inline fn checkpointStateGas(self: *const Self) StateGasCheckpoint {
+            return .{
+                .reservoir = self.state_gas_reservoir,
+                .from_gas_left = self.state_gas_from_gas_left,
+            };
+        }
+
+        /// EIP-8037: deduct `amount` state-creation gas from `state_gas_reservoir` first,
+        /// spilling any deficit into `gas_left`. Returns false (OOG) without mutating
+        /// either counter when `reservoir + gas_left < amount`.
+        pub inline fn chargeStateGasSigned(self: *Self, comptime GasT: type, amount: u64, gas_left: *GasT) bool {
+            if (comptime !eip8037_active or config.disable_gas_checks) return true;
+            if (amount == 0) return true;
+            if (self.state_gas_reservoir >= amount) {
+                self.state_gas_reservoir -= amount;
+                return true;
+            }
+            const spill = amount - self.state_gas_reservoir;
+            const avail: u64 = if (gas_left.* < 0) 0 else @intCast(gas_left.*);
+            if (avail < spill) return false;
+            self.state_gas_reservoir = 0;
+            gas_left.* -= @intCast(spill);
+            self.state_gas_from_gas_left +|= spill;
+            return true;
+        }
+
+        /// EIP-8037: unsigned `u64` state-creation gas deduction for CREATE / code deposit.
+        pub inline fn chargeStateGasU64(self: *Self, amount: u64, gas_left: *u64) bool {
+            if (comptime !eip8037_active or config.disable_gas_checks) return true;
+            if (amount == 0) return true;
+            if (self.state_gas_reservoir >= amount) {
+                self.state_gas_reservoir -= amount;
+                return true;
+            }
+            const spill = amount - self.state_gas_reservoir;
+            if (gas_left.* < spill) return false;
+            self.state_gas_reservoir = 0;
+            gas_left.* -= spill;
+            self.state_gas_from_gas_left +|= spill;
+            return true;
+        }
+
+        /// EIP-8037: LIFO state-gas refill (`gas_left` spillover first, then `state_gas_reservoir`).
+        pub inline fn refundStateGasSigned(self: *Self, comptime GasT: type, amount: u64, gas_left: *GasT) void {
+            if (comptime !eip8037_active or config.disable_gas_checks) return;
+            if (amount == 0) return;
+            const to_gas_left = @min(amount, self.state_gas_from_gas_left);
+            self.state_gas_from_gas_left -= to_gas_left;
+            gas_left.* += @intCast(to_gas_left);
+            self.state_gas_reservoir +|= amount - to_gas_left;
+        }
+
+        /// EIP-8037: restore state-gas consumption when a child frame reverts or halts.
+        /// Explicit REVERT refills `gas_left` spillover AND `state_gas_reservoir` (LIFO);
+        /// exceptional halts burn execution gas and restore only `state_gas_reservoir`.
+        pub inline fn restoreStateGasOnRevert(
+            self: *Self,
+            ckpt: StateGasCheckpoint,
+            child_gas_left: *u64,
+            is_explicit_revert: bool,
+        ) void {
+            if (comptime !eip8037_active) return;
+            const reservoir_spent = ckpt.reservoir -| self.state_gas_reservoir;
+            const spill_spent = self.state_gas_from_gas_left -| ckpt.from_gas_left;
+            self.state_gas_reservoir +|= reservoir_spent;
+            self.state_gas_from_gas_left = ckpt.from_gas_left;
+            if (is_explicit_revert) {
+                child_gas_left.* +|= spill_spent;
+            }
+        }
 
         // ====================================================================
         // Lifecycle & Pooling
@@ -1233,6 +1317,8 @@ pub fn Evm(config: EvmConfig) type {
                 self.journal.clear();
             }
             self.gas_refund_counter = 0;
+            self.state_gas_reservoir = 0;
+            self.state_gas_from_gas_left = 0;
             self.clearLogs();
             if (self.created_contracts.count() != 0) self.created_contracts.clear();
             if (self.self_destruct.count() != 0) self.self_destruct.clear();
@@ -1848,6 +1934,8 @@ pub fn Evm(config: EvmConfig) type {
                 self.journal.clear();
             }
             self.gas_refund_counter = 0;
+            self.state_gas_reservoir = 0;
+            self.state_gas_from_gas_left = 0;
             self.clearLogs();
             if (self.created_contracts.count() != 0) self.created_contracts.clear();
             self.self_destruct.clear();
@@ -2022,13 +2110,27 @@ pub fn Evm(config: EvmConfig) type {
         fn validateAndChargeTransaction(self: *Self, params: CallParams, gas_limit: u64) PreflightOutcome {
             const input = params.getInput();
             const is_create = params.isCreate();
-            const intrinsic_gas_cost = config.eips.intrinsic_gas_cost(is_create);
+            const intrinsic_gas_cost = config.eips.tx_intrinsic_base_gas(
+                params.getCaller(),
+                params.get_to(),
+                params.getValue(),
+            );
             var calldata_gas_cost: u64 = 0;
-            var floor_gas_cost: u64 = comptime config.eips.floor_gas_cost(0);
+            var floor_gas_cost: u64 = config.eips.tx_floor_gas_cost(
+                params.getCaller(),
+                params.get_to(),
+                params.getValue(),
+                0,
+            );
             if (input.len != 0) {
                 const calldata_tokens = config.eips.tokens_in_calldata(input);
                 calldata_gas_cost = config.eips.calldata_gas_cost(calldata_tokens, is_create, input.len);
-                floor_gas_cost = config.eips.floor_gas_cost(calldata_tokens);
+                floor_gas_cost = config.eips.tx_floor_gas_cost(
+                    params.getCaller(),
+                    params.get_to(),
+                    params.getValue(),
+                    calldata_tokens,
+                );
             }
             const access_list = self.context.access_list;
             const authorization_list = self.context.authorization_list;
@@ -2061,7 +2163,10 @@ pub fn Evm(config: EvmConfig) type {
                     };
                 };
             }
-            const execution_gas_limit = gas_limit - initial_gas_cost;
+            const split = config.eips.eip_8037_split_gas(gas_limit, initial_gas_cost);
+            const execution_gas_limit = split.exec_gas;
+            self.state_gas_reservoir = split.reservoir;
+            self.state_gas_from_gas_left = 0;
 
             // EIP-1559: a transaction that states its fee caps must be able to pay the
             // base fee, and cannot tip more than its cap. A transaction without caps
@@ -2236,6 +2341,12 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn settleTransactionFees(self: *Self, result: *CallResult, gas_limit: u64, preflight: TxPreflight) ?CallResult {
+            // EIP-8037: return unused state-gas reservoir to transaction gas_left before refund capping.
+            if (comptime eip8037_active) {
+                result.gas_left = @min(gas_limit, result.gas_left +| self.state_gas_reservoir);
+                self.state_gas_reservoir = 0;
+                self.state_gas_from_gas_left = 0;
+            }
             // Apply the refund counter under the EIP-3529 cap. A call that failed left
             // only what the counter held before it started: the EIP-7702 authorization
             // refund, or nothing.
@@ -2629,7 +2740,8 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         inline fn dispatchInnerCall(self: *Self, params: CallParams, execution_gas: u64) CallResult {
-            return switch (params) {
+            const state_ckpt = self.checkpointStateGas();
+            var result: CallResult = switch (params) {
                 .call => |p| blk: {
                     @branchHint(.likely);
                     break :blk self.executeCall(.{
@@ -2655,34 +2767,40 @@ pub fn Evm(config: EvmConfig) type {
                         break :blk CallResult.failed(0);
                     };
                 },
-                .delegatecall => |p| self.executeDelegatecall(.{
-                    .caller = p.caller,
-                    .context_address = p.context_address orelse p.caller,
-                    .to = p.to,
-                    .input = p.input,
-                    .gas = execution_gas,
-                }) catch |err| {
-                    self.noteHostFailure(err);
-                    return CallResult.failed(0);
+                .delegatecall => |p| blk: {
+                    break :blk self.executeDelegatecall(.{
+                        .caller = p.caller,
+                        .context_address = p.context_address orelse p.caller,
+                        .to = p.to,
+                        .input = p.input,
+                        .gas = execution_gas,
+                    }) catch |err| {
+                        self.noteHostFailure(err);
+                        break :blk CallResult.failed(0);
+                    };
                 },
-                .create => |p| self.executeCreate(.{
-                    .caller = p.caller,
-                    .value = p.value,
-                    .init_code = p.init_code,
-                    .gas = execution_gas,
-                }) catch |err| {
-                    self.noteHostFailure(err);
-                    return CallResult.failed(0);
+                .create => |p| blk: {
+                    break :blk self.executeCreate(.{
+                        .caller = p.caller,
+                        .value = p.value,
+                        .init_code = p.init_code,
+                        .gas = execution_gas,
+                    }) catch |err| {
+                        self.noteHostFailure(err);
+                        break :blk CallResult.failed(0);
+                    };
                 },
-                .create2 => |p| self.executeCreate2(.{
-                    .caller = p.caller,
-                    .value = p.value,
-                    .init_code = p.init_code,
-                    .salt = p.salt,
-                    .gas = execution_gas,
-                }) catch |err| {
-                    self.noteHostFailure(err);
-                    return CallResult.failed(0);
+                .create2 => |p| blk: {
+                    break :blk self.executeCreate2(.{
+                        .caller = p.caller,
+                        .value = p.value,
+                        .init_code = p.init_code,
+                        .salt = p.salt,
+                        .gas = execution_gas,
+                    }) catch |err| {
+                        self.noteHostFailure(err);
+                        break :blk CallResult.failed(0);
+                    };
                 },
                 .callcode => |p| blk: {
                     @branchHint(.cold);
@@ -2698,6 +2816,10 @@ pub fn Evm(config: EvmConfig) type {
                     };
                 },
             };
+            if (!result.success) {
+                self.restoreStateGasOnRevert(state_ckpt, &result.gas_left, result.reverted);
+            }
+            return result;
         }
 
         // ====================================================================
@@ -4027,10 +4149,18 @@ pub fn Evm(config: EvmConfig) type {
                     return CallResult.failed(0);
                 };
             }
+            var init_gas_left = args.gas_left;
+            if (comptime eip8037_active) {
+                if (!self.chargeStateGasU64(eips.EIP8037_NEW_ACCOUNT_STATE_GAS, &init_gas_left)) {
+                    self.journal.revert_to_snapshot(args.snapshot_id);
+                    try self.database.revert_to_snapshot(args.db_snapshot_id);
+                    return CallResult.failed(0);
+                }
+            }
             var result = self.execute_init_code(
                 args.init_code,
                 args.init_code_hash,
-                args.gas_left,
+                init_gas_left,
                 args.contract_address,
                 args.caller,
                 args.value,
@@ -4080,12 +4210,23 @@ pub fn Evm(config: EvmConfig) type {
                     try self.database.revert_to_snapshot(args.db_snapshot_id);
                     return failedWithTrace(result.trace);
                 }
-                // EIP-2: charge code-deposit gas (200 per byte of deployed code). When the
-                // remaining gas cannot cover it, Homestead+ fails the creation; Frontier
-                // instead deploys empty code (the account is still created) without charging.
-                const deposit_cost: u64 = @as(u64, @intCast(result.output.len)) * primitives.GasConstants.CreateDataGas;
-                if (result.gas_left >= deposit_cost) {
-                    result.gas_left -= deposit_cost;
+                // EIP-2 / EIP-8037: charge code-deposit gas (200/byte pre-Amsterdam; 1,530/byte
+                // state gas from reservoir first on Amsterdam+). When remaining gas cannot cover
+                // it, Homestead+ fails creation; Frontier deploys empty code without charging.
+                const deposit_cost: u64 = if (comptime eip8037_active)
+                    @as(u64, @intCast(result.output.len)) *| eips.EIP8037_CODE_DEPOSIT_PER_BYTE
+                else
+                    @as(u64, @intCast(result.output.len)) * primitives.GasConstants.CreateDataGas;
+                const deposit_paid = if (comptime eip8037_active)
+                    self.chargeStateGasU64(deposit_cost, &result.gas_left)
+                else blk: {
+                    if (result.gas_left >= deposit_cost) {
+                        result.gas_left -= deposit_cost;
+                        break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (deposit_paid) {
                     const stored_hash = if (comptime @hasDecl(Db, "set_code_and_slice")) blk: {
                         const stored = self.database.set_code_and_slice(result.output) catch |err| {
                             self.noteHostFailure(err);

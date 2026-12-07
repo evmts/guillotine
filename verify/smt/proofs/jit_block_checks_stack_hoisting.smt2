@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:604 (blockChecks)
+;; --- src/jit/codegen.zig:664 (blockChecks)
 ;;   |     fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         if (self.count_budget) {

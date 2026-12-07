@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:3023 (signExtendOp)
+;; --- src/jit/x86_64_lower.zig:3398 (signExtendOp)
 ;;   | pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;

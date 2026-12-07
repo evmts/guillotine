@@ -18,6 +18,12 @@ pub const cold_account_access_cost: u64 = 2600;
 pub const warm_access_cost: u64 = 100;
 pub const selfdestruct_refund_gas: u64 = 24000;
 pub const new_account_gas: u64 = 25000;
+/// EIP-8037 (Amsterdam+): Cost Per State Byte (CPSB).
+pub const eip8037_cpsb: u64 = 1_530;
+/// EIP-8037 (Amsterdam+): state-creation gas for a brand-new storage slot (64 * CPSB).
+pub const eip8037_new_slot_state_gas: u64 = 64 * eip8037_cpsb;
+/// EIP-8037 (Amsterdam+): state-creation gas for a brand-new account (120 * CPSB).
+pub const eip8037_new_account_state_gas: u64 = 120 * eip8037_cpsb;
 
 /// The three SSTORE metering schemes that have existed.
 pub const SstoreScheme = enum {
@@ -54,11 +60,17 @@ pub fn sstoreClearRefund(hardfork: Hardfork) u64 {
 }
 
 pub const SstoreCost = struct {
-    /// Total gas charged by this SSTORE, cold surcharge included.
+    /// Total regular execution gas charged by this SSTORE, cold surcharge included.
     gas: u64,
     /// Change to the transaction refund counter. Negative when an earlier refund
     /// for the same slot is taken back.
     refund: i64,
+    /// EIP-8037 (Amsterdam+): state-creation gas drawn from `state_gas_reservoir` first,
+    /// spilling into `gas_left` when exhausted. Zero on Frontier..Osaka.
+    state_gas: u64 = 0,
+    /// EIP-8037 (Amsterdam+): state-creation gas refilled LIFO (`gas_left` spillover first,
+    /// then `state_gas_reservoir`) when a newly-created slot is cleared back to zero.
+    state_gas_refund: u64 = 0,
 };
 
 /// Named arguments for `sstoreCostFor`, preventing positional swaps between
@@ -104,6 +116,7 @@ pub fn sstoreCostCold(
     }
 
     const berlin = hardfork.isAtLeast(.BERLIN);
+    const amsterdam = hardfork.isAtLeast(.AMSTERDAM);
     const noop_gas = sstoreNoopGas(hardfork);
     // EIP-2929 moved the cold-read part of a reset out of SSTORE_RESET_GAS.
     const reset_gas: u64 = if (berlin) sstore_reset_gas - cold_sload_cost else sstore_reset_gas;
@@ -111,6 +124,8 @@ pub fn sstoreCostCold(
 
     var gas: u64 = 0;
     var refund: i64 = 0;
+    var state_gas: u64 = 0;
+    var state_gas_refund: u64 = 0;
 
     if (berlin and is_cold) gas += cold_cost;
 
@@ -121,12 +136,17 @@ pub fn sstoreCostCold(
 
     if (original == current) {
         if (original == 0) {
-            gas += sstore_set_gas;
+            if (amsterdam) {
+                gas += reset_gas;
+                state_gas = eip8037_new_slot_state_gas;
+            } else {
+                gas += sstore_set_gas;
+            }
         } else {
             gas += reset_gas;
             if (new == 0) refund += clear_refund;
         }
-        return .{ .gas = gas, .refund = refund };
+        return .{ .gas = gas, .refund = refund, .state_gas = state_gas };
     }
 
     // Dirty slot: already changed earlier in this transaction.
@@ -140,12 +160,17 @@ pub fn sstoreCostCold(
     }
     if (original == new) {
         if (original == 0) {
-            refund += @intCast(sstore_set_gas - noop_gas);
+            if (amsterdam) {
+                refund += @intCast(reset_gas - noop_gas);
+                state_gas_refund = eip8037_new_slot_state_gas;
+            } else {
+                refund += @intCast(sstore_set_gas - noop_gas);
+            }
         } else {
             refund += @intCast(reset_gas - noop_gas);
         }
     }
-    return .{ .gas = gas, .refund = refund };
+    return .{ .gas = gas, .refund = refund, .state_gas_refund = state_gas_refund };
 }
 
 /// Gas and refund of one SSTORE from an EVMC v12 `evmc_storage_status` code (`0..8`).
@@ -200,6 +225,7 @@ pub fn isOpcodeDefined(hardfork: Hardfork, opcode: u8) bool {
         0x5f => .SHANGHAI, // PUSH0
         0x49, 0x4a, 0x5c, 0x5d, 0x5e => .CANCUN, // BLOBHASH, BLOBBASEFEE, TLOAD, TSTORE, MCOPY
         0x1e => .OSAKA, // CLZ (EIP-7939)
+        0x4b => .AMSTERDAM, // SLOTNUM (EIP-7843)
         0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => .BOGOTA, // EIP-8141 Frame Transaction opcodes
         else => return true,
     };

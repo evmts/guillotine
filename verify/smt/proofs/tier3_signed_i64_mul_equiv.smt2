@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/tier3/emit_ops.zig:152 (mulDynamic)
+;; --- src/jit/tier3/emit_ops.zig:157 (mulDynamic)
 ;;   | fn mulDynamic(e: *Emitter, top: Value, second: Value) Error!Value {
 ;;   |     const ir = &e.ir;
 ;;   |     const b = ir.b;

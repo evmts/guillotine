@@ -72,6 +72,8 @@ pub const Options = struct {
     london_stateful: bool = true,
     /// BLOBHASH, BLOBBASEFEE, TLOAD, TSTORE (Cancun).
     cancun_stateful: bool = true,
+    /// SLOTNUM (Amsterdam / EIP-7843).
+    amsterdam_slotnum: bool = false,
     /// APPROVE, TXPARAMLOAD, TXPARAMSIZE, TXPARAMCOPY, FRAMEDATALOAD,
     /// FRAMEDATACOPY, FRAMEPARAM (Bogotá / EIP-8141).
     bogota_frame: bool = false,
@@ -117,6 +119,7 @@ pub const Options = struct {
             .istanbul_stateful = fork.isAtLeast(.istanbul),
             .london_stateful = fork.isAtLeast(.london),
             .cancun_stateful = fork.isAtLeast(.cancun),
+            .amsterdam_slotnum = fork.isAtLeast(.amsterdam),
             .bogota_frame = fork.isAtLeast(.bogota),
             .exp_byte_gas = if (fork.isAtLeast(.spurious_dragon)) exp_byte_gas_eip160 else exp_byte_gas_frontier,
         };
@@ -167,13 +170,19 @@ test "forFork enables each opcode from its fork" {
         .{ .before = .shanghai, .from = .cancun, .field = "mcopy" },
         .{ .before = .shanghai, .from = .cancun, .field = "cancun_stateful" },
         .{ .before = .prague, .from = .osaka, .field = "clz" },
+        .{ .before = .osaka, .from = .amsterdam, .field = "amsterdam_slotnum" },
         .{ .before = .amsterdam, .from = .bogota, .field = "bogota_frame" },
     }) |case| {
         try std.testing.expect(!@field(Options.forFork(case.before), case.field));
         try std.testing.expect(@field(Options.forFork(case.from), case.field));
     }
     try std.testing.expectEqual(Options{ .clz = true }, Options.forFork(.osaka));
-    try std.testing.expectEqual(Options{ .clz = true, .bogota_frame = true }, Options.forFork(.bogota));
+    try std.testing.expectEqual(Options{ .clz = true, .amsterdam_slotnum = true }, Options.forFork(.amsterdam));
+    try std.testing.expectEqual(
+        Options{ .clz = true, .amsterdam_slotnum = true, .bogota_frame = true },
+        Options.forFork(.bogota),
+    );
+    try std.testing.expect(Options.forFork(.osaka).bits() != Options.forFork(.amsterdam).bits());
     try std.testing.expect(Options.forFork(.osaka).bits() != Options.forFork(.bogota).bits());
 }
 

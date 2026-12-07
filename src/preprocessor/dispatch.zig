@@ -450,6 +450,7 @@ pub fn Preprocessor(FrameType: type) type {
                 .SELFBALANCE,
                 .BASEFEE,
                 .BLOBBASEFEE,
+                .SLOTNUM,
                 .GAS,
                 => {
                     tracerAssert(

@@ -9,14 +9,24 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/tx_runner.zig:822 (applyWithdrawals)
+;; --- src/tx_runner.zig:962 (applyWithdrawals)
 ;;   | pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
+;;   |     if (withdrawals.len == 0) return;
+;;   |     const DbT = @TypeOf(database.*);
+;;   |     const has_snapshots = @hasDecl(DbT, "create_snapshot") and
+;;   |         @hasDecl(DbT, "snapshot_depth") and
+;;   |         @hasDecl(DbT, "revert_to_depth") and
+;;   |         @hasDecl(DbT, "commit_to_depth");
+;;   |     const depth = if (has_snapshots) database.snapshot_depth() else 0;
+;;   |     if (has_snapshots) _ = database.create_snapshot() catch return error.HostFailure;
+;;   |     errdefer if (has_snapshots) database.revert_to_depth(depth);
 ;;   |     for (withdrawals) |w| {
 ;;   |         if (w.amount_wei == 0) continue;
 ;;   |         var acc = (database.get_account(w.address.bytes) catch return error.HostFailure) orelse Account.zero();
 ;;   |         acc.balance = std.math.add(u256, acc.balance, w.amount_wei) catch return error.HostFailure;
 ;;   |         database.set_account(w.address.bytes, acc) catch return error.HostFailure;
 ;;   |     }
+;;   |     if (has_snapshots) database.commit_to_depth(depth);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:853 (writeTransientSlot)
+;; --- src/storage/database.zig:890 (writeTransientSlot)
 ;;   |     fn writeTransientSlot(
 ;;   |         self: *Database,
 ;;   |         map: *TransientMap,
@@ -53,7 +53,7 @@
 ;;   |         slot.value_ptr.* = .{ .value = value, .undo_epoch = snap };
 ;;   |         return .{ .ptr = &slot.value_ptr.value, .undo_epoch = snap };
 ;;   |     }
-;; --- src/storage/database.zig:1343 (getTransientSlow)
+;; --- src/storage/database.zig:1381 (getTransientSlow)
 ;;   |     noinline fn getTransientSlow(self: *Database, address: [20]u8, key: u256, entry: *TransientCacheEntry) u256 {
 ;;   |         const storage_key = StorageKey{ .address = address, .key = key };
 ;;   |         const tag = transientTag(address, key);
@@ -61,108 +61,73 @@
 ;;   |             if (self.overlay_dirty.transient) {
 ;;   |                 if (!self.overlay_transient_spilled) {
 ;;   |                     if (self.overlay_transient_inline.find(self.overlay_transient_inline_len, tag, address, key)) |i| {
-;;   |                         entry.* = .{
-;;   |                             .epoch = self.transient_epoch,
-;;   |                             .undo_snap_ver = self.overlay_transient_inline.undo_epochs[i],
-;;   |                             .key = key,
-;;   |                             .address = address,
-;;   |                             .is_overlay = true,
-;;   |                             .value_ptr = &self.overlay_transient_inline.values[i],
-;;   |                         };
+;;   |                         entry.* = TransientCacheEntry.make(
+;;   |                             self.transient_epoch,
+;;   |                             self.overlay_transient_inline.undo_epochs[i],
+;;   |                             key,
+;;   |                             address,
+;;   |                             true,
+;;   |                             &self.overlay_transient_inline.values[i],
+;;   |                         );
 ;;   |                         return self.overlay_transient_inline.values[i];
 ;;   |                     }
 ;;   |                 } else if (self.overlay_transient.getPtr(storage_key)) |slot_ptr| {
-;;   |                     entry.* = .{
-;;   |                         .epoch = self.transient_epoch,
-;;   |                         .undo_snap_ver = slot_ptr.undo_epoch,
-;;   |                         .key = key,
-;;   |                         .address = address,
-;;   |                         .is_overlay = true,
-;;   |                         .value_ptr = &slot_ptr.value,
-;;   |                     };
+;;   |                     entry.* = TransientCacheEntry.make(
+;;   |                         self.transient_epoch,
+;;   |                         slot_ptr.undo_epoch,
+;;   |                         key,
+;;   |                         address,
+;;   |                         true,
+;;   |                         &slot_ptr.value,
+;;   |                     );
 ;;   |                     return slot_ptr.value;
 ;;   |                 }
 ;;   |             }
 ;;   |             if (self.overlay_dirty.transient_cleared or !self.transient_dirty) {
-;;   |                 entry.* = .{
-;;   |                     .epoch = self.transient_epoch,
-;;   |                     .undo_snap_ver = 0,
-;;   |                     .key = key,
-;;   |                     .address = address,
-;;   |                     .is_overlay = true,
-;;   |                     .value_ptr = null,
-;;   |                 };
+;;   |                 entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, true, null);
 ;;   |                 return 0;
 ;;   |             }
 ;;   |             if (!self.transient_spilled) {
 ;;   |                 if (self.transient_inline.find(self.transient_inline_len, tag, address, key)) |i| {
 ;;   |                     return self.transient_inline.values[i];
 ;;   |                 }
-;;   |                 entry.* = .{
-;;   |                     .epoch = self.transient_epoch,
-;;   |                     .undo_snap_ver = 0,
-;;   |                     .key = key,
-;;   |                     .address = address,
-;;   |                     .is_overlay = true,
-;;   |                     .value_ptr = null,
-;;   |                 };
+;;   |                 entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, true, null);
 ;;   |                 return 0;
 ;;   |             }
 ;;   |             if (self.transient_storage.get(storage_key)) |slot| return slot.value;
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = 0,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = true,
-;;   |                 .value_ptr = null,
-;;   |             };
+;;   |             entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, true, null);
 ;;   |             return 0;
 ;;   |         }
 ;;   |         if (!self.transient_spilled) {
 ;;   |             if (self.transient_inline.find(self.transient_inline_len, tag, address, key)) |i| {
-;;   |                 entry.* = .{
-;;   |                     .epoch = self.transient_epoch,
-;;   |                     .undo_snap_ver = self.transient_inline.undo_epochs[i],
-;;   |                     .key = key,
-;;   |                     .address = address,
-;;   |                     .is_overlay = false,
-;;   |                     .value_ptr = &self.transient_inline.values[i],
-;;   |                 };
+;;   |                 entry.* = TransientCacheEntry.make(
+;;   |                     self.transient_epoch,
+;;   |                     self.transient_inline.undo_epochs[i],
+;;   |                     key,
+;;   |                     address,
+;;   |                     false,
+;;   |                     &self.transient_inline.values[i],
+;;   |                 );
 ;;   |                 return self.transient_inline.values[i];
 ;;   |             }
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = 0,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = false,
-;;   |                 .value_ptr = null,
-;;   |             };
+;;   |             entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, false, null);
 ;;   |             return 0;
 ;;   |         }
 ;;   |         if (self.transient_storage.getPtr(storage_key)) |slot_ptr| {
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = slot_ptr.undo_epoch,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = false,
-;;   |                 .value_ptr = &slot_ptr.value,
-;;   |             };
+;;   |             entry.* = TransientCacheEntry.make(
+;;   |                 self.transient_epoch,
+;;   |                 slot_ptr.undo_epoch,
+;;   |                 key,
+;;   |                 address,
+;;   |                 false,
+;;   |                 &slot_ptr.value,
+;;   |             );
 ;;   |             return slot_ptr.value;
 ;;   |         }
-;;   |         entry.* = .{
-;;   |             .epoch = self.transient_epoch,
-;;   |             .undo_snap_ver = 0,
-;;   |             .key = key,
-;;   |             .address = address,
-;;   |             .is_overlay = false,
-;;   |             .value_ptr = null,
-;;   |         };
+;;   |         entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, false, null);
 ;;   |         return 0;
 ;;   |     }
-;; --- src/storage/database.zig:1472 (setTransientSlow)
+;; --- src/storage/database.zig:1475 (setTransientSlow)
 ;;   |     noinline fn setTransientSlow(
 ;;   |         self: *Database,
 ;;   |         address: [20]u8,
@@ -186,14 +151,14 @@
 ;;   |         else
 ;;   |             try self.writeTransientSlot(&self.transient_storage, .base, storage_key, value);
 ;;   |         if (res) |r| {
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = r.undo_epoch,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = self.overlay_active,
-;;   |                 .value_ptr = r.ptr,
-;;   |             };
+;;   |             entry.* = TransientCacheEntry.make(
+;;   |                 self.transient_epoch,
+;;   |                 r.undo_epoch,
+;;   |                 key,
+;;   |                 address,
+;;   |                 self.overlay_active,
+;;   |                 r.ptr,
+;;   |             );
 ;;   |         }
 ;;   |     }
 ;; ==========================================================================

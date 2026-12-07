@@ -30,7 +30,7 @@
 ;;   |             }
 ;;   |             self.slots[hole] = 0;
 ;;   |         }
-;; --- src/jit/options.zig:116 (bits)
+;; --- src/jit/options.zig:131 (bits)
 ;;   |     pub fn bits(self: Options) u64 {
 ;;   |         var packed_bits: u64 = 0;
 ;;   |         comptime var used: u16 = 0;

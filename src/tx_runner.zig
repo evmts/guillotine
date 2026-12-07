@@ -79,7 +79,9 @@ pub const Transaction = struct {
     eip8288_claims: []const Eip8288Claim = &.{},
     /// EIP-8288 block-level aggregated recursive proof bytes.
     eip8288_proof: []const u8 = &.{},
-    /// When true, skips sender balance deduction (useful for eth_call / simulations).
+    /// When true, skips sender balance deduction inside reverting `simulateTx` calls
+    /// (eth_call / estimation). Rejected on committing `executeTx` calls to prevent
+    /// unbacked ETH minting.
     disable_balance_check: bool = false,
 };
 
@@ -110,6 +112,7 @@ pub const TxError = error{
     MaxFeePerBlobGasBelowBlobBaseFee,
     PriorityFeeExceedsMaxFee,
     InsufficientBalance,
+    BalanceCheckBypassNotAllowed,
     NonceMismatch,
     NonceOverflow,
     SenderHasCode,
@@ -121,9 +124,71 @@ pub const TxError = error{
     NotApproved,
     InvalidProof,
     InitcodeTooLarge,
+    SystemContractMissing,
+    SystemCallFailed,
     HostFailure,
     OutOfMemory,
 };
+
+/// Validate fork-aware transaction envelope invariants (Types 0..4) shared by
+/// serial `tx_runner` and parallel `evm_c_api_block`.
+pub fn validateTxEnvelope(
+    eips: eips_mod.Eips,
+    hardfork: @TypeOf(eips.hardfork),
+    tx: Transaction,
+    block_blob_base_fee: u256,
+) TxError!void {
+    if (tx.tx_type > 4) return error.InvalidTransactionType;
+    switch (tx.tx_type) {
+        0 => {
+            if (tx.access_list.len > 0) return error.AccessListNotAllowed;
+            if (tx.max_fee_per_gas != null) return error.InvalidTransactionType;
+            if (tx.blob_hashes.len > 0 or tx.max_fee_per_blob_gas != null) return error.InvalidBlobTransaction;
+            if (tx.authorizations.len > 0) return error.InvalidAuthorizationTransaction;
+        },
+        1 => {
+            if (!eips.is_eip_active(2930)) return error.InvalidTransactionType;
+            if (tx.max_fee_per_gas != null) return error.InvalidTransactionType;
+            if (tx.blob_hashes.len > 0 or tx.max_fee_per_blob_gas != null) return error.InvalidBlobTransaction;
+            if (tx.authorizations.len > 0) return error.InvalidAuthorizationTransaction;
+        },
+        2 => {
+            if (!eips.eip_1559_is_enabled()) return error.InvalidTransactionType;
+            if (tx.max_fee_per_gas == null) return error.InvalidTransactionType;
+            if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
+            if (tx.blob_hashes.len > 0 or tx.max_fee_per_blob_gas != null) return error.InvalidBlobTransaction;
+            if (tx.authorizations.len > 0) return error.InvalidAuthorizationTransaction;
+        },
+        3 => {
+            if (!eips.is_eip_active(4844)) return error.InvalidBlobTransaction;
+            if (tx.max_fee_per_gas == null) return error.InvalidTransactionType;
+            if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
+            if (tx.authorizations.len > 0) return error.InvalidAuthorizationTransaction;
+            eips.validate_blob_gas(
+                true,
+                tx.blob_hashes,
+                tx.max_fee_per_blob_gas orelse block_blob_base_fee,
+                block_blob_base_fee,
+                tx.to,
+            ) catch |err| switch (err) {
+                error.MaxFeePerBlobGasTooLow => return error.MaxFeePerBlobGasBelowBlobBaseFee,
+                else => return error.InvalidBlobTransaction,
+            };
+        },
+        4 => {
+            if (!eips.is_eip_active(7702)) return error.InvalidAuthorizationTransaction;
+            if (tx.max_fee_per_gas == null) return error.InvalidTransactionType;
+            if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
+            if (tx.blob_hashes.len > 0 or tx.max_fee_per_blob_gas != null) return error.InvalidBlobTransaction;
+            if (tx.to == null or tx.authorizations.len == 0) return error.InvalidAuthorizationTransaction;
+        },
+        else => return error.InvalidTransactionType,
+    }
+    eips.validate_transaction_gas_limit(tx.gas_limit) catch return error.GasLimitExceedsCap;
+    if (tx.to == null and hardfork.isAtLeast(.SHANGHAI) and tx.input.len > primitives.GasConstants.MaxInitcodeSize) {
+        return error.InitcodeTooLarge;
+    }
+}
 
 /// Compute effective EIP-1559 or legacy gas price with EIP-1559 fee validation.
 pub fn computeEffectiveGasPrice(tx: Transaction, base_fee: u256) TxError!u256 {
@@ -135,6 +200,7 @@ pub fn computeEffectiveGasPrice(tx: Transaction, base_fee: u256) TxError!u256 {
 }
 
 /// Compute intrinsic gas cost and EIP-7623 calldata floor for a transaction.
+/// On Amsterdam+ applies EIP-2780 resource-based intrinsic gas breakdown.
 pub fn computeGasSchedule(eips: eips_mod.Eips, tx: Transaction) struct { intrinsic: u64, floor: u64 } {
     const is_create = tx.to == null;
     const tokens = eips.tokens_in_calldata(tx.input);
@@ -143,13 +209,14 @@ pub fn computeGasSchedule(eips: eips_mod.Eips, tx: Transaction) struct { intrins
         list_gas += 2400 + @as(u128, entry.storage_keys.len) * 1900;
     }
     list_gas += @as(u128, tx.authorizations.len) * 25_000;
-    const intrinsic_wide: u128 = @as(u128, eips.intrinsic_gas_cost(is_create)) +
+    const base_intrinsic = eips.tx_intrinsic_base_gas(tx.from, tx.to, tx.value);
+    const intrinsic_wide: u128 = @as(u128, base_intrinsic) +
         @as(u128, eips.calldata_gas_cost(tokens, is_create, tx.input.len)) + list_gas;
     const intrinsic: u64 = if (intrinsic_wide > std.math.maxInt(u64))
         std.math.maxInt(u64)
     else
         @intCast(intrinsic_wide);
-    return .{ .intrinsic = intrinsic, .floor = eips.floor_gas_cost(tokens) };
+    return .{ .intrinsic = intrinsic, .floor = eips.tx_floor_gas_cost(tx.from, tx.to, tx.value, tokens) };
 }
 
 fn prewarmTransaction(comptime EvmType: type, vm: *EvmType, eips: eips_mod.Eips, tx: Transaction) !void {
@@ -169,6 +236,8 @@ pub const ExecuteOptions = struct {
 
 /// Validate and execute a full Ethereum transaction on `vm`, committing state changes
 /// and returning an owned `TxResult`. Caller must call `result.deinit(allocator)`.
+/// Rejects `tx.disable_balance_check == true` to prevent unbacked ETH minting; use
+/// `simulateTx` for reverting eth_call simulations.
 pub fn executeTx(
     comptime EvmType: type,
     allocator: std.mem.Allocator,
@@ -176,6 +245,28 @@ pub fn executeTx(
     tx: Transaction,
 ) TxError!TxResult {
     return executeTxWithOptions(EvmType, allocator, vm, tx, .{});
+}
+
+/// Execute a transaction inside a guaranteed-reverting ephemeral view/snapshot
+/// (`eth_call` / gas estimation). Permits `tx.disable_balance_check == true`
+/// because all state mutations are unconditionally discarded on return.
+pub fn simulateTx(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    tx: Transaction,
+    options: ExecuteOptions,
+) TxError!TxResult {
+    const db = vm.database;
+    if (comptime @hasDecl(EvmType.Db, "begin_ephemeral_view") and @hasDecl(EvmType.Db, "discard_ephemeral_view")) {
+        db.begin_ephemeral_view() catch return error.HostFailure;
+        defer db.discard_ephemeral_view();
+        return executeTxInternal(EvmType, allocator, vm, tx, options, true);
+    }
+    const depth = db.snapshot_depth();
+    _ = db.create_snapshot() catch return error.HostFailure;
+    defer db.revert_to_depth(depth);
+    return executeTxInternal(EvmType, allocator, vm, tx, options, true);
 }
 
 /// Validate and execute a full Ethereum transaction with control over whether
@@ -187,34 +278,26 @@ pub fn executeTxWithOptions(
     tx: Transaction,
     options: ExecuteOptions,
 ) TxError!TxResult {
+    return executeTxInternal(EvmType, allocator, vm, tx, options, false);
+}
+
+fn executeTxInternal(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    tx: Transaction,
+    options: ExecuteOptions,
+    allow_balance_check_bypass: bool,
+) TxError!TxResult {
     const hardfork = EvmType.Frame.config.hardfork;
     const eips = EvmType.eips_config;
+    if (tx.disable_balance_check and !allow_balance_check_bypass) {
+        return error.BalanceCheckBypassNotAllowed;
+    }
     if (tx.tx_type == 6) {
-        return executeFrameTx(EvmType, allocator, vm, tx, options);
+        return executeFrameTxInternal(EvmType, allocator, vm, tx, options, allow_balance_check_bypass);
     }
-    if (tx.tx_type > 4) return error.InvalidTransactionType;
-    if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
-    if (tx.tx_type == 3) {
-        eips.validate_blob_gas(
-            true,
-            tx.blob_hashes,
-            tx.max_fee_per_blob_gas orelse 0,
-            vm.block_info.blob_base_fee,
-            tx.to,
-        ) catch return error.InvalidBlobTransaction;
-    } else if (tx.blob_hashes.len > 0 and !eips.is_eip_active(4844)) {
-        return error.InvalidBlobTransaction;
-    }
-    if (tx.tx_type == 4 or tx.authorizations.len > 0) {
-        if (!eips.is_eip_active(7702)) return error.InvalidAuthorizationTransaction;
-        if (tx.tx_type == 4 and (tx.to == null or tx.authorizations.len == 0)) {
-            return error.InvalidAuthorizationTransaction;
-        }
-    }
-    eips.validate_transaction_gas_limit(tx.gas_limit) catch return error.GasLimitExceedsCap;
-    if (tx.to == null and hardfork.isAtLeast(.SHANGHAI) and tx.input.len > primitives.GasConstants.MaxInitcodeSize) {
-        return error.InitcodeTooLarge;
-    }
+    try validateTxEnvelope(eips, hardfork, tx, vm.block_info.blob_base_fee);
 
     const base_fee = if (eips.eip_1559_is_enabled()) vm.block_info.base_fee else 0;
     if (tx.max_fee_per_gas == null and tx.gas_price < base_fee) return error.MaxFeeBelowBaseFee;
@@ -270,7 +353,10 @@ pub fn executeTxWithOptions(
     const saved_skip = vm.skip_balance_checks;
     vm.skip_balance_checks = tx.disable_balance_check;
     defer vm.skip_balance_checks = saved_skip;
-    const exec_gas = tx.gas_limit - schedule.intrinsic;
+    const gas_split = eips.eip_8037_split_gas(tx.gas_limit, schedule.intrinsic);
+    const exec_gas = gas_split.exec_gas;
+    vm.state_gas_reservoir = gas_split.reservoir;
+    vm.state_gas_from_gas_left = 0;
     var auth_refund: u64 = 0;
     var call_res = message: {
         if (tx.to) |to| {
@@ -301,6 +387,9 @@ pub fn executeTxWithOptions(
     errdefer if (call_res.trace) |*t| t.deinit();
     if (vm.host_failure != null) return error.HostFailure;
 
+    const total_gas_left = @min(tx.gas_limit, call_res.gas_left +| vm.state_gas_reservoir);
+    vm.state_gas_reservoir = 0;
+    vm.state_gas_from_gas_left = 0;
     const settled = try settlePostExecution(
         EvmType,
         vm,
@@ -310,7 +399,7 @@ pub fn executeTxWithOptions(
         schedule.floor,
         auth_refund,
         call_res.success,
-        call_res.gas_left,
+        total_gas_left,
     );
     const owned_output = if (options.clone_output and call_res.output.len > 0) try allocator.dupe(u8, call_res.output) else &.{};
     errdefer if (owned_output.len > 0) allocator.free(owned_output);
@@ -454,15 +543,19 @@ fn settlePostExecution(
 }
 
 /// Execute a protocol system call (EIP-4788, EIP-2935, EIP-7002, EIP-7251) from `SYSTEM_ADDRESS`.
+/// Fails closed if `target` has no deployed bytecode (`error.SystemContractMissing`) or if the
+/// system call reverts/halts unsuccessfully (`error.SystemCallFailed`).
 pub fn runSystemCall(comptime EvmType: type, vm: *EvmType, target: Address, input: []const u8) TxError!void {
-    const acc = (vm.database.get_account(target.bytes) catch return error.HostFailure) orelse return;
+    const acc = (vm.database.get_account(target.bytes) catch return error.HostFailure) orelse
+        return error.SystemContractMissing;
     if (std.mem.allEqual(u8, &acc.code_hash, 0) or
-        std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH)) return;
+        std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH)) return error.SystemContractMissing;
     vm.resetForTx();
+    defer vm.resetForTx();
     vm.origin = SYSTEM_ADDRESS;
     vm.gas_price = 0;
     vm.context.gas_limit = 30_000_000;
-    _ = vm.inner_call(.{ .call = .{
+    const res = vm.inner_call(.{ .call = .{
         .caller = SYSTEM_ADDRESS,
         .to = target,
         .value = 0,
@@ -470,8 +563,41 @@ pub fn runSystemCall(comptime EvmType: type, vm: *EvmType, target: Address, inpu
         .gas = 30_000_000,
     } });
     if (vm.host_failure != null) return error.HostFailure;
-    vm.resetForTx();
+    if (!res.success) return error.SystemCallFailed;
     vm.tracer.assert(vm.depth == 0, "runSystemCall: call depth not unwound after system call");
+}
+
+/// Execute a protocol system call and return an owned copy of its output bytes
+/// (used by Prague EIP-7002 withdrawal requests and EIP-7251 consolidation requests).
+/// Caller owns the returned slice and must free it with `allocator.free`.
+pub fn runSystemCallWithOutput(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    target: Address,
+    input: []const u8,
+) TxError![]u8 {
+    const acc = (vm.database.get_account(target.bytes) catch return error.HostFailure) orelse
+        return error.SystemContractMissing;
+    if (std.mem.allEqual(u8, &acc.code_hash, 0) or
+        std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH)) return error.SystemContractMissing;
+    vm.resetForTx();
+    defer vm.resetForTx();
+    vm.origin = SYSTEM_ADDRESS;
+    vm.gas_price = 0;
+    vm.context.gas_limit = 30_000_000;
+    const res = vm.inner_call(.{ .call = .{
+        .caller = SYSTEM_ADDRESS,
+        .to = target,
+        .value = 0,
+        .input = input,
+        .gas = 30_000_000,
+    } });
+    if (vm.host_failure != null) return error.HostFailure;
+    if (!res.success) return error.SystemCallFailed;
+    vm.tracer.assert(vm.depth == 0, "runSystemCallWithOutput: call depth not unwound after system call");
+    if (res.output.len == 0) return &.{};
+    return try allocator.dupe(u8, res.output);
 }
 
 fn appendRlpLengthPrefix(
@@ -516,8 +642,9 @@ fn appendRlpUint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u
 }
 
 /// Compute the canonical EIP-8141 signature hash `keccak256(0x06 || RLP(...))`
-/// with every `VERIFY` frame's calldata masked to empty bytes. Matches Voltaire TS
-/// `FrameTransaction.getSigningHash` byte-for-byte.
+/// committing to `chain_id`, `keyed_nonce`, `sender`, fee caps, `gas_limit`,
+/// `access_list`, `frames` (with every `VERIFY` frame's calldata masked to empty),
+/// and `eip8288_claims`.
 pub fn computeFrameSigningHash(
     allocator: std.mem.Allocator,
     chain_id: u64,
@@ -525,6 +652,27 @@ pub fn computeFrameSigningHash(
     nonce_seq: u64,
     max_fee_per_gas: u256,
 ) std.mem.Allocator.Error![32]u8 {
+    var access_list_payload: std.ArrayList(u8) = .empty;
+    defer access_list_payload.deinit(allocator);
+    var single_al: std.ArrayList(u8) = .empty;
+    defer single_al.deinit(allocator);
+    var keys_payload: std.ArrayList(u8) = .empty;
+    defer keys_payload.deinit(allocator);
+    for (tx.access_list) |entry| {
+        single_al.items.len = 0;
+        keys_payload.items.len = 0;
+        try appendRlpBytes(allocator, &single_al, &entry.address.bytes);
+        for (entry.storage_keys) |slot| {
+            var slot_be: [32]u8 = undefined;
+            std.mem.writeInt(u256, &slot_be, slot, .big);
+            try appendRlpBytes(allocator, &keys_payload, &slot_be);
+        }
+        try appendRlpLengthPrefix(allocator, &single_al, keys_payload.items.len, 0xc0, 0xf7);
+        try single_al.appendSlice(allocator, keys_payload.items);
+        try appendRlpLengthPrefix(allocator, &access_list_payload, single_al.items.len, 0xc0, 0xf7);
+        try access_list_payload.appendSlice(allocator, single_al.items);
+    }
+
     var frames_payload: std.ArrayList(u8) = .empty;
     defer frames_payload.deinit(allocator);
     var single_frame: std.ArrayList(u8) = .empty;
@@ -556,6 +704,9 @@ pub fn computeFrameSigningHash(
     try appendRlpBytes(allocator, &body, &tx.from.bytes);
     try appendRlpUint(allocator, &body, tx.max_priority_fee_per_gas);
     try appendRlpUint(allocator, &body, max_fee_per_gas);
+    try appendRlpUint(allocator, &body, tx.gas_limit);
+    try appendRlpLengthPrefix(allocator, &body, access_list_payload.items.len, 0xc0, 0xf7);
+    try body.appendSlice(allocator, access_list_payload.items);
     try appendRlpLengthPrefix(allocator, &body, frames_payload.items.len, 0xc0, 0xf7);
     try body.appendSlice(allocator, frames_payload.items);
     try appendRlpLengthPrefix(allocator, &body, claims_payload.items.len, 0xc0, 0xf7);
@@ -583,7 +734,19 @@ pub fn executeFrameTx(
     tx: Transaction,
     options: ExecuteOptions,
 ) TxError!TxResult {
+    return executeFrameTxInternal(EvmType, allocator, vm, tx, options, false);
+}
+
+fn executeFrameTxInternal(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    tx: Transaction,
+    options: ExecuteOptions,
+    allow_balance_check_bypass: bool,
+) TxError!TxResult {
     const eips = EvmType.eips_config;
+    if (tx.disable_balance_check and !allow_balance_check_bypass) return error.BalanceCheckBypassNotAllowed;
     if (!eips.is_eip_active(8141)) return error.InvalidTransactionType;
     if (tx.frames.len == 0 or tx.frames.len > MAX_FRAMES) return error.InvalidFrameTransaction;
     if (tx.nonce_key != 0 and !eips.is_eip_active(8250)) return error.InvalidFrameTransaction;
@@ -793,14 +956,26 @@ pub fn executeFrameTx(
     };
 }
 
-/// Apply EIP-4895 post-block validator withdrawals directly to `database`.
+/// Apply EIP-4895 post-block validator withdrawals atomically to `database`.
+/// If any withdrawal overflows `u256` or fails on the host, the entire batch
+/// rolls back via a snapshot so no partial credits leak into state.
 pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
+    if (withdrawals.len == 0) return;
+    const DbT = @TypeOf(database.*);
+    const has_snapshots = @hasDecl(DbT, "create_snapshot") and
+        @hasDecl(DbT, "snapshot_depth") and
+        @hasDecl(DbT, "revert_to_depth") and
+        @hasDecl(DbT, "commit_to_depth");
+    const depth = if (has_snapshots) database.snapshot_depth() else 0;
+    if (has_snapshots) _ = database.create_snapshot() catch return error.HostFailure;
+    errdefer if (has_snapshots) database.revert_to_depth(depth);
     for (withdrawals) |w| {
         if (w.amount_wei == 0) continue;
         var acc = (database.get_account(w.address.bytes) catch return error.HostFailure) orelse Account.zero();
         acc.balance = std.math.add(u256, acc.balance, w.amount_wei) catch return error.HostFailure;
         database.set_account(w.address.bytes, acc) catch return error.HostFailure;
     }
+    if (has_snapshots) database.commit_to_depth(depth);
 }
 
 const testing = std.testing;
@@ -938,7 +1113,7 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
     // 2. Full VERIFY -> APPROVE -> SENDER with EIP-8250 keyed nonce + EIP-8288 ProofVerifier hook.
     const frames = [_]TxFrame{
         .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = "pq-sig-payload" },
-        .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
+        .{ .mode = .sender, .target = target, .gas_limit = 150_000, .data = &.{} },
     };
     const claims = [_]Eip8288Claim{.{
         .scheme = 1,
@@ -957,7 +1132,7 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
         .from = sender,
         .nonce_key = 7,
         .nonce = 0,
-        .gas_limit = 300_000,
+        .gas_limit = 350_000,
         .max_fee_per_gas = 10,
         .max_priority_fee_per_gas = 1,
         .frames = &frames,
@@ -970,7 +1145,7 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
         .from = sender,
         .nonce_key = 7,
         .nonce = 0,
-        .gas_limit = 300_000,
+        .gas_limit = 350_000,
         .max_fee_per_gas = 10,
         .max_priority_fee_per_gas = 1,
         .frames = &frames,
@@ -989,7 +1164,7 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
         .from = sender,
         .nonce_key = 7,
         .nonce = 0,
-        .gas_limit = 300_000,
+        .gas_limit = 350_000,
         .max_fee_per_gas = 10,
         .max_priority_fee_per_gas = 1,
         .frames = &frames,
@@ -1000,7 +1175,7 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
     }));
 }
 
-test "EIP-8141 canonical RLP signing hash matches Voltaire TS vector" {
+test "EIP-8141 canonical RLP signing hash commits to gas_limit and access_list while masking VERIFY data" {
     const allocator = testing.allocator;
     const sender = Address.fromU256(0x1111);
     const target = Address.fromU256(0x2222);
@@ -1008,12 +1183,16 @@ test "EIP-8141 canonical RLP signing hash matches Voltaire TS vector" {
         .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = "pq-sig-payload" },
         .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
     };
+    const frames_alt_verify = [_]TxFrame{
+        .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = "other-sig-payload" },
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
+    };
     const claims = [_]Eip8288Claim{.{
         .scheme = 1,
         .data_hash = @splat(0xaa),
         .vk_hash = @splat(0xbb),
     }};
-    const digest = try computeFrameSigningHash(allocator, 1, .{
+    const base_tx = Transaction{
         .tx_type = 6,
         .from = sender,
         .nonce_key = 7,
@@ -1023,14 +1202,24 @@ test "EIP-8141 canonical RLP signing hash matches Voltaire TS vector" {
         .max_priority_fee_per_gas = 1,
         .frames = &frames,
         .eip8288_claims = &claims,
-    }, 0, 10);
-    const expected = [_]u8{
-        0xd5, 0xd9, 0x25, 0x88, 0x03, 0x8a, 0x54, 0x5d,
-        0x09, 0xe3, 0x8f, 0xec, 0xd7, 0x0e, 0x98, 0xa0,
-        0x70, 0x26, 0x72, 0x60, 0x8c, 0x41, 0x84, 0xc2,
-        0xfb, 0xac, 0x24, 0x12, 0x2d, 0x41, 0x60, 0xc1,
     };
-    try testing.expectEqualSlices(u8, &expected, &digest);
+    const digest = try computeFrameSigningHash(allocator, 1, base_tx, 0, 10);
+
+    // Masking invariant: changing VERIFY frame calldata MUST NOT alter the signing hash.
+    var alt_verify_tx = base_tx;
+    alt_verify_tx.frames = &frames_alt_verify;
+    try testing.expectEqualSlices(u8, &digest, &(try computeFrameSigningHash(allocator, 1, alt_verify_tx, 0, 10)));
+
+    // Anti-malleability: changing gas_limit or access_list MUST alter the signing hash.
+    var alt_gas_tx = base_tx;
+    alt_gas_tx.gas_limit = 300_001;
+    try testing.expect(!std.mem.eql(u8, &digest, &(try computeFrameSigningHash(allocator, 1, alt_gas_tx, 0, 10))));
+
+    const al_keys = [_]u256{42};
+    const al = [_]AccessListEntry{.{ .address = target, .storage_keys = &al_keys }};
+    var alt_al_tx = base_tx;
+    alt_al_tx.access_list = &al;
+    try testing.expect(!std.mem.eql(u8, &digest, &(try computeFrameSigningHash(allocator, 1, alt_al_tx, 0, 10))));
 }
 
 test "EIP-8141 security invariants: C1 unauthorized approver, C2 unapproved default, C5 ENTRY_POINT caller, H2 verify revert, sponsor payer" {
@@ -1172,13 +1361,13 @@ test "EIP-8141 security invariants: C1 unauthorized approver, C2 unapproved defa
     const sponsor_frames = [_]TxFrame{
         .{ .mode = .verify, .target = victim, .gas_limit = 100_000 },
         .{ .mode = .verify, .target = sponsor, .gas_limit = 100_000 },
-        .{ .mode = .sender, .target = target, .gas_limit = 100_000 },
+        .{ .mode = .sender, .target = target, .gas_limit = 150_000 },
     };
     var res = try executeTx(BogotaEvm, allocator, &vm, .{
         .tx_type = 6,
         .from = victim,
         .nonce = 0,
-        .gas_limit = 400_000,
+        .gas_limit = 450_000,
         .max_fee_per_gas = 10,
         .max_priority_fee_per_gas = 1,
         .frames = &sponsor_frames,
@@ -1214,14 +1403,16 @@ test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, a
     try testing.expectEqual(@as(u256, 1_500), (try db.get_account(validator_a.bytes)).?.balance);
     try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
 
-    // Checked u256 addition must return error.HostFailure instead of panicking on overflow.
+    // Checked u256 addition must return error.HostFailure AND roll back earlier credits in the batch.
     try db.set_account(
         validator_a.bytes,
         .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
     );
     try testing.expectError(error.HostFailure, applyWithdrawals(&db, &[_]Withdrawal{
+        .{ .address = validator_b, .amount_wei = 9_999 },
         .{ .address = validator_a, .amount_wei = 10 },
     }));
+    try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
     try testing.expectEqual(std.math.maxInt(u256) - 5, (try db.get_account(validator_a.bytes)).?.balance);
 }
 
@@ -1386,7 +1577,7 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
 
     // 5) Type 3 EIP-4844 blob fee check + deduction.
     const blob_hashes = [_][32]u8{[_]u8{0x01} ++ @as([31]u8, @splat(0xab))};
-    try testing.expectError(error.InvalidBlobTransaction, executeTx(OsakaEvm, allocator, &vm, .{
+    try testing.expectError(error.MaxFeePerBlobGasBelowBlobBaseFee, executeTx(OsakaEvm, allocator, &vm, .{
         .tx_type = 3,
         .from = alice,
         .to = bob,
@@ -1453,4 +1644,111 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     try testing.expectEqual(@as(u256, 0xaa), r5.logs[0].topics[1]);
     try testing.expectEqual(@as(usize, 32), r5.logs[0].data.len);
     try testing.expectEqual(@as(u8, 0x42), r5.logs[0].data[31]);
+}
+
+test "tx_runner fails closed on system calls, enforces envelope rules, and blocks balance bypass on executeTx" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+
+    const OsakaEvm = Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    const IstanbulEvm = Evm(.{ .eips = .{ .hardfork = .ISTANBUL } });
+    const alice = Address.fromU256(0x1111);
+    const bob = Address.fromU256(0x2222);
+    const missing_sys = Address.fromU256(0x9991);
+    const revert_sys = Address.fromU256(0x9992);
+    const output_sys = Address.fromU256(0x9993);
+
+    var db = Database.init(allocator);
+    defer db.deinit();
+
+    // Reverting system contract: PUSH0 PUSH0 REVERT
+    try db.set_account(revert_sys.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = try db.set_code(&[_]u8{ 0x5f, 0x5f, 0xfd }),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+    // Returning system contract: PUSH1 0xAB PUSH0 MSTORE8 PUSH1 1 PUSH0 RETURN
+    try db.set_account(output_sys.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = try db.set_code(&[_]u8{ 0x60, 0xab, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3 }),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 100,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 10,
+        .prev_randao = @splat(0),
+        .blob_base_fee = 2,
+    };
+    const tx_ctx = TransactionContext{ .gas_limit = 30_000_000, .coinbase = block_info.coinbase, .chain_id = 1 };
+    var vm = try OsakaEvm.init(allocator, &db, block_info, tx_ctx, 0, alice);
+    defer vm.deinit();
+
+    // Fail-closed system calls + Prague output capture.
+    try testing.expectError(error.SystemContractMissing, runSystemCall(OsakaEvm, &vm, missing_sys, &.{}));
+    try testing.expectError(error.SystemCallFailed, runSystemCall(OsakaEvm, &vm, revert_sys, &.{}));
+    const sys_out = try runSystemCallWithOutput(OsakaEvm, allocator, &vm, output_sys, &.{});
+    defer allocator.free(sys_out);
+    try testing.expectEqualSlices(u8, &[_]u8{0xab}, sys_out);
+
+    // Committing executeTx MUST reject disable_balance_check = true (prevents ETH minting),
+    // while reverting simulateTx permits it and leaves state untouched.
+    try testing.expectError(error.BalanceCheckBypassNotAllowed, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 0,
+        .from = alice,
+        .to = bob,
+        .value = 5_000,
+        .gas_limit = 21_000,
+        .gas_price = 10,
+        .disable_balance_check = true,
+    }));
+    try testing.expect((try db.get_account(bob.bytes)) == null);
+
+    var sim = try simulateTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 0,
+        .from = alice,
+        .to = bob,
+        .value = 5_000,
+        .gas_limit = 21_000,
+        .gas_price = 10,
+        .disable_balance_check = true,
+    }, .{});
+    defer sim.deinit(allocator);
+    try testing.expect(sim.success);
+    try testing.expect((try db.get_account(bob.bytes)) == null);
+
+    // Fork-aware envelope validation rejects mismatched type/field combinations.
+    const al = [_]AccessListEntry{.{ .address = bob, .storage_keys = &.{} }};
+    try testing.expectError(error.AccessListNotAllowed, validateTxEnvelope(OsakaEvm.eips_config, .OSAKA, .{
+        .tx_type = 0,
+        .from = alice,
+        .to = bob,
+        .gas_limit = 25_000,
+        .gas_price = 10,
+        .access_list = &al,
+    }, 2));
+    try testing.expectError(error.InvalidTransactionType, validateTxEnvelope(IstanbulEvm.eips_config, .ISTANBUL, .{
+        .tx_type = 1,
+        .from = alice,
+        .to = bob,
+        .gas_limit = 25_000,
+        .gas_price = 10,
+    }, 0));
+    try testing.expectError(error.InvalidTransactionType, validateTxEnvelope(OsakaEvm.eips_config, .OSAKA, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .gas_limit = 25_000,
+        .gas_price = 10,
+    }, 2));
 }

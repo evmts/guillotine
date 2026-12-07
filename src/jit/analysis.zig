@@ -127,7 +127,8 @@ pub const EnvMask = packed struct(u16) {
     chainid: bool = false,
     basefee: bool = false,
     blobbasefee: bool = false,
-    _pad: u3 = 0,
+    slotnum: bool = false,
+    _pad: u2 = 0,
 
     pub fn any(self: EnvMask) bool {
         return @as(u16, @bitCast(self)) != 0;
@@ -140,7 +141,7 @@ pub const EnvMask = packed struct(u16) {
     pub fn anyTx(self: EnvMask) bool {
         return self.origin or self.gasprice or self.coinbase or self.timestamp or
             self.number or self.prevrandao or self.gaslimit or self.chainid or
-            self.basefee or self.blobbasefee;
+            self.basefee or self.blobbasefee or self.slotnum;
     }
 
     pub fn record(self: *EnvMask, op: u8) void {
@@ -158,6 +159,7 @@ pub const EnvMask = packed struct(u16) {
             0x46 => self.chainid = true,
             0x48 => self.basefee = true,
             0x4A => self.blobbasefee = true,
+            0x4B => self.slotnum = true,
             else => {},
         }
     }
@@ -220,6 +222,7 @@ fn shapeOf(comptime op: u8) Shape {
         0x46 => return envShape(.env_u64, "chainid"),
         0x48 => return envShape(.env_word, "basefee"),
         0x4A => return envShape(.env_word, "blobbasefee"),
+        0x4B => return envShape(.env_u64, "slotnum"),
         else => {},
     }
     if (host_trampolines.find(op)) |entry| return hostShape(entry);
@@ -297,6 +300,7 @@ pub fn kindTable(options: Options) KindTable {
         .{ .first = 0x46, .last = 0x47, .enabled = options.istanbul_stateful },
         .{ .first = 0x48, .last = 0x48, .enabled = options.london_stateful },
         .{ .first = 0x49, .last = 0x4A, .enabled = options.cancun_stateful },
+        .{ .first = 0x4B, .last = 0x4B, .enabled = options.amsterdam_slotnum },
         .{ .first = 0x5C, .last = 0x5D, .enabled = options.cancun_stateful },
         .{ .first = 0x5E, .last = 0x5E, .enabled = options.mcopy },
         .{ .first = 0x5F, .last = 0x5F, .enabled = options.push0 },

@@ -92,6 +92,7 @@ pub const OPCODE_INFO = blk: {
     info[0x48] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 0, .stack_outputs = 1 }; // BASEFEE
     info[0x49] = .{ .gas_cost = GasConstants.GasFastestStep, .stack_inputs = 1, .stack_outputs = 1 }; // BLOBHASH
     info[0x4a] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 0, .stack_outputs = 1 }; // BLOBBASEFEE
+    info[0x4b] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 0, .stack_outputs = 1 }; // SLOTNUM (EIP-7843)
 
     // 0x50s: Stack, Memory, Storage and Flow Operations
     info[@backingInt(Opcode.POP)] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 1, .stack_outputs = 0 };
@@ -205,6 +206,9 @@ pub const HARDFORK_OPCODES = struct {
     // EIP-5656: MCOPY - Memory copying instruction
     // EIP-7516: BLOBBASEFEE opcode
     pub const CANCUN_OPCODES = [_]u8{ 0x5c, 0x5d, 0x49, 0x5e, 0x4a };
+
+    // EIP-7843: SLOTNUM opcode (Amsterdam)
+    pub const AMSTERDAM_OPCODES = [_]u8{0x4b};
 };
 
 // Helper functions for calculating min/max stack requirements

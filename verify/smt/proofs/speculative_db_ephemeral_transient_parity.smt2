@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/block/speculative_db.zig:416 (begin_ephemeral_view)
+;; --- src/block/speculative_db.zig:481 (begin_ephemeral_view)
 ;;   |     pub fn begin_ephemeral_view(self: *Self) Error!void {
 ;;   |         errdefer self.note(error.OutOfMemory);
 ;;   |         try self.views.ensureUnusedCapacity(self.allocator, 1);
@@ -22,11 +22,11 @@
 ;;   |         _ = try self.create_snapshot();
 ;;   |         self.views.appendAssumeCapacity(depth);
 ;;   |     }
-;; --- src/block/speculative_db.zig:423 (discard_ephemeral_view)
+;; --- src/block/speculative_db.zig:488 (discard_ephemeral_view)
 ;;   |     pub fn discard_ephemeral_view(self: *Self) void {
 ;;   |         if (self.views.pop()) |depth| self.revert_to_depth(depth);
 ;;   |     }
-;; --- src/block/speculative_db.zig:366 (clear_transient_storage)
+;; --- src/block/speculative_db.zig:408 (clear_transient_storage)
 ;;   |     pub fn clear_transient_storage(self: *Self) void {
 ;;   |         const depth = if (self.views.getLastOrNull()) |view| view + 1 else 0;
 ;;   |         for (self.snapshots.items[@min(depth, self.snapshot_depth())..]) |*snap| {
@@ -35,15 +35,11 @@
 ;;   |         }
 ;;   |         self.transient_start = self.transient.items.len;
 ;;   |     }
-;; --- src/block/speculative_db.zig:357 (get_transient_storage)
+;; --- src/block/speculative_db.zig:403 (get_transient_storage)
 ;;   |     pub fn get_transient_storage(self: *Self, addr: Addr, slot: u256) Error!u256 {
-;;   |         var i = self.transient.items.len;
-;;   |         while (i > self.transient_start) {
-;;   |             i -= 1;
-;;   |             const item = self.transient.items[i];
-;;   |             if (item.key.slot == slot and std.mem.eql(u8, &item.key.addr, &addr)) return item.value;
-;;   |         }
-;;   |         return 0;
+;;   |         const idx = self.transient_index.get(.{ .addr = addr, .slot = slot }) orelse return 0;
+;;   |         if (idx < self.transient_start) return 0;
+;;   |         return self.transient.items[idx].value;
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

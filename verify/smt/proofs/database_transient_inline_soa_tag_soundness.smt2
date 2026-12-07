@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:729 (transientTag)
+;; --- src/storage/database.zig:766 (transientTag)
 ;;   |     inline fn transientTag(address: [20]u8, key: u256) u64 {
 ;;   |         const k0: u64 = @truncate(key);
 ;;   |         const k1: u64 = @truncate(key >> 64);
@@ -22,7 +22,7 @@
 ;;   |         const h = (k0 ^ a0) +% ((k1 ^ a1) *% 0x9E37_79B9_7F4A_7C15) +% ((k2 ^ k3 ^ a2) *% 0xBF58_476D_1CE4_E5B9);
 ;;   |         return h ^ (h >> 32);
 ;;   |     }
-;; --- src/storage/database.zig:793 (restoreTransientInline)
+;; --- src/storage/database.zig:830 (restoreTransientInline)
 ;;   |     fn restoreTransientInline(
 ;;   |         store: *TransientInlineStore,
 ;;   |         len_ptr: *u8,

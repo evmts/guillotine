@@ -1117,6 +1117,32 @@ pub fn Handlers(FrameType: type) type {
             );
         }
 
+        /// SLOTNUM opcode (0x4b) - Get the current block's consensus slot number (EIP-7843, Amsterdam+).
+        /// Stack: [] → [slot_number]
+        pub fn slotnum(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas_left: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .SLOTNUM, cursor, s, gas_left);
+            const block_info = self.getEvm().get_block_info();
+            return pushWord(
+                self,
+                .SLOTNUM,
+                cursor,
+                s,
+                gas_left,
+                @truncate(block_info.slot_number),
+                "SLOTNUM requires stack space",
+            );
+        }
+
         /// GAS opcode (0x5A) - Get the amount of available gas.
         /// Stack: [] → [gas]
         pub fn gas(

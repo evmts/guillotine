@@ -63,7 +63,7 @@ pub const ParallelExecutor = struct {
             .alarms = @ptrCast(state.bits.items[state.memory.stride..][0..state.memory.stride]),
             .masks = state.bits.items[2 * state.memory.stride ..],
             .ctx = ctx,
-            .spin_ns = pool.spin_ns,
+            .spin_ns = pool.getSpinNs(),
         };
         plan.seed();
         const started = now(pool.io);
@@ -162,7 +162,7 @@ pub const ParallelExecutor = struct {
             try vm.access_list.pre_warm_addresses(&.{authority});
             const existed = (try db.get_account(authority.bytes)) != null;
             processor.processAuthorization(tuple, authority) catch |err| switch (err) {
-                error.NotEOA, error.NonceMismatch, error.NonceOverflow => continue,
+                error.NotEOA, error.NonceMismatch, error.NonceOverflow, error.InvalidChainId => continue,
                 else => return err,
             };
             if (existed) refund += @intCast(eips.eip_7702_per_empty_account_cost() - eips.eip_7702_per_auth_base_cost());
@@ -464,7 +464,7 @@ test "Block-STM pool replays many blocks with dependency hints and matches seria
             const count = 1 + (ctx.block * 11) % expected.len;
             for (expected[0..count], 0..) |*receipt, idx| receipt.* = try ctx.execute(&worker, &serial, @intCast(idx));
             // Odd blocks park idle workers at once, even blocks keep them polling.
-            pool.spin_ns = if (ctx.block % 2 == 0) ParallelExecutor.WorkerPool.default_spin_ns else 0;
+            pool.setSpinNs(if (ctx.block % 2 == 0) ParallelExecutor.WorkerPool.default_spin_ns else 0);
             const stats = try ParallelExecutor.runWithPool(pool, &db, @splat(0xc0), receipts[0..count], &ctx);
             try std.testing.expectEqual(count + stats.reexecutions, stats.executions);
             // Workers account for their time by activity and never for more than they had.

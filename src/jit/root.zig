@@ -146,6 +146,8 @@ pub const JitContext = extern struct {
     prevrandao: [4]u64 = @splat(0),
     basefee: [4]u64 = @splat(0),
     blobbasefee: [4]u64 = @splat(0),
+    /// EIP-7843 consensus slot number (Amsterdam+).
+    slotnum: u64 = 0,
     /// Inline storage / transient-storage fast-path state (after `blobbasefee`,
     /// outside the AArch64 LDP +504 range; null disables inline probes).
     transient_cache: ?[*]const u8 = null,

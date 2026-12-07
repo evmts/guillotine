@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:2833 (emitDynamicShiftCase)
+;; --- src/jit/x86_64_lower.zig:3208 (emitDynamicShiftCase)
 ;;   | fn emitDynamicShiftCase(e: *Emitter, op: u8, dest: i32, src: i32, comptime w: usize) Error!void {
 ;;   |     if (op == 0x1B) {
 ;;   |         var d: usize = 3;
@@ -51,7 +51,7 @@
 ;;   |         }
 ;;   |     }
 ;;   | }
-;; --- src/jit/x86_64_lower.zig:2875 (emitDynamicShift)
+;; --- src/jit/x86_64_lower.zig:3250 (emitDynamicShift)
 ;;   | fn emitDynamicShift(cg: *Codegen, op: u8) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;
@@ -104,7 +104,7 @@
 ;;   |     st.releaseSlot(val);
 ;;   |     return st.pushMemAt(dest);
 ;;   | }
-;; --- src/jit/x86_64_lower.zig:3023 (signExtendOp)
+;; --- src/jit/x86_64_lower.zig:3398 (signExtendOp)
 ;;   | pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;

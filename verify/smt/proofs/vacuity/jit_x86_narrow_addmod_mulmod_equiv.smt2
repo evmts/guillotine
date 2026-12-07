@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_fast.zig:409 (emitNarrowAddMod)
+;; --- src/jit/x86_64_fast.zig:410 (emitNarrowAddMod)
 ;;   | fn emitNarrowAddMod(cg: *Codegen) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;
@@ -45,7 +45,7 @@
 ;;   |     st.releaseSlot(m);
 ;;   |     try st.pushSlotOwned(.{ .reg64 = out });
 ;;   | }
-;; --- src/jit/x86_64_fast.zig:444 (emitNarrowMulMod)
+;; --- src/jit/x86_64_fast.zig:445 (emitNarrowMulMod)
 ;;   | fn emitNarrowMulMod(cg: *Codegen) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;

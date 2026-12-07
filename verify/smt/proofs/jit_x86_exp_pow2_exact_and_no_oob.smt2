@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_fast.zig:530 (tryEmitExpPow2)
+;; --- src/jit/x86_64_fast.zig:531 (tryEmitExpPow2)
 ;;   | pub fn tryEmitExpPow2(cg: *Codegen, base_val: u256) Error!bool {
 ;;   |     const k = ops.powerOfTwo(base_val) orelse return false;
 ;;   |     if (k == 0) return false;

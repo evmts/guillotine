@@ -47,6 +47,36 @@ pub const DELEGATION_DESIGNATOR_LENGTH: usize = DELEGATION_PREFIX.len + 20;
 /// A transaction with `gas_limit > TX_GAS_LIMIT_CAP` is invalid; equal is valid.
 pub const TX_GAS_LIMIT_CAP: u64 = 16_777_216;
 
+// ============================================================================
+// EIP-2780 (Amsterdam): Resource-Based Intrinsic Transaction Gas
+// Source: https://eips.ethereum.org/EIPS/eip-2780
+// ============================================================================
+
+/// Foundational transaction base gas cost (ECDSA recovery, sender access, inclusion).
+pub const EIP2780_TX_BASE_COST: u64 = 12_000;
+/// Cold account access surcharge when `tx.to != tx.from`.
+pub const EIP2780_COLD_ACCOUNT_ACCESS: u64 = 3_000;
+/// Non-zero ETH value transfer surcharge when `tx.value > 0` and `tx.to != tx.from`.
+pub const EIP2780_TX_VALUE_COST: u64 = 6_000;
+
+// ============================================================================
+// EIP-8037 (Amsterdam): State Creation Gas Cost Increase + Reservoir
+// Source: https://eips.ethereum.org/EIPS/eip-8037
+// ============================================================================
+
+/// Cost per persistent state byte (CPSB) in EIP-8037.
+pub const EIP8037_CPSB: u64 = 1_530;
+/// State-creation gas for a new account (120 bytes * CPSB).
+pub const EIP8037_NEW_ACCOUNT_STATE_GAS: u64 = 120 * EIP8037_CPSB;
+/// State-creation gas for a new non-zero storage slot (64 bytes * CPSB).
+pub const EIP8037_NEW_SLOT_STATE_GAS: u64 = 64 * EIP8037_CPSB;
+/// State-creation gas for an EIP-7702 authorization targeting an empty account (23 bytes * CPSB).
+pub const EIP8037_AUTH_STATE_GAS: u64 = 23 * EIP8037_CPSB;
+/// State-creation gas per byte of deployed runtime contract bytecode.
+pub const EIP8037_CODE_DEPOSIT_PER_BYTE: u64 = EIP8037_CPSB;
+/// Maximum regular execution gas per transaction before overflow funds `state_gas_reservoir` (2^24).
+pub const EIP8037_RESERVOIR_THRESHOLD: u64 = TX_GAS_LIMIT_CAP;
+
 pub const TransactionValidationError = error{
     /// EIP-7825: the transaction gas limit exceeds TX_GAS_LIMIT_CAP.
     GasLimitExceedsCap,
@@ -236,10 +266,23 @@ pub const Eips = struct {
     /// (for example `BlobScheduleParams.BPO2`). Null uses `BlobScheduleParams.forHardfork`.
     blob_schedule_override: ?BlobScheduleParams = null,
 
-    /// EIP-7825: reject a gas limit above TX_GAS_LIMIT_CAP when EIP-7825 is active.
+    /// EIP-7825: reject a gas limit above TX_GAS_LIMIT_CAP when EIP-7825 is active
+    /// and EIP-8037 has not enabled the state-gas reservoir reconciliation.
     pub fn validate_transaction_gas_limit(self: Self, gas_limit: u64) TransactionValidationError!void {
         if (!self.is_eip_active(7825)) return;
+        if (self.is_eip_active(8037)) return;
         if (gas_limit > TX_GAS_LIMIT_CAP) return TransactionValidationError.GasLimitExceedsCap;
+    }
+
+    /// EIP-8037 (Amsterdam+): split `gas_limit - intrinsic` into regular execution gas
+    /// (capped so `intrinsic + exec_gas <= EIP8037_RESERVOIR_THRESHOLD`) and
+    /// `state_gas_reservoir` (the remainder dedicated to state creation).
+    pub fn eip_8037_split_gas(self: Self, gas_limit: u64, intrinsic: u64) struct { exec_gas: u64, reservoir: u64 } {
+        const remaining = gas_limit -| intrinsic;
+        if (!self.is_eip_active(8037)) return .{ .exec_gas = remaining, .reservoir = 0 };
+        const max_exec = EIP8037_RESERVOIR_THRESHOLD -| intrinsic;
+        const exec_gas = @min(remaining, max_exec);
+        return .{ .exec_gas = exec_gas, .reservoir = remaining - exec_gas };
     }
 
     /// EIP-7934: reject an RLP-encoded block above MAX_RLP_BLOCK_SIZE when EIP-7934 is active.
@@ -888,6 +931,41 @@ pub const Eips = struct {
     pub fn intrinsic_gas_cost(self: Self, is_create: bool) u64 {
         if (is_create and self.is_eip_active(2)) return GasConstants.TxGasContractCreation;
         return GasConstants.TxGas;
+    }
+
+    /// Resource-based intrinsic base gas (EIP-2780 on Amsterdam+; falls back to
+    /// `intrinsic_gas_cost` on Frontier..Osaka).
+    /// - Self-send (`to == from`): `12_000`
+    /// - Zero-value call to distinct `to`: `12_000 + 3_000 = 15_000`
+    /// - Value transfer to distinct `to`: `12_000 + 3_000 + 6_000 = 21_000`
+    /// - Contract creation (`to == null`): `12_000 + 32_000 = 44_000` (account state gas charged via EIP-8037)
+    pub fn tx_intrinsic_base_gas(
+        self: Self,
+        from: primitives.Address,
+        to: ?primitives.Address,
+        value: u256,
+    ) u64 {
+        if (!self.is_eip_active(2780)) return self.intrinsic_gas_cost(to == null);
+        const target = to orelse return EIP2780_TX_BASE_COST + GasConstants.CreateGas;
+        if (target.equals(from)) return EIP2780_TX_BASE_COST;
+        return EIP2780_TX_BASE_COST + EIP2780_COLD_ACCOUNT_ACCESS +
+            (if (value > 0) EIP2780_TX_VALUE_COST else 0);
+    }
+
+    /// EIP-7623 calldata floor gas reconciled with EIP-2780 base costs on Amsterdam+.
+    pub fn tx_floor_gas_cost(
+        self: Self,
+        from: primitives.Address,
+        to: ?primitives.Address,
+        value: u256,
+        calldata_tokens: u64,
+    ) u64 {
+        if (!self.is_eip_active(7623)) return 0;
+        const base = if (self.is_eip_active(2780))
+            (if (to == null) EIP2780_TX_BASE_COST else self.tx_intrinsic_base_gas(from, to, value))
+        else
+            GasConstants.TxGas;
+        return base +| (calldata_tokens *| GasConstants.TxDataFloorTokenGas);
     }
 
     /// EIP-2930 intrinsic gas of an access list with `address_count` addresses and
@@ -2037,19 +2115,38 @@ test "Cancun through Amsterdam keep every EIP of the previous fork" {
     }
 }
 
-test "EIP-7825 transaction gas limit cap" {
+test "EIP-7825 transaction gas limit cap and EIP-8037 Amsterdam reservoir reconciliation" {
     try std.testing.expectEqual(@as(u64, 1 << 24), TX_GAS_LIMIT_CAP);
     try validateTransactionGasLimit(.OSAKA, TX_GAS_LIMIT_CAP);
     try std.testing.expectError(error.GasLimitExceedsCap, validateTransactionGasLimit(.OSAKA, TX_GAS_LIMIT_CAP + 1));
-    try std.testing.expectError(
-        error.GasLimitExceedsCap,
-        validateTransactionGasLimit(.AMSTERDAM, std.math.maxInt(u64)),
-    );
+    // Amsterdam enables EIP-8037: tx gas limit may exceed 2^24 to fund state_gas_reservoir,
+    // while execution gas remains capped at EIP8037_RESERVOIR_THRESHOLD (2^24).
+    try validateTransactionGasLimit(.AMSTERDAM, TX_GAS_LIMIT_CAP + 1_000_000);
+    const ams = Eips{ .hardfork = .AMSTERDAM };
+    const split = ams.eip_8037_split_gas(TX_GAS_LIMIT_CAP + 1_000_000, 15_000);
+    try std.testing.expectEqual(TX_GAS_LIMIT_CAP - 15_000, split.exec_gas);
+    try std.testing.expectEqual(@as(u64, 1_000_000), split.reservoir);
+    // Disabling EIP-8037 on Amsterdam restores the strict EIP-7825 cap.
+    const no_8037 = Eips{ .hardfork = .AMSTERDAM, .overrides = &.{.{ .eip = 8037, .enabled = false }} };
+    try std.testing.expectError(error.GasLimitExceedsCap, no_8037.validate_transaction_gas_limit(TX_GAS_LIMIT_CAP + 1));
     try validateTransactionGasLimit(.PRAGUE, TX_GAS_LIMIT_CAP + 1);
     try validateTransactionGasLimit(.CANCUN, std.math.maxInt(u64));
 
     const disabled = Eips{ .hardfork = .OSAKA, .overrides = &.{.{ .eip = 7825, .enabled = false }} };
     try disabled.validate_transaction_gas_limit(TX_GAS_LIMIT_CAP + 1);
+
+    // EIP-2780 resource-based intrinsic gas breakdown on Amsterdam.
+    const alice = primitives.Address.fromU256(0x1111);
+    const bob = primitives.Address.fromU256(0x2222);
+    try std.testing.expectEqual(@as(u64, 12_000), ams.tx_intrinsic_base_gas(alice, alice, 0));
+    try std.testing.expectEqual(@as(u64, 12_000), ams.tx_intrinsic_base_gas(alice, alice, 100));
+    try std.testing.expectEqual(@as(u64, 15_000), ams.tx_intrinsic_base_gas(alice, bob, 0));
+    try std.testing.expectEqual(@as(u64, 21_000), ams.tx_intrinsic_base_gas(alice, bob, 100));
+    try std.testing.expectEqual(@as(u64, 44_000), ams.tx_intrinsic_base_gas(alice, null, 0));
+    const osaka = Eips{ .hardfork = .OSAKA };
+    try std.testing.expectEqual(@as(u64, 21_000), osaka.tx_intrinsic_base_gas(alice, alice, 0));
+    try std.testing.expectEqual(@as(u64, 21_000), osaka.tx_intrinsic_base_gas(alice, bob, 0));
+    try std.testing.expectEqual(@as(u64, 53_000), osaka.tx_intrinsic_base_gas(alice, null, 0));
 }
 
 test "EIP-7934 RLP block size limit" {

@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_codegen.zig:1284 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1355 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;
@@ -75,7 +75,7 @@
 ;;   |         try e.testRR32(.rax, .rax); // ZF = 0 (fallback)
 ;;   |         try e.ret();
 ;;   |     }
-;; --- src/jit/x86_64_codegen.zig:1346 (emitMemSlowStubs)
+;; --- src/jit/x86_64_codegen.zig:1417 (emitMemSlowStubs)
 ;;   |     fn emitMemSlowStubs(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         for (self.mem_stubs.items) |stub| {
@@ -100,7 +100,7 @@
 ;;   |                 }
 ;;   |             }
 ;;   |             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.off_op);
-;;   |             if (stub.kind == .mstore or stub.kind == .mstore8) {
+;;   |             if (stub.kind == .mstore or stub.kind == .mstore8 or stub.kind == .storage_store) {
 ;;   |                 try lower.Stack.storeSlotTo(e, .rsp, 32, stub.val_op);
 ;;   |             }
 ;;   |             const has_gas = stub.kind != .calldataload;
@@ -109,11 +109,15 @@
 ;;   |             }
 ;;   |             try e.load(.rax, R.ctx, ctxOffset("helpers"));
 ;;   |             try e.load(.rax, .rax, stub.helper);
+;;   |             if (stub.kind == .storage_load or stub.kind == .storage_store) {
+;;   |                 try e.testRR(.rax, .rax);
+;;   |                 try self.jcc(.e, exit_budget);
+;;   |             }
 ;;   |             try self.callRoutine(if (has_gas) .mem_gas else .mem_nogas);
 ;;   |             if (has_gas and stub.rem_gas > 0) {
 ;;   |                 try self.chargeGas(stub.rem_gas);
 ;;   |             }
-;;   |             if (stub.kind == .mload or stub.kind == .calldataload) {
+;;   |             if (stub.kind == .mload or stub.kind == .calldataload or stub.kind == .storage_load) {
 ;;   |                 if (stub.post_shift) |ps| {
 ;;   |                     try e.load(.rax, .rsp, 24);
 ;;   |                     if (ps.signed) {

@@ -10,11 +10,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/frame/fork_gas.zig:85 (sstoreCost)
+;; --- src/frame/fork_gas.zig:97 (sstoreCost)
 ;;   | pub fn sstoreCost(hardfork: Hardfork, original: u256, current: u256, new: u256, is_cold: bool) SstoreCost {
 ;;   |     return sstoreCostCold(hardfork, original, current, new, is_cold, cold_sload_cost);
 ;;   | }
-;; --- src/frame/fork_gas.zig:153 (sstoreCostForEvmcStatus)
+;; --- src/frame/fork_gas.zig:178 (sstoreCostForEvmcStatus)
 ;;   | pub fn sstoreCostForEvmcStatus(hardfork: Hardfork, status_code: c_int, is_cold: bool) ?SstoreCost {
 ;;   |     const triple: struct { original: u256, current: u256, new: u256 } = switch (status_code) {
 ;;   |         0 => .{ .original = 1, .current = 2, .new = 3 }, // EVMC_STORAGE_ASSIGNED

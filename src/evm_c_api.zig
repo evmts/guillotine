@@ -1882,29 +1882,7 @@ fn executeTxOnInstance(
                 instance.return_data = saved_return_data;
                 instance.suppress_dump = saved_suppress_dump;
             }
-            if (comptime @hasDecl(E.Db, "begin_ephemeral_view") and @hasDecl(E.Db, "discard_ephemeral_view")) {
-                database.begin_ephemeral_view() catch |err| {
-                    setError("Failed to open simulation view: {s}", .{@errorName(err)});
-                    return null;
-                };
-                defer database.discard_ephemeral_view();
-                var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
-                    setError("Transaction failed: {s}", .{@errorName(err)});
-                    return null;
-                };
-                defer tx_res.deinit(ffi_allocator);
-                return convertTxResult(instance, &tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
-                    setError("Failed to copy transaction result: {s}", .{@errorName(err)});
-                    return null;
-                };
-            }
-            const depth = database.snapshot_depth();
-            _ = database.create_snapshot() catch |err| {
-                setError("Failed to open transaction snapshot: {s}", .{@errorName(err)});
-                return null;
-            };
-            defer database.revert_to_depth(depth);
-            var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
+            var tx_res = evm.tx_runner.simulateTx(E, ffi_allocator, instance, tx, .{}) catch |err| {
                 setError("Transaction failed: {s}", .{@errorName(err)});
                 return null;
             };

@@ -57,7 +57,7 @@
 ;;   |             for (victims[0..victim_count]) |v| self.evictToFreeList(v);
 ;;   |             return true;
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1046 (recordGas)
+;; --- src/jit/jit_cache.zig:1069 (recordGas)
 ;;   |         pub fn recordGas(self: *Self, hash: *const [32]u8, code: []const u8, gas_used: u64) void {
 ;;   |             if (comptime !Backend.available) return;
 ;;   |             if (self.config.gas_weight_shift == 0 or gas_used == 0) return;

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_fast.zig:157 (tryNarrowDynShr)
+;; --- src/jit/x86_64_fast.zig:158 (tryNarrowDynShr)
 ;;   | pub fn tryNarrowDynShr(cg: *Codegen, op: u8) Error!bool {
 ;;   |     if (op != 0x1C and op != 0x1D) return false;
 ;;   |     const st = &cg.st;

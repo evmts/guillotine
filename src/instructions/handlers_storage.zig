@@ -317,13 +317,19 @@ pub fn Handlers(FrameType: type) type {
                         .new = value,
                         .is_cold = false,
                     });
-                    const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    var gas_after = if (comptime FrameType.gas_checks_disabled)
                         gas
                     else
                         verified_ops.chargeGasChecked(FrameType.GasType, gas, cost.gas) orelse {
                             @branchHint(.cold);
                             return N.exit(self, .SSTORE, s, gas, .out_of_gas);
                         };
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                        if (cost.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, cost.state_gas, &gas_after)) {
+                            @branchHint(.cold);
+                            return N.exit(self, .SSTORE, s, gas, .out_of_gas);
+                        }
+                    }
                     if (value != current_value) {
                         if (!entry.original_recorded) {
                             evm.record_storage_change_hashed(contract_addr, slot, hash, entry.originalU256()) catch {
@@ -346,6 +352,9 @@ pub fn Handlers(FrameType: type) type {
                                 };
                                 if (fast_ok) {
                                     @branchHint(.likely);
+                                    if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                                        if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
+                                    }
                                     if (cost.refund > 0) {
                                         evm.add_gas_refund(@intCast(cost.refund));
                                     } else if (cost.refund < 0) {
@@ -368,6 +377,9 @@ pub fn Handlers(FrameType: type) type {
                         entry.undo_snapshot_ver = snap_ep;
                         entry.setSlotPtr(new_ptr);
                         entry.writable = true;
+                    }
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                        if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
                     }
                     if (cost.refund > 0) {
                         evm.add_gas_refund(@intCast(cost.refund));
@@ -410,13 +422,19 @@ pub fn Handlers(FrameType: type) type {
                 .is_cold = is_cold,
                 .cold_cost = cold_sload_cost,
             });
-            const gas_after = if (comptime FrameType.gas_checks_disabled)
+            var gas_after = if (comptime FrameType.gas_checks_disabled)
                 gas
             else
                 verified_ops.chargeGasChecked(FrameType.GasType, gas, cost.gas) orelse {
                     @branchHint(.cold);
                     return N.exit(self, .SSTORE, s, gas, .out_of_gas);
                 };
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, cost.state_gas, &gas_after)) {
+                    @branchHint(.cold);
+                    return N.exit(self, .SSTORE, s, gas, .out_of_gas);
+                }
+            }
             if (evm.is_static_context()) {
                 @branchHint(.cold);
                 return N.exit(self, .SSTORE, s, gas_after, .write_protection);
@@ -479,6 +497,9 @@ pub fn Handlers(FrameType: type) type {
                         final_writable,
                     );
                 }
+            }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
             }
             if (cost.refund > 0) {
                 evm.add_gas_refund(@intCast(cost.refund));
@@ -696,6 +717,12 @@ pub fn Handlers(FrameType: type) type {
                 self.afterComplete(.SSTORE);
                 return Error.OutOfGas;
             }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, cost.state_gas, &self.gas_remaining)) {
+                    self.afterComplete(.SSTORE);
+                    return Error.OutOfGas;
+                }
+            }
 
             // EIP-214: a state write in a static context is an exceptional halt. The
             // database does not know the call context, so the check lives here.
@@ -741,6 +768,9 @@ pub fn Handlers(FrameType: type) type {
 
             // Refund counter update. A negative value takes back a refund granted earlier
             // in this transaction for the same slot, so the counter already holds it.
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &self.gas_remaining);
+            }
             if (cost.refund > 0) {
                 evm.add_gas_refund(@intCast(cost.refund));
             } else if (cost.refund < 0) {

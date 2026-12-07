@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/tier3/emit_ops.zig:361 (findProvenHash)
+;; --- src/jit/tier3/emit_ops.zig:366 (findProvenHash)
 ;;   | fn findProvenHash(blocks: []const analysis.Block, cases: []const u32, table_len: usize) ?ProvenHash {
 ;;   |     if (cases.len < 5 or cases.len > 64 or table_len > 0xFFFE) return null;
 ;;   |     var size: u16 = 8;

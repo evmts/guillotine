@@ -105,6 +105,7 @@ fn opcodeNeedsFinish(comptime opcode: UnifiedOpcode) bool {
         .BASEFEE,
         .BLOBHASH,
         .BLOBBASEFEE,
+        .SLOTNUM,
         .POP,
         .PC,
         .MSIZE,
@@ -562,6 +563,12 @@ pub const Tracer = struct {
             block_info.base_fee,
             block_info.blob_base_fee,
         );
+        evm.slot_number = block_info.slot_number;
+        const EvmInstance0 = @TypeOf(evm_instance.*);
+        if (comptime @hasField(EvmInstance0, "state_gas_reservoir")) {
+            evm.state_gas_reservoir = evm_instance.state_gas_reservoir;
+            evm.state_gas_from_gas_left = evm_instance.state_gas_from_gas_left;
+        }
         evm.setTransactionContext(evm_instance.get_tx_origin(), evm_instance.gas_price);
         evm.setBlobVersionedHashes(evm_instance.context.blob_versioned_hashes);
         evm.setBlockHashes(block_info.block_hashes);

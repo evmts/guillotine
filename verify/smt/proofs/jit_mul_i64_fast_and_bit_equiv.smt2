@@ -39,7 +39,7 @@
 ;;   |     vs.release(lo);
 ;;   |     try vs.pushLimbs(out);
 ;;   | }
-;; --- src/jit/x86_64_lower.zig:1440 (checkFitsI64)
+;; --- src/jit/x86_64_lower.zig:1601 (checkFitsI64)
 ;;   | fn checkFitsI64(cg: *Codegen, op: Operand, fail: codegen.Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     try loadLimb(e, .rax, op, 0);

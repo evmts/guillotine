@@ -24,7 +24,7 @@ pub const SpeculativeDb = struct {
     /// pad. Tier 0 then runs the code in place instead of copying it per frame.
     pub const code_has_stop_sentinel = true;
     const Snapshot = struct { id: u64, writes: usize, transient: usize, start: usize, reward: u256 };
-    const Transient = struct { key: Slot, value: u256 };
+    const Transient = struct { key: Slot, value: u256, prev: ?usize };
     /// One read: the version and value seen, and `hashKey` of its key.
     pub const Observed = struct { origin: ?mv.Version, value: ?mv.Value, hash: u64 };
 
@@ -41,11 +41,15 @@ pub const SpeculativeDb = struct {
     alarm: ?*std.atomic.Value(u64) = null,
     incarnation: u32 = 0,
     read_coinbase_balance: bool = false,
+    /// Lowest tx_idx from which this incarnation summed coinbase rewards via the
+    /// sparse `reward_writers` bitset (`maxInt` when no reward scan occurred).
+    coinbase_reward_since: u32 = std.math.maxInt(u32),
     coinbase_reward: u256 = 0,
     designators: std.AutoHashMapUnmanaged(Hash, Addr) = .empty,
     reads: mv.KeyMap(Observed) = .empty,
     overlay: mv.WriteSet = .{},
     transient: std.ArrayList(Transient) = .empty,
+    transient_index: std.AutoHashMapUnmanaged(Slot, usize) = .empty,
     transient_start: usize = 0,
     snapshots: std.ArrayList(Snapshot) = .empty,
     next_id: u64 = 1,
@@ -54,6 +58,8 @@ pub const SpeculativeDb = struct {
     wipe_addr: Addr = @splat(0),
     wipe_seen: ?Observed = null,
     root_accounts: std.AutoHashMapUnmanaged(Addr, void) = .empty,
+    /// Accounts whose per-tx `storage_keys` were scanned via `storage_key_writers`.
+    scanned_storage_addrs: std.AutoHashMapUnmanaged(Addr, void) = .empty,
 
     pub fn start(allocator: Allocator, memory: *mv.MVMemory, base: *const Database, tx_idx: u32, coinbase: Addr) Self {
         return .{
@@ -69,10 +75,12 @@ pub const SpeculativeDb = struct {
     /// Begin another incarnation in place. Tables and arenas keep their capacity.
     pub fn reset(self: *Self, memory: *mv.MVMemory, base: *const Database, tx_idx: u32, coinbase: Addr) void {
         self.root_accounts.clearRetainingCapacity();
+        self.scanned_storage_addrs.clearRetainingCapacity();
         self.designators.clearRetainingCapacity();
         self.reads.clearRetainingCapacity();
         self.overlay.clear();
         self.transient.clearRetainingCapacity();
+        self.transient_index.clearRetainingCapacity();
         self.snapshots.clearRetainingCapacity();
         self.views.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
@@ -85,6 +93,7 @@ pub const SpeculativeDb = struct {
         self.alarm = null;
         self.incarnation = 0;
         self.read_coinbase_balance = false;
+        self.coinbase_reward_since = std.math.maxInt(u32);
         self.coinbase_reward = 0;
         self.transient_start = 0;
         self.next_id = 1;
@@ -94,10 +103,12 @@ pub const SpeculativeDb = struct {
 
     pub fn deinit(self: *Self) void {
         self.root_accounts.deinit(self.allocator);
+        self.scanned_storage_addrs.deinit(self.allocator);
         self.designators.deinit(self.allocator);
         self.reads.deinit(self.allocator);
         self.overlay.deinit(self.allocator);
         self.transient.deinit(self.allocator);
+        self.transient_index.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.views.deinit(self.allocator);
         self.arena.deinit();
@@ -186,13 +197,42 @@ pub const SpeculativeDb = struct {
             const seen = try self.observeHashed(key, hash);
             account = if (seen.value) |v| v.account else self.baseAccount(addr);
             if (beneficiary) {
-                var i: u32 = if (seen.origin) |v| v.tx_idx else 0;
-                while (i < self.tx_idx) : (i += 1) {
-                    if ((try self.observe(.{ .reward = i })).value) |v|
-                        rewards = std.math.add(u256, rewards, v.reward) catch {
-                            self.note(error.DatabaseCorrupted);
-                            return error.DatabaseCorrupted;
-                        };
+                const from_tx: u32 = if (seen.origin) |v| v.tx_idx else 0;
+                if (from_tx < self.tx_idx) {
+                    if (self.tx_idx / 64 < self.memory.stride) {
+                        self.coinbase_reward_since = @min(self.coinbase_reward_since, from_tx);
+                        self.memory.note(mv.reward_scan, self.tx_idx);
+                        var word_idx: usize = from_tx / 64;
+                        const end_word: usize = (self.tx_idx - 1) / 64;
+                        while (word_idx <= end_word) : (word_idx += 1) {
+                            var bits = self.memory.reward_writers[word_idx].load(.seq_cst);
+                            if (word_idx == from_tx / 64) {
+                                bits &= (~@as(u64, 0)) << @intCast(from_tx % 64);
+                            }
+                            if (word_idx == end_word and (self.tx_idx % 64) != 0) {
+                                bits &= (@as(u64, 1) << @intCast(self.tx_idx % 64)) - 1;
+                            }
+                            while (bits != 0) {
+                                const bit: u6 = @intCast(@ctz(bits));
+                                bits &= bits - 1;
+                                const i: u32 = @intCast(word_idx * 64 + bit);
+                                if ((try self.observe(.{ .reward = i })).value) |v|
+                                    rewards = std.math.add(u256, rewards, v.reward) catch {
+                                        self.note(error.DatabaseCorrupted);
+                                        return error.DatabaseCorrupted;
+                                    };
+                            }
+                        }
+                    } else {
+                        var i: u32 = from_tx;
+                        while (i < self.tx_idx) : (i += 1) {
+                            if ((try self.observe(.{ .reward = i })).value) |v|
+                                rewards = std.math.add(u256, rewards, v.reward) catch {
+                                    self.note(error.DatabaseCorrupted);
+                                    return error.DatabaseCorrupted;
+                                };
+                        }
+                    }
                 }
             }
         }
@@ -352,16 +392,18 @@ pub const SpeculativeDb = struct {
 
     pub fn set_transient_storage(self: *Self, addr: Addr, slot: u256, value: u256) Error!void {
         errdefer self.note(error.OutOfMemory);
-        try self.transient.append(self.allocator, .{ .key = .{ .addr = addr, .slot = slot }, .value = value });
+        const key: Slot = .{ .addr = addr, .slot = slot };
+        try self.transient.ensureUnusedCapacity(self.allocator, 1);
+        const gop = try self.transient_index.getOrPut(self.allocator, key);
+        const prev: ?usize = if (gop.found_existing) gop.value_ptr.* else null;
+        const idx = self.transient.items.len;
+        self.transient.appendAssumeCapacity(.{ .key = key, .value = value, .prev = prev });
+        gop.value_ptr.* = idx;
     }
     pub fn get_transient_storage(self: *Self, addr: Addr, slot: u256) Error!u256 {
-        var i = self.transient.items.len;
-        while (i > self.transient_start) {
-            i -= 1;
-            const item = self.transient.items[i];
-            if (item.key.slot == slot and std.mem.eql(u8, &item.key.addr, &addr)) return item.value;
-        }
-        return 0;
+        const idx = self.transient_index.get(.{ .addr = addr, .slot = slot }) orelse return 0;
+        if (idx < self.transient_start) return 0;
+        return self.transient.items[idx].value;
     }
     pub fn clear_transient_storage(self: *Self) void {
         const depth = if (self.views.getLastOrNull()) |view| view + 1 else 0;
@@ -397,19 +439,42 @@ pub const SpeculativeDb = struct {
         if (depth >= self.snapshot_depth()) return;
         const snap = self.snapshots.items[depth];
         self.overlay.revert(snap.writes);
-        self.transient.shrinkRetainingCapacity(snap.transient);
+        while (self.transient.items.len > snap.transient) {
+            const item = self.transient.pop().?;
+            if (item.prev) |prev_idx| {
+                self.transient_index.getPtr(item.key).?.* = prev_idx;
+            } else {
+                _ = self.transient_index.remove(item.key);
+            }
+        }
         self.transient_start = snap.start;
         self.coinbase_reward = snap.reward;
         self.snapshots.shrinkRetainingCapacity(depth);
+        while (self.views.items.len > 0 and self.views.items[self.views.items.len - 1] >= depth) {
+            _ = self.views.pop();
+        }
     }
     pub fn commit_to_depth(self: *Self, depth: usize) void {
-        if (depth < self.snapshot_depth()) self.snapshots.shrinkRetainingCapacity(depth);
+        if (depth < self.snapshot_depth()) {
+            self.snapshots.shrinkRetainingCapacity(depth);
+            while (self.views.items.len > 0 and self.views.items[self.views.items.len - 1] >= depth) {
+                _ = self.views.pop();
+            }
+        }
     }
     pub fn revert_to_snapshot(self: *Self, id: u64) Error!void {
         self.revert_to_depth(try self.snapshotIndex(id));
     }
     pub fn commit_snapshot(self: *Self, id: u64) Error!void {
-        _ = self.snapshots.orderedRemove(try self.snapshotIndex(id));
+        const idx = try self.snapshotIndex(id);
+        _ = self.snapshots.orderedRemove(idx);
+        var write_idx: usize = 0;
+        for (self.views.items) |depth| {
+            if (depth == idx) continue;
+            self.views.items[write_idx] = if (depth > idx) depth - 1 else depth;
+            write_idx += 1;
+        }
+        self.views.shrinkRetainingCapacity(write_idx);
     }
     pub const commit_to_snapshot = commit_snapshot;
 
@@ -776,4 +841,72 @@ test "SpeculativeDb hashed storage calls agree with the plain ones" {
     // A failed incarnation fails its hashed reads instead of returning a value.
     later.note(error.Stale);
     try std.testing.expectError(error.DatabaseCorrupted, later.read_storage_hashed(addr, 77, slot_hash.hash(addr, 77)));
+}
+
+test "SpeculativeDb non-LIFO commit_snapshot preserves active ephemeral views and O(1) transient index" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(4);
+
+    const addr: Addr = @splat(0x88);
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer db.deinit();
+
+    // Base state + transient value before outer snapshot.
+    try db.set_storage(addr, 1, 100);
+    try db.set_transient_storage(addr, 5, 50);
+
+    // Outer snapshot (index 0), then ephemeral view (index 1).
+    const outer = try db.create_snapshot();
+    try db.set_storage(addr, 1, 200);
+    try db.set_transient_storage(addr, 5, 60);
+
+    try db.begin_ephemeral_view();
+    try db.set_storage(addr, 1, 300);
+    try db.set_transient_storage(addr, 5, 70);
+    db.clear_transient_storage();
+    try std.testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr, 5));
+    try db.set_transient_storage(addr, 5, 80);
+    try std.testing.expectEqual(@as(u256, 80), try db.get_transient_storage(addr, 5));
+
+    // Committing outer snapshot below active ephemeral view must shift view depth from 1 to 0.
+    try db.commit_snapshot(outer);
+    try std.testing.expectEqual(@as(usize, 1), db.ephemeral_view_depth());
+    try std.testing.expectEqual(@as(usize, 0), db.views.items[0]);
+
+    // Discarding the ephemeral view must revert cleanly back to the pre-view state (200 / 60).
+    db.discard_ephemeral_view();
+    try std.testing.expectEqual(@as(usize, 0), db.ephemeral_view_depth());
+    try std.testing.expectEqual(@as(u256, 200), try db.get_storage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 60), try db.get_transient_storage(addr, 5));
+}
+
+test "SpeculativeDb sparse reward_writers bitset invalidates higher coinbase reader on late reward" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(128);
+
+    const cb: Addr = @splat(0xcb);
+    var reader = SpeculativeDb.start(allocator, &memory, &base, 70, cb);
+    defer reader.deinit();
+
+    // No prior rewards published yet: sparse scan reads 0 reward keys and stays O(1).
+    try std.testing.expectEqual(@as(u256, 0), try reader.get_balance(cb));
+    try std.testing.expectEqual(@as(usize, 1), reader.reads.count());
+    try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+
+    // Lower tx 65 later publishes a coinbase reward; affected mask includes tx 70 and validate detects it.
+    var writer = SpeculativeDb.start(allocator, &memory, &base, 65, cb);
+    defer writer.deinit();
+    try writer.deferReward(500);
+    var affected = [_]u64{ 0, 0 };
+    try writer.publish(65, 0, null, &affected);
+    try std.testing.expect((affected[70 / 64] & (@as(u64, 1) << @intCast(70 % 64))) != 0);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
 }

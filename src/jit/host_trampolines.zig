@@ -49,6 +49,7 @@ pub const HostHelpers = extern struct {
     basefee: ?HostFn = null,
     blobhash: ?HostFn = null,
     blobbasefee: ?HostFn = null,
+    slotnum: ?HostFn = null,
     // Storage.
     sload: ?HostFn = null,
     sstore: ?HostFn = null,
@@ -119,6 +120,7 @@ pub const ops = [_]HostOp{
     .{ .op = 0x48, .name = "basefee", .pops = 0, .pushes = 1 },
     .{ .op = 0x49, .name = "blobhash", .pops = 1, .pushes = 1 },
     .{ .op = 0x4A, .name = "blobbasefee", .pops = 0, .pushes = 1 },
+    .{ .op = 0x4B, .name = "slotnum", .pops = 0, .pushes = 1 },
     .{ .op = 0x54, .name = "sload", .pops = 1, .pushes = 1 },
     .{ .op = 0x55, .name = "sstore", .pops = 2, .pushes = 0 },
     .{ .op = 0x5C, .name = "tload", .pops = 1, .pushes = 1 },

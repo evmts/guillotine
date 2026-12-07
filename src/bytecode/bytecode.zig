@@ -1883,6 +1883,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         .BASEFEE,
                         .BLOBHASH,
                         .BLOBBASEFEE,
+                        .SLOTNUM,
                         .PC,
                         .GAS,
                         .CREATE,

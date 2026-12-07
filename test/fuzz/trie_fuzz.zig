@@ -155,3 +155,10 @@ test "trie_mpt: overwriting a key that ends at a branch slot keeps the root cano
 test "trie_mpt: deleting below a key that ends at a branch slot keeps the root canonical" {
     try fuzzMerkleTrieModelAndOrderIndependence({}, &.{ 0x10, 0x92, 0xb0, 0xf0, 0xc1, 0x4e, 0x2d, 0x64, 0x1d, 0x9a, 0xd2, 0xd5 });
 }
+
+// Found by `zig build fuzz-campaign` (seed 1796626689157891559, iteration 95),
+// minimized: put("b"), put("a"), put("bb") split an empty-path Leaf([], v) under
+// a branch child with common_len == 0; split_leaf must preserve leaf.value on the new branch.
+test "trie_mpt: splitting an empty-path leaf preserves its value on the branch" {
+    try fuzzMerkleTrieModelAndOrderIndependence({}, &.{ 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27, 0x00 });
+}

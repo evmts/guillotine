@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_runner.zig:133 (computeEffectiveGasPrice)
+;; --- src/tx_runner.zig:194 (computeEffectiveGasPrice)
 ;;   | pub fn computeEffectiveGasPrice(tx: Transaction, base_fee: u256) TxError!u256 {
 ;;   |     const max_fee = tx.max_fee_per_gas orelse return tx.gas_price;
 ;;   |     if (tx.max_priority_fee_per_gas > max_fee) return error.PriorityFeeExceedsMaxFee;

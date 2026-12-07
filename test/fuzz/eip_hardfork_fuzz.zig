@@ -472,6 +472,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const cancun = comptime hardfork.isAtLeast(.CANCUN);
     const prague = comptime hardfork.isAtLeast(.PRAGUE);
     const osaka = comptime hardfork.isAtLeast(.OSAKA);
+    const amsterdam = comptime hardfork.isAtLeast(.AMSTERDAM);
 
     // ---- The transaction, decoded from the input.
     const is_create = input[1] & 1 == 1;
@@ -497,7 +498,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const gas_selector = input[11] % 6;
 
     // ---- The model: intrinsic gas.
-    var intrinsic: u64 = 21_000;
+    var intrinsic: u64 = if (amsterdam) (if (is_create) 12_000 else 15_000) else 21_000;
     if (is_create) {
         if (homestead) intrinsic += 32_000; // EIP-2
         intrinsic += 4; // one zero byte of init code
@@ -510,7 +511,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
         2 => intrinsic + 1,
         3 => intrinsic + 50_000,
         4 => evm.eips.TX_GAS_LIMIT_CAP, // EIP-7825 exact 16M cap
-        else => evm.eips.TX_GAS_LIMIT_CAP + 1, // EIP-7825 1 gas above cap
+        else => evm.eips.TX_GAS_LIMIT_CAP + 1, // EIP-7825 1 gas above cap (allowed via EIP-8037 reservoir on Amsterdam+)
     };
 
     // ---- The model: validity.
@@ -521,7 +522,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const gas_cost: u256 = @as(u256, gas_limit) * gas_price;
     const cost_overflows = @addWithOverflow(gas_cost, max_blob_fee)[1] != 0;
     var valid = true;
-    if (osaka and gas_limit > evm.eips.TX_GAS_LIMIT_CAP) valid = false; // EIP-7825
+    if (osaka and !amsterdam and gas_limit > evm.eips.TX_GAS_LIMIT_CAP) valid = false; // EIP-7825 (reconciled by EIP-8037 on Amsterdam+)
     if (gas_limit < intrinsic) valid = false;
     if (list_addresses != 0 and !berlin) valid = false; // EIP-2930
     if (tx_nonce) |nonce| {

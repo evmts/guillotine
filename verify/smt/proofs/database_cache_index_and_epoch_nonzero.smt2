@@ -10,21 +10,21 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:741 (transientCacheIndex)
+;; --- src/storage/database.zig:778 (transientCacheIndex)
 ;;   |     inline fn transientCacheIndex(address: [20]u8, key: u256) usize {
 ;;   |         const k0: u64 = @truncate(key);
 ;;   |         const k3: u64 = @truncate(key >> 192);
 ;;   |         return @as(usize, @truncate(k0 ^ k3 ^ @as(u64, address[19]))) & (transient_cache_len - 1);
 ;;   |     }
-;; --- src/storage/database.zig:326 (codeIndex)
+;; --- src/storage/database.zig:330 (codeIndex)
 ;;   |     fn codeIndex(address: [20]u8) u8 {
 ;;   |         return address[0] ^ address[9] ^ address[19];
 ;;   |     }
-;; --- src/storage/database.zig:747 (bumpTransientEpoch)
+;; --- src/storage/database.zig:784 (bumpTransientEpoch)
 ;;   |     inline fn bumpTransientEpoch(self: *Database) void {
 ;;   |         self.transient_epoch = if (self.transient_epoch == std.math.maxInt(u64)) 1 else self.transient_epoch + 1;
 ;;   |     }
-;; --- src/storage/database.zig:421 (bumpStorageEpoch)
+;; --- src/storage/database.zig:426 (bumpStorageEpoch)
 ;;   |     inline fn bumpStorageEpoch(self: *Database) void {
 ;;   |         self.storage_epoch = if (self.storage_epoch == std.math.maxInt(u64)) 1 else self.storage_epoch + 1;
 ;;   |     }

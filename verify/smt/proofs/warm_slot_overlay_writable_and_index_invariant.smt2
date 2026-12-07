@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:1145 (read_storage_entry_hashed)
+;; --- src/storage/database.zig:1182 (read_storage_entry_hashed)
 ;;   |     pub inline fn read_storage_entry_hashed(self: *Database, address: [20]u8, raw: u256, hint: u64) StorageReadEntry {
 ;;   |         const key = self.contractKey(raw);
 ;;   |         const hash = if (key == raw) hint else slot_hash.hash(address, key);

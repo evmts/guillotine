@@ -3179,6 +3179,7 @@ SPEC: Dict[int, Tuple[str, int, int, int]] = {
     0x43: ("NUMBER", 0, 1, 2), 0x44: ("PREVRANDAO", 0, 1, 2), 0x45: ("GASLIMIT", 0, 1, 2),
     0x46: ("CHAINID", 0, 1, 2), 0x47: ("SELFBALANCE", 0, 1, 5), 0x48: ("BASEFEE", 0, 1, 2),
     0x49: ("BLOBHASH", 1, 1, 3), 0x4A: ("BLOBBASEFEE", 0, 1, 2),
+    0x4B: ("SLOTNUM", 0, 1, 2),
     0x50: ("POP", 1, 0, 2), 0x51: ("MLOAD", 1, 1, 3), 0x52: ("MSTORE", 2, 0, 3), 0x53: ("MSTORE8", 2, 0, 3),
     0x54: ("SLOAD", 1, 1, 100), 0x55: ("SSTORE", 2, 0, 0), 0x56: ("JUMP", 1, 0, 8), 0x57: ("JUMPI", 2, 0, 10),
     0x58: ("PC", 0, 1, 2), 0x59: ("MSIZE", 0, 1, 2), 0x5A: ("GAS", 0, 1, 2), 0x5B: ("JUMPDEST", 0, 0, 1),

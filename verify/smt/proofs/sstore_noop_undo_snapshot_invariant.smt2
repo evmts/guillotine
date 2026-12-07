@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_storage.zig:280 (sstore_miss)
+;; --- src/instructions/handlers_storage.zig:281 (sstore_miss)
 ;;   |         fn sstore_miss(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -40,26 +40,32 @@
 ;;   |                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
 ;;   |                 if (entry.has_original and
 ;;   |                     entry.journal_ver == jv and entry.access_ver == av and
-;;   |                     entry.db_epoch == de and entry.slot == slot and
+;;   |                     entry.db_epoch == de and entry.slotU256() == slot and
 ;;   |                     slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
 ;;   |                 {
-;;   |                     const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
+;;   |                     const current_value: u256 = if (entry.slotPtr()) |p| p.* else 0;
 ;;   |                     const cost = fork_gas.sstoreCostFor(hardfork, .{
-;;   |                         .original = entry.original_value,
+;;   |                         .original = entry.originalU256(),
 ;;   |                         .current = current_value,
 ;;   |                         .new = value,
 ;;   |                         .is_cold = false,
 ;;   |                     });
-;;   |                     const gas_after = if (comptime FrameType.gas_checks_disabled)
+;;   |                     var gas_after = if (comptime FrameType.gas_checks_disabled)
 ;;   |                         gas
 ;;   |                     else
 ;;   |                         verified_ops.chargeGasChecked(FrameType.GasType, gas, cost.gas) orelse {
 ;;   |                             @branchHint(.cold);
 ;;   |                             return N.exit(self, .SSTORE, s, gas, .out_of_gas);
 ;;   |                         };
+;;   |                     if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                         if (cost.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, cost.state_gas, &gas_after)) {
+;;   |                             @branchHint(.cold);
+;;   |                             return N.exit(self, .SSTORE, s, gas, .out_of_gas);
+;;   |                         }
+;;   |                     }
 ;;   |                     if (value != current_value) {
 ;;   |                         if (!entry.original_recorded) {
-;;   |                             evm.record_storage_change_hashed(contract_addr, slot, hash, entry.original_value) catch {
+;;   |                             evm.record_storage_change_hashed(contract_addr, slot, hash, entry.originalU256()) catch {
 ;;   |                                 @branchHint(.cold);
 ;;   |                                 return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
 ;;   |                             };
@@ -67,7 +73,7 @@
 ;;   |                         }
 ;;   |                         const snap_ep = database.snapshot_epoch;
 ;;   |                         if (entry.writable) {
-;;   |                             if (entry.slot_ptr) |slot_ptr| {
+;;   |                             if (entry.slotPtr()) |slot_ptr| {
 ;;   |                                 const fast_ok = if (entry.undo_snapshot_ver == snap_ep and (current_value == 0) == (value == 0)) blk: {
 ;;   |                                     @branchHint(.likely);
 ;;   |                                     slot_ptr.* = value;
@@ -79,6 +85,9 @@
 ;;   |                                 };
 ;;   |                                 if (fast_ok) {
 ;;   |                                     @branchHint(.likely);
+;;   |                                     if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                                         if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
+;;   |                                     }
 ;;   |                                     if (cost.refund > 0) {
 ;;   |                                         evm.add_gas_refund(@intCast(cost.refund));
 ;;   |                                     } else if (cost.refund < 0) {
@@ -99,8 +108,11 @@
 ;;   |                         };
 ;;   |                         entry.db_epoch = database.storage_epoch;
 ;;   |                         entry.undo_snapshot_ver = snap_ep;
-;;   |                         entry.slot_ptr = new_ptr;
+;;   |                         entry.setSlotPtr(new_ptr);
 ;;   |                         entry.writable = true;
+;;   |                     }
+;;   |                     if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                         if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
 ;;   |                     }
 ;;   |                     if (cost.refund > 0) {
 ;;   |                         evm.add_gas_refund(@intCast(cost.refund));
@@ -143,13 +155,19 @@
 ;;   |                 .is_cold = is_cold,
 ;;   |                 .cold_cost = cold_sload_cost,
 ;;   |             });
-;;   |             const gas_after = if (comptime FrameType.gas_checks_disabled)
+;;   |             var gas_after = if (comptime FrameType.gas_checks_disabled)
 ;;   |                 gas
 ;;   |             else
 ;;   |                 verified_ops.chargeGasChecked(FrameType.GasType, gas, cost.gas) orelse {
 ;;   |                     @branchHint(.cold);
 ;;   |                     return N.exit(self, .SSTORE, s, gas, .out_of_gas);
 ;;   |                 };
+;;   |             if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                 if (cost.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, cost.state_gas, &gas_after)) {
+;;   |                     @branchHint(.cold);
+;;   |                     return N.exit(self, .SSTORE, s, gas, .out_of_gas);
+;;   |                 }
+;;   |             }
 ;;   |             if (evm.is_static_context()) {
 ;;   |                 @branchHint(.cold);
 ;;   |                 return N.exit(self, .SSTORE, s, gas_after, .write_protection);
@@ -198,20 +216,23 @@
 ;;   |                         return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
 ;;   |                     };
 ;;   |                     const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
-;;   |                     entry.* = .{
-;;   |                         .slot = slot,
-;;   |                         .original_value = original_value,
-;;   |                         .journal_ver = evm.journal.version,
-;;   |                         .access_ver = evm.access_list.version,
-;;   |                         .db_epoch = database.storage_epoch,
-;;   |                         .undo_snapshot_ver = if (value != current_value) database.snapshot_epoch else 0,
-;;   |                         .slot_ptr = final_slot_ptr,
-;;   |                         .address = contract_addr.bytes,
-;;   |                         .has_original = true,
-;;   |                         .original_recorded = true,
-;;   |                         .writable = final_writable,
-;;   |                     };
+;;   |                     entry.* = FrameType.Evm.WarmSlotEntry.make(
+;;   |                         slot,
+;;   |                         original_value,
+;;   |                         evm.journal.version,
+;;   |                         evm.access_list.version,
+;;   |                         database.storage_epoch,
+;;   |                         if (value != current_value) database.snapshot_epoch else 0,
+;;   |                         final_slot_ptr,
+;;   |                         contract_addr.bytes,
+;;   |                         true,
+;;   |                         true,
+;;   |                         final_writable,
+;;   |                     );
 ;;   |                 }
+;;   |             }
+;;   |             if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                 if (cost.state_gas_refund > 0) evm.refundStateGasSigned(FrameType.GasType, cost.state_gas_refund, &gas_after);
 ;;   |             }
 ;;   |             if (cost.refund > 0) {
 ;;   |                 evm.add_gas_refund(@intCast(cost.refund));
@@ -225,7 +246,7 @@
 ;;   |             }
 ;;   |             return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:787 (sstoreMiss)
+;; --- src/jit/evm_bridge.zig:853 (sstoreMiss)
 ;;   |         noinline fn sstoreMiss(
 ;;   |             ctx: *JitContext,
 ;;   |             state: *State,
@@ -272,6 +293,13 @@
 ;;   |                 return exitCode(.out_of_gas);
 ;;   |             }
 ;;   |             ctx.gas_remaining -= @intCast(cost.gas);
+;;   |             if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                 if (cost.state_gas > 0 and !evm.chargeStateGasSigned(i64, cost.state_gas, &ctx.gas_remaining)) {
+;;   |                     @branchHint(.cold);
+;;   |                     state.exit = .out_of_gas;
+;;   |                     return exitCode(.out_of_gas);
+;;   |                 }
+;;   |             }
 ;;   |             if (original_opt == null) {
 ;;   |                 evm.record_storage_change_hashed(addr, slot, hash, original) catch {
 ;;   |                     @branchHint(.cold);
@@ -315,6 +343,7 @@
 ;;   |             if (comptime has_warm_slots) {
 ;;   |                 if (final_slot_ptr != null or value == 0) {
 ;;   |                     if (!populateWarmSlot(
+;;   |                         ctx,
 ;;   |                         evm,
 ;;   |                         db,
 ;;   |                         state,
@@ -328,6 +357,9 @@
 ;;   |                         final_slot_ptr,
 ;;   |                     )) return haltCode(.allocation_error);
 ;;   |                 }
+;;   |             }
+;;   |             if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+;;   |                 if (cost.state_gas_refund > 0) evm.refundStateGasSigned(i64, cost.state_gas_refund, &ctx.gas_remaining);
 ;;   |             }
 ;;   |             if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
 ;;   |             ctx.stack_ptr = ctx.stack_ptr + 2;

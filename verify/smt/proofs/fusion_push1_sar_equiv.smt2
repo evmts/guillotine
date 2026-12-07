@@ -54,7 +54,7 @@
 ;;   |             s.set_top_unsafe(result);
 ;;   |             return N.next(self, .PUSH_SAR_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1719 (handleShiftFusion)
+;; --- src/preprocessor/dispatch.zig:1722 (handleShiftFusion)
 ;;   |         fn handleShiftFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,

@@ -61,6 +61,8 @@ pub fn BlockInfo(comptime config: BlockInfoConfig) type {
         /// Beacon block root for EIP-4788 (Dencun)
         /// Contains the parent beacon block root for trust-minimized access to consensus layer
         beacon_root: ?[32]u8 = null,
+        /// Consensus layer slot number for EIP-7843 (Amsterdam `SLOTNUM` opcode `0x4b`).
+        slot_number: u64 = 0,
 
         /// Initialize BlockInfo with default values
         pub fn init() Self {
@@ -76,6 +78,7 @@ pub fn BlockInfo(comptime config: BlockInfoConfig) type {
                 .prev_randao = @as([32]u8, @splat(0)),
                 .blob_base_fee = 0,
                 .blob_versioned_hashes = &.{},
+                .slot_number = 0,
             };
         }
 
@@ -89,10 +92,10 @@ pub fn BlockInfo(comptime config: BlockInfoConfig) type {
         /// The gas limit has no protocol maximum: EIP-1559 only bounds how far it
         /// moves from the parent block, and L2s and test networks run well above
         /// mainnet's limit. Only a zero limit, which admits no transaction, is rejected.
+        /// Any `u64` timestamp is valid (devnets, L2s, and test fixtures routinely use
+        /// low synthetic timestamps below mainnet genesis).
         pub fn validate(self: Self) bool {
             if (self.gas_limit == 0) return false;
-            // Timestamp should be reasonable (not before 2015)
-            if (self.timestamp > 0 and self.timestamp < 1438269973) return false; // Ethereum genesis
             return true;
         }
     };
@@ -183,12 +186,12 @@ test "block info validation" {
     block.gas_limit = 0;
     try std.testing.expect(!block.validate());
 
-    // Invalid timestamp - before Ethereum genesis
+    // Low synthetic timestamp (devnets / L2s / EEST fixtures) is valid.
     block = BlockInfo(.{}).init();
-    block.timestamp = 1000000; // Before 2015
-    try std.testing.expect(!block.validate());
+    block.timestamp = 1000;
+    try std.testing.expect(block.validate());
 
-    // Valid timestamp at boundary
+    // Valid timestamp at mainnet genesis boundary
     block = BlockInfo(.{}).init();
     block.timestamp = 1438269973; // Ethereum genesis timestamp
     try std.testing.expect(block.validate());
@@ -322,9 +325,9 @@ test "block info timestamp edge cases" {
     block.timestamp = 0;
     try std.testing.expect(block.validate());
 
-    // Just before Ethereum genesis (invalid)
+    // Low synthetic timestamp before mainnet genesis (devnets / L2s / EEST fixtures) is valid
     block.timestamp = 1438269972;
-    try std.testing.expect(!block.validate());
+    try std.testing.expect(block.validate());
 
     // Ethereum genesis timestamp (valid)
     block.timestamp = 1438269973;
@@ -566,11 +569,11 @@ test "block info validation comprehensive" {
     }
     block.gas_limit = 15_000_000; // Reset to valid
 
-    // Test invalid timestamp cases
-    const invalid_timestamps = [_]u64{ 1, 1000000, 1438269972 };
-    for (invalid_timestamps) |timestamp| {
+    // Low synthetic timestamps (devnets / L2s / test fixtures) are valid.
+    const low_timestamps = [_]u64{ 0, 1, 1000000, 1438269972 };
+    for (low_timestamps) |timestamp| {
         block.timestamp = timestamp;
-        try std.testing.expect(!block.validate());
+        try std.testing.expect(block.validate());
     }
     block.timestamp = 1640995200; // Reset to valid
 
@@ -607,10 +610,10 @@ test "W3-16: BlockInfo.validate accepts gas limits above 100 million" {
     compact.gas_limit = 5_000_000_000;
     try std.testing.expect(compact.validate());
 
-    // A zero gas limit and a pre-genesis timestamp are still rejected.
+    // A zero gas limit is still rejected; low synthetic timestamps are accepted.
     block.gas_limit = 0;
     try std.testing.expect(!block.validate());
     block.gas_limit = 300_000_000;
     block.timestamp = 1;
-    try std.testing.expect(!block.validate());
+    try std.testing.expect(block.validate());
 }

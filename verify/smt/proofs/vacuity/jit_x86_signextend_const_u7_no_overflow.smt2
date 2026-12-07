@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:3023 (signExtendOp)
+;; --- src/jit/x86_64_lower.zig:3398 (signExtendOp)
 ;;   | pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;

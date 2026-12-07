@@ -20,6 +20,59 @@ pub fn validate(db: *SpeculativeDb) !Verdict {
         .pending => |writer| verdict = .{ .pending = writer },
         .invalid => return .invalid,
     };
+    if (db.tx_idx / 64 < db.memory.stride) {
+        if (db.coinbase_reward_since < db.tx_idx) {
+            const start = db.coinbase_reward_since;
+            var word_idx: usize = start / 64;
+            const end_word: usize = (db.tx_idx - 1) / 64;
+            while (word_idx <= end_word) : (word_idx += 1) {
+                var bits = db.memory.reward_writers[word_idx].load(.seq_cst);
+                if (word_idx == start / 64) {
+                    bits &= (~@as(u64, 0)) << @intCast(start % 64);
+                }
+                if (word_idx == end_word and (db.tx_idx % 64) != 0) {
+                    bits &= (@as(u64, 1) << @intCast(db.tx_idx % 64)) - 1;
+                }
+                while (bits != 0) {
+                    const bit: u6 = @intCast(@ctz(bits));
+                    bits &= bits - 1;
+                    const i: u32 = @intCast(word_idx * 64 + bit);
+                    const key: mv.Key = .{ .reward = i };
+                    if (db.reads.contains(key)) continue;
+                    switch (db.memory.read(key, db.tx_idx)) {
+                        .base => {},
+                        .estimate => |version| verdict = .{ .pending = version.tx_idx },
+                        .value => |item| if (item.value.reward != 0) return .invalid,
+                    }
+                }
+            }
+        }
+        if (db.scanned_storage_addrs.count() > 0 and db.tx_idx > 0) {
+            const end_word: usize = (db.tx_idx - 1) / 64;
+            var addr_it = db.scanned_storage_addrs.keyIterator();
+            while (addr_it.next()) |addr_ptr| {
+                var word_idx: usize = 0;
+                while (word_idx <= end_word) : (word_idx += 1) {
+                    var bits = db.memory.storage_key_writers[word_idx].load(.seq_cst);
+                    if (word_idx == end_word and (db.tx_idx % 64) != 0) {
+                        bits &= (@as(u64, 1) << @intCast(db.tx_idx % 64)) - 1;
+                    }
+                    while (bits != 0) {
+                        const bit: u6 = @intCast(@ctz(bits));
+                        bits &= bits - 1;
+                        const i: u32 = @intCast(word_idx * 64 + bit);
+                        const key: mv.Key = .{ .storage_keys = .{ .addr = addr_ptr.*, .tx_idx = i } };
+                        if (db.reads.contains(key)) continue;
+                        switch (db.memory.read(key, db.tx_idx)) {
+                            .base => {},
+                            .estimate => |version| verdict = .{ .pending = version.tx_idx },
+                            .value => return .invalid,
+                        }
+                    }
+                }
+            }
+        }
+    }
     return verdict;
 }
 

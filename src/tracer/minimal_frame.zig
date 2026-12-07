@@ -450,12 +450,19 @@ pub const MinimalFrame = struct {
         // Creating an account costs G_newaccount: since Spurious Dragon (EIP-161) only
         // for a value transfer to an empty account; before it, for any CALL to an
         // account that does not exist.
+        var call_state_gas: u64 = 0;
         if (kind == .call) {
             const creates_account = if (fork_gas.newAccountNeedsValue(self.hardfork))
                 value > 0 and evm.is_empty(target)
             else
                 !evm.account_exists(target);
-            if (creates_account) gas_cost += GasConstants.CallNewAccountGas;
+            if (creates_account) {
+                if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                    call_state_gas = fork_gas.eip8037_new_account_state_gas;
+                } else {
+                    gas_cost += GasConstants.CallNewAccountGas;
+                }
+            }
         }
 
         // Memory expansion covers BOTH the input and the return region.
@@ -466,6 +473,10 @@ pub const MinimalFrame = struct {
         const out_offset_u64: u64 = if (out_length_u64 > 0) (std.math.cast(u64, out_offset) orelse return error.OutOfBounds) else 0;
         gas_cost +|= try self.callMemoryExpansionCost(in_offset_u64, in_length_u64, out_offset_u64, out_length_u64);
         try self.consumeGas(gas_cost);
+        if (call_state_gas > 0 and !evm.chargeStateGasSigned(call_state_gas, &self.gas_remaining)) {
+            self.gas_remaining = 0;
+            return error.OutOfGas;
+        }
         const in_end = if (in_length_u64 > 0) in_offset_u64 + in_length_u64 else 0;
         const out_end = if (out_length_u64 > 0) out_offset_u64 + out_length_u64 else 0;
         try self.expandMemoryTo(@max(in_end, out_end));
@@ -1157,6 +1168,15 @@ pub const MinimalFrame = struct {
                 self.pc += 1;
             },
 
+            // SLOTNUM (EIP-7843, Amsterdam+)
+            0x4b => {
+                if (evm.hardfork.isBefore(.AMSTERDAM)) return error.InvalidOpcode;
+
+                try self.consumeGas(GasConstants.GasQuickStep);
+                try self.pushStack(@as(u256, evm.slot_number));
+                self.pc += 1;
+            },
+
             // POP
             0x50 => {
                 try self.consumeGas(GasConstants.GasQuickStep);
@@ -1269,10 +1289,15 @@ pub const MinimalFrame = struct {
                     .cold_cost = evm.cold_sload_cost,
                 });
                 try self.consumeGas(cost.gas);
+                if (cost.state_gas > 0 and !evm.chargeStateGasSigned(cost.state_gas, &self.gas_remaining)) {
+                    self.gas_remaining = 0;
+                    return error.OutOfGas;
+                }
 
                 // EIP-214: SSTORE changes state, so it fails in a static context.
                 if (self.is_static) return error.WriteProtection;
 
+                if (cost.state_gas_refund > 0) evm.refundStateGasSigned(cost.state_gas_refund, &self.gas_remaining);
                 if (cost.refund > 0) {
                     evm.add_refund(@intCast(cost.refund));
                 } else if (cost.refund < 0) {
@@ -1820,16 +1845,25 @@ pub const MinimalFrame = struct {
                 if (fork_gas.hasAccessLists(self.hardfork) and access_cost > fork_gas.warm_access_cost) {
                     gas_cost += evm.cold_account_access_cost;
                 }
+                var sd_state_gas: u64 = 0;
                 if (self.hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
                     // Dead in the EIP-161 sense: no nonce, no balance, no code.
                     const dead = evm.get_nonce(beneficiary) == 0 and
                         evm.get_balance(beneficiary) == 0 and
                         evm.get_code(beneficiary).len == 0;
                     if (dead and (contract_balance > 0 or !fork_gas.newAccountNeedsValue(self.hardfork))) {
-                        gas_cost += fork_gas.new_account_gas;
+                        if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                            sd_state_gas = fork_gas.eip8037_new_account_state_gas;
+                        } else {
+                            gas_cost += fork_gas.new_account_gas;
+                        }
                     }
                 }
                 try self.consumeGas(gas_cost);
+                if (sd_state_gas > 0 and !evm.chargeStateGasSigned(sd_state_gas, &self.gas_remaining)) {
+                    self.gas_remaining = 0;
+                    return error.OutOfGas;
+                }
 
                 // EIP-214: SELFDESTRUCT changes state, so it fails in a static context.
                 // The gas is charged first, as in execution-specs.

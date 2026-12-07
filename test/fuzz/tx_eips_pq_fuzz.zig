@@ -460,9 +460,9 @@ fn runTxLifecycleForFork(comptime hardfork: Hardfork, input: []const u8) anyerro
         var res = res_val.*;
         defer res.deinit(allocator);
 
-        // Must never accept invalid tx_type or gas_limit > 16M on Osaka+
+        // Must never accept invalid tx_type or gas_limit > 16M on Osaka (before EIP-8037 reservoir on Amsterdam)
         try std.testing.expect(tx_type <= 4);
-        if (comptime hardfork.isAtLeast(.OSAKA)) {
+        if (comptime hardfork.isAtLeast(.OSAKA) and !hardfork.isAtLeast(.AMSTERDAM)) {
             try std.testing.expect(gas_limit <= evm.eips.TX_GAS_LIMIT_CAP);
         }
 
@@ -503,7 +503,7 @@ fn runTxLifecycleForFork(comptime hardfork: Hardfork, input: []const u8) anyerro
         try std.testing.expectEqualSlices(u8, &root_before, &(try db.get_state_root()));
         if (tx_type > 4) {
             try std.testing.expectEqual(tx_runner.TxError.InvalidTransactionType, err);
-        } else if (comptime hardfork.isAtLeast(.OSAKA)) {
+        } else if (comptime hardfork.isAtLeast(.OSAKA) and !hardfork.isAtLeast(.AMSTERDAM)) {
             if (trigger_gas_cap and tx_type <= 2) {
                 try std.testing.expectEqual(tx_runner.TxError.GasLimitExceedsCap, err);
             }
@@ -603,11 +603,22 @@ pub fn fuzzFrameTxEip8141(_: void, input: []const u8) anyerror!void {
         // Mutating VERIFY calldata MUST NOT change the signing hash.
         try std.testing.expectEqualSlices(u8, &h1, &h2);
 
-        // Mutating nonce_key MUST change the signing hash.
+        // Mutating nonce_key, gas_limit, or access_list MUST change the signing hash.
         var tx3 = tx1;
         tx3.nonce_key = @as(u192, input[0]) + 1;
         const h3 = try tx_runner.computeFrameSigningHash(allocator, 1, tx3, 0, 10);
         try std.testing.expect(!std.mem.eql(u8, &h1, &h3));
+
+        var tx4 = tx1;
+        tx4.gas_limit = tx1.gas_limit + 1;
+        const h4 = try tx_runner.computeFrameSigningHash(allocator, 1, tx4, 0, 10);
+        try std.testing.expect(!std.mem.eql(u8, &h1, &h4));
+
+        const al = [_]tx_runner.AccessListEntry{.{ .address = target, .storage_keys = &.{} }};
+        var tx5 = tx1;
+        tx5.access_list = &al;
+        const h5 = try tx_runner.computeFrameSigningHash(allocator, 1, tx5, 0, 10);
+        try std.testing.expect(!std.mem.eql(u8, &h1, &h5));
     }
 
     // ---- Part C: End-to-end executeFrameTx adversarial & happy-path scenarios on BOGOTA
@@ -759,7 +770,7 @@ pub fn fuzzFrameTxEip8141(_: void, input: []const u8) anyerror!void {
             try std.testing.expectEqualSlices(u8, &root_before, &(try db.get_state_root()));
         },
         4 => {
-            // Gas-limit overflow / cap violations -> InvalidFrameTransaction or GasLimitExceedsCap, zero mutation.
+            // Gas-limit overflow / frame-budget violations -> InvalidFrameTransaction, zero mutation.
             const sub = input[7] % 3;
             const frames = [_]tx_runner.TxFrame{
                 .{ .mode = .verify, .target = sender, .gas_limit = if (sub == 0) tx_runner.MAX_VERIFY_GAS + 1 else 200_000 },
@@ -770,16 +781,12 @@ pub fn fuzzFrameTxEip8141(_: void, input: []const u8) anyerror!void {
                 .from = sender,
                 .nonce_key = nonce_key,
                 .nonce = 0,
-                .gas_limit = if (sub == 2) evm.eips.TX_GAS_LIMIT_CAP + 1 else 300_000,
+                .gas_limit = if (sub == 2) 300_000 else 300_000,
                 .max_fee_per_gas = 10,
                 .max_priority_fee_per_gas = 1,
                 .frames = &frames,
             }, .{});
-            if (sub == 2) {
-                try std.testing.expectError(error.GasLimitExceedsCap, res);
-            } else {
-                try std.testing.expectError(error.InvalidFrameTransaction, res);
-            }
+            try std.testing.expectError(error.InvalidFrameTransaction, res);
             try std.testing.expectEqual(@as(usize, 0), db.snapshot_depth());
             try std.testing.expectEqualSlices(u8, &root_before, &(try db.get_state_root()));
         },
@@ -787,14 +794,14 @@ pub fn fuzzFrameTxEip8141(_: void, input: []const u8) anyerror!void {
             // Valid VERIFY(APPROVE(2)) -> SENDER, then replay must fail with NonceMismatch & zero mutation.
             const frames = [_]tx_runner.TxFrame{
                 .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = input[0..@min(input.len, 8)] },
-                .{ .mode = .sender, .target = target, .gas_limit = 100_000 },
+                .{ .mode = .sender, .target = target, .gas_limit = 150_000 },
             };
             const valid_tx = tx_runner.Transaction{
                 .tx_type = 6,
                 .from = sender,
                 .nonce_key = nonce_key,
                 .nonce = 0,
-                .gas_limit = 300_000,
+                .gas_limit = 350_000,
                 .max_fee_per_gas = 10,
                 .max_priority_fee_per_gas = 1,
                 .frames = &frames,

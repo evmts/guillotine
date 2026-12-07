@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:3295 (clz)
+;; --- src/jit/x86_64_lower.zig:3670 (clz)
 ;;   | pub fn clz(cg: *Codegen) Error!void {
 ;;   |     const st = &cg.st;
 ;;   |     const e = &cg.e;

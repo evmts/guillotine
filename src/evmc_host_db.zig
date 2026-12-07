@@ -280,6 +280,8 @@ pub const EvmcHostDb = struct {
     }
 
     pub fn get_storage(self: *EvmcHostDb, address: [20]u8, key: u256) Error!u256 {
+        const sk = SlotKey{ .address = address, .key = key };
+        if (self.dirty_storage.get(sk)) |val| return val;
         if (self.host) |host| {
             const c_addr = EvmcAddress{ .bytes = address };
             const c_key = u256ToBytes32(key);
@@ -380,6 +382,9 @@ pub const EvmcHostDb = struct {
         };
         errdefer _ = self.host_storage_undo.pop();
         self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
+        if (self.dirty_storage.contains(sk)) {
+            self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
+        }
         const c_val = u256ToBytes32(value);
         const status = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
         return @backingInt(status);

@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:853 (writeTransientSlot)
+;; --- src/storage/database.zig:890 (writeTransientSlot)
 ;;   |     fn writeTransientSlot(
 ;;   |         self: *Database,
 ;;   |         map: *TransientMap,
@@ -55,14 +55,14 @@
 ;;   |         slot.value_ptr.* = .{ .value = value, .undo_epoch = snap };
 ;;   |         return .{ .ptr = &slot.value_ptr.value, .undo_epoch = snap };
 ;;   |     }
-;; --- src/storage/database.zig:1454 (set_transient_storage)
+;; --- src/storage/database.zig:1457 (set_transient_storage)
 ;;   |     pub inline fn set_transient_storage(self: *Database, address: [20]u8, key: u256, value: u256) Error!void {
 ;;   |         const idx = transientCacheIndex(address, key);
 ;;   |         const entry = &self.transient_cache[idx];
 ;;   |         if (entry.epoch == self.transient_epoch and
-;;   |             entry.key == key and slot_key.bytesEqual(20, &entry.address, &address))
+;;   |             entry.keyU256() == key and slot_key.bytesEqual(20, &entry.address, &address))
 ;;   |         {
-;;   |             if (entry.value_ptr) |ptr| {
+;;   |             if (entry.valuePtr()) |ptr| {
 ;;   |                 if (!self.recording() or entry.undo_snap_ver == self.snapshot_epoch) {
 ;;   |                     @branchHint(.likely);
 ;;   |                     ptr.* = value;
@@ -73,7 +73,7 @@
 ;;   |         }
 ;;   |         return self.setTransientSlow(address, key, value, entry);
 ;;   |     }
-;; --- src/storage/database.zig:1472 (setTransientSlow)
+;; --- src/storage/database.zig:1475 (setTransientSlow)
 ;;   |     noinline fn setTransientSlow(
 ;;   |         self: *Database,
 ;;   |         address: [20]u8,
@@ -97,14 +97,14 @@
 ;;   |         else
 ;;   |             try self.writeTransientSlot(&self.transient_storage, .base, storage_key, value);
 ;;   |         if (res) |r| {
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = r.undo_epoch,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = self.overlay_active,
-;;   |                 .value_ptr = r.ptr,
-;;   |             };
+;;   |             entry.* = TransientCacheEntry.make(
+;;   |                 self.transient_epoch,
+;;   |                 r.undo_epoch,
+;;   |                 key,
+;;   |                 address,
+;;   |                 self.overlay_active,
+;;   |                 r.ptr,
+;;   |             );
 ;;   |         }
 ;;   |     }
 ;; ==========================================================================

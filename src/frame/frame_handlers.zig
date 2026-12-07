@@ -152,6 +152,7 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.BASEFEE)] = &ContextHandlers.basefee;
     h[@backingInt(Opcode.BLOBHASH)] = &ContextHandlers.blobhash;
     h[@backingInt(Opcode.BLOBBASEFEE)] = &ContextHandlers.blobbasefee;
+    h[@backingInt(Opcode.SLOTNUM)] = &ContextHandlers.slotnum;
     h[@backingInt(Opcode.POP)] = &StackHandlers.pop;
     h[@backingInt(Opcode.MLOAD)] = &MemoryHandlers.mload;
     h[@backingInt(Opcode.MSTORE)] = &MemoryHandlers.mstore;

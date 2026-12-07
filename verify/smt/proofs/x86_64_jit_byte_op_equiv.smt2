@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_lower.zig:2961 (byteOp)
+;; --- src/jit/x86_64_lower.zig:3336 (byteOp)
 ;;   | pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
 ;;   |     _ = instr;
 ;;   |     const st = &cg.st;

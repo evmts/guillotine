@@ -209,6 +209,9 @@ pub const MinimalEvm = struct {
     block_gas_limit: u64,
     block_base_fee: u256,
     blob_base_fee: u256,
+    slot_number: u64 = 0,
+    state_gas_reservoir: u64 = 0,
+    state_gas_from_gas_left: u64 = 0,
     /// Borrowed from the transaction that owns this validation frame.
     blob_versioned_hashes: []const [32]u8 = &.{},
     /// Borrowed snapshot of EIP-8141 frame transaction state (Bogotá / Hegotá).
@@ -751,10 +754,49 @@ pub const MinimalEvm = struct {
         return self.runCallFrame(frame, mark);
     }
 
+    pub fn chargeStateGasSigned(self: *Self, amount: u64, gas_left: *i64) bool {
+        if (!self.hardfork.isAtLeast(.AMSTERDAM) or amount == 0) return true;
+        if (self.state_gas_reservoir >= amount) {
+            self.state_gas_reservoir -= amount;
+            return true;
+        }
+        const spill = amount - self.state_gas_reservoir;
+        const avail: u64 = if (gas_left.* < 0) 0 else @intCast(gas_left.*);
+        if (avail < spill) return false;
+        self.state_gas_reservoir = 0;
+        gas_left.* -= @intCast(spill);
+        self.state_gas_from_gas_left +|= spill;
+        return true;
+    }
+
+    pub fn chargeStateGasU64(self: *Self, amount: u64, gas_left: *u64) bool {
+        if (!self.hardfork.isAtLeast(.AMSTERDAM) or amount == 0) return true;
+        if (self.state_gas_reservoir >= amount) {
+            self.state_gas_reservoir -= amount;
+            return true;
+        }
+        const spill = amount - self.state_gas_reservoir;
+        if (gas_left.* < spill) return false;
+        self.state_gas_reservoir = 0;
+        gas_left.* -= spill;
+        self.state_gas_from_gas_left +|= spill;
+        return true;
+    }
+
+    pub fn refundStateGasSigned(self: *Self, amount: u64, gas_left: *i64) void {
+        if (!self.hardfork.isAtLeast(.AMSTERDAM) or amount == 0) return;
+        const to_gas_left = @min(amount, self.state_gas_from_gas_left);
+        self.state_gas_from_gas_left -= to_gas_left;
+        gas_left.* += @intCast(to_gas_left);
+        self.state_gas_reservoir +|= amount - to_gas_left;
+    }
+
     /// Run `frame` to completion as the callee of the current frame. The callee is on
     /// the frame stack exactly while it runs and while its output is copied, so no
     /// exit path, an allocation failure included, can pop the caller's frame.
     fn runCallFrame(self: *Self, frame: *MinimalFrame, mark: Checkpoint) Error!CallResult {
+        const saved_reservoir = self.state_gas_reservoir;
+        const saved_from_left = self.state_gas_from_gas_left;
         try self.frames.append(self.allocator, frame);
         defer _ = self.frames.pop();
 
@@ -762,6 +804,10 @@ pub const MinimalEvm = struct {
             if (err == error.OutOfMemory) return err;
             log.debug("MinimalEvm nested frame halted: {}", .{err});
             self.revertTo(mark);
+            if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                self.state_gas_reservoir +|= saved_reservoir -| self.state_gas_reservoir;
+                self.state_gas_from_gas_left = saved_from_left;
+            }
             return CallResult{ .success = false, .gas_left = 0, .output = &[_]u8{} };
         };
 
@@ -769,11 +815,21 @@ pub const MinimalEvm = struct {
             try self.allocator.dupe(u8, frame.output)
         else
             &[_]u8{};
-        if (frame.reverted) self.revertTo(mark);
+        var gas_left: u64 = @as(u64, @intCast(@max(frame.gas_remaining, 0)));
+        if (frame.reverted) {
+            self.revertTo(mark);
+            if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                const reservoir_spent = saved_reservoir -| self.state_gas_reservoir;
+                const spill_spent = self.state_gas_from_gas_left -| saved_from_left;
+                self.state_gas_reservoir +|= reservoir_spent;
+                self.state_gas_from_gas_left = saved_from_left;
+                gas_left +|= spill_spent;
+            }
+        }
 
         return CallResult{
             .success = !frame.reverted,
-            .gas_left = @as(u64, @intCast(@max(frame.gas_remaining, 0))),
+            .gas_left = gas_left,
             .output = output,
         };
     }
@@ -849,11 +905,22 @@ pub const MinimalEvm = struct {
         if (self.hardfork.isAtLeast(.SPURIOUS_DRAGON)) try self.setNonce(address, 1);
         try self.transfer(sender, address, request.value);
 
+        const saved_reservoir = self.state_gas_reservoir;
+        const saved_from_left = self.state_gas_from_gas_left;
+        var init_gas = request.gas;
+        if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+            const new_account_state_gas: u64 = 120 * 1_530;
+            if (!self.chargeStateGasU64(new_account_state_gas, &init_gas)) {
+                self.revertTo(mark);
+                return consumed;
+            }
+        }
+
         const frame = try self.allocator.create(MinimalFrame);
         frame.* = try MinimalFrame.init(
             self.allocator,
             request.init_code,
-            std.math.cast(i64, request.gas) orelse std.math.maxInt(i64),
+            std.math.cast(i64, init_gas) orelse std.math.maxInt(i64),
             sender,
             address,
             request.value,
@@ -864,11 +931,19 @@ pub const MinimalEvm = struct {
 
         const result = try self.runCallFrame(frame, mark);
         if (!result.success) {
+            if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                self.state_gas_reservoir +|= saved_reservoir -| self.state_gas_reservoir;
+                self.state_gas_from_gas_left = saved_from_left;
+            }
             return CreateResult{ .address = null, .gas_left = result.gas_left, .output = result.output };
         }
 
         const deposit = self.codeDeposit(result.output, result.gas_left) orelse {
             self.revertTo(mark);
+            if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+                self.state_gas_reservoir +|= saved_reservoir -| self.state_gas_reservoir;
+                self.state_gas_from_gas_left = saved_from_left;
+            }
             return consumed;
         };
         try self.setCode(address, deposit.code);
@@ -881,9 +956,15 @@ pub const MinimalEvm = struct {
     /// deposit, or null when the creation fails: oversized code (EIP-170), a leading
     /// 0xEF byte (EIP-3541), or a deposit the init code cannot pay from Homestead on.
     /// On Frontier an unaffordable deposit keeps the gas and deploys no code.
-    fn codeDeposit(self: *const Self, code: []const u8, gas_left: u64) ?CodeDeposit {
+    fn codeDeposit(self: *Self, code: []const u8, gas_left: u64) ?CodeDeposit {
         if (self.hardfork.isAtLeast(.SPURIOUS_DRAGON) and code.len > max_code_size) return null;
         if (self.hardfork.isAtLeast(.LONDON) and code.len > 0 and code[0] == 0xEF) return null;
+        if (self.hardfork.isAtLeast(.AMSTERDAM)) {
+            const cost = std.math.mul(u64, 1_530, code.len) catch return null;
+            var rem = gas_left;
+            if (!self.chargeStateGasU64(cost, &rem)) return null;
+            return .{ .code = code, .gas_left = rem };
+        }
         const cost = std.math.mul(u64, GasConstants.CreateDataGas, code.len) catch return null;
         if (gas_left >= cost) return .{ .code = code, .gas_left = gas_left - cost };
         if (self.hardfork.isAtLeast(.HOMESTEAD)) return null;

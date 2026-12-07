@@ -94,6 +94,30 @@ pub const ProofNodes = struct {
         return try self.verify_path(allocator, decoded, nibbles, expected_value);
     }
 
+    /// Compute canonical RLP encoded byte length of a decoded RLP item without allocating.
+    /// Bounded recursion depth prevents stack exhaustion on adversarial inputs.
+    fn rlpDataEncodedLen(data: primitives.Rlp.Data, depth: u8) ?usize {
+        if (depth > 8) return null;
+        return switch (data) {
+            .String => |bytes| blk: {
+                if (bytes.len == 1 and bytes[0] < 0x80) break :blk 1;
+                if (bytes.len < 56) break :blk 1 + bytes.len;
+                const len_bytes: usize = 8 - @clz(@as(u64, @intCast(bytes.len))) / 8;
+                break :blk 1 + len_bytes + bytes.len;
+            },
+            .List => |items| blk: {
+                var payload: usize = 0;
+                for (items) |item| {
+                    const item_len = rlpDataEncodedLen(item, depth + 1) orelse return null;
+                    payload = std.math.add(usize, payload, item_len) catch return null;
+                }
+                if (payload < 56) break :blk 1 + payload;
+                const len_bytes: usize = 8 - @clz(@as(u64, @intCast(payload))) / 8;
+                break :blk 1 + len_bytes + payload;
+            },
+        };
+    }
+
     /// Iteratively verifies `expected_value` (null: absent) under `nibbles` starting at
     /// a decoded root node. Takes ownership of `initial_node` and frees every decoded node.
     fn verify_path(
@@ -103,15 +127,16 @@ pub const ProofNodes = struct {
         nibbles: []const u8,
         expected_value: ?[]const u8,
     ) !bool {
-        var current = initial_node;
-        defer current.data.deinit(allocator);
+        var owned = initial_node;
+        defer owned.data.deinit(allocator);
+        var node_data = owned.data;
 
         var remaining = nibbles;
         const max_steps: usize = nibbles.len + 2;
         var steps: usize = 0;
 
         while (steps < max_steps) : (steps += 1) {
-            const items = switch (current.data) {
+            const items = switch (node_data) {
                 .String => return expected_value == null,
                 .List => |list| list,
             };
@@ -139,9 +164,19 @@ pub const ProofNodes = struct {
 
                 if (remaining.len < node_nibbles.len) return expected_value == null;
                 if (!std.mem.eql(u8, node_nibbles, remaining[0..node_nibbles.len])) return expected_value == null;
-                const next = (try self.resolve_child(allocator, items[1])) orelse return ProofError.CorruptedNode;
-                current.data.deinit(allocator);
-                current = next;
+                switch (items[1]) {
+                    .List => {
+                        const enc_len = rlpDataEncodedLen(items[1], 0) orelse return ProofError.CorruptedNode;
+                        if (enc_len >= 32) return ProofError.CorruptedNode;
+                        node_data = items[1];
+                    },
+                    .String => {
+                        const next = (try self.resolve_child(allocator, items[1])) orelse return ProofError.CorruptedNode;
+                        owned.data.deinit(allocator);
+                        owned = next;
+                        node_data = owned.data;
+                    },
+                }
                 remaining = remaining[node_nibbles.len..];
                 continue;
             }
@@ -158,41 +193,24 @@ pub const ProofNodes = struct {
                 }
                 const nibble = remaining[0];
                 if (nibble >= 16) return ProofError.InvalidKey;
-                const child_bytes = switch (items[nibble]) {
-                    .String => |bytes| bytes,
-                    .List => return ProofError.CorruptedNode,
-                };
-                if (child_bytes.len == 0) return expected_value == null;
-                if (child_bytes.len == 32) {
-                    const key: [32]u8 = child_bytes[0..32].*;
-                    if (self.nodes.get(key)) |node_data| {
-                        var digest: [32]u8 = undefined;
-                        std.crypto.hash.sha3.Keccak256.hash(node_data, &digest, .{});
-                        if (!std.mem.eql(u8, &digest, child_bytes)) return ProofError.InvalidProof;
-                        const next = primitives.Rlp.decode(allocator, node_data, false) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => return ProofError.CorruptedNode,
-                        };
-                        current.data.deinit(allocator);
-                        current = next;
-                        remaining = remaining[1..];
-                        continue;
-                    }
-                    // Either a missing hashed child node or a 32-byte raw terminal value.
-                    if (remaining.len == 1) {
-                        if (expected_value) |exp| {
-                            if (std.mem.eql(u8, child_bytes, exp)) return true;
-                        }
-                    }
-                    return ProofError.MissingNode;
+                switch (items[nibble]) {
+                    .List => {
+                        // Yellow Paper Appendix D: child nodes with RLP length < 32 are embedded inline.
+                        const enc_len = rlpDataEncodedLen(items[nibble], 0) orelse return ProofError.CorruptedNode;
+                        if (enc_len >= 32) return ProofError.CorruptedNode;
+                        node_data = items[nibble];
+                    },
+                    .String => |child_bytes| {
+                        if (child_bytes.len == 0) return expected_value == null;
+                        if (child_bytes.len != 32) return ProofError.CorruptedNode;
+                        const next = (try self.resolve_child(allocator, items[nibble])) orelse return ProofError.CorruptedNode;
+                        owned.data.deinit(allocator);
+                        owned = next;
+                        node_data = owned.data;
+                    },
                 }
-                // Direct raw terminal value stored in `branch.children[nibble]` (HashBuilder
-                // stores `HashValue.Raw` directly when a key ends one nibble past a branch).
-                if (remaining.len == 1) {
-                    const expected = expected_value orelse return false;
-                    return std.mem.eql(u8, child_bytes, expected);
-                }
-                return expected_value == null;
+                remaining = remaining[1..];
+                continue;
             }
 
             return ProofError.CorruptedNode;
@@ -971,4 +989,108 @@ test "ProofNodes - verify missing intermediate node" {
     const key = [_]u8{ 0x12, 0x34 };
     const result = proof_nodes.verify(allocator, root_hash, &key, "value");
     try testing.expectError(ProofError.MissingNode, result);
+}
+
+test "ProofNodes - verifies inline <32B embedded branch child and rejects >=32B inline child" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // Build a Yellow Paper MPT branch node whose slot 0x0a embeds a <32B leaf node
+    // directly as an RLP list: [hp_leaf([0xb]), "hi"] -> RLP([0x3b, "hi"]) = [0xc4, 0x3b, 0x82, 'h', 'i'] (5 bytes).
+    const inline_leaf = [_]u8{ 0xc4, 0x3b, 0x82, 'h', 'i' };
+    var branch_body: std.ArrayList(u8) = .empty;
+    defer branch_body.deinit(allocator);
+    for (0..17) |idx| {
+        if (idx == 0x0a) {
+            try branch_body.appendSlice(allocator, &inline_leaf);
+        } else {
+            try branch_body.append(allocator, 0x80);
+        }
+    }
+    const branch_rlp = try allocator.alloc(u8, 1 + branch_body.items.len);
+    defer allocator.free(branch_rlp);
+    branch_rlp[0] = @intCast(0xc0 + branch_body.items.len);
+    @memcpy(branch_rlp[1..], branch_body.items);
+
+    var root_hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(branch_rlp, &root_hash, .{});
+
+    var proof_nodes = ProofNodes.init(allocator);
+    defer proof_nodes.deinit();
+    try proof_nodes.add_node(root_hash, branch_rlp);
+
+    // Key 0xab -> nibbles [0xa, 0xb] matches the embedded leaf with value "hi".
+    try testing.expect(try proof_nodes.verify(allocator, root_hash, &[_]u8{0xab}, "hi"));
+    try testing.expect(!(try proof_nodes.verify(allocator, root_hash, &[_]u8{0xab}, "no")));
+    try testing.expect(try proof_nodes.verify(allocator, root_hash, &[_]u8{0xac}, null));
+    try testing.expect(try proof_nodes.verify(allocator, root_hash, &[_]u8{0x00}, null));
+
+    // Embedded inline child >= 32 bytes violates Yellow Paper Appendix D and MUST fail with CorruptedNode.
+    const big_val = "0123456789abcdef0123456789abcdef"; // 32 bytes
+    const big_items = [_][]const u8{ &[_]u8{0x3b}, big_val };
+    const big_inline_leaf = try primitives.Rlp.encode(allocator, big_items[0..]);
+    defer allocator.free(big_inline_leaf);
+    try testing.expect(big_inline_leaf.len >= 32);
+
+    var bad_body: std.ArrayList(u8) = .empty;
+    defer bad_body.deinit(allocator);
+    for (0..17) |idx| {
+        if (idx == 0x0a) {
+            try bad_body.appendSlice(allocator, big_inline_leaf);
+        } else {
+            try bad_body.append(allocator, 0x80);
+        }
+    }
+    const bad_rlp = try allocator.alloc(u8, 1 + bad_body.items.len);
+    defer allocator.free(bad_rlp);
+    bad_rlp[0] = @intCast(0xc0 + bad_body.items.len);
+    @memcpy(bad_rlp[1..], bad_body.items);
+
+    var bad_root: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(bad_rlp, &bad_root, .{});
+    try proof_nodes.add_node(bad_root, bad_rlp);
+    try testing.expectError(ProofError.CorruptedNode, proof_nodes.verify(allocator, bad_root, &[_]u8{0xab}, big_val));
+}
+
+test "ProofNodes - rejects missing 32-byte branch child hash even if expected_value equals that hash" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var fake_child_hash: [32]u8 = undefined;
+    @memset(&fake_child_hash, 0x42);
+
+    var branch = trie.BranchNode.init();
+    branch.children[0x01] = trie.HashValue{ .Hash = fake_child_hash };
+    branch.children_mask.set(0x01);
+    var node = trie.TrieNode{ .Branch = branch };
+    defer node.deinit(allocator);
+
+    const encoded = try node.encode(allocator);
+    defer allocator.free(encoded);
+    var root_hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(encoded, &root_hash, .{});
+
+    var proof_nodes = ProofNodes.init(allocator);
+    defer proof_nodes.deinit();
+    try proof_nodes.add_node(root_hash, encoded);
+
+    // Forging inclusion by passing expected_value == fake_child_hash while omitting the child node
+    // MUST fail with MissingNode (never return true).
+    // Nibble path [0x01] (remaining.len == 1) is constructed via an extension + branch or directly via verify_path:
+    // Use extension [0x0] -> branch[0x1] for 1-byte key 0x01 so remaining.len == 1 at the branch!
+    const ext_nibbles = [_]u8{0x0};
+    const ext = try trie.ExtensionNode.init(
+        allocator,
+        try allocator.dupe(u8, &ext_nibbles),
+        trie.HashValue{ .Hash = root_hash },
+    );
+    var ext_node = trie.TrieNode{ .Extension = ext };
+    defer ext_node.deinit(allocator);
+    const ext_encoded = try ext_node.encode(allocator);
+    defer allocator.free(ext_encoded);
+    var ext_root: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(ext_encoded, &ext_root, .{});
+    try proof_nodes.add_node(ext_root, ext_encoded);
+
+    try testing.expectError(ProofError.MissingNode, proof_nodes.verify(allocator, ext_root, &[_]u8{0x01}, &fake_child_hash));
 }

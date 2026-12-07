@@ -84,16 +84,45 @@ pub fn apply(self: *const SpeculativeDb, base: *Database) !void {
 }
 
 fn collectSlots(db: *SpeculativeDb, allocator: Allocator, addr: Addr, slots: *std.ArrayList(u256)) Error!void {
+    return collectSlotsInner(db, allocator, addr, slots) catch |err| {
+        db.note(err);
+        return err;
+    };
+}
+
+fn collectSlotsInner(db: *SpeculativeDb, allocator: Allocator, addr: Addr, slots: *std.ArrayList(u256)) Error!void {
     var base_it = db.base.storage.accountIterator(addr);
     while (base_it.next()) |slot| try slots.append(allocator, slot.key);
     if (db.base.overlay_active) {
         var ov_it = db.base.overlay_storage.accountIterator(addr);
         while (ov_it.next()) |slot| try slots.append(allocator, slot.key);
     }
-    var i: u32 = 0;
-    while (i < db.tx_idx) : (i += 1) {
-        const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };
-        if ((try db.observe(key)).value) |v| try slots.appendSlice(allocator, v.storage_keys);
+    if (db.tx_idx > 0) {
+        if (db.tx_idx / 64 < db.memory.stride) {
+            try db.scanned_storage_addrs.put(db.allocator, addr, {});
+            db.memory.note(mv.storage_keys_scan, db.tx_idx);
+            var word_idx: usize = 0;
+            const end_word: usize = (db.tx_idx - 1) / 64;
+            while (word_idx <= end_word) : (word_idx += 1) {
+                var bits = db.memory.storage_key_writers[word_idx].load(.seq_cst);
+                if (word_idx == end_word and (db.tx_idx % 64) != 0) {
+                    bits &= (@as(u64, 1) << @intCast(db.tx_idx % 64)) - 1;
+                }
+                while (bits != 0) {
+                    const bit: u6 = @intCast(@ctz(bits));
+                    bits &= bits - 1;
+                    const i: u32 = @intCast(word_idx * 64 + bit);
+                    const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };
+                    if ((try db.observe(key)).value) |v| try slots.appendSlice(allocator, v.storage_keys);
+                }
+            }
+        } else {
+            var i: u32 = 0;
+            while (i < db.tx_idx) : (i += 1) {
+                const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };
+                if ((try db.observe(key)).value) |v| try slots.appendSlice(allocator, v.storage_keys);
+            }
+        }
     }
     for (db.overlay.writes.items) |w| {
         if (w.key == .storage and std.mem.eql(u8, &w.key.storage.addr, &addr))
@@ -115,7 +144,13 @@ pub fn hasStorage(db: *SpeculativeDb, addr: Addr) Error!bool {
 
 /// Materialize the visible view only for hosts explicitly requesting a trie root.
 pub fn stateRoot(db: *SpeculativeDb) Error!Hash {
-    errdefer db.note(error.OutOfMemory);
+    return stateRootInner(db) catch |err| {
+        db.note(err);
+        return err;
+    };
+}
+
+fn stateRootInner(db: *SpeculativeDb) Error!Hash {
     var state = Database.init(db.allocator);
     defer state.deinit();
     var accounts: std.ArrayList(Addr) = .empty;
@@ -139,6 +174,10 @@ pub fn stateRoot(db: *SpeculativeDb) Error!Hash {
     var slots: std.ArrayList(u256) = .empty;
     defer slots.deinit(db.allocator);
     for (accounts.items) |addr| {
+        // Observe the underlying account even when locally shadowed by `db.overlay`
+        // so inserting `addr` into `root_accounts` can never hide a lower tx's
+        // publication of `addr` after an inner CALL reverts the local write.
+        _ = try db.observe(.{ .account = addr });
         if (!db.scanned_accounts) try db.root_accounts.put(db.allocator, addr, {});
         if (state.account_exists(addr)) continue;
         const account = (try db.get_account(addr)) orelse continue;
@@ -178,4 +217,60 @@ test "Block-STM install applies the last write per key in log order across a sto
     base.revert_to_depth(depth);
     try std.testing.expectEqual(30, try base.get_storage(addr, 3));
     try std.testing.expectEqual(0, try base.get_balance(addr));
+}
+
+test "Block-STM stateRoot catches phantom lower publication of locally written and reverted account" {
+    const a = std.testing.allocator;
+    const addr: Addr = @splat(0x73);
+    var base = Database.init(a);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(a);
+    defer memory.deinit();
+    try memory.reset(8);
+
+    // Higher tx 3 blindly writes `addr` inside a snapshot, computes stateRoot, then reverts.
+    var reader = SpeculativeDb.start(a, &memory, &base, 3, @splat(0));
+    defer reader.deinit();
+    const snap = try reader.create_snapshot();
+    try reader.set_account(addr, .{
+        .balance = 1,
+        .nonce = 0,
+        .code_hash = @splat(0),
+        .storage_root = @import("voltaire").EMPTY_TRIE_ROOT,
+    });
+    _ = try reader.get_state_root();
+    try reader.revert_to_snapshot(snap);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+
+    // Lower tx 1 later publishes `addr`; validation MUST invalidate tx 3 (no phantom bypass).
+    var writer = SpeculativeDb.start(a, &memory, &base, 1, @splat(0));
+    defer writer.deinit();
+    try writer.set_balance(addr, 999);
+    var affected = [_]u64{0};
+    try writer.publish(1, 0, null, &affected);
+    try std.testing.expect((affected[0] & (@as(u64, 1) << 3)) != 0);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+}
+
+test "Block-STM sparse storage_key_writers invalidates higher hasStorage reader on late slot write" {
+    const a = std.testing.allocator;
+    const addr: Addr = @splat(0x74);
+    var base = Database.init(a);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(a);
+    defer memory.deinit();
+    try memory.reset(128);
+
+    var reader = SpeculativeDb.start(a, &memory, &base, 72, @splat(0));
+    defer reader.deinit();
+    try std.testing.expect(!try reader.has_storage(addr));
+    try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+
+    var writer = SpeculativeDb.start(a, &memory, &base, 66, @splat(0));
+    defer writer.deinit();
+    try writer.set_storage(addr, 42, 7);
+    var affected = [_]u64{ 0, 0 };
+    try writer.publish(66, 0, null, &affected);
+    try std.testing.expect((affected[72 / 64] & (@as(u64, 1) << @intCast(72 % 64))) != 0);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
 }

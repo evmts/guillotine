@@ -13,7 +13,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:1697 (clear_transient_storage)
+;; --- src/storage/database.zig:1721 (clear_transient_storage)
 ;;   |     pub inline fn clear_transient_storage(self: *Database) void {
 ;;   |         const base_dirty = self.transient_dirty or self.transient_inline_len != 0 or self.transient_storage.count() != 0;
 ;;   |         const dirty = if (self.overlay_active)
@@ -24,20 +24,20 @@
 ;;   |         if (!dirty) return;
 ;;   |         self.clearTransientStorageSlow();
 ;;   |     }
-;; --- src/storage/database.zig:1330 (get_transient_storage)
+;; --- src/storage/database.zig:1368 (get_transient_storage)
 ;;   |     pub inline fn get_transient_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
 ;;   |         if (!self.overlay_active and !self.transient_dirty) return 0;
 ;;   |         const idx = transientCacheIndex(address, key);
 ;;   |         const entry = &self.transient_cache[idx];
 ;;   |         if (entry.epoch == self.transient_epoch and
-;;   |             entry.key == key and slot_key.bytesEqual(20, &entry.address, &address))
+;;   |             entry.keyU256() == key and slot_key.bytesEqual(20, &entry.address, &address))
 ;;   |         {
 ;;   |             @branchHint(.likely);
-;;   |             return if (entry.value_ptr) |p| p.* else 0;
+;;   |             return if (entry.valuePtr()) |p| p.* else 0;
 ;;   |         }
 ;;   |         return self.getTransientSlow(address, key, entry);
 ;;   |     }
-;; --- src/storage/database.zig:513 (discard_ephemeral_view)
+;; --- src/storage/database.zig:518 (discard_ephemeral_view)
 ;;   |     pub inline fn discard_ephemeral_view(self: *Database) void {
 ;;   |         self.bumpSnapshotEpoch();
 ;;   |         if (!self.overlay_active) return;

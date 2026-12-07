@@ -2429,7 +2429,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     const pool: ?*Executor.WorkerPool = if (count > 1) try Executor.WorkerPool.init(std.heap.c_allocator, io, count) else null;
     defer if (pool) |p| p.deinit();
     if (pool) |p| {
-        if (opts.spin_us) |us| p.spin_ns = std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument;
+        if (opts.spin_us) |us| p.setSpinNs(std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument);
     }
     const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
     var expected_digest: ?StateDigest = null;
@@ -2799,7 +2799,7 @@ fn runStreamOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: 
     const pool: ?*Executor.WorkerPool = if (workers.len > 1) try Executor.WorkerPool.init(std.heap.c_allocator, io, workers.len) else null;
     defer if (pool) |p| p.deinit();
     if (pool) |p| {
-        if (opts.spin_us) |us| p.spin_ns = std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument;
+        if (opts.spin_us) |us| p.setSpinNs(std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument);
     }
     const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
     var chain_id: u64 = 0;

@@ -65,6 +65,7 @@ pub const Opcode = enum(u8) {
     BASEFEE = 0x48,
     BLOBHASH = 0x49,
     BLOBBASEFEE = 0x4a,
+    SLOTNUM = 0x4b,
     // 0x50s: Stack, Memory, Storage and Flow Operations
     POP = 0x50,
     MLOAD = 0x51,
@@ -356,6 +357,7 @@ pub const UnifiedOpcode = enum(u16) {
     BASEFEE = 0x48,
     BLOBHASH = 0x49,
     BLOBBASEFEE = 0x4a,
+    SLOTNUM = 0x4b,
     POP = 0x50,
     MLOAD = 0x51,
     MSTORE = 0x52,

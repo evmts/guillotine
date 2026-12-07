@@ -26,8 +26,8 @@ pub const WorkerPool = struct {
     /// How long an idle worker polls for the next job before it parks in the
     /// kernel. A longer window saves wake-ups on dedicated cores; on shared
     /// cores a polling worker uses up its time slice and is preempted when
-    /// work arrives. Zero parks at once. Set it before the first dispatch.
-    spin_ns: u64 = default_spin_ns,
+    /// work arrives. Zero parks at once. Safe to update between dispatches.
+    spin_ns: Atomic(u64) = .init(default_spin_ns),
     generation: Atomic(u32) align(std.atomic.cache_line) = .init(0),
     pending: Atomic(u32) align(std.atomic.cache_line) = .init(0),
     stopping: Atomic(bool) = .init(false),
@@ -73,6 +73,16 @@ pub const WorkerPool = struct {
         return self.threads.len + 1;
     }
 
+    /// Read the idle polling window in nanoseconds atomically.
+    pub fn getSpinNs(self: *const WorkerPool) u64 {
+        return self.spin_ns.load(.monotonic);
+    }
+
+    /// Update the idle polling window in nanoseconds atomically (race-free against idle workers).
+    pub fn setSpinNs(self: *WorkerPool, ns: u64) void {
+        self.spin_ns.store(ns, .monotonic);
+    }
+
     /// Run `function(context, index)` on the first `count` workers and return
     /// once every one of them has finished. The caller runs index 0.
     pub fn dispatch(
@@ -112,7 +122,7 @@ pub const WorkerPool = struct {
         const now = self.clock();
         const since = started.* orelse now;
         started.* = since;
-        return now -| since < self.spin_ns;
+        return now -| since < self.spin_ns.load(.monotonic);
     }
 
     fn clock(self: *const WorkerPool) u64 {
@@ -178,7 +188,7 @@ test "WorkerPool runs every dispatch whether idle workers park at once or keep p
     for ([_]u64{ 0, 50 * std.time.ns_per_us, std.time.ns_per_min }) |spin_ns| {
         const pool = try WorkerPool.init(std.testing.allocator, std.testing.io, 3);
         defer pool.deinit();
-        pool.spin_ns = spin_ns;
+        pool.setSpinNs(spin_ns);
         var job: Job = .{};
         for (0..200) |round| {
             pool.dispatch(3, &job, Job.run);

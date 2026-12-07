@@ -896,6 +896,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 return exitCode(.out_of_gas);
             }
             ctx.gas_remaining -= @intCast(cost.gas);
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas > 0 and !evm.chargeStateGasSigned(i64, cost.state_gas, &ctx.gas_remaining)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+            }
             if (original_opt == null) {
                 evm.record_storage_change_hashed(addr, slot, hash, original) catch {
                     @branchHint(.cold);
@@ -953,6 +960,9 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         final_slot_ptr,
                     )) return haltCode(.allocation_error);
                 }
+            }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas_refund > 0) evm.refundStateGasSigned(i64, cost.state_gas_refund, &ctx.gas_remaining);
             }
             if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
             ctx.stack_ptr = ctx.stack_ptr + 2;
@@ -1608,6 +1618,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             }
             if (mask.basefee) ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
             if (mask.blobbasefee) ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
+            if (mask.slotnum) ctx.slotnum = block_info.slot_number;
         }
 
         /// Executes an already-compiled pure-leaf callee (`!prog.uses_host`) directly on a
@@ -2175,6 +2186,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             }
             if (mask.basefee) ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
             if (mask.blobbasefee) ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
+            if (mask.slotnum) ctx.slotnum = block_info.slot_number;
         }
 
         fn initStorageFields(frame: *Frame, ctx: *JitContext) void {

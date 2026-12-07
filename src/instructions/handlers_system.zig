@@ -46,6 +46,7 @@ pub fn Handlers(FrameType: type) type {
 
         const ExtraGasResult = struct {
             gas: u64,
+            state_gas: u64 = 0,
             target: TargetResolution,
         };
 
@@ -160,6 +161,7 @@ pub fn Handlers(FrameType: type) type {
             }
             if (value != 0) extra_gas +|= GasConstants.CallValueTransferGas;
 
+            var state_gas: u64 = 0;
             if (comptime kind == .call) {
                 const charge_new_account = if (comptime fork_gas.newAccountNeedsValue(hardfork)) blk: {
                     if (value == 0) break :blk false;
@@ -169,9 +171,15 @@ pub fn Handlers(FrameType: type) type {
                         return err;
                     };
                 } else !evm.database.account_exists(addr.bytes);
-                if (charge_new_account) extra_gas +|= fork_gas.new_account_gas;
+                if (charge_new_account) {
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM) and @hasDecl(FrameType.Evm, "chargeStateGasSigned")) {
+                        state_gas = fork_gas.eip8037_new_account_state_gas;
+                    } else {
+                        extra_gas +|= fork_gas.new_account_gas;
+                    }
+                }
             }
-            return .{ .gas = extra_gas, .target = target_kind };
+            return .{ .gas = extra_gas, .state_gas = state_gas, .target = target_kind };
         }
 
         inline fn computeForwardedGas(
@@ -280,6 +288,13 @@ pub fn Handlers(FrameType: type) type {
                 @branchHint(.cold);
                 self.afterComplete(opcode);
                 return Error.OutOfGas;
+            }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM) and @hasDecl(FrameType.Evm, "chargeStateGasSigned")) {
+                if (extra.state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, extra.state_gas, &self.gas_remaining)) {
+                    @branchHint(.cold);
+                    self.afterComplete(opcode);
+                    return Error.OutOfGas;
+                }
             }
             if (comptime kind == .call) {
                 if (value != 0 and evm.is_static_context()) {
@@ -1106,8 +1121,9 @@ pub fn Handlers(FrameType: type) type {
                 if (access_cost > fork_gas.warm_access_cost) extra_gas += cold_account_access_cost;
             }
 
+            var sd_state_gas: u64 = 0;
             // New-account surcharge (EIP-150), restricted by EIP-161 to a dead beneficiary
-            // that actually receives a balance.
+            // that actually receives a balance. On Amsterdam+ (EIP-8037) charged as state gas.
             if (comptime hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
                 const charge_new_account = if (comptime fork_gas.newAccountNeedsValue(hardfork)) blk: {
                     const balance = evm.database.get_balance(self.contract_address.bytes) catch {
@@ -1120,12 +1136,24 @@ pub fn Handlers(FrameType: type) type {
                     };
                     break :blk balance != 0 and dead;
                 } else !evm.database.account_exists(recipient.bytes);
-                if (charge_new_account) extra_gas +|= fork_gas.new_account_gas;
+                if (charge_new_account) {
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM) and @hasDecl(FrameType.Evm, "chargeStateGasSigned")) {
+                        sd_state_gas = fork_gas.eip8037_new_account_state_gas;
+                    } else {
+                        extra_gas +|= fork_gas.new_account_gas;
+                    }
+                }
             }
 
             if (!chargeGas(self, extra_gas)) {
                 self.afterComplete(.SELFDESTRUCT);
                 return Error.OutOfGas;
+            }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM) and @hasDecl(FrameType.Evm, "chargeStateGasSigned")) {
+                if (sd_state_gas > 0 and !evm.chargeStateGasSigned(FrameType.GasType, sd_state_gas, &self.gas_remaining)) {
+                    self.afterComplete(.SELFDESTRUCT);
+                    return Error.OutOfGas;
+                }
             }
 
             // Refund (removed by EIP-3529 in London): once per destroyed contract.

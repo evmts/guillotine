@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/eips_and_hardforks/eips.zig:848 (countZeroBytesNeon)
+;; --- src/eips_and_hardforks/eips.zig:891 (countZeroBytesNeon)
 ;;   |     fn countZeroBytesNeon(input: []const u8) usize {
 ;;   |         const Vec = @Vector(16, u8);
 ;;   |         const zeroes: Vec = @splat(0);

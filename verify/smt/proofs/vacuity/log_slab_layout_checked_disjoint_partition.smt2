@@ -8,13 +8,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/frame/call_result.zig:259 (alignForwardChecked)
+;; --- src/frame/call_result.zig:284 (alignForwardChecked)
 ;;   | fn alignForwardChecked(addr: usize, alignment: usize) std.mem.Allocator.Error!usize {
 ;;   |     const mask = alignment - 1;
 ;;   |     const sum = std.math.add(usize, addr, mask) catch return error.OutOfMemory;
 ;;   |     return sum & ~mask;
 ;;   | }
-;; --- src/frame/call_result.zig:265 (logSlabLayout)
+;; --- src/frame/call_result.zig:290 (logSlabLayout)
 ;;   | fn logSlabLayout(logs: []const Log) std.mem.Allocator.Error!LogSlabLayout {
 ;;   |     var total_topics: usize = 0;
 ;;   |     var total_data: usize = 0;
@@ -33,7 +33,7 @@
 ;;   |         .total_bytes = total_bytes,
 ;;   |     };
 ;;   | }
-;; --- src/frame/call_result.zig:286 (cloneLogs)
+;; --- src/frame/call_result.zig:311 (cloneLogs)
 ;;   | pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Allocator.Error![]Log {
 ;;   |     if (logs.len == 0) return &.{};
 ;;   |     const layout = try logSlabLayout(logs);
@@ -59,7 +59,7 @@
 ;;   |     }
 ;;   |     return copies;
 ;;   | }
-;; --- src/frame/call_result.zig:346 (freeLogs)
+;; --- src/frame/call_result.zig:371 (freeLogs)
 ;;   | pub fn freeLogs(allocator: std.mem.Allocator, logs: []const Log) void {
 ;;   |     if (logs.len == 0) return;
 ;;   |     const layout = logSlabLayout(logs) catch return;

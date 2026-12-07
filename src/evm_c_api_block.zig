@@ -130,6 +130,7 @@ pub const DecodeError = error{
     EmptyAuthorizationList,
     AuthorizationContractCreation,
     BlockBlobGasLimitExceeded,
+    BalanceCheckBypassNotAllowed,
 };
 
 pub const TouchedSink = struct {
@@ -258,10 +259,9 @@ const Context = struct {
 
 /// Admission checks that read no state, in the order of `tx_runner.executeTx`.
 /// Returns the effective gas price.
-fn admit(eips: evm.Eips, tx: Transaction, base_fee: u256, schedule: anytype) !u256 {
-    eips.validate_transaction_gas_limit(tx.gas_limit) catch return error.GasLimitExceedsCap;
-    if (tx.to == null and hardfork.isAtLeast(.SHANGHAI) and
-        tx.input.len > primitives.GasConstants.MaxInitcodeSize) return error.InitcodeTooLarge;
+fn admit(eips: evm.Eips, tx: Transaction, base_fee: u256, blob_base_fee: u256, schedule: anytype) !u256 {
+    if (tx.disable_balance_check) return error.BalanceCheckBypassNotAllowed;
+    try tx_runner.validateTxEnvelope(eips, hardfork, tx, blob_base_fee);
     if (tx.max_fee_per_gas == null and tx.gas_price < base_fee) return error.MaxFeeBelowBaseFee;
     const price = try tx_runner.computeEffectiveGasPrice(tx, base_fee);
     if (tx.gas_limit < @max(schedule.intrinsic, schedule.floor)) return error.GasBelowIntrinsic;
@@ -384,7 +384,7 @@ fn runTx(vm: *WorkerEvm, db: *SpeculativeDb, tx: Transaction, authorities: []con
     const eips = evm.Eips{ .hardfork = hardfork };
     const base_fee: u256 = if (eips.eip_1559_is_enabled()) vm.block_info.base_fee else 0;
     const schedule = tx_runner.computeGasSchedule(eips, tx);
-    const price = try admit(eips, tx, base_fee, schedule);
+    const price = try admit(eips, tx, base_fee, vm.block_info.blob_base_fee, schedule);
 
     vm.resetForTx();
     var sender = (try db.get_account(tx.from.bytes)) orelse Account.zero();
@@ -396,15 +396,6 @@ fn runTx(vm: *WorkerEvm, db: *SpeculativeDb, tx: Transaction, authorities: []con
         if (sender.nonce != expected) return error.NonceMismatch;
     }
     const next_nonce = std.math.add(u64, sender.nonce, 1) catch return error.NonceOverflow;
-    if (tx.tx_type == 3) {
-        eips.validate_blob_gas(
-            true,
-            tx.blob_hashes,
-            tx.max_fee_per_blob_gas orelse vm.block_info.blob_base_fee,
-            vm.block_info.blob_base_fee,
-            tx.to,
-        ) catch return error.InvalidBlobTransaction;
-    }
     const upfront = try upfrontCost(vm, tx, price);
     if (!tx.disable_balance_check and sender.balance < upfront.max) return error.InsufficientBalance;
 
@@ -475,6 +466,7 @@ fn decodeAuthorizations(arena: std.mem.Allocator, tx: *const BlockTxFFI) DecodeE
 /// and into `arena`; both outlive the block.
 fn decodeTx(arena: std.mem.Allocator, tx: *const BlockTxFFI) DecodeError!Transaction {
     const p = &tx.params;
+    if (p.disable_balance_check) return error.BalanceCheckBypassNotAllowed;
     if (p.tx_type > 4) return error.InvalidTransactionType;
     if (p.tx_type >= 2 and !p.has_max_fee) return error.MissingMaxFeePerGas;
     const input: []const u8 = if (p.input_len == 0) &.{} else (p.input orelse return error.NullInput)[0..p.input_len];

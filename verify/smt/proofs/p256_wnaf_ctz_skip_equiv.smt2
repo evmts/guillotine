@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/p256_fast.zig:919 (wnaf256)
+;; --- lib/voltaire/src/crypto/p256_fast.zig:931 (wnaf256)
 ;;   | fn wnaf256(comptime w: u5, scalar: u256, out: *[257]i16) usize {
 ;;   |     const mask: u64 = (@as(u64, 1) << w) - 1;
 ;;   |     const half: i32 = @as(i32, 1) << (w - 1);

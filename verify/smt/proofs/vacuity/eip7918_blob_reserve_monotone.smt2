@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/eips_and_hardforks/eips.zig:805 (excess_blob_gas)
+;; --- src/eips_and_hardforks/eips.zig:848 (excess_blob_gas)
 ;;   |     pub fn excess_blob_gas(self: Self, parent_excess: u64, parent_blob_gas_used: u64, parent_base_fee_per_gas: u256) u64 {
 ;;   |         const schedule = self.blob_schedule() orelse return 0;
 ;;   |         const target_blob_gas_value: u128 = schedule.target_blob_gas();

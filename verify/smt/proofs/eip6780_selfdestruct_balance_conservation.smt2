@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/eips_and_hardforks/eips.zig:668 (handle_selfdestruct)
+;; --- src/eips_and_hardforks/eips.zig:711 (handle_selfdestruct)
 ;;   |     pub fn handle_selfdestruct(
 ;;   |         self: Self,
 ;;   |         created_in_tx: bool,

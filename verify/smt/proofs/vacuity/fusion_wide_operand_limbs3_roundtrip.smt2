@@ -18,7 +18,7 @@
 ;;   |                 try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = limb_value } });
 ;;   |             }
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1705 (handleFusionOperation)
+;; --- src/preprocessor/dispatch.zig:1708 (handleFusionOperation)
 ;;   |         fn handleFusionOperation(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -29,7 +29,7 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, getSyntheticOpcode(fusion_type, limbs));
 ;;   |             try appendLimbs(schedule_items, schedule_allocator, value, limbs);
 ;;   |         }
-;; --- src/preprocessor/handler_abi.zig:304 (inlineOperand)
+;; --- src/preprocessor/handler_abi.zig:307 (inlineOperand)
 ;;   |         pub inline fn inlineOperand(comptime limbs: u8, cursor: [*]const Item) Word {
 ;;   |             comptime if (limbs < 1 or limbs > tos_limb_count) {
 ;;   |                 @compileError("a fused operand occupies 1 to 4 inline limbs");

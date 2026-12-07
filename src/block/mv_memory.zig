@@ -192,6 +192,10 @@ pub const Hashed = struct {
 /// Reader-index hash of a transaction that enumerated every account. Each
 /// published account key reports the readers of this hash as affected.
 pub const account_scan: u64 = 0x5ca9_acc0_0975_a11e;
+/// Reader-index hash of a transaction that scanned coinbase reward writers.
+pub const reward_scan: u64 = 0x5ca9_0e0a_0d00_0001;
+/// Reader-index hash of a transaction that scanned per-tx storage_keys writers.
+pub const storage_keys_scan: u64 = 0x5ca9_5700_a6e5_0002;
 
 /// Hash of `key` in every table keyed by `Key`. A storage key hashes to the
 /// `slot_hash` of its slot, so SLOAD and SSTORE hash `(address, slot)` once for
@@ -255,6 +259,10 @@ pub const MVMemory = struct {
     /// transaction `tx` read a key with that hash. A publication unions the
     /// columns of its keys to find the transactions it may invalidate.
     readers: []std.atomic.Value(u64) = &.{},
+    /// Per-block bitset of transactions that published a `.reward` key (`len >= stride`).
+    reward_writers: []std.atomic.Value(u64) = &.{},
+    /// Per-block bitset of transactions that published any `.storage_keys` key (`len >= stride`).
+    storage_key_writers: []std.atomic.Value(u64) = &.{},
     /// Words per column. Zero disables the index.
     stride: usize = 0,
 
@@ -270,6 +278,8 @@ pub const MVMemory = struct {
             part.arena.deinit();
         }
         self.allocator.free(self.readers);
+        self.allocator.free(self.reward_writers);
+        self.allocator.free(self.storage_key_writers);
     }
 
     /// Forget every history and keep the tables and arenas for the next block
@@ -283,8 +293,20 @@ pub const MVMemory = struct {
             self.allocator.free(self.readers);
             self.readers = grown;
         }
+        if (self.reward_writers.len < stride) {
+            const grown = try self.allocator.alloc(std.atomic.Value(u64), stride);
+            self.allocator.free(self.reward_writers);
+            self.reward_writers = grown;
+        }
+        if (self.storage_key_writers.len < stride) {
+            const grown = try self.allocator.alloc(std.atomic.Value(u64), stride);
+            self.allocator.free(self.storage_key_writers);
+            self.storage_key_writers = grown;
+        }
         self.stride = stride;
         @memset(self.readers[0..needed], .init(0));
+        @memset(self.reward_writers[0..stride], .init(0));
+        @memset(self.storage_key_writers[0..stride], .init(0));
         for (&self.shards) |*part| {
             if (part.histories.count() != 0) part.histories.clearRetainingCapacity();
             if (part.arena.state.used_list != null) _ = part.arena.reset(.retain_capacity);
@@ -303,7 +325,12 @@ pub const MVMemory = struct {
     /// Add to `mask` every transaction a change of `key` may invalidate.
     pub fn affects(self: *const MVMemory, key: Key, hash: u64, mask: []u64) void {
         self.readersOf(hash, mask);
-        if (key == .account) self.readersOf(account_scan, mask);
+        switch (key) {
+            .account => self.readersOf(account_scan, mask),
+            .reward => self.readersOf(reward_scan, mask),
+            .storage_keys => self.readersOf(storage_keys_scan, mask),
+            else => {},
+        }
     }
 
     /// Add every transaction that may have read a key with this hash to `mask`.
@@ -414,6 +441,19 @@ pub const MVMemory = struct {
         // between filter and readers on weak memory models.
         const bit = (hash >> 20) % filter_bits;
         _ = self.filter[bit / 64].fetchOr(@as(u64, 1) << @intCast(bit % 64), .seq_cst);
+        switch (key) {
+            .reward => |tx_idx| if (tx_idx / 64 < self.stride) {
+                const word = &self.reward_writers[tx_idx / 64];
+                const b = @as(u64, 1) << @intCast(tx_idx % 64);
+                if (word.load(.acquire) & b == 0) _ = word.fetchOr(b, .seq_cst);
+            },
+            .storage_keys => |range| if (range.tx_idx / 64 < self.stride) {
+                const word = &self.storage_key_writers[range.tx_idx / 64];
+                const b = @as(u64, 1) << @intCast(range.tx_idx % 64);
+                if (word.load(.acquire) & b == 0) _ = word.fetchOr(b, .seq_cst);
+            },
+            else => {},
+        }
     }
 
     pub fn estimate(self: *MVMemory, key: Key, version: Version) void {

@@ -848,12 +848,16 @@ fn executeReplayFor(
         if (bi.number > 0) {
             if (comptime fork.isAtLeast(.CANCUN)) {
                 if (blk.env.has_parent_beacon_root != 0) {
-                    tx_runner.runSystemCall(EvmType, vm, BEACON_ROOTS_ADDR, &blk.env.parent_beacon_root) catch return -2;
+                    tx_runner.runSystemCall(EvmType, vm, BEACON_ROOTS_ADDR, &blk.env.parent_beacon_root) catch |err| {
+                        if (err != error.SystemContractMissing) return -2;
+                    };
                 }
             }
             if (comptime fork.isAtLeast(.PRAGUE)) {
                 if (blk.env.has_parent_hash != 0) {
-                    tx_runner.runSystemCall(EvmType, vm, HISTORY_STORAGE_ADDR, &blk.env.parent_hash) catch return -3;
+                    tx_runner.runSystemCall(EvmType, vm, HISTORY_STORAGE_ADDR, &blk.env.parent_hash) catch |err| {
+                        if (err != error.SystemContractMissing) return -3;
+                    };
                 }
             }
         }
@@ -889,8 +893,12 @@ fn executeReplayFor(
             tx_runner.applyWithdrawals(&dbh.db, blk.withdrawals) catch return -5;
         }
         if (comptime fork.isAtLeast(.PRAGUE)) {
-            tx_runner.runSystemCall(EvmType, vm, WITHDRAWAL_REQ_ADDR, &.{}) catch return -6;
-            tx_runner.runSystemCall(EvmType, vm, CONSOLIDATION_REQ_ADDR, &.{}) catch return -7;
+            tx_runner.runSystemCall(EvmType, vm, WITHDRAWAL_REQ_ADDR, &.{}) catch |err| {
+                if (err != error.SystemContractMissing) return -6;
+            };
+            tx_runner.runSystemCall(EvmType, vm, CONSOLIDATION_REQ_ADDR, &.{}) catch |err| {
+                if (err != error.SystemContractMissing) return -7;
+            };
         }
 
         dbh.hashes.put(allocator, bi.number, blk.env.block_hash) catch return -8;

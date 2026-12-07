@@ -1232,6 +1232,29 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().base_fee);
         }
 
+        fn opSlotnum(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x4B, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x4B, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, @as(Word, ctx.evm.get_block_info().slot_number));
+        }
+
         fn opPop(
             ctx: *Context,
             pc: [*]const u8,
@@ -1544,10 +1567,16 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 .is_cold = access_cost == cold_sload_cost,
                 .cold_cost = cold_sload_cost,
             });
-            const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
+            var gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
                 flush(ctx, new_sp, 0, new_sp[0]);
                 return .out_of_gas;
             };
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas > 0 and !ctx.evm.chargeStateGasSigned(Gas, cost.state_gas, &gas_after)) {
+                    flush(ctx, new_sp, 0, new_sp[0]);
+                    return .out_of_gas;
+                }
+            }
             if (ctx.evm.is_static_context()) {
                 flush(ctx, new_sp, gas_after, new_sp[0]);
                 return .write_protection;
@@ -1607,6 +1636,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         final_writable,
                     );
                 }
+            }
+            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                if (cost.state_gas_refund > 0) ctx.evm.refundStateGasSigned(Gas, cost.state_gas_refund, &gas_after);
             }
             if (cost.refund > 0) {
                 ctx.evm.add_gas_refund(@intCast(cost.refund));
@@ -2578,6 +2610,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     0x46 => &opChainid,
                     0x47 => &opSelfbalance,
                     0x48 => &opBasefee,
+                    0x4B => &opSlotnum,
                     0x50 => &opPop,
                     0x51 => &opMload,
                     0x52 => &opMstore,
