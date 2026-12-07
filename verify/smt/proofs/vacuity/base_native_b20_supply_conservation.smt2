@@ -28,7 +28,7 @@
 ;;   |     try context.sstore(b20.balanceSlot(to), updated);
 ;;   |     try b20.emitTransfer(context, ZERO_ADDRESS, to, amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:350 (burnInner)
+;; --- src/layer2/base/native/b20_core.zig:352 (burnInner)
 ;;   | pub fn burnInner(context: *Context, from: [20]u8, amount: u256) Error!void {
 ;;   |     const balance = try balanceOf(context, from);
 ;;   |     if (balance < amount) {
@@ -40,7 +40,7 @@
 ;;   |     try context.sstore(SLOT_TOTAL_SUPPLY, supply - amount);
 ;;   |     try emitTransfer(context, from, ZERO_ADDRESS, amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:280 (moveBalance)
+;; --- src/layer2/base/native/b20_core.zig:282 (moveBalance)
 ;;   | pub fn moveBalance(context: *Context, from: [20]u8, to: [20]u8, amount: u256) Error!void {
 ;;   |     const from_balance = try balanceOf(context, from);
 ;;   |     if (from_balance < amount) {

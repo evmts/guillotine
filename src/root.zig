@@ -3,8 +3,10 @@
 //! This is the main entry point for the Guillotine implementation.
 //! It re-exports all the modules from their new organized structure.
 
-pub const FusionProfile = @import("opcodes/fusion_profile.zig").FusionProfile;
-pub const FusionMask = @import("opcodes/fusion_profile.zig").FusionMask;
+pub const opcodes_fusion_profile = @import("opcodes/fusion_profile.zig");
+pub const FusionProfile = opcodes_fusion_profile.FusionProfile;
+pub const FusionMask = opcodes_fusion_profile.FusionMask;
+pub const fusion_trace = @import("internal/fusion_trace.zig");
 const std = @import("std");
 
 // Re-export everything from evm/root.zig
@@ -108,10 +110,15 @@ pub fn getBuildConfig() EvmConfig {
             else
                 defaults.eips.hardfork,
         },
-        .fusion_profile = .{ .mask = comptime @import("opcodes/fusion_profile.zig").parseMask(
-            buildOption([]const u8, "fusion_mask", "all"),
-        ) },
+        .fusion_profile = .{
+            .mask = comptime @import("opcodes/fusion_profile.zig").parseMask(
+                buildOption([]const u8, "fusion_mask", "all"),
+            ),
+            .tier0_jumps = buildOption(bool, "fusion_tier0_jumps", defaults.fusion_profile.tier0_jumps),
+            .prefer_add_dup1 = buildOption(bool, "fusion_prefer_add_dup1", defaults.fusion_profile.prefer_add_dup1),
+        },
         .enable_fusion = buildOption(bool, "enable_fusion", defaults.enable_fusion),
+        .fusion_trace = buildOption(bool, "fusion_trace", defaults.fusion_trace),
         .disable_gas_checks = buildOption(bool, "disable_gas_checks", defaults.disable_gas_checks),
         .disable_balance_checks = buildOption(bool, "disable_balance_checks", defaults.disable_balance_checks),
         .max_call_depth = buildOption(u11, "max_call_depth", defaults.max_call_depth),
@@ -383,6 +390,7 @@ test {
     _ = @import("trie/trie.zig");
 
     // frame, evm_config, instructions, preprocessor and the Evm-level test files.
+    _ = @import("internal/fusion_trace.zig");
     _ = @import("frame/fork_gas.zig");
     _ = @import("frame/frame_config.zig");
     _ = @import("frame/call_params.zig");

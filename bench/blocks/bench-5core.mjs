@@ -87,8 +87,10 @@ if (!opts.cores5) opts.cores5 = "1-5";
 if (opts.bundles.length === 0) {
   const canonical = path.join(REPO_ROOT, ".cache/mainnet-blocks/26498000-26498099.json");
   const oos = "/tmp/fable-evm2/26497900-26497999.json";
+  const recent = path.join(REPO_ROOT, ".cache/mainnet-blocks/26575000-26575249.json");
   if (fs.existsSync(canonical)) opts.bundles.push(canonical);
   if (fs.existsSync(oos)) opts.bundles.push(oos);
+  if (fs.existsSync(recent)) opts.bundles.push(recent);
 }
 
 if (opts.bundles.length === 0) {

@@ -19,6 +19,7 @@ pub const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
     .fusion_profile = evm.getBuildConfig().fusion_profile,
+    .fusion_trace = evm.getBuildConfig().fusion_trace,
     .enable_keccak_cache = blocks_options.keccak_cache,
     .track_state_dump = false,
     .dispatch_cache_entries = 24576,
@@ -478,6 +479,7 @@ pub const CliOpts = struct {
     warmup: usize = 1,
     blob_update_fraction: u64 = 11684671,
     json_out: ?[]const u8 = null,
+    dump_fusion_trace: ?[]const u8 = null,
     verbose_mismatches: usize = 15,
     /// Run hot contracts as native code (Tier 2).
     jit: bool = false,
@@ -634,6 +636,10 @@ fn parseCli(args: []const []const u8) !CliOpts {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.json_out = args[i];
+        } else if (std.mem.eql(u8, a, "--dump-fusion-trace")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.dump_fusion_trace = args[i];
         } else if (std.mem.eql(u8, a, "--jit")) {
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-mode")) {
@@ -2152,7 +2158,9 @@ fn runSelected(comptime Vm: type, comptime W: type, ctx: *WorkerCtx) !void {
 }
 
 fn workerEntry(ctx: *WorkerCtx) void {
-    const result = if (ctx.opts.jit and ctx.opts.keccak_cache)
+    const result = if (comptime blocks_options.minimal)
+        runSelected(EvmType, WorkerEvm, ctx)
+    else if (ctx.opts.jit and ctx.opts.keccak_cache)
         runSelected(JitKcEvmType, JitKcWorkerEvm, ctx)
     else if (ctx.opts.jit)
         runSelected(JitEvmType, JitWorkerEvm, ctx)
@@ -2448,7 +2456,21 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
+        if (comptime EvmConfig.fusion_trace) {
+            if (w == 0 and opts.dump_fusion_trace != null) {
+                evm.fusion_trace.global.reset();
+                evm.fusion_trace.global.active = true;
+            }
+        }
         const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0, opts.validating_tx);
+        if (comptime EvmConfig.fusion_trace) {
+            if (w == 0) {
+                if (opts.dump_fusion_trace) |trace_path| {
+                    evm.fusion_trace.global.active = false;
+                    try evm.fusion_trace.global.dumpFile(io, trace_path);
+                }
+            }
+        }
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (expected_digest) |digest| try verifyStateDigest(io, allocator, bundle, &true_pre, digest, &db, opts.verbose_mismatches);
         if (w == 0) {
@@ -2485,7 +2507,21 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         if (comptime Vm.JitBridge != void) {
             if (vm.jit_bridge.cache) |*cache| cache.settleTier3();
         }
+        if (comptime EvmConfig.fusion_trace) {
+            if (!have_cold and iter == 0 and opts.dump_fusion_trace != null) {
+                evm.fusion_trace.global.reset();
+                evm.fusion_trace.global.active = true;
+            }
+        }
         const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0, opts.validating_tx);
+        if (comptime EvmConfig.fusion_trace) {
+            if (!have_cold and iter == 0) {
+                if (opts.dump_fusion_trace) |trace_path| {
+                    evm.fusion_trace.global.active = false;
+                    try evm.fusion_trace.global.dumpFile(io, trace_path);
+                }
+            }
+        }
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (expected_digest) |digest| try verifyStateDigest(io, allocator, bundle, &true_pre, digest, &db, opts.verbose_mismatches);
         times_ns[iter] = st.elapsed_ns;
@@ -2804,6 +2840,12 @@ fn runStreamOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: 
     const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
     var chain_id: u64 = 0;
 
+    if (comptime EvmConfig.fusion_trace) {
+        if (opts.dump_fusion_trace != null) {
+            evm.fusion_trace.global.reset();
+        }
+    }
+
     for (paths, chunks, 0..) |path, *chunk, index| {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -2862,7 +2904,13 @@ fn runStreamOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: 
         try populateFromTruePrestate(&db, &bundle, &true_pre);
         vm.database = &db;
         defer vm.database = &dummy_db;
+        if (comptime EvmConfig.fusion_trace) {
+            if (opts.dump_fusion_trace != null) evm.fusion_trace.global.active = true;
+        }
         const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, &bundle, workers, opts.jit_cfg, pool, opts.verbose_mismatches, opts.validating_tx);
+        if (comptime EvmConfig.fusion_trace) {
+            if (opts.dump_fusion_trace != null) evm.fusion_trace.global.active = false;
+        }
         const settle_t0 = nowNs(io);
         const settle_cpu0 = cpuNs(io);
         settleJit(Vm, W, vm, workers);
@@ -2901,6 +2949,11 @@ fn runStreamOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: 
     }
 
     const vm = vm_slot orelse return error.InvalidBundle;
+    if (comptime EvmConfig.fusion_trace) {
+        if (opts.dump_fusion_trace) |trace_path| {
+            try evm.fusion_trace.global.dumpFile(io, trace_path);
+        }
+    }
     const warm_after = totals.warm_after orelse 0;
     // A boundary at or past the last bundle leaves nothing to time.
     if (totals.warm_blocks == 0) return error.WarmWindowEmpty;

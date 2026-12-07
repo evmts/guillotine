@@ -11,7 +11,7 @@ const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthet
 const frame_handlers = @import("../frame/frame_handlers.zig");
 const testing = std.testing;
 
-const TestEvm = @import("../evm.zig").Evm(.{});
+const TestEvm = @import("../evm.zig").Evm(.{ .fusion_profile = .all });
 const TestFrame = TestEvm.Frame;
 const TestDispatch = TestFrame.Dispatch;
 const Schedule = TestDispatch.DispatchSchedule;
@@ -21,6 +21,7 @@ const Bytecode = bytecode_mod.Bytecode(.{
     .max_bytecode_size = TestFrame.config.max_bytecode_size,
     .max_initcode_size = TestFrame.config.max_initcode_size,
     .fusions_enabled = true,
+    .fusion_profile = .all,
     .hardfork = TestFrame.config.hardfork,
 });
 

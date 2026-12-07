@@ -69,8 +69,9 @@ pub const FrameConfig = struct {
 
     /// Disable fusion optimizations (default: false)
     /// When enabled, bytecode fusion handlers are not registered
-    fusion_profile: @import("../opcodes/fusion_profile.zig").FusionProfile = .legacy,
+    fusion_profile: @import("../opcodes/fusion_profile.zig").FusionProfile = .default,
     disable_fusion: bool = false,
+    fusion_trace: bool = false,
     enable_keccak_cache: bool = false,
 
     /// SIMD vector length for optimized operations

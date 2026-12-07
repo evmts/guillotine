@@ -12,9 +12,17 @@ const std = @import("std");
 const Opcode = @import("opcode.zig").Opcode;
 
 /// Synthetic opcodes for fused operations.
-/// Every value lies in 0xA5-0xEF, which no fork assigns to an EVM opcode.
+/// Every value lies in an unassigned EVM opcode range (`0x21..0x2F` or `0xA5..0xEF`).
 /// The compile-time check below ensures no conflicts exist.
 pub const OpcodeSynthetic = enum(u8) {
+    // High-frequency mainnet-mined superinstructions (unassigned 0x21..0x2F range).
+    DUP1_PUSH_EQ_JUMPI = 0x21, // DUP1 + PUSH(<=8B) + EQ + PUSH target + JUMPI (Solidity selector dispatch)
+    PUSH_DUP2_INLINE = 0x22, // PUSH(<=8B) + DUP2
+    CONST_FOLD5_WIDE = 0x23, // PUSH c1 + PUSH c2 + PUSH c3 + SHL/SHR + SUB -> 256-bit constant
+    CONST_FOLD5_AND_MASK160 = 0x24, // PUSH c1 + PUSH c2 + PUSH c3 + SHL/SHR + SUB + AND (mask = 2^160 - 1)
+    DUP_AND = 0x25, // DUP1..DUP16 + AND
+    SWAP2_SWAP1 = 0x26, // SWAP2 + SWAP1 ([A,B,C] -> [B,C,A])
+    PUSH_DUP1_INLINE = 0x27, // PUSH(<=8B) + DUP1
     // PUSH + op with an operand that fits 64 bits, stored as one inline limb.
     PUSH_ADD_INLINE = 0xA5,
     COUNTDOWN_JUMPI = 0xA6, // PUSH k + SWAP1 + SUB + DUP1 + PUSH target + JUMPI
@@ -134,6 +142,13 @@ pub const OpcodeSynthetic = enum(u8) {
             .NOT_EQ_JUMPI => "EQ+ISZERO+PUSH+JUMPI pattern",
             .LT_ISZERO_JUMPI => "LT+ISZERO+PUSH+JUMPI pattern",
             .GT_ISZERO_JUMPI => "GT+ISZERO+PUSH+JUMPI pattern",
+            .DUP1_PUSH_EQ_JUMPI => "DUP1+PUSH+EQ+PUSH+JUMPI selector dispatch",
+            .PUSH_DUP2_INLINE => "PUSH+DUP2 inline fusion",
+            .PUSH_DUP1_INLINE => "PUSH+DUP1 inline fusion",
+            .CONST_FOLD5_WIDE => "PUSH+PUSH+PUSH+SHL/SHR+SUB constant fold",
+            .CONST_FOLD5_AND_MASK160 => "PUSH+PUSH+PUSH+SHL/SHR+SUB+AND 160-bit address mask",
+            .DUP_AND => "DUPn+AND fusion",
+            .SWAP2_SWAP1 => "SWAP2+SWAP1 stack rotation fusion",
             .PUSH_SWAP1_SUB_INLINE => "PUSH+SWAP1+SUB fusion",
             .PUSH_SWAP1_DIV_INLINE => "PUSH+SWAP1+DIV fusion",
             .PUSH_SWAP1_MOD_INLINE => "PUSH+SWAP1+MOD fusion",
@@ -175,7 +190,8 @@ comptime {
 test "OpcodeSynthetic values are unique and non-conflicting" {
     const tags = std.meta.tags(OpcodeSynthetic);
     for (tags, 0..) |first, index| {
-        try std.testing.expect(@backingInt(first) >= 0xA5 and @backingInt(first) <= 0xEF);
+        const b = @backingInt(first);
+        try std.testing.expect((b >= 0x21 and b <= 0x2F) or (b >= 0xA5 and b <= 0xEF));
         for (tags[index + 1 ..]) |second| {
             try std.testing.expect(@backingInt(first) != @backingInt(second));
         }

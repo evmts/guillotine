@@ -1787,10 +1787,11 @@ test "Bytecode edge cases - pathological jump patterns" {
 test "Bytecode iterator - basic PUSH opcodes" {
     const allocator = std.testing.allocator;
 
-    // Bytecode: PUSH1 0x42, PUSH2 0x1234, STOP (consecutive <=8B pushes fuse into push_push_inline)
+    // Bytecode: PUSH1 0x42, PUSH2 0x1234, STOP (consecutive <=8B pushes fuse into push_push_inline under .all)
     const code = [_]u8{ 0x60, 0x42, 0x61, 0x12, 0x34, 0x00 };
 
-    var bytecode = try BytecodeDefault.init(allocator, &code);
+    const AllFusionBytecode = Bytecode(.{ .fusion_profile = .all });
+    var bytecode = try AllFusionBytecode.init(allocator, &code);
     defer bytecode.deinit();
 
     var iterator = bytecode.createIterator();
@@ -2086,8 +2087,8 @@ test "Bytecode bitmap generation - JUMPDEST validation" {
 test "Bytecode bitmap generation - fusion candidates with fusions enabled" {
     const allocator = std.testing.allocator;
 
-    // Create bytecode with fusions enabled (default)
-    const config = BytecodeConfig{ .fusions_enabled = true };
+    // Create bytecode with all fusions enabled
+    const config = BytecodeConfig{ .fusions_enabled = true, .fusion_profile = .all };
     const BytecodeType = Bytecode(config);
 
     // Test fusion patterns: PUSH + ADD, PUSH + MUL

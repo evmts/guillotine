@@ -529,23 +529,23 @@ pub fn Preprocessor(FrameType: type) type {
                     );
                 },
                 // PUSH (2^160 - 1) + AND: no metadata, masks the top item in place.
-                .AND_MASK160, .ISZERO_ISZERO => {
+                .AND_MASK160, .CONST_FOLD5_AND_MASK160, .ISZERO_ISZERO => {
                     tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for unary synthetic opcode: requires 1 item");
                 },
                 .SWAP1_POP, .POP2, .DUP2_MSTORE => {
                     tracerAssert(frame, frame.stack.size() >= 2, "Stack underflow for synthetic opcode: requires 2 items");
                 },
-                .SWAP2_POP, .POP3, .ADD_MSTORE => {
+                .SWAP2_POP, .SWAP2_SWAP1, .POP3, .ADD_MSTORE => {
                     tracerAssert(frame, frame.stack.size() >= 3, "Stack underflow for synthetic opcode: requires 3 items");
                 },
-                .DUP_ADD => {
+                .DUP_ADD, .DUP_AND => {
                     tracerAssert(
                         frame,
                         self.cursor[1] == .push_inline,
-                        "DUP_ADD: expected .push_inline metadata",
+                        "DUP_OP: expected .push_inline metadata",
                     );
                     const dup_n: usize = @intCast(self.cursor[1].push_inline.value);
-                    tracerAssert(frame, frame.stack.size() >= dup_n, "DUP_ADD: stack underflow");
+                    tracerAssert(frame, frame.stack.size() >= dup_n, "DUP_OP: stack underflow");
                 },
                 .PUSH_PUSH_INLINE => {
                     tracerAssert(
@@ -557,6 +557,23 @@ pub fn Preprocessor(FrameType: type) type {
                         frame,
                         frame.stack.size() + 2 <= @TypeOf(frame.stack).stack_capacity,
                         "PUSH_PUSH_INLINE: stack overflow",
+                    );
+                },
+                .PUSH_DUP2_INLINE => {
+                    tracerAssert(frame, self.cursor[1] == .push_inline, "PUSH_DUP2_INLINE: expected .push_inline");
+                    tracerAssert(frame, frame.stack.size() >= 1, "PUSH_DUP2_INLINE: stack underflow");
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() + 2 <= @TypeOf(frame.stack).stack_capacity,
+                        "PUSH_DUP2_INLINE: stack overflow",
+                    );
+                },
+                .PUSH_DUP1_INLINE => {
+                    tracerAssert(frame, self.cursor[1] == .push_inline, "PUSH_DUP1_INLINE: expected .push_inline");
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() + 2 <= @TypeOf(frame.stack).stack_capacity,
+                        "PUSH_DUP1_INLINE: stack overflow",
                     );
                 },
                 .CONST_FOLD3_INLINE => {
@@ -571,18 +588,18 @@ pub fn Preprocessor(FrameType: type) type {
                         "CONST_FOLD3_INLINE: stack overflow",
                     );
                 },
-                .CONST_FOLD3_WIDE => {
+                .CONST_FOLD3_WIDE, .CONST_FOLD5_WIDE => {
                     inline for (1..5) |limb| {
                         tracerAssert(
                             frame,
                             self.cursor[limb] == .push_inline,
-                            "CONST_FOLD3_WIDE: expected .push_inline limb metadata",
+                            "CONST_FOLD_WIDE: expected .push_inline limb metadata",
                         );
                     }
                     tracerAssert(
                         frame,
                         frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
-                        "CONST_FOLD3_WIDE: stack overflow",
+                        "CONST_FOLD_WIDE: stack overflow",
                     );
                 },
 
@@ -674,12 +691,12 @@ pub fn Preprocessor(FrameType: type) type {
                     const needed: usize = if (opcode == .ISZERO_JUMPI or opcode == .DUP1_ISZERO_JUMPI) 1 else 2;
                     tracerAssert(frame, frame.stack.size() >= needed, "Fused JUMPI: stack underflow");
                 },
-                .COUNTDOWN_JUMPI, .DUPN_ISZERO_JUMPI => {
+                .COUNTDOWN_JUMPI, .DUPN_ISZERO_JUMPI, .DUP1_PUSH_EQ_JUMPI => {
                     tracerAssert(frame, self.cursor[1] == .push_inline, "Parameterized fused JUMPI: expected .push_inline");
                     tracerAssert(frame, self.cursor[2] == .jump_static, "Parameterized fused JUMPI: expected .jump_static");
                     tracerAssert(frame, self.cursor[3] == .jump_dest, "Parameterized fused JUMPI: expected target .jump_dest");
                     tracerAssert(frame, self.cursor[4] == .jump_dest, "Parameterized fused JUMPI: expected fallthrough .jump_dest");
-                    const needed: usize = if (opcode == .COUNTDOWN_JUMPI) 1 else @intCast(self.cursor[1].push_inline.value);
+                    const needed: usize = if (opcode == .COUNTDOWN_JUMPI or opcode == .DUP1_PUSH_EQ_JUMPI) 1 else @intCast(self.cursor[1].push_inline.value);
                     tracerAssert(frame, frame.stack.size() >= needed, "Parameterized fused JUMPI: stack underflow");
                 },
                 .PUSH_ADD_DUP1_INLINE => {
@@ -800,7 +817,7 @@ pub fn Preprocessor(FrameType: type) type {
             return switch (op_data) {
                 .regular => |data| if (Iterator.endsBlockWithFallthrough(data.opcode)) .fallthrough else .none,
                 .jumpi => .fallthrough,
-                .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi => .folded,
+                .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi, .dup1_push_eq_jumpi => .folded,
                 else => .none,
             };
         }
@@ -1118,6 +1135,19 @@ pub fn Preprocessor(FrameType: type) type {
                         );
                     }
                 },
+                .dup1_push_eq_jumpi => |dp| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "dup1_push_eq_jumpi", 5);
+                    try Self.handleParamStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        dp.value,
+                        dp.target,
+                        .DUP1_PUSH_EQ_JUMPI,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
+                },
                 .push_add_dup1 => |pad| {
                     if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add_dup1", 3);
                     try Self.handleFusionOperation(schedule_items, allocator, pad.value, .push_add_dup1);
@@ -1136,12 +1166,21 @@ pub fn Preprocessor(FrameType: type) type {
                 },
                 .swap1_pop => try Self.appendSynthetic(schedule_items, allocator, .SWAP1_POP),
                 .swap2_pop => try Self.appendSynthetic(schedule_items, allocator, .SWAP2_POP),
+                .swap2_swap1 => try Self.appendSynthetic(schedule_items, allocator, .SWAP2_SWAP1),
                 .pop2 => try Self.appendSynthetic(schedule_items, allocator, .POP2),
                 .pop3 => try Self.appendSynthetic(schedule_items, allocator, .POP3),
                 .push_push_inline => |pp| {
                     try Self.appendSynthetic(schedule_items, allocator, .PUSH_PUSH_INLINE);
                     try schedule_items.append(allocator, .{ .push_inline = .{ .value = pp.first } });
                     try schedule_items.append(allocator, .{ .push_inline = .{ .value = pp.second } });
+                },
+                .push_dup2_inline => |pd| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_DUP2_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = pd.value } });
+                },
+                .push_dup1_inline => |pd| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_DUP1_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = pd.value } });
                 },
                 .const_fold3 => |cf| {
                     if (cf.value <= std.math.maxInt(u64)) {
@@ -1152,8 +1191,17 @@ pub fn Preprocessor(FrameType: type) type {
                         try appendLimbs(schedule_items, allocator, cf.value, 4);
                     }
                 },
+                .const_fold5 => |cf| {
+                    try Self.appendSynthetic(schedule_items, allocator, .CONST_FOLD5_WIDE);
+                    try appendLimbs(schedule_items, allocator, cf.value, 4);
+                },
+                .const_fold5_and_mask160 => try Self.appendSynthetic(schedule_items, allocator, .CONST_FOLD5_AND_MASK160),
                 .dup_add => |da| {
                     try Self.appendSynthetic(schedule_items, allocator, .DUP_ADD);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = da.dup_n } });
+                },
+                .dup_and => |da| {
+                    try Self.appendSynthetic(schedule_items, allocator, .DUP_AND);
                     try schedule_items.append(allocator, .{ .push_inline = .{ .value = da.dup_n } });
                 },
                 .dup2_mstore => try Self.appendSynthetic(schedule_items, allocator, .DUP2_MSTORE),
@@ -1185,6 +1233,7 @@ pub fn Preprocessor(FrameType: type) type {
         /// inside the 4-instruction plain loop without calling `BytecodeType.fusionAt`.
         fn quickPlainTables(comptime BytecodeType: type) QuickPlainTables {
             const Iterator = BytecodeType.Iterator;
+            const prof = BytecodeType.profile;
             var first_need: [256]u8 = @splat(0);
             var second_mask: [256]u8 = @splat(0);
             @setEvalBranchQuota(30_000);
@@ -1194,11 +1243,15 @@ pub fn Preprocessor(FrameType: type) type {
             const bit_add: u8 = 0x04;
             const bit_iszero: u8 = 0x08;
             const bit_push: u8 = 0x10;
+            const bit_and: u8 = 0x20;
+            const bit_swap1: u8 = 0x40;
 
             second_mask[0x52] |= bit_mstore;
             second_mask[0x50] |= bit_pop;
             second_mask[0x01] |= bit_add;
             second_mask[0x15] |= bit_iszero;
+            second_mask[0x16] |= bit_and;
+            second_mask[0x90] |= bit_swap1;
             for (0..256) |b| {
                 if (BytecodeType.fusablePushSize(@intCast(b)) != null) {
                     second_mask[b] |= bit_push;
@@ -1222,11 +1275,25 @@ pub fn Preprocessor(FrameType: type) type {
                     continue;
                 }
                 first_need[op] = switch (op) {
-                    0x01 => bit_mstore, // ADD_MSTORE
-                    0x50, 0x90, 0x91 => bit_pop, // POP2, POP3, SWAP1_POP, SWAP2_POP
-                    0x80, 0x82...0x8F => bit_add | bit_iszero, // DUP_ADD, DUP*_ISZERO_JUMPI
-                    0x81 => bit_mstore | bit_add | bit_iszero, // DUP2_MSTORE, DUP_ADD, DUPN_ISZERO_JUMPI
-                    0x10, 0x11, 0x14, 0x15 => bit_iszero | bit_push, // ISZERO/compare(_ISZERO)_JUMPI, ISZERO_ISZERO
+                    0x01 => bit_mstore,
+                    0x50, 0x90 => bit_pop,
+                    0x91 => (if (prof.has(.SWAP2_POP)) bit_pop else 0) |
+                        (if (prof.has(.SWAP2_SWAP1)) bit_swap1 else 0),
+                    0x80 => (if (prof.has(.DUP1_ISZERO_JUMPI)) bit_iszero else 0) |
+                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
+                        (if (prof.has(.DUP_AND)) bit_and else 0) |
+                        (if (prof.has(.DUP1_PUSH_EQ_JUMPI)) bit_push else 0),
+                    0x81 => (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0) |
+                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
+                        (if (prof.has(.DUP_AND)) bit_and else 0) |
+                        (if (prof.has(.DUP2_MSTORE)) bit_mstore else 0),
+                    0x82...0x8F => (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0) |
+                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
+                        (if (prof.has(.DUP_AND)) bit_and else 0),
+                    0x10, 0x11, 0x14 => (if (BytecodeType.compareInvertEnabled(op)) bit_iszero else 0) |
+                        (if (BytecodeType.branchEnabled(op)) bit_push else 0),
+                    0x15 => (if (prof.has(.ISZERO_ISZERO)) bit_iszero else 0) |
+                        (if (prof.has(.ISZERO_JUMPI)) bit_push else 0),
                     else => 0xFF,
                 };
             }
@@ -1245,13 +1312,18 @@ pub fn Preprocessor(FrameType: type) type {
                 .compare_jumpi => |data| data.original_length,
                 .countdown_jumpi => |data| data.original_length,
                 .dup_iszero_jumpi => |data| data.original_length,
+                .dup1_push_eq_jumpi => |data| data.original_length,
                 .push_add_dup1 => |data| data.original_length,
                 .push_swap1_sub => |data| data.original_length,
                 .push_swap1_div => |data| data.original_length,
                 .push_swap1_mod => |data| data.original_length,
                 .push_push_inline => |data| data.original_length,
+                .push_dup2_inline => |data| data.original_length,
+                .push_dup1_inline => |data| data.original_length,
                 .const_fold3 => |data| data.original_length,
-                .swap1_pop, .swap2_pop, .pop2, .dup_add, .dup2_mstore, .add_mstore, .iszero_iszero => 2,
+                .const_fold5 => |data| data.original_length,
+                .const_fold5_and_mask160 => |data| data.original_length,
+                .swap1_pop, .swap2_pop, .swap2_swap1, .pop2, .dup_add, .dup_and, .dup2_mstore, .add_mstore, .iszero_iszero => 2,
                 .pop3 => 3,
                 // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
                 else => @as(usize, opcode - 0x5F) + 2,
@@ -1525,7 +1597,7 @@ pub fn Preprocessor(FrameType: type) type {
                     while (pc < end) : (pc += Iterator.instructionLen(code[pc])) Iterator.accumulate(&acc, code[pc]);
                     switch (fused) {
                         .push_jump_fusion => break :exit .{ .closed = pc },
-                        .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi => {
+                        .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi, .dup1_push_eq_jumpi => {
                             try items.append(allocator, .{ .jump_dest = zero_block });
                             break :exit .{ .fallthrough = .{ .pc = pc, .folded = true } };
                         },

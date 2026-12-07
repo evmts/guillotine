@@ -27,19 +27,19 @@ const Address = primitives.Address.Address;
 const Database = evm.Database;
 const validating: evm.TracerConfig = .{ .enabled = true, .enable_validation = true };
 
-const CancunFused = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .CANCUN } });
+const CancunFused = evm.Evm(.{ .enable_fusion = true, .fusion_profile = .all, .eips = .{ .hardfork = .CANCUN } });
 const CancunPlain = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .CANCUN } });
-const CancunTraced = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .CANCUN }, .tracer_config = validating });
-const LondonFused = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .LONDON } });
+const CancunTraced = evm.Evm(.{ .enable_fusion = true, .fusion_profile = .all, .eips = .{ .hardfork = .CANCUN }, .tracer_config = validating });
+const LondonFused = evm.Evm(.{ .enable_fusion = true, .fusion_profile = .all, .eips = .{ .hardfork = .LONDON } });
 const LondonPlain = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .LONDON } });
-const ByzantiumFused = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .BYZANTIUM } });
+const ByzantiumFused = evm.Evm(.{ .enable_fusion = true, .fusion_profile = .all, .eips = .{ .hardfork = .BYZANTIUM } });
 const ByzantiumPlain = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .BYZANTIUM } });
 
 const CALLER = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xaa} };
 const CONTRACT = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc7} };
 
 /// Number of gadget kinds `appendGadget` knows.
-const gadget_count = 30;
+const gadget_count = 37;
 
 /// Emit `PUSH2 target`.
 fn appendPush2(out: *std.ArrayList(u8), allocator: std.mem.Allocator, target: usize) !void {
@@ -176,7 +176,7 @@ fn appendGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, 
             try out.appendSlice(allocator, &.{ 0x60, (imm | 1), 0x60, sh, op, 0x18 });
         },
         28 => try out.appendSlice(allocator, &.{ 0x80, 0x80 + (imm % 2), 0x01, 0x18, 0x15, 0x15 }), // DUP_ADD + ISZERO_ISZERO
-        else => { // DUP2_MSTORE and ADD_MSTORE (in-bounds, expanding, and OOB when imm == 0xff)
+        29 => { // DUP2_MSTORE and ADD_MSTORE (in-bounds, expanding, and OOB when imm == 0xff)
             if (imm == 0xff) {
                 try out.appendSlice(allocator, &.{ 0x80, 0x68, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x01, 0x01, 0x52 });
             } else {
@@ -185,6 +185,23 @@ fn appendGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, 
                 try out.appendSlice(allocator, &.{ 0x80, 0x60, off, 0x60, 0x20, 0x01, 0x52 }); // ADD_MSTORE
             }
         },
+        30 => { // DUP1_PUSH_EQ_JUMPI (taken when imm & 1 == 0, fallthrough otherwise)
+            try out.appendSlice(allocator, &.{ 0x60, imm });
+            const target_pc = out.items.len + 1 + 2 + 1 + 3 + 1 + 3;
+            try out.appendSlice(allocator, &.{ 0x80, 0x60, if ((imm & 1) == 0) imm else imm ^ 1, 0x14 });
+            try appendPush2(out, allocator, target_pc);
+            try out.appendSlice(allocator, &.{ 0x57, 0x60, 0x33, 0x18, 0x5b, 0x18 });
+        },
+        31 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x81, 0x18, 0x01 }), // PUSH_DUP2_INLINE -> [acc, imm, acc] -> XOR -> ADD
+        32 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x80, 0x01, 0x18 }), // PUSH_DUP1_INLINE -> [imm, imm, acc] -> ADD -> XOR
+        33 => { // CONST_FOLD5_WIDE: PUSH 1; PUSH 1; PUSH sh; SHL/SHR; SUB; XOR
+            const op: u8 = if ((imm & 1) == 0) 0x1b else 0x1c;
+            const sh: u8 = if ((imm & 2) == 0) (imm & 0x7f) else 0x80;
+            try out.appendSlice(allocator, &.{ 0x60, 0x01, 0x60, 0x01, 0x60, sh, op, 0x03, 0x18 });
+        },
+        34 => try out.appendSlice(allocator, &.{ 0x60, 0x01, 0x60, 0x01, 0x60, 0xa0, 0x1b, 0x03, 0x16 }), // CONST_FOLD5_AND_MASK160
+        35 => try out.appendSlice(allocator, &.{ 0x60, imm | 1, 0x80 + (imm % 2), 0x16, 0x18 }), // DUP_AND
+        else => try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0x5a, 0x91, 0x90, 0x18, 0x01 }), // SWAP2_SWAP1
     }
 }
 

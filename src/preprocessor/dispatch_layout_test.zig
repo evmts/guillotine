@@ -11,7 +11,7 @@ const dispatch_opcode_data = @import("dispatch_opcode_data.zig");
 const frame_handlers = @import("../frame/frame_handlers.zig");
 const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic;
 
-const TestEvm = @import("../evm.zig").Evm(.{});
+const TestEvm = @import("../evm.zig").Evm(.{ .fusion_profile = .all });
 const TestFrame = TestEvm.Frame;
 const Dispatch = TestFrame.Dispatch;
 const TestBytecode = bytecode_mod.Bytecode(.{
@@ -19,6 +19,7 @@ const TestBytecode = bytecode_mod.Bytecode(.{
     .max_initcode_size = TestFrame.config.max_initcode_size,
     .fusions_enabled = true,
     .hardfork = TestFrame.config.hardfork,
+    .fusion_profile = .all,
 });
 
 test "PUSH9-PUSH32 store their value as inline 64-bit limbs" {
@@ -166,7 +167,7 @@ test "a schedule without first-block metadata starts with a handler" {
 }
 
 test "bytecode analysis works with a u32 program counter" {
-    const BigBytecode = bytecode_mod.Bytecode(.{ .max_bytecode_size = 100_000, .max_initcode_size = 200_000 });
+    const BigBytecode = bytecode_mod.Bytecode(.{ .max_bytecode_size = 100_000, .max_initcode_size = 200_000, .fusion_profile = .all });
     try testing.expectEqual(u32, BigBytecode.PcType);
 
     const allocator = testing.allocator;

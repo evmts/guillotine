@@ -329,19 +329,16 @@ PUSH use ordinary fused ADD. Clear `prefer_add_dup1` to prefer ADD when both
 rules match. `BLOCK_BEGIN` and `INVALID_JUMP_TARGET` are always available.
 `FusionProfile.off` also disables the Tier 0 static-jump lookahead.
 
-Run the offline tuner on a chronological training bundle from the same chain
-and fork as the intended workload. Reserve later blocks for validation.
+Collect a dynamic Tier 1 basic-block census on out-of-sample blocks (`-Devm-fusion-trace=true`), evaluate or mine candidate masks with `zig build fusion-sim`, and run the Resolution IV factorial + pinned-core real-benchmark optimizer (`scripts/fusion-opt.py`):
 
 ```sh
-python3 scripts/tune-fusions.py prior-blocks.json
-python3 scripts/tune-fusions.py prior-blocks.json --replay --zig /path/to/zig
+zig build bench-blocks-build -Doptimize=ReleaseFast -Devm-fusion-trace=true
+./zig-out/bin/guillotine-bench-blocks --bundle <train-blocks.json> --iterations 1 --warmup 0 --dump-fusion-trace train.ft
+zig build fusion-sim -- census train.ft
+zig build fusion-sim -- mine train.ft
+python3 scripts/fusion-opt.py guard <train-blocks.json>
+python3 scripts/fusion-opt.py design --out design.json
+python3 scripts/fusion-opt.py analyze results.json --metric cold_ms
 ```
 
-The first command scans each distinct bytecode in the bundle's `codes` array
-once. It maximizes eliminated opcode dispatches at those static sites, with
-`--handler-cost N` charging N dispatches per retained handler. Each distinct bytecode contributes its static sites once. The second command builds finalists, verifies
-transaction receipts with the Osaka mainnet block runner, and ranks candidates
-by median warm replay time over repeated runs. For another chain's runner,
-`--measure` accepts an executable that verifies the sample and returns replay
-cycles. Output includes training bundle hashes, a `FusionMask` expression,
-and the `-Devm-fusion-mask` argument for DefaultEvm and the block benchmark.
+`scripts/fusion-opt.py guard` mechanically rejects any bundle overlapping the sealed canonical benchmark range (`26498000..26498999`). `guillotine-fusion-sim` mirrors `Bytecode.fusionAt` and `Dispatch.quickPlainTables` in Zig so dynamic hit counts, boundary-shift shadowing, decode probes, and emitted schedule items stay exact across all 66 selectable fusions.

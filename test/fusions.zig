@@ -122,6 +122,7 @@ test "fusion: Bytecode analysis detects PUSH+SUB fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -157,6 +158,7 @@ test "fusion: Bytecode analysis detects PUSH+MUL fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -192,6 +194,7 @@ test "fusion: Bytecode analysis detects PUSH+DIV fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -262,6 +265,7 @@ test "fusion: Bytecode analysis detects PUSH+OR fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -297,6 +301,7 @@ test "fusion: Bytecode analysis detects PUSH+XOR fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -444,6 +449,7 @@ test "fusion: Large PUSH32+ADD fusion" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -485,6 +491,7 @@ test "fusion: Multiple fusions in sequence" {
     const Bytecode = evm_mod.Bytecode(.{
         .max_bytecode_size = 1024,
         .fusions_enabled = true,
+        .fusion_profile = .all,
     });
 
     var bc = try Bytecode.init(allocator, &bytecode);
@@ -836,6 +843,68 @@ test "lazy and whole builders agree on each profile's PUSH ADD DUP1 schedule" {
             } else {
                 try testing.expectEqual(lazy.opcode_handler, eager.opcode_handler);
             }
+        }
+    }
+}
+
+test "default 32-fusion profile executes all 7 Wave 5 superinstructions identically to unfused and MinimalEvm" {
+    const allocator = testing.allocator;
+    const contract = Address{ .bytes = @splat(0x55) };
+    // Exercises: PUSH_DUP1_INLINE, PUSH_DUP2_INLINE, SWAP2_SWAP1, DUP_AND,
+    // CONST_FOLD5_WIDE ((1 << 128) - 1), CONST_FOLD5_AND_MASK160 ((1 << 160) - 1 & tos),
+    // and DUP1_PUSH_EQ_JUMPI (both fallthrough and taken).
+    const code = [_]u8{
+        0x60, 0x07, 0x80, // PUSH1 7; DUP1 -> PUSH_DUP1_INLINE -> [7, 7]
+        0x60, 0x03, 0x81, // PUSH1 3; DUP2 -> PUSH_DUP2_INLINE -> [7, 3, 7, 7]
+        0x91, 0x90, // SWAP2; SWAP1 -> SWAP2_SWAP1 -> [3, 7, 7, 7]
+        0x81, 0x16, // DUP2; AND -> DUP_AND -> [3, 7, 7, 7]
+        0x60, 0x01, 0x60, 0x01, 0x60, 0x80, 0x1b, 0x03, // CONST_FOLD5_WIDE -> [2^128-1, 3, 7, 7, 7]
+        0x01, // ADD -> [2^128+2, 7, 7, 7]
+        0x60, 0x01, 0x60, 0x01, 0x60, 0xa0, 0x1b, 0x03, 0x16, // CONST_FOLD5_AND_MASK160 -> [2^128+2, 7, 7, 7]
+        0x80, 0x60, 0x05, 0x14, 0x60, 0x2c, 0x57, // DUP1_PUSH_EQ_JUMPI (not taken)
+        0x50, // POP -> [7, 7, 7]
+        0x80, 0x60, 0x07, 0x14, 0x60, 0x2c, 0x57, // DUP1_PUSH_EQ_JUMPI (taken -> pc 0x2c = 44)
+        0xfe, // INVALID (skipped when jump taken)
+        0x5b, // JUMPDEST (pc = 44 = 0x2c)
+        0x5f, 0x52, // PUSH0; MSTORE
+        0x60, 0x20, 0x5f, 0xf3, // RETURN(0, 32)
+    };
+    try testing.expectEqual(@as(u8, 0x5b), code[0x2c]);
+    const B = evm_mod.Bytecode(.{ .fusion_profile = .default });
+    try testing.expect(B.fusionAt(&code, 0).? == .push_dup1_inline);
+    try testing.expect(B.fusionAt(&code, 3).? == .push_dup2_inline);
+    try testing.expect(B.fusionAt(&code, 6).? == .swap2_swap1);
+    try testing.expect(B.fusionAt(&code, 8).? == .dup_and);
+    try testing.expect(B.fusionAt(&code, 10).? == .const_fold5);
+    try testing.expect(B.fusionAt(&code, 19).? == .const_fold5_and_mask160);
+    try testing.expect(B.fusionAt(&code, 28).? == .dup1_push_eq_jumpi);
+
+    const validating: evm_mod.TracerConfig = .{ .enabled = true, .enable_validation = true };
+    const VmDefault = Evm(.{ .enable_cold_tier0 = false, .fusion_profile = .default });
+    const VmOff = Evm(.{ .enable_cold_tier0 = false, .fusion_profile = .off });
+    const VmTraced = Evm(.{ .enable_cold_tier0 = false, .fusion_profile = .default, .tracer_config = validating });
+
+    var expected_gas: ?u64 = null;
+    inline for (.{ VmOff, VmDefault, VmTraced }) |Vm| {
+        var db = evm_mod.Database.init(allocator);
+        defer db.deinit();
+        const hash = try db.set_code(&code);
+        try db.set_account(contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = hash, .storage_root = @splat(0) });
+        var vm = try Vm.init(allocator, &db, evm_mod.BlockInfo.init(), .{
+            .gas_limit = 100000,
+            .chain_id = 1,
+            .coinbase = Address.ZERO,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, Address.ZERO);
+        defer vm.deinit();
+        var result = vm.call(.{ .call = .{ .caller = Address.ZERO, .to = contract, .input = &.{}, .gas = 100000, .value = 0 } });
+        defer result.deinit(allocator);
+        try testing.expect(result.success);
+        try testing.expectEqualSlices(u8, &(@as([31]u8, @splat(0)) ++ [_]u8{7}), result.output);
+        if (expected_gas) |g| try testing.expectEqual(g, result.gas_left);
+        expected_gas = result.gas_left;
+        if (Vm == VmTraced) {
+            try testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
         }
     }
 }

@@ -146,8 +146,10 @@ pub const EvmConfig = struct {
 
     /// Enable bytecode fusion optimizations (default: true)
     /// When enabled, common opcode patterns like PUSH+ADD are fused into single operations
-    fusion_profile: FusionProfile = .legacy,
+    fusion_profile: FusionProfile = .default,
     enable_fusion: bool = true,
+    /// Comptime-gated Tier 1 basic-block dynamic census tracing (default: false, zero overhead).
+    fusion_trace: bool = false,
 
     /// Record every address and storage slot a call touches so that
     /// `Evm.dumpState` can report the state the instance has touched (default:
@@ -342,6 +344,7 @@ pub const EvmConfig = struct {
             .disable_balance_checks = self.disable_balance_checks,
             .disable_fusion = !self.enable_fusion,
             .fusion_profile = self.fusion_profile,
+            .fusion_trace = self.fusion_trace,
             .enable_keccak_cache = self.enable_keccak_cache,
             .vector_length = self.getVectorLength(),
             .loop_quota = self.loop_quota,

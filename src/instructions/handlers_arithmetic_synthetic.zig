@@ -273,13 +273,14 @@ const primitives = @import("voltaire");
 const Opcode = @import("../opcodes/opcode.zig").Opcode;
 const bytecode_mod = @import("../bytecode/bytecode.zig");
 const frame_handlers = @import("../frame/frame_handlers.zig");
-const FusedEvm = @import("../evm.zig").Evm(.{});
+const FusedEvm = @import("../evm.zig").Evm(.{ .fusion_profile = .all });
 const PlainEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 const FusedFrame = FusedEvm.Frame;
 const FusedBytecode = bytecode_mod.Bytecode(.{
     .max_bytecode_size = FusedFrame.config.max_bytecode_size,
     .max_initcode_size = FusedFrame.config.max_initcode_size,
     .fusions_enabled = true,
+    .fusion_profile = .all,
     .hardfork = FusedFrame.config.hardfork,
 });
 

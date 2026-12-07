@@ -116,8 +116,8 @@ zig build bench-blocks -Doptimize=ReleaseFast -- --bundle .cache/mainnet-blocks/
 To guard against **benchmark maxing and overfitting** to a narrow set of microbenchmarks or one static 1,000-block window, all benchmarks are organized into an explicit **three-tier hierarchy** (`bench/HIERARCHY.md`, `bench/hierarchy.json`):
 
 1. **Tier 1 — Production North Star (Primary Objective):**
-   - Latest-hardfork Ethereum Mainnet blocks (pinned 1,000-block Osaka **plus** freshly randomized out-of-sample mainnet windows).
-   - Latest-hardfork Multi-Chain real blocks (**Tempo**, **Robinhood**, **Arbitrum One**, **Base**, and top-20 EVM chains).
+   - Latest-hardfork Ethereum Mainnet blocks (pinned 1,000-block Osaka `26,498,000..26,498,999`, fresh recent 1,000-block Osaka `26,575,000..26,575,999`, **plus** freshly randomized out-of-sample mainnet windows).
+   - Latest-hardfork Multi-Chain real blocks (**Ethereum**, **Base**, **OP Mainnet**, **Arbitrum One**, **Polygon PoS**, **Gnosis**, **Avalanche C-Chain**, **Robinhood Chain**, **Tempo**, and top-20 EVM chains).
    - End-to-end production host integrations in **Foundry (`forge test`)** and **Reth** (full state-root & receipts-root parity).
 2. **Tier 2 — Generalization & Anti-Overfitting Breadth:**
    - **All 21 Ethereum Hardforks (`FRONTIER` → `OSAKA`) + Synthetic Future Hardforks (`AMSTERDAM` / Glamsterdam & `BOGOTA` / Hegotá)** executed head-to-head across every peer EVM (`bench/diversified/hardforks/`).
@@ -126,3 +126,13 @@ To guard against **benchmark maxing and overfitting** to a narrow set of microbe
 3. **Tier 3 — Diagnostic, Fusion Discovery & Micro-Optimization Microscopes:**
    - **Fusion vs. Candidate-Fusion Discovery Matrix (`bench/diversified/fusions/`)**: Benchmarks all **21 implemented Guillotine fusions** alongside **76 unfused candidate fusions & common Solidity/Vyper/Yul/Solady idioms** (3.62× more candidates than actual fusions) across all peer EVMs, exposing both implemented-fusion speedups and unfused blind spots.
    - **Serverless Cold-Start & Creative One-Off Diagnostics (`bench/diversified/diagnostics/`)**: Benchmarks from-scratch EVM initialization (`--mode init`), serverless cold-boot + 1 tx (`--mode cold`), full OS process spawn cold-start, plus 30 single-subsystem diagnostics (24KB JUMPDEST/PUSH32 analysis, linear/quadratic memory & overlapping MCOPY, 64-deep dirty revert & TSTORE rollback, 512-deep recursion, 200× Multicall fanout, CREATE2 clones, LOG0–LOG4 bloom burst, unique vs repeated Keccak, cold/warm SLOAD, SSTORE refund cap, DUP16/SWAP16 churn, 8-hop DELEGATECALL diamond, caught subcall OOG).
+
+---
+
+## 10. Out-of-Sample Fusion Optimization & Recent Block Expansion (2026-12-07)
+
+To ensure superinstruction selection never overfits to a single static window, Guillotine's default 32-fusion profile (`FusionProfile.default`) was derived and validated under a strict out-of-sample protocol using `scripts/fusion-opt.py` and `guillotine-fusion-sim`:
+
+1. **Disjoint Training & Selection Split:** Dynamic execution traces (`7.27B` Tier 1 operations across `5,000` blocks) and a 38-build Resolution IV fractional factorial design were executed strictly on out-of-sample mainnet blocks (`26,490,000..26,497,999` and `26,499,000..26,499,999`), keeping the canonical `26,498,000..26,498,999` publication window sealed until final blind confirmation.
+2. **Paired Core-Swapped Confirmation & Pruning:** All candidate profiles and Wave 5 superinstructions were evaluated via interleaved core-swapped `scripts/bench-pinned.py ab` tournaments (eliminating turbo/thermal drift) across both `nyc-01` and `nyc-02` plus Apple M3 Max (ARM64), pruning 41 net-negative or low-ROI legacy handlers (including `PUSH_PUSH_INLINE` and wide `LIMBS2..4` handlers) and adding 7 formally verified (Lean 4 + Bitwuzla SMT) Wave 5 superinstructions (`DUP1_PUSH_EQ_JUMPI`, `PUSH_DUP2_INLINE`, `PUSH_DUP1_INLINE`, `CONST_FOLD5_WIDE`, `CONST_FOLD5_AND_MASK160`, `DUP_AND`, `SWAP2_SWAP1`).
+3. **Recent 1,000-Block Window & 9-Chain Expansion:** Added a fresh 1,000-block mainnet Osaka window (`26,575,000..26,575,999`, `236,933` transactions, `30.40 GGas`, 0-diff receipt parity) to both `bench/blocks/bench-5core.mjs` (`26575000-26575249.json`) and live site reporting, and expanded `bench/blocks/replay-chain-blocks.mjs` from 5 chains to all 9 live-block chains (`ethereum`, `base`, `optimism`, `arbitrum`, `polygon`, `gnosis`, `avalanche`, `robinhood`, `tempo`).

@@ -12,16 +12,16 @@ const primitives = @import("voltaire");
 const Address = primitives.Address;
 const validating: evm.TracerConfig = .{ .enabled = true, .enable_validation = true };
 
-const FusedVm = evm.Evm(.{});
+const FusedVm = evm.Evm(.{ .fusion_profile = .all });
 const PlainVm = evm.Evm(.{ .enable_fusion = false });
-const TracedVm = evm.Evm(.{ .tracer_config = validating });
+const TracedVm = evm.Evm(.{ .fusion_profile = .all, .tracer_config = validating });
 
-const LondonFusedVm = evm.Evm(.{ .eips = .{ .hardfork = .LONDON } });
+const LondonFusedVm = evm.Evm(.{ .eips = .{ .hardfork = .LONDON }, .fusion_profile = .all });
 const LondonPlainVm = evm.Evm(.{ .eips = .{ .hardfork = .LONDON }, .enable_fusion = false });
-const LondonTracedVm = evm.Evm(.{ .eips = .{ .hardfork = .LONDON }, .tracer_config = validating });
-const ByzantiumFusedVm = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM } });
+const LondonTracedVm = evm.Evm(.{ .eips = .{ .hardfork = .LONDON }, .fusion_profile = .all, .tracer_config = validating });
+const ByzantiumFusedVm = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM }, .fusion_profile = .all });
 const ByzantiumPlainVm = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM }, .enable_fusion = false });
-const ByzantiumTracedVm = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM }, .tracer_config = validating });
+const ByzantiumTracedVm = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM }, .fusion_profile = .all, .tracer_config = validating });
 
 const tx: evm.TransactionContext = .{ .gas_limit = 16_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 };
 const address_mask: u256 = (1 << 160) - 1;

@@ -23,8 +23,15 @@ namespace GuillotineVerify.FusionsComplete
 abbrev Word := BitVec 256
 abbrev Limb := BitVec 64
 
-/-- All 68 synthetic opcode tags from `src/opcodes/opcode_synthetic.zig`. -/
+/-- All 75 synthetic opcode tags from `src/opcodes/opcode_synthetic.zig`. -/
 inductive SyntheticTag where
+  | dup1PushEqJumpi
+  | pushDup2Inline
+  | constFold5Wide
+  | constFold5AndMask160
+  | dupAnd
+  | swap2Swap1
+  | pushDup1Inline
   | pushAddInline
   | countdownJumpi
   | pushMulInline
@@ -79,9 +86,11 @@ inductive SyntheticTag where
   | gtIszeroJumpi
   deriving DecidableEq, Repr
 
-/-- Exhaustive list of all 68 synthetic opcode tags. -/
+/-- Exhaustive list of all 75 synthetic opcode tags. -/
 def allSyntheticTags : List SyntheticTag :=
-  [ .pushAddInline, .countdownJumpi, .pushMulInline, .dup1IszeroJumpi,
+  [ .dup1PushEqJumpi, .pushDup2Inline, .constFold5Wide, .constFold5AndMask160,
+    .dupAnd, .swap2Swap1, .pushDup1Inline,
+    .pushAddInline, .countdownJumpi, .pushMulInline, .dup1IszeroJumpi,
     .pushDivInline, .dupnIszeroJumpi, .pushSwap1SubInline, .pushSwap1DivInline,
     .pushSwap1ModInline, .pushSubInline, .swap1Pop, .pushOrInline,
     .swap2Pop, .pushXorInline, .pop2, .pushMstore8Inline,
@@ -103,6 +112,13 @@ def allSyntheticTags : List SyntheticTag :=
 
 /-- Byte encoding of each synthetic opcode, matching `OpcodeSynthetic` enum(u8). -/
 def SyntheticTag.byte : SyntheticTag → UInt8
+  | .dup1PushEqJumpi       => 0x21
+  | .pushDup2Inline        => 0x22
+  | .constFold5Wide        => 0x23
+  | .constFold5AndMask160  => 0x24
+  | .dupAnd                => 0x25
+  | .swap2Swap1            => 0x26
+  | .pushDup1Inline        => 0x27
   | .pushAddInline         => 0xA5
   | .countdownJumpi        => 0xA6
   | .pushMulInline         => 0xA7
@@ -182,13 +198,14 @@ def SyntheticTag.wideLimbCount : SyntheticTag → Option Nat
   | .pushAndLimbs4 | .pushOrLimbs4  | .pushXorLimbs4 | .pushAddDup1Limbs4 => some 4
   | _ => none
 
-theorem allSyntheticTags_count : allSyntheticTags.length = 68 := by decide
+theorem allSyntheticTags_count : allSyntheticTags.length = 75 := by decide
 
 theorem allSyntheticTags_complete (t : SyntheticTag) : t ∈ allSyntheticTags := by
   cases t <;> decide
 
 theorem allSyntheticTags_bytes_in_reserved_range :
-    allSyntheticTags.all (fun t => 0xA5 ≤ t.byte ∧ t.byte ≤ 0xEF) = true := by decide
+    allSyntheticTags.all (fun t =>
+      (0x21 ≤ t.byte ∧ t.byte ≤ 0x2F) ∨ (0xA5 ≤ t.byte ∧ t.byte ≤ 0xEF)) = true := by decide
 
 theorem allSyntheticTags_bytes_nodup :
     (allSyntheticTags.map SyntheticTag.byte).Nodup := by decide
@@ -1120,8 +1137,15 @@ def ConstFold3Kind.eval (k : ConstFold3Kind) (a b : Word) : Word :=
 inductive MemInlineKind where
   | mload | mstore | mstore8
 
-/-- Every synthetic instruction in Guillotine's dispatch schedule (covers all 68 tags). -/
+/-- Every synthetic instruction in Guillotine's dispatch schedule (covers all 75 tags). -/
 inductive SyntheticInstr where
+  | dup1PushEqJumpi (imm : Limb) (dest : Word)
+  | pushDup2Inline (v : Limb)
+  | pushDup1Inline (v : Limb)
+  | constFold5Wide (k : ConstFold3Kind) (c1 c2 c3 : Word)
+  | constFold5AndMask160 (k : ConstFold3Kind) (c1 c2 c3 : Word)
+  | dupAnd (n : Nat)
+  | swap2Swap1
   | pushBin (k : PushBinKind) (enc : OperandEnc)
   | pushAddDup1 (enc : OperandEnc)
   | andMask160
@@ -1151,8 +1175,15 @@ inductive SyntheticInstr where
   | pushMemInline (k : MemInlineKind) (off : Limb)
   | pushMemOob (k : MemInlineKind) (off : Word)
 
-/-- Exact tag of each `SyntheticInstr` (surjective onto all 68 `SyntheticTag`s). -/
+/-- Exact tag of each `SyntheticInstr` (surjective onto all 75 `SyntheticTag`s). -/
 def SyntheticInstr.tag : SyntheticInstr → SyntheticTag
+  | .dup1PushEqJumpi _ _          => .dup1PushEqJumpi
+  | .pushDup2Inline _             => .pushDup2Inline
+  | .pushDup1Inline _             => .pushDup1Inline
+  | .constFold5Wide _ _ _ _       => .constFold5Wide
+  | .constFold5AndMask160 _ _ _ _ => .constFold5AndMask160
+  | .dupAnd _                     => .dupAnd
+  | .swap2Swap1                   => .swap2Swap1
   | .pushBin .add (.inline1 _)    => .pushAddInline
   | .pushBin .add (.limbs2 _ _)   => .pushAddLimbs2
   | .pushBin .add (.limbs3 _ _ _) => .pushAddLimbs3
@@ -1224,6 +1255,13 @@ def SyntheticInstr.tag : SyntheticInstr → SyntheticTag
 
 /-- Unfused EVM opcode sequence that each synthetic instruction replaces. -/
 def SyntheticInstr.unfused : SyntheticInstr → List EvmOp
+  | .dup1PushEqJumpi imm dest      => [.dup1, .push (imm.zeroExtend 256), .eq, .push dest, .jumpi]
+  | .pushDup2Inline v              => [.push (v.zeroExtend 256), .dupN 2]
+  | .pushDup1Inline v              => [.push (v.zeroExtend 256), .dup1]
+  | .constFold5Wide k c1 c2 c3     => [.push c1, .push c2, .push c3, k.toOp, .sub]
+  | .constFold5AndMask160 k c1 c2 c3 => [.push c1, .push c2, .push c3, k.toOp, .sub, .and]
+  | .dupAnd n                      => [.dupN n, .and]
+  | .swap2Swap1                    => [.swap2, .swap1]
   | .pushBin k enc            => [.push enc.word, k.toOp]
   | .pushAddDup1 enc          => [.push enc.word, .add, .dup1]
   | .andMask160               => [.push mask160, .and]
@@ -1260,6 +1298,45 @@ def SyntheticInstr.unfused : SyntheticInstr → List EvmOp
 /-- Fused handler execution matching Guillotine's synthetic handlers + block guards. -/
 def execSynthetic (instr : SyntheticInstr) (s : FullState) : Except FullFault FullState :=
   match instr with
+  | .dup1PushEqJumpi imm dest =>
+    match s.stack with
+    | [] => .error .stackUnderflow
+    | a :: tail =>
+      if s.capacity ≤ tail.length + 2 then .error .stackOverflow
+      else
+        let eq := ((limb1 a ||| limb2 a ||| limb3 a) == 0#64) && (limb0 a == imm)
+        fjump s dest eq
+  | .pushDup2Inline v =>
+    if s.capacity ≤ s.stack.length then .error .stackOverflow
+    else match s.stack with
+      | [] => .error .stackUnderflow
+      | a :: tail =>
+        if s.capacity ≤ tail.length + 2 then .error .stackOverflow
+        else .ok { s with stack := a :: v.zeroExtend 256 :: a :: tail }
+  | .pushDup1Inline v =>
+    if s.capacity ≤ s.stack.length + 1 then .error .stackOverflow
+    else .ok { s with stack := v.zeroExtend 256 :: v.zeroExtend 256 :: s.stack }
+  | .constFold5Wide k c1 c2 c3 =>
+    if s.capacity ≤ s.stack.length + 2 then .error .stackOverflow
+    else .ok { s with stack := (k.eval c2 c3 - c1) :: s.stack }
+  | .constFold5AndMask160 _ _ _ _ =>
+    if s.capacity ≤ s.stack.length + 2 then .error .stackOverflow
+    else match s.stack with
+      | [] => .error .stackUnderflow
+      | a :: tail => .ok { s with stack := maskAddressLimbs a :: tail }
+  | .dupAnd n =>
+    if n = 0 then .error .stackUnderflow
+    else match s.stack[n - 1]? with
+      | none => .error .stackUnderflow
+      | some v =>
+        if s.capacity ≤ s.stack.length then .error .stackOverflow
+        else match s.stack with
+          | [] => .error .stackUnderflow
+          | a :: tail => .ok { s with stack := (a &&& v) :: tail }
+  | .swap2Swap1 =>
+    match s.stack with
+    | a :: b :: c :: tail => .ok { s with stack := b :: c :: a :: tail }
+    | _ => .error .stackUnderflow
   | .pushBin k enc =>
     if s.capacity ≤ s.stack.length then .error .stackOverflow
     else match s.stack with
@@ -1442,11 +1519,12 @@ def execSynthetic (instr : SyntheticInstr) (s : FullState) : Except FullFault Fu
 -- 4. Master Equivalence Theorems Covering 100% of All 68 Synthetic Opcodes
 -- ============================================================================
 
-/-- Precondition enforced by `dispatch.zig` when emitting static-invalid-jump or OOB-memory fusions. -/
+/-- Precondition enforced by `dispatch.zig` when emitting static-invalid-jump, OOB-memory, or mask160-fold fusions. -/
 def dispatchPrecond (instr : SyntheticInstr) (s : FullState) : Prop :=
   match instr with
   | .invalidJumpTarget dest _ => s.validJump dest = false
   | .pushMemOob _ off => off.toNat ≥ 2^64 ∧ s.memLimit < 2^64
+  | .constFold5AndMask160 k c1 c2 c3 => k.eval c2 c3 - c1 = mask160
   | _ => True
 
 private theorem pushBin_eq (k : PushBinKind) (enc : OperandEnc) (s : FullState) :
@@ -1519,6 +1597,17 @@ private theorem pushSar_eq (sh : BitVec 8) (s : FullState) :
         ↓reduceIte, List.length_cons, hval, show ¬ (sh.toNat ≥ 256) by omega]
       rw [sarLimbs_eq_sshiftRight]
 
+private theorem cmpJumpi_eq_gtIszero (dest : Word) (a b : Word) (rest : List Word)
+    (cap : Nat) (mem : Nat → BitVec 8) (memLen memLimit gas : Nat)
+    (validJump : Word → Bool) (jumpTarget : Option Word)
+    (full : ¬ cap ≤ rest.length + 1) :
+    execSynthetic (.cmpJumpi .gtIszero dest) ⟨a :: b :: rest, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ =
+      execFullSeq (SyntheticInstr.cmpJumpi .gtIszero dest).unfused
+        ⟨a :: b :: rest, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := by
+  by_cases h : b < a <;> by_cases ok : validJump dest = true <;>
+    simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
+      CmpJumpiKind.evalLimbs, CmpJumpiKind.toOps, ltLimbs_eq_word_lt, full, h, ok]
+
 private theorem cmpJumpi_eq (k : CmpJumpiKind) (dest : Word) (s : FullState) :
     execSynthetic (.cmpJumpi k dest) s = execFullSeq (SyntheticInstr.cmpJumpi k dest).unfused s := by
   obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
@@ -1567,9 +1656,7 @@ private theorem cmpJumpi_eq (k : CmpJumpiKind) (dest : Word) (s : FullState) :
             simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
               CmpJumpiKind.evalLimbs, CmpJumpiKind.toOps, ltLimbs_eq_word_lt, full, h, ok]
         | gtIszero =>
-          by_cases h : b < a <;> by_cases ok : validJump dest = true <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
-              CmpJumpiKind.evalLimbs, CmpJumpiKind.toOps, ltLimbs_eq_word_lt, full, h, ok]
+          exact cmpJumpi_eq_gtIszero dest a b rest cap mem memLen memLimit gas validJump jumpTarget full
 
 private theorem countdownJumpi_eq (dec : Limb) (dest : Word) (s : FullState) :
     execSynthetic (.countdownJumpi dec dest) s =
@@ -1913,10 +2000,161 @@ private theorem blockBegin_eq (g minS maxS : Nat) (s : FullState) :
     by_cases h3 : s.stack.length > maxS <;>
     simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, h1, h2, h3]
 
+private theorem eqInlineLimb_eq (a : Word) (imm : Limb) :
+    (((limb1 a ||| limb2 a ||| limb3 a) == 0#64) && (limb0 a == imm)) = (imm.zeroExtend 256 == a) := by
+  have hpack : imm.zeroExtend 256 = packLimbs imm 0#64 0#64 0#64 := by
+    unfold packLimbs
+    have hz : (0#64).zeroExtend 256 = 0#256 := by decide
+    simp [hz]
+  rw [Bool.eq_iff_iff]
+  simp only [Bool.and_eq_true, beq_iff_eq, or_eq_zero_iff]
+  constructor
+  · rintro ⟨⟨⟨h1, h2⟩, h3⟩, h0⟩
+    rw [hpack, ← packLimbs_roundtrip a, h0, h1, h2, h3]
+  · intro h
+    rw [← h, hpack]
+    simp
+
+private theorem dup1PushEqJumpi_eq (imm : Limb) (dest : Word) (s : FullState) :
+    execSynthetic (.dup1PushEqJumpi imm dest) s =
+      execFullSeq (SyntheticInstr.dup1PushEqJumpi imm dest).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  cases stack with
+  | nil => rfl
+  | cons a tail =>
+    by_cases full1 : cap ≤ tail.length + 1
+    · have full2 : cap ≤ tail.length + 2 := by omega
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2]
+    · by_cases full2 : cap ≤ tail.length + 2
+      · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2]
+      · simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+          full1, full2, ↓reduceIte, List.length_cons, eqInlineLimb_eq]
+        by_cases heq : imm.zeroExtend 256 == a <;> by_cases ok : validJump dest = true <;>
+          simp [fjump, heq, ok]
+
+private theorem pushDup2Inline_eq (v : Limb) (s : FullState) :
+    execSynthetic (.pushDup2Inline v) s =
+      execFullSeq (SyntheticInstr.pushDup2Inline v).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  cases stack with
+  | nil =>
+    by_cases full : cap ≤ 0 <;>
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+  | cons a tail =>
+    by_cases full1 : cap ≤ tail.length + 1
+    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1]
+    · by_cases full2 : cap ≤ tail.length + 2 <;>
+        simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2]
+
+private theorem pushDup1Inline_eq (v : Limb) (s : FullState) :
+    execSynthetic (.pushDup1Inline v) s =
+      execFullSeq (SyntheticInstr.pushDup1Inline v).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  by_cases full1 : cap ≤ stack.length
+  · have full2 : cap ≤ stack.length + 1 := by omega
+    simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2]
+  · by_cases full2 : cap ≤ stack.length + 1 <;>
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2]
+
+private theorem constFold5Wide_eq (k : ConstFold3Kind) (c1 c2 c3 : Word) (s : FullState) :
+    execSynthetic (.constFold5Wide k c1 c2 c3) s =
+      execFullSeq (SyntheticInstr.constFold5Wide k c1 c2 c3).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  by_cases full1 : cap ≤ stack.length
+  · have full3 : cap ≤ stack.length + 2 := by omega
+    simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full3]
+  · by_cases full2 : cap ≤ stack.length + 1
+    · have full3 : cap ≤ stack.length + 2 := by omega
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+    · by_cases full3 : cap ≤ stack.length + 2
+      · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+      · cases k <;>
+          simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+            ConstFold3Kind.toOp, ConstFold3Kind.eval, full1, full2, full3]
+
+private theorem constFold5AndMask160_eq (k : ConstFold3Kind) (c1 c2 c3 : Word) (s : FullState)
+    (hmask : k.eval c2 c3 - c1 = mask160) :
+    execSynthetic (.constFold5AndMask160 k c1 c2 c3) s =
+      execFullSeq (SyntheticInstr.constFold5AndMask160 k c1 c2 c3).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  cases stack with
+  | nil =>
+    by_cases full1 : cap ≤ 0
+    · have full3 : cap ≤ 2 := by omega
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full3]
+    · by_cases full2 : cap ≤ 1
+      · have full3 : cap ≤ 2 := by omega
+        simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+      · by_cases full3 : cap ≤ 2
+        · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+        · cases k <;>
+            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              ConstFold3Kind.toOp, full1, full2, full3]
+  | cons a tail =>
+    by_cases full1 : cap ≤ tail.length + 1
+    · have full3 : cap ≤ tail.length + 3 := by omega
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full3]
+    · by_cases full2 : cap ≤ tail.length + 2
+      · have full3 : cap ≤ tail.length + 3 := by omega
+        simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+      · by_cases full3 : cap ≤ tail.length + 3
+        · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full1, full2, full3]
+        · have hcomm : mask160 &&& a = a &&& mask160 := BitVec.and_comm mask160 a
+          cases k with
+          | shl =>
+            simp only [ConstFold3Kind.eval] at hmask
+            simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              ConstFold3Kind.toOp, full1, full2, full3, ↓reduceIte, List.length_cons]
+            rw [hmask, maskAddressLimbs_eq_and_mask160, hcomm]
+          | shr =>
+            simp only [ConstFold3Kind.eval] at hmask
+            simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              ConstFold3Kind.toOp, full1, full2, full3, ↓reduceIte, List.length_cons]
+            rw [hmask, maskAddressLimbs_eq_and_mask160, hcomm]
+
+private theorem dupAnd_eq (n : Nat) (s : FullState) :
+    execSynthetic (.dupAnd n) s = execFullSeq (SyntheticInstr.dupAnd n).unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  by_cases hn : n = 0
+  · subst hn
+    simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm]
+  · cases hget : stack[n - 1]? with
+    | none =>
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, hn, hget]
+    | some v =>
+      cases stack with
+      | nil => simp at hget
+      | cons a tail =>
+        by_cases full : cap ≤ tail.length + 1
+        · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, hn, hget, full]
+        · simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+            hn, hget, full, ↓reduceIte, List.length_cons]
+          rw [BitVec.and_comm]
+
+private theorem swap2Swap1_eq (s : FullState) :
+    execSynthetic .swap2Swap1 s = execFullSeq SyntheticInstr.swap2Swap1.unfused s := by
+  obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
+  cases stack with
+  | nil => rfl
+  | cons a tail =>
+    cases tail with
+    | nil => rfl
+    | cons b rest =>
+      cases rest with
+      | nil => rfl
+      | cons c rest2 => rfl
+
 theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
     (hpre : dispatchPrecond instr s) :
     execSynthetic instr s = execFullSeq instr.unfused s := by
   cases instr with
+  | dup1PushEqJumpi imm dest => exact dup1PushEqJumpi_eq imm dest s
+  | pushDup2Inline v => exact pushDup2Inline_eq v s
+  | pushDup1Inline v => exact pushDup1Inline_eq v s
+  | constFold5Wide k c1 c2 c3 => exact constFold5Wide_eq k c1 c2 c3 s
+  | constFold5AndMask160 k c1 c2 c3 => exact constFold5AndMask160_eq k c1 c2 c3 s hpre
+  | dupAnd n => exact dupAnd_eq n s
+  | swap2Swap1 => exact swap2Swap1_eq s
   | pushBin k enc => exact pushBin_eq k enc s
   | pushShlInline sh => exact pushShl_eq sh s
   | pushShrInline sh => exact pushShr_eq sh s
@@ -1946,12 +2184,19 @@ theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
   | invalidJumpTarget dest b => exact invalidJumpTarget_eq dest b s hpre
   | blockBegin g minS maxS => exact blockBegin_eq g minS maxS s
 
-/-- Completeness certificate: every one of the 68 `OpcodeSynthetic` tags is covered by
+/-- Completeness certificate: every one of the 75 `OpcodeSynthetic` tags is covered by
     `execSynthetic_eq_execFullSeq`. -/
 theorem every_synthetic_tag_verified (t : SyntheticTag) :
     ∃ instr : SyntheticInstr, instr.tag = t ∧
       ∀ s, dispatchPrecond instr s → execSynthetic instr s = execFullSeq instr.unfused s := by
   let sample : SyntheticInstr := match t with
+    | .dup1PushEqJumpi       => .dup1PushEqJumpi 0#64 0#256
+    | .pushDup2Inline        => .pushDup2Inline 0#64
+    | .constFold5Wide        => .constFold5Wide .shl 1#256 1#256 160#256
+    | .constFold5AndMask160  => .constFold5AndMask160 .shl 1#256 1#256 160#256
+    | .dupAnd                => .dupAnd 1
+    | .swap2Swap1            => .swap2Swap1
+    | .pushDup1Inline        => .pushDup1Inline 0#64
     | .pushAddInline         => .pushBin .add (.inline1 0#64)
     | .countdownJumpi        => .countdownJumpi 1#64 0#256
     | .pushMulInline         => .pushBin .mul (.inline1 0#64)

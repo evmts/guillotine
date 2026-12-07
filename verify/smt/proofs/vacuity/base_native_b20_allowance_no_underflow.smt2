@@ -64,7 +64,7 @@
 ;;   |     }
 ;;   |     return &.{};
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:327 (transferFrom)
+;; --- src/layer2/base/native/b20_core.zig:329 (transferFrom)
 ;;   | pub fn transferFrom(context: *Context, from: [20]u8, to: [20]u8, amount: u256, privileged: bool) Error!void {
 ;;   |     try ensureNotPaused(context, .transfer);
 ;;   |     if (isZero(to)) return context.revertWord(ERROR_INVALID_RECEIVER, addressWord(to));
@@ -79,7 +79,7 @@
 ;;   |     try transferInner(context, from, to, amount, privileged);
 ;;   |     if (!is_infinite) try context.sstore(allowanceSlot(from, caller), allowance - amount);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:312 (transferFromV2)
+;; --- src/layer2/base/native/b20_core.zig:314 (transferFromV2)
 ;;   | pub fn transferFromV2(context: *Context, from: [20]u8, to: [20]u8, amount: u256, privileged: bool) Error!void {
 ;;   |     try ensureNotPaused(context, .transfer);
 ;;   |     if (receiverRejected(context, to)) return context.revertWord(ERROR_INVALID_RECEIVER, addressWord(to));

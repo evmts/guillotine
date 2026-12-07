@@ -57,6 +57,7 @@
 //! schedule alive while a frame runs it.
 const std = @import("std");
 const invariant = @import("../internal/invariant.zig");
+const fusion_trace = @import("../internal/fusion_trace.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const baseline = @import("baseline_interpreter.zig");
@@ -480,6 +481,16 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 .closed => |end_pc| end_pc - pc,
                 .fallthrough => |follow| follow.pc - pc,
             };
+            if (comptime FrameType.config.fusion_trace) {
+                const counter = fusion_trace.recordBlockPublish(code, @intCast(pc), @intCast(pc + covered));
+                scratch.items.ensureUnusedCapacity(scratch.allocator, 2) catch return error.AllocationError;
+                const old_len = scratch.items.items.len;
+                scratch.items.items.len = old_len + 2;
+                std.mem.copyBackwards(Item, scratch.items.items[4 .. old_len + 2], scratch.items.items[2..old_len]);
+                scratch.items.items[2] = .{ .opcode_handler = &traceBlockEnter };
+                scratch.items.items[3] = .{ .push_inline = .{ .value = @intFromPtr(counter) } };
+                for (scratch.jumps.items) |*unresolved| unresolved.schedule_index += 2;
+            }
             switch (exit) {
                 .closed => {},
                 .fallthrough => |follow| {
@@ -629,6 +640,23 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
             frame.stack.stack_ptr = sp;
             frame.gas_remaining = gas;
+        }
+
+        /// Comptime-gated Tier 1 block-entry counter hook (`-Devm-fusion-trace=true`).
+        fn traceBlockEnter(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const counter: *u64 = @ptrFromInt(@as(usize, @intCast(cursor[1].push_inline.value)));
+            counter.* += 1;
+            const next = cursor + 2;
+            return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ frame, next, sp, gas, t0, t1, t2, t3 });
         }
 
         /// Fall-through stub: leave to Tier 0 at the PC in `cursor[1]`.

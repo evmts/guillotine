@@ -3,11 +3,15 @@
  * Multi-Chain Real-Block & Randomized-Block Cross-EVM Replay Runner.
  *
  * Replays real captured blocks from:
- *   - tempo     (4217)
- *   - robinhood (4663)
- *   - arbitrum  (42161)
- *   - base      (8453)
  *   - ethereum  (1 — randomized out-of-sample Osaka window!)
+ *   - base      (8453)
+ *   - optimism  (10)
+ *   - arbitrum  (42161)
+ *   - polygon   (137)
+ *   - gnosis    (100)
+ *   - avalanche (43114)
+ *   - robinhood (4663)
+ *   - tempo     (4217)
  *
  * Optionally refreshes bundles with fresh random blocks (`--sometimes-random`
  * or `--always-random`) before executing so repeated runs never overfit.
@@ -31,7 +35,7 @@ const COMPARE_BIN = path.join(REPO_ROOT, "bench/compare/bin");
 
 const argv = process.argv.slice(2);
 const opts = {
-  chains: ["tempo", "robinhood", "arbitrum", "base", "ethereum"],
+  chains: ["ethereum", "base", "optimism", "arbitrum", "polygon", "gnosis", "avalanche", "robinhood", "tempo"],
   engines: null,
   maxTxsPerChain: 18,
   sometimesRandom: false,

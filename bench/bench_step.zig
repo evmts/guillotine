@@ -32,6 +32,8 @@ pub const BlocksOptions = struct {
     profile_runtime: ?std.Build.LazyPath = null,
     /// Build the replay with `EvmConfig.enable_keccak_cache`.
     keccak_cache: bool = false,
+    /// Build only the primary `EvmType` (skipping JIT/KC/ablation monomorphizations) for fast screening.
+    minimal: bool = false,
 };
 
 pub const Steps = struct {
@@ -148,6 +150,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     }
     const blocks_config = b.addOptions();
     blocks_config.addOption(bool, "keccak_cache", options.blocks.keccak_cache);
+    blocks_config.addOption(bool, "minimal", options.blocks.minimal);
     blocks_mod.addImport("blocks_options", blocks_config.createModule());
     const blocks_exe = b.addExecutable(.{
         .name = "guillotine-bench-blocks",
@@ -168,6 +171,28 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     blocks_step.dependOn(&blocks_run.step);
     const blocks_build = b.step("bench-blocks-build", "Build the 100-block Ethereum mainnet replay benchmark");
     blocks_build.dependOn(&b.addInstallArtifact(blocks_exe, .{}).step);
+
+    // Exact offline fusion rematcher, dynamic Tier-1 census analyzer, and n-gram miner (bench/fusion/main.zig)
+    const fusion_sim_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "fusion/main.zig"),
+        .target = options.target,
+        .optimize = .ReleaseFast,
+    });
+    fusion_sim_mod.addImport("guillotine", evm);
+    const fusion_sim_exe = b.addExecutable(.{
+        .name = "guillotine-fusion-sim",
+        .root_module = fusion_sim_mod,
+        .use_llvm = true,
+    });
+    fusion_sim_exe.root_module.link_libc = true;
+    const fusion_sim_run = b.addRunArtifact(fusion_sim_exe);
+    fusion_sim_run.setCwd(repository);
+    fusion_sim_run.has_side_effects = true;
+    fusion_sim_run.addPassthruArgs();
+    const fusion_sim_step = b.step("fusion-sim", "Run exact offline Tier 1 fusion rematcher, census, and n-gram miner");
+    fusion_sim_step.dependOn(&fusion_sim_run.step);
+    const fusion_sim_build = b.step("fusion-sim-build", "Build guillotine-fusion-sim binary");
+    fusion_sim_build.dependOn(&b.addInstallArtifact(fusion_sim_exe, .{}).step);
 
     // Mainnet JIT heuristic false-hit / false-negative / oracle auditor (bench/blocks/jit_audit.zig)
     const jit_audit_mod = b.createModule(.{

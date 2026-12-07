@@ -13,27 +13,27 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/layer2/base/native/b20_core.zig:144 (balanceSlot)
+;; --- src/layer2/base/native/b20_core.zig:146 (balanceSlot)
 ;;   | pub fn balanceSlot(account: [20]u8) u256 {
 ;;   |     return ctx_mod.mappingSlot(addressWord(account), BASE_BALANCES);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:148 (allowanceSlot)
+;; --- src/layer2/base/native/b20_core.zig:150 (allowanceSlot)
 ;;   | pub fn allowanceSlot(owner: [20]u8, spender: [20]u8) u256 {
 ;;   |     return ctx_mod.mappingSlot(addressWord(spender), ctx_mod.mappingSlot(addressWord(owner), BASE_ALLOWANCES));
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:152 (roleSlot)
+;; --- src/layer2/base/native/b20_core.zig:154 (roleSlot)
 ;;   | fn roleSlot(role: u256, account: [20]u8) u256 {
 ;;   |     return ctx_mod.mappingSlot(addressWord(account), ctx_mod.mappingSlot(word(role), BASE_ROLES));
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:156 (roleAdminSlot)
+;; --- src/layer2/base/native/b20_core.zig:158 (roleAdminSlot)
 ;;   | fn roleAdminSlot(role: u256) u256 {
 ;;   |     return ctx_mod.mappingSlot(word(role), BASE_ROLE_ADMINS);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:160 (nonceSlot)
+;; --- src/layer2/base/native/b20_core.zig:162 (nonceSlot)
 ;;   | pub fn nonceSlot(owner: [20]u8) u256 {
 ;;   |     return ctx_mod.mappingSlot(addressWord(owner), BASE_NONCES);
 ;;   | }
-;; --- src/layer2/base/native/b20_core.zig:191 (setPolicyId)
+;; --- src/layer2/base/native/b20_core.zig:193 (setPolicyId)
 ;;   | pub fn setPolicyId(context: *Context, scope: PolicyScope, id: u64) Error!void {
 ;;   |     const lane = scope.lane();
 ;;   |     const current = try context.sload(lane.slot);

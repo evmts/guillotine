@@ -98,6 +98,7 @@ pub fn buildEvmConfig(comptime spec: ChainSpec, comptime profile: EvmProfile) ev
         },
         .enable_precompiles = true,
         .enable_fusion = profile != .no_fusion,
+        .fusion_profile = if (profile == .no_fusion) .off else spec.fusion_profile,
         .track_state_dump = is_portable,
         .dispatch_cache_entries = if (is_portable) 256 else spec.recommended_dispatch_entries,
         .dispatch_cache_bytes = if (is_portable) 32 * 1024 * 1024 else spec.recommended_dispatch_bytes,

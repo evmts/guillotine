@@ -13,18 +13,23 @@ const evm = @import("evm");
 const OpcodeSynthetic = evm.opcode_synthetic.OpcodeSynthetic;
 const frame_handlers = evm.frame_handlers;
 
-const TestFrame = evm.DefaultEvm.Frame;
+const AllFusionEvm = evm.Evm(.{ .fusion_profile = .all });
+const TestFrame = AllFusionEvm.Frame;
 const TestDispatch = evm.FrameDispatch(TestFrame);
 const size_limit = TestFrame.config.max_bytecode_size;
-const DefaultBytecode = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = TestFrame.config.hardfork });
+const DefaultBytecode = evm.Bytecode(.{
+    .max_bytecode_size = size_limit,
+    .hardfork = TestFrame.config.hardfork,
+    .fusion_profile = .all,
+});
 
 /// What the iterator made of the instruction at one PC.
 const Seen = struct { pc: usize, tag: []const u8 };
 
 test "PUSH0 fuses from Shanghai on and stays a plain invalid opcode before it" {
     const allocator = testing.allocator;
-    const Shanghai = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .SHANGHAI });
-    const London = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .LONDON });
+    const Shanghai = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .SHANGHAI, .fusion_profile = .all });
+    const London = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .LONDON, .fusion_profile = .all });
     try testing.expect(Shanghai.push0_fusable);
     try testing.expect(!London.push0_fusable);
     try testing.expectEqual(@as(?u8, 0), Shanghai.fusablePushSize(0x5F));

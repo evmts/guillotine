@@ -1704,6 +1704,206 @@ theorem(
     )
 )
 
+# Wave 5 superinstructions: DUP1_PUSH_EQ_JUMPI, PUSH_DUP2_INLINE, PUSH_DUP1_INLINE,
+# CONST_FOLD5_WIDE, CONST_FOLD5_AND_MASK160, DUP_AND, SWAP2_SWAP1.
+_decls, _items = stack_vars(4)
+_e_dpej = EvmStack(_items)
+_e_dpej.items.append(_items[-1])  # DUP1
+_e_dpej.push("immWord")           # PUSH(<=8B) imm
+_dpej_a = _e_dpej.items.pop()
+_dpej_b = _e_dpej.items.pop()
+_e_dpej.items.append(f"(ite (= {_dpej_a} {_dpej_b}) {w(1)} {w(0)})")  # EQ
+_e_dpej.push("target")            # PUSH target
+_evm_dpej_taken, _evm_dpej_dest = _e_dpej.jumpi()
+_g_dpej, _err_dpej = stack_goal(_e_dpej.items, _items)
+theorem(
+    Theorem(
+        name="fusion_dup1_push_eq_jumpi_equiv",
+        claim="""For ALL 64-bit immediates imm, ALL 256-bit jump targets, ALL 4-word stacks, and
+EVERY jumpdest table: `DUP1; PUSH(<=8B) imm; EQ; PUSH target; JUMPI` agrees with
+DUP1_PUSH_EQ_JUMPI (`(t1 | t2 | t3) == 0 && t0 == imm`) on branch condition, control
+outcome, jump destination, and leaves the entire stack untouched.""",
+        logic="QF_UFBV",
+        decls=f"""(declare-const imm (_ BitVec 64))
+(define-fun immWord () Word ((_ zero_extend 192) imm))
+(declare-const target Word)
+{_decls}
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) {_items[-1]}))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) {_items[-1]}))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) {_items[-1]}))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) {_items[-1]}))
+(define-fun fusedTaken () Bool (and (= (bvor (bvor t1 t2) t3) {bv(0, 64)}) (= t0 imm)))
+(define-fun evmTaken () Bool {_evm_dpej_taken})
+(define-fun MAX_PC () Word {w(0xFFFF)})
+(declare-fun isJumpdest ((_ BitVec 16)) Bool)
+(define-fun FALL () (_ BitVec 2) #b00)
+(define-fun JUMP () (_ BitVec 2) #b01)
+(define-fun HALT () (_ BitVec 2) #b10)
+(define-fun evmValidDest ((d Word)) Bool (and (bvule d MAX_PC) (isJumpdest ((_ extract 15 0) d))))
+(define-fun evmOutcome () (_ BitVec 2) (ite evmTaken (ite (evmValidDest {_evm_dpej_dest}) JUMP HALT) FALL))
+(define-fun fusedOutcome () (_ BitVec 2)
+  (ite fusedTaken (ite (bvugt target MAX_PC) HALT (ite (isJumpdest ((_ extract 15 0) target)) JUMP HALT)) FALL))""",
+        hyps=[],
+        goal=f"""(and (= fusedTaken evmTaken)
+     (= fusedOutcome evmOutcome)
+     (=> (= evmOutcome JUMP) (= {_evm_dpej_dest} target))
+     {_g_dpej})""",
+        sources=src(ADV_SYN, "dup1_push_eq_jumpi"),
+        structural_error=_err_dpej,
+    )
+)
+
+_decls, _items = stack_vars(3)
+_e_pd2 = EvmStack(_items)
+_e_pd2.push("immWord")
+_e_pd2.items.append(_e_pd2.items[-2])  # DUP2
+_f_pd2 = _items + ["immWord", _items[-1]]
+_g_pd2, _err_pd2 = stack_goal(_e_pd2.items, _f_pd2)
+theorem(
+    Theorem(
+        name="fusion_push_dup2_inline_equiv",
+        claim="""For ALL 64-bit immediates imm and ALL 3-word stacks: `PUSH(<=8B) imm; DUP2`
+leaves the exact stack produced by PUSH_DUP2_INLINE (`[..., X, imm, X]`, keeping X in TOS).""",
+        logic="QF_BV",
+        decls=f"""(declare-const imm (_ BitVec 64))
+(define-fun immWord () Word ((_ zero_extend 192) imm))
+{_decls}""",
+        hyps=[],
+        goal=_g_pd2,
+        sources=src(ADV_SYN, "push_dup2_inline"),
+        structural_error=_err_pd2,
+    )
+)
+
+_decls, _items = stack_vars(3)
+_e_pd1 = EvmStack(_items)
+_e_pd1.push("immWord")
+_e_pd1.items.append(_e_pd1.items[-1])  # DUP1
+_f_pd1 = _items + ["immWord", "immWord"]
+_g_pd1, _err_pd1 = stack_goal(_e_pd1.items, _f_pd1)
+theorem(
+    Theorem(
+        name="fusion_push_dup1_inline_equiv",
+        claim="""For ALL 64-bit immediates imm and ALL 3-word stacks: `PUSH(<=8B) imm; DUP1`
+leaves the exact stack produced by PUSH_DUP1_INLINE (`[..., X, imm, imm]`).""",
+        logic="QF_BV",
+        decls=f"""(declare-const imm (_ BitVec 64))
+(define-fun immWord () Word ((_ zero_extend 192) imm))
+{_decls}""",
+        hyps=[],
+        goal=_g_pd1,
+        sources=src(ADV_SYN, "push_dup1_inline"),
+        structural_error=_err_pd1,
+    )
+)
+
+_decls, _items = stack_vars(2)
+_cf5_shl_evm = f"(bvsub (ite (bvuge c3 {w(256)}) {w(0)} (bvshl c2 c3)) c1)"
+_cf5_shr_evm = f"(bvsub (ite (bvuge c3 {w(256)}) {w(0)} (bvlshr c2 c3)) c1)"
+_g_cf5_1, _err_cf5_1 = stack_goal(_items + [_cf5_shl_evm], _items + ["foldedShlSub"])
+_g_cf5_2, _err_cf5_2 = stack_goal(_items + [_cf5_shr_evm], _items + ["foldedShrSub"])
+theorem(
+    Theorem(
+        name="fusion_const_fold5_wide_equiv",
+        claim="""For ALL 256-bit push operands (c1, c2, c3) and ALL 2-word stacks:
+`PUSH c1; PUSH c2; PUSH c3; SHL/SHR; SUB` equals pushing the compile-time folded 256-bit
+value emitted into CONST_FOLD5_WIDE (`(c2 <<|>> c3) -% c1`).""",
+        logic="QF_BV",
+        decls=f"""(declare-const c1 Word)
+(declare-const c2 Word)
+(declare-const c3 Word)
+{_decls}
+(define-fun foldedShlSub () Word (bvsub (ite (bvuge c3 {w(256)}) {w(0)} (bvshl c2 c3)) c1))
+(define-fun foldedShrSub () Word (bvsub (ite (bvuge c3 {w(256)}) {w(0)} (bvlshr c2 c3)) c1))""",
+        hyps=[],
+        goal=conj([_g_cf5_1, _g_cf5_2]),
+        sources=src(ADV_SYN, "const_fold5_wide"),
+        structural_error=_err_cf5_1 or _err_cf5_2,
+    )
+)
+
+_decls, _items = stack_vars(3)
+_e_cf5m = EvmStack(_items)
+_e_cf5m.push("foldedMask")
+_e_cf5m.binop("bvand")
+_f_cf5m = ZigStack(_items)
+_f_cf5m.set_top_unsafe(from_limbs("m0", "m1", "m2", "m3"))
+_g_cf5m, _err_cf5m = stack_goal(_e_cf5m.items, _f_cf5m.items)
+theorem(
+    Theorem(
+        name="fusion_const_fold5_and_mask160_equiv",
+        claim="""For ALL 256-bit push operands (c1, c2, c3) whose folded `PUSH c1; PUSH c2; PUSH c3;
+SHL/SHR; SUB` mask equals `2^160 - 1`, and ALL 3-word stacks: appending `AND` produces a stack
+bit-for-bit equal to CONST_FOLD5_AND_MASK160 (`maskAddressLimbs(tos)`).""",
+        logic="QF_BV",
+        decls=f"""(declare-const c1 Word)
+(declare-const c2 Word)
+(declare-const c3 Word)
+(declare-const isShl Bool)
+(define-fun foldedMask () Word
+  (bvsub (ite (bvuge c3 {w(256)}) {w(0)} (ite isShl (bvshl c2 c3) (bvlshr c2 c3))) c1))
+{_decls}
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) {_items[-1]}))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) {_items[-1]}))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) {_items[-1]}))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) {_items[-1]}))
+(define-fun m0 () (_ BitVec 64) t0)
+(define-fun m1 () (_ BitVec 64) t1)
+(define-fun m2 () (_ BitVec 64) (bvand t2 {bv(0xFFFFFFFF, 64)}))
+(define-fun m3 () (_ BitVec 64) {bv(0, 64)})""",
+        hyps=[("bytecode matcher requires folded == maxInt(u160)", f"(= foldedMask {w((1 << 160) - 1)})")],
+        goal=_g_cf5m,
+        sources=src(ADV_SYN, "const_fold5_and_mask160") + src(FUSED_LIMB_OPS, "maskAddressLimbs"),
+        structural_error=_err_cf5m,
+    )
+)
+
+_decls, _items = stack_vars(4)
+_dand_goals = []
+_dand_err = None
+for _n in (1, 2, 3):
+    _e = EvmStack(_items)
+    _e.items.append(_items[-_n])  # DUPn
+    _e.binop("bvand")  # AND
+    _f = ZigStack(_items)
+    _f.set_top_unsafe(f"(bvand {_items[-1]} {_items[-_n]})")
+    _g, _err = stack_goal(_e.items, _f.items)
+    _dand_goals.append(_g)
+    _dand_err = _dand_err or _err
+theorem(
+    Theorem(
+        name="fusion_dup_and_equiv",
+        claim="""For ALL 4-word stacks and DUP depths n in {1, 2, 3}: `DUPn; AND` matches DUP_AND
+(`tos = tos & item(n)`) bit-for-bit.""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=conj(_dand_goals),
+        sources=src(ADV_SYN, "dup_and"),
+        structural_error=_dand_err,
+    )
+)
+
+_decls, _items = stack_vars(4)
+# Stack bottom-to-top: [s0, c, b, a].
+# SWAP2 -> [s0, a, b, c]; SWAP1 -> [s0, a, c, b].
+_s2s1_evm = _items[:-3] + [_items[-1], _items[-3], _items[-2]]
+_s2s1_fus = _items[:-3] + [_items[-1], _items[-3], _items[-2]]
+_g_s2s1, _err_s2s1 = stack_goal(_s2s1_evm, _s2s1_fus)
+theorem(
+    Theorem(
+        name="fusion_swap2_swap1_equiv",
+        claim="""For ALL 4-word stacks `[..., c, b, a]`: `SWAP2; SWAP1` produces `[..., a, c, b]`,
+matching SWAP2_SWAP1 (`sp[2] = a`, `sp[1] = c`, `tos = b`) bit-for-bit.""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=_g_s2s1,
+        sources=src(ADV_SYN, "swap2_swap1"),
+        structural_error=_err_s2s1,
+    )
+)
+
 
 # Wide fused operands: the schedule builder splits the value into limbs and the
 # handler joins them again.

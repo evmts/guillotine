@@ -19,7 +19,10 @@ pub fn build(b: *std.Build) void {
     const enable_fusion = b.option(bool, "evm-enable-fusion", "Enable bytecode fusion (also selects the state-tests EVM)") orelse true;
     const enable_jit_specs = b.option(bool, "evm-enable-jit", "Enable Tier 2 native JIT (.eager) in the EEST state-tests runner") orelse false;
     build_options.addOption(bool, "enable_fusion", enable_fusion);
-    build_options.addOption([]const u8, "fusion_mask", b.option([]const u8, "evm-fusion-mask", "Tier 1 handler names separated by commas, all, or none") orelse "all");
+    build_options.addOption([]const u8, "fusion_mask", b.option([]const u8, "evm-fusion-mask", "Tier 1 handler names separated by commas, default, legacy, all, or none") orelse "default");
+    build_options.addOption(bool, "fusion_tier0_jumps", b.option(bool, "evm-fusion-tier0-jumps", "Enable Tier 0 PUSH1/2+JUMP/JUMPI fast path") orelse true);
+    build_options.addOption(bool, "fusion_prefer_add_dup1", b.option(bool, "evm-fusion-prefer-add-dup1", "Prefer PUSH+ADD+DUP1 over PUSH+ADD when both are enabled") orelse true);
+    build_options.addOption(bool, "fusion_trace", b.option(bool, "evm-fusion-trace", "Enable Tier 1 basic-block dynamic census tracing for fusion optimization") orelse false);
     build_options.addOption([]const u8, "optimize_strategy", b.option([]const u8, "evm-optimize", "EVM optimization strategy") orelse "safe");
     build_options.addOption(u11, "max_call_depth", b.option(u11, "max-call-depth", "Maximum call depth (default: 1024)") orelse 1024);
     build_options.addOption(u12, "stack_size", b.option(u12, "stack-size", "Maximum stack size (default: 1024)") orelse 1024);
@@ -1263,6 +1266,7 @@ pub fn build(b: *std.Build) void {
                 .object = if (b.option([]const u8, "bench-blocks-object", "Link guillotine-bench-blocks from this prebuilt object instead of Zig sources")) |path| .{ .cwd_relative = path } else null,
                 .profile_runtime = if (b.option([]const u8, "bench-profile-runtime", "libclang_rt.profile.a for a -fprofile-generate bench-blocks object")) |path| .{ .cwd_relative = path } else null,
                 .keccak_cache = b.option(bool, "bench-keccak-cache", "Enable EvmConfig.enable_keccak_cache in guillotine-bench-blocks") orelse false,
+                .minimal = b.option(bool, "bench-blocks-minimal", "Compile only the primary EvmType in guillotine-bench-blocks for fast mask screening") orelse false,
             },
         });
     }

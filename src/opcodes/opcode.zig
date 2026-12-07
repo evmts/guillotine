@@ -471,6 +471,13 @@ pub const UnifiedOpcode = enum(u16) {
     SELFDESTRUCT = 0xff,
 
     // Synthetic opcodes 0x100+ (mapped from OpcodeSynthetic)
+    DUP1_PUSH_EQ_JUMPI = 0x100 + 0x21,
+    PUSH_DUP2_INLINE = 0x100 + 0x22,
+    CONST_FOLD5_WIDE = 0x100 + 0x23,
+    CONST_FOLD5_AND_MASK160 = 0x100 + 0x24,
+    DUP_AND = 0x100 + 0x25,
+    SWAP2_SWAP1 = 0x100 + 0x26,
+    PUSH_DUP1_INLINE = 0x100 + 0x27,
     PUSH_ADD_INLINE = 0x100 + 0xA5,
     COUNTDOWN_JUMPI = 0x100 + 0xA6,
     PUSH_MUL_INLINE = 0x100 + 0xA7,

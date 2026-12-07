@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/bytecode/bytecode.zig:494 (calculateInitcodeGas)
+;; --- src/bytecode/bytecode.zig:517 (calculateInitcodeGas)
 ;;   |         pub fn calculateInitcodeGas(initcode_len: usize) u64 {
 ;;   |             // Gas cost is 2 per 32-byte word, rounding up (saturating to prevent overflow).
 ;;   |             const words: u64 = (@as(u64, initcode_len) +| (BYTES_PER_WORD - 1)) / BYTES_PER_WORD;

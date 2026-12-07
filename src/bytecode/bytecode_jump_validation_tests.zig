@@ -68,7 +68,8 @@ test "fusion detection during validation pass" {
         0x00, // STOP
     };
 
-    var bytecode = try BytecodeDefault.init(allocator, &code);
+    const AllFusionBytecode = Bytecode(.{ .fusion_profile = .all });
+    var bytecode = try AllFusionBytecode.init(allocator, &code);
     defer bytecode.deinit();
 
     // Check that fusion candidates were marked during validation

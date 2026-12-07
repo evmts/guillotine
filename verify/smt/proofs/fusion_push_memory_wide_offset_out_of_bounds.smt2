@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch.zig:1737 (handleMemoryFusion)
+;; --- src/preprocessor/dispatch.zig:1809 (handleMemoryFusion)
 ;;   |         fn handleMemoryFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,

@@ -9,6 +9,7 @@ const primitives = @import("voltaire");
 const precompiles = @import("precompiles");
 
 pub const BlobScheduleParams = @import("blob_schedule.zig").BlobScheduleParams;
+pub const FusionProfile = @import("../opcodes/fusion_profile.zig").FusionProfile;
 pub const Address = primitives.Address;
 pub const Hardfork = primitives.Hardfork;
 
@@ -165,6 +166,9 @@ pub const ChainSpec = struct {
     recommended_dispatch_bytes: usize = 256 * 1024 * 1024,
     /// Recommended JIT cache capacity for `.jit_*` profiles.
     recommended_jit_capacity: usize = 4_096,
+    /// Tier 1 / Tier 0 superinstruction fusion profile for this chain (defaults to the
+    /// empirically optimized universal profile; override only with held-out proof).
+    fusion_profile: FusionProfile = .default,
 
     /// Compile-time structural invariant check for a `ChainSpec`.
     pub fn validate(comptime self: ChainSpec) void {

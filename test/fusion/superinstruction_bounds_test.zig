@@ -13,9 +13,9 @@ const primitives = @import("voltaire");
 const Address = primitives.Address;
 const validating: evm.TracerConfig = .{ .enabled = true, .enable_validation = true };
 
-const FusedVm = evm.Evm(.{});
+const FusedVm = evm.Evm(.{ .fusion_profile = .all });
 const PlainVm = evm.Evm(.{ .enable_fusion = false });
-const TracedVm = evm.Evm(.{ .tracer_config = validating });
+const TracedVm = evm.Evm(.{ .fusion_profile = .all, .tracer_config = validating });
 
 const tx: evm.TransactionContext = .{ .gas_limit = 16_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 };
 
