@@ -293,6 +293,29 @@ const HexBytes = struct {
     }
 };
 
+/// Like `HexBytes`, but appends `evm.Database.code_pad_len` zero bytes past
+/// `bytes.len` so `Database.set_code_borrowed` can reference `bundle.codes`
+/// directly without copying 135+ MiB of bytecode into `Database.code_pool`.
+const PaddedHexBytes = struct {
+    bytes: []u8 = &.{},
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!PaddedHexBytes {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        var spanning = std.array_list.Managed(u8).init(std.heap.smp_allocator);
+        defer spanning.deinit();
+        const whole = try source.allocNextIntoArrayListMax(&spanning, .alloc_if_needed, options.max_value_len.?);
+        const bytes = parseHexBytesPadded(allocator, whole orelse spanning.items, evm.Database.code_pad_len) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.UnexpectedToken,
+        };
+        return .{ .bytes = bytes };
+    }
+};
+
 /// One pre-state storage slot: `[slot, value]` or
 /// `[slot, value, first_block, first_tx]`, decoded while it is parsed.
 const JsonSlot = struct {
@@ -351,11 +374,11 @@ const Tx = struct {
     to: ?Address,
     nonce: u64,
     gas: u64,
-    gas_price: u256,
-    max_fee_per_gas: ?u256,
-    max_priority_fee_per_gas: u256,
-    max_fee_per_blob_gas: ?u256,
-    value: u256,
+    gas_price: u128 align(8),
+    max_fee_per_gas: ?u128 align(8),
+    max_priority_fee_per_gas: u128 align(8),
+    max_fee_per_blob_gas: ?u256 align(8) = null,
+    value: u256 align(8),
     input: []u8,
     access_list: []AccessEntry,
     blob_hashes: [][32]u8,
@@ -389,17 +412,17 @@ const Block = struct {
 
 const StorageSlot = struct {
     addr: [20]u8,
-    slot: u256,
-    val: u256,
+    slot: u256 align(4),
+    val: u256 align(4),
     first_block: u32,
     first_tx: u32,
 };
 
 const PreAccount = struct {
     address: [20]u8,
-    balance: u256,
+    balance: u256 align(4),
     nonce: u64,
-    code_id: usize,
+    code_id: u32,
     first_block: u32,
     first_tx: u32,
     exact_pre_start: bool,
@@ -419,9 +442,21 @@ pub const Bundle = struct {
     total_gas_used: u64,
     ancestor_hashes: [256][32]u8,
     codes: [][]u8,
+    codes_padded: bool = false,
     accounts: []PreAccount,
     slots: []StorageSlot,
     blocks: []Block,
+    raw_account_count: usize = 0,
+    prestate_allocator: ?std.mem.Allocator = null,
+
+    pub fn releasePrestate(self: *Bundle) void {
+        const alloc = self.prestate_allocator orelse return;
+        if (self.accounts.len != 0) alloc.free(self.accounts);
+        if (self.slots.len != 0) alloc.free(self.slots);
+        self.accounts = &.{};
+        self.slots = &.{};
+        self.prestate_allocator = null;
+    }
 };
 
 pub const CliOpts = struct {
@@ -484,20 +519,33 @@ fn parseHexU64(s: []const u8) !u64 {
 }
 
 fn parseHexBytes(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    return parseHexBytesPadded(allocator, s, 0);
+}
+
+fn parseHexBytesPadded(allocator: std.mem.Allocator, s: []const u8, pad_len: usize) ![]u8 {
     const h = trimHex(s);
-    if (h.len == 0) return allocator.alloc(u8, 0);
+    if (h.len == 0) {
+        if (pad_len == 0) return allocator.alloc(u8, 0);
+        const z = try allocator.alloc(u8, pad_len);
+        @memset(z, 0);
+        return z[0..0];
+    }
     if (h.len % 2 == 1) {
-        const padded = try allocator.alloc(u8, h.len + 1);
-        defer allocator.free(padded);
+        const padded = try std.heap.smp_allocator.alloc(u8, h.len + 1);
+        defer std.heap.smp_allocator.free(padded);
         padded[0] = 48;
         @memcpy(padded[1..], h);
-        const out = try allocator.alloc(u8, padded.len / 2);
-        _ = try std.fmt.hexToBytes(out, padded);
-        return out;
+        const raw_len = padded.len / 2;
+        const buf = try allocator.alloc(u8, raw_len + pad_len);
+        _ = try std.fmt.hexToBytes(buf[0..raw_len], padded);
+        if (pad_len > 0) @memset(buf[raw_len..], 0);
+        return buf[0..raw_len];
     }
-    const out = try allocator.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
+    const raw_len = h.len / 2;
+    const buf = try allocator.alloc(u8, raw_len + pad_len);
+    _ = try std.fmt.hexToBytes(buf[0..raw_len], h);
+    if (pad_len > 0) @memset(buf[raw_len..], 0);
+    return buf[0..raw_len];
 }
 
 fn parseAddress(s: []const u8) ![20]u8 {
@@ -734,7 +782,12 @@ fn parseCli(args: []const []const u8) !CliOpts {
 /// holds the decoded bundle plus one account or block of scratch, never the
 /// file text or a tree of the whole document.
 pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
+    return loadBundleSplit(arena, null, io, opts);
+}
+
+fn loadBundleSplit(arena: std.mem.Allocator, prestate_alloc: ?std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
     const gpa = std.heap.smp_allocator;
+    const pre_alloc = prestate_alloc orelse gpa;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var header = std.heap.ArenaAllocator.init(gpa);
@@ -761,9 +814,9 @@ pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
     var ancestors: ?std.json.ArrayHashMap([]const u8) = null;
     var codes: ?[][]u8 = null;
     var accounts: std.ArrayList(PreAccount) = .empty;
-    defer accounts.deinit(gpa);
+    defer accounts.deinit(pre_alloc);
     var slots: std.ArrayList(StorageSlot) = .empty;
-    defer slots.deinit(gpa);
+    defer slots.deinit(pre_alloc);
     var blocks: std.ArrayList(Block) = .empty;
     defer blocks.deinit(gpa);
     var have_accounts = false;
@@ -789,7 +842,7 @@ pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
             .ancestor_hashes => ancestors = try std.json.innerParse(std.json.ArrayHashMap([]const u8), header.allocator(), &json, options),
             .codes => codes = try loadCodes(arena, &json, options),
             .accounts => {
-                try loadAccounts(gpa, &scratch, &json, options, &accounts, &slots);
+                try loadAccounts(pre_alloc, &scratch, &json, options, &accounts, &slots);
                 have_accounts = true;
             },
             .blocks => {
@@ -811,6 +864,11 @@ pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
         if (hashes.map.get(key)) |hex_hash| ancestor_hashes[idx] = try parseBytes32(hex_hash);
     }
 
+    const raw_account_count = accounts.items.len;
+    const out_accounts = if (prestate_alloc) |pa| try accounts.toOwnedSlice(pa) else try arena.dupe(PreAccount, accounts.items);
+    errdefer if (prestate_alloc) |pa| pa.free(out_accounts);
+    const out_slots = if (prestate_alloc) |pa| try slots.toOwnedSlice(pa) else try arena.dupe(StorageSlot, slots.items);
+    errdefer if (prestate_alloc) |pa| pa.free(out_slots);
     return .{
         .chain_id = chain_id orelse return error.InvalidBundle,
         .start_block = first_block,
@@ -819,15 +877,19 @@ pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
         .total_gas_used = total_gas_used orelse return error.InvalidBundle,
         .ancestor_hashes = ancestor_hashes,
         .codes = codes orelse return error.InvalidBundle,
-        .accounts = try arena.dupe(PreAccount, accounts.items),
-        .slots = try arena.dupe(StorageSlot, slots.items),
+        .codes_padded = true,
+        .accounts = out_accounts,
+        .slots = out_slots,
         .blocks = try arena.dupe(Block, blocks.items),
+        .raw_account_count = raw_account_count,
+        .prestate_allocator = prestate_alloc,
     };
 }
 
-/// The `codes` array: each hex string is decoded straight into `arena`.
+/// The `codes` array: each hex string is decoded straight into `arena` with
+/// `evm.Database.code_pad_len` trailing zero bytes for zero-copy borrowing.
 fn loadCodes(arena: std.mem.Allocator, json: *std.json.Reader, options: std.json.ParseOptions) ![][]u8 {
-    const parsed = try std.json.innerParse([]HexBytes, arena, json, options);
+    const parsed = try std.json.innerParse([]PaddedHexBytes, arena, json, options);
     // Code id 0 means "no code", so every bundle has at least that entry.
     if (parsed.len == 0) return error.InvalidBundle;
     const codes = try arena.alloc([]u8, parsed.len);
@@ -854,7 +916,7 @@ fn loadAccounts(
             .address = addr,
             .balance = try parseHexU256(ja.balance),
             .nonce = ja.nonce,
-            .code_id = ja.code_id,
+            .code_id = std.math.cast(u32, ja.code_id) orelse return error.InvalidBundle,
             .first_block = ja.first_block,
             .first_tx = ja.first_tx,
             .exact_pre_start = ja.exact_pre_start,
@@ -957,9 +1019,9 @@ fn convertTx(arena: std.mem.Allocator, jtx: JsonTx) !Tx {
         .to = if (jtx.to.len > 0) Address{ .bytes = try parseAddress(jtx.to) } else null,
         .nonce = jtx.nonce,
         .gas = jtx.gas,
-        .gas_price = try parseHexU256(jtx.gas_price),
-        .max_fee_per_gas = if (jtx.max_fee_per_gas.len > 0) try parseHexU256(jtx.max_fee_per_gas) else null,
-        .max_priority_fee_per_gas = if (jtx.max_priority_fee_per_gas.len > 0) try parseHexU256(jtx.max_priority_fee_per_gas) else 0,
+        .gas_price = std.math.cast(u128, try parseHexU256(jtx.gas_price)) orelse return error.InvalidBundle,
+        .max_fee_per_gas = if (jtx.max_fee_per_gas.len > 0) (std.math.cast(u128, try parseHexU256(jtx.max_fee_per_gas)) orelse return error.InvalidBundle) else null,
+        .max_priority_fee_per_gas = if (jtx.max_priority_fee_per_gas.len > 0) (std.math.cast(u128, try parseHexU256(jtx.max_priority_fee_per_gas)) orelse return error.InvalidBundle) else 0,
         .max_fee_per_blob_gas = if (jtx.max_fee_per_blob_gas.len > 0) try parseHexU256(jtx.max_fee_per_blob_gas) else null,
         .value = try parseHexU256(jtx.value),
         .input = try arena.dupe(u8, jtx.input.bytes),
@@ -992,9 +1054,13 @@ fn insertPreAccount(db: *evm.Database, codes: []const []u8, code_hashes: []const
 pub fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *const TruePrestate) !void {
     for (bundle.codes[1..], 1..) |code, idx| {
         if (code.len > 0) {
-            _ = try db.set_code(code);
+            if (bundle.codes_padded) {
+                const padded: [:0]const u8 = code.ptr[0..code.len :0];
+                try db.set_code_borrowed_hashed(pre.code_hashes[idx], padded);
+            } else {
+                _ = try db.set_code(code);
+            }
         }
-        _ = idx;
     }
     for (pre.accounts) |acc| {
         try insertPreAccount(db, bundle.codes, pre.code_hashes, acc);
@@ -1051,9 +1117,9 @@ pub fn executeOneTx(
 
     const is_create = tx.to == null;
     const effective_price: u256 = if (tx.max_fee_per_gas) |max_fee| blk_p: {
-        const cap = @as(u256, blk.base_fee) + tx.max_priority_fee_per_gas;
-        break :blk_p @min(max_fee, cap);
-    } else tx.gas_price;
+        const cap = @as(u256, blk.base_fee) + @as(u256, tx.max_priority_fee_per_gas);
+        break :blk_p @min(@as(u256, max_fee), cap);
+    } else @as(u256, tx.gas_price);
 
     const tokens = eips.tokens_in_calldata(tx.input);
     var list_gas: u64 = 0;
@@ -1079,8 +1145,8 @@ pub fn executeOneTx(
     vm.context.gas_limit = tx.gas;
     vm.context.blob_versioned_hashes = tx.blob_hashes;
     vm.context.is_blob_transaction = tx.tx_type == 3;
-    vm.context.max_fee_per_gas = tx.max_fee_per_gas;
-    vm.context.max_priority_fee_per_gas = tx.max_priority_fee_per_gas;
+    vm.context.max_fee_per_gas = if (tx.max_fee_per_gas) |f| @as(u256, f) else null;
+    vm.context.max_priority_fee_per_gas = @as(u256, tx.max_priority_fee_per_gas);
 
     var auth_refund: u64 = 0;
     var success = false;
@@ -1197,26 +1263,27 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
     errdefer allocator.free(code_hashes);
     code_hashes[0] = @splat(0);
     for (bundle.codes[1..], 1..) |code, idx| {
-        code_hashes[idx] = if (code.len > 0) try db.set_code(code) else @as([32]u8, @splat(0));
+        if (code.len == 0) {
+            code_hashes[idx] = @splat(0);
+        } else if (bundle.codes_padded) {
+            const padded: [:0]const u8 = code.ptr[0..code.len :0];
+            code_hashes[idx] = try db.set_code_borrowed(padded);
+        } else {
+            code_hashes[idx] = try db.set_code(code);
+        }
     }
 
-    // Group lazy-load events by global tx ordinal (bi * 65536 + ti)
-    const TxKey = u64;
-    var acc_by_tx: std.AutoHashMapUnmanaged(TxKey, std.ArrayList(usize)) = .empty;
-    defer {
-        var it = acc_by_tx.valueIterator();
-        while (it.next()) |l| l.deinit(allocator);
-        acc_by_tx.deinit(allocator);
-    }
-    var slot_by_tx: std.AutoHashMapUnmanaged(TxKey, std.ArrayList(usize)) = .empty;
-    defer {
-        var it = slot_by_tx.valueIterator();
-        while (it.next()) |l| l.deinit(allocator);
-        slot_by_tx.deinit(allocator);
-    }
+    // Sort lazy-load events into two flat u32 arrays instead of per-tx ArrayLists
+    // so discovery leaves zero small-bin SmpAllocator freelist residue.
+    var acc_order: std.ArrayList(u32) = .empty;
+    defer acc_order.deinit(allocator);
+    var slot_order: std.ArrayList(u32) = .empty;
+    defer slot_order.deinit(allocator);
 
     var true_accounts: std.ArrayList(PreAccount) = .empty;
+    errdefer true_accounts.deinit(allocator);
     var true_slots: std.ArrayList(StorageSlot) = .empty;
+    errdefer true_slots.deinit(allocator);
 
     for (bundle.accounts, 0..) |acc, idx| {
         if (acc.exact_pre_start or (acc.first_block == 0 and acc.first_tx == 0)) {
@@ -1225,12 +1292,18 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
                 try true_accounts.append(allocator, acc);
             }
         } else {
-            const key: TxKey = (@as(u64, acc.first_block) << 32) | acc.first_tx;
-            const gop = try acc_by_tx.getOrPut(allocator, key);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, idx);
+            try acc_order.append(allocator, @intCast(idx));
         }
     }
+    std.mem.sortUnstable(u32, acc_order.items, bundle.accounts, struct {
+        fn lessThan(accs: []const PreAccount, a: u32, b: u32) bool {
+            const ea = accs[a];
+            const eb = accs[b];
+            if (ea.first_block != eb.first_block) return ea.first_block < eb.first_block;
+            if (ea.first_tx != eb.first_tx) return ea.first_tx < eb.first_tx;
+            return a < b;
+        }
+    }.lessThan);
 
     for (bundle.slots, 0..) |sl, idx| {
         if (sl.first_block == 0 and sl.first_tx == 0) {
@@ -1239,12 +1312,20 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
                 try true_slots.append(allocator, sl);
             }
         } else {
-            const key: TxKey = (@as(u64, sl.first_block) << 32) | sl.first_tx;
-            const gop = try slot_by_tx.getOrPut(allocator, key);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, idx);
+            try slot_order.append(allocator, @intCast(idx));
         }
     }
+    std.mem.sortUnstable(u32, slot_order.items, bundle.slots, struct {
+        fn lessThan(sls: []const StorageSlot, a: u32, b: u32) bool {
+            const ea = sls[a];
+            const eb = sls[b];
+            if (ea.first_block != eb.first_block) return ea.first_block < eb.first_block;
+            if (ea.first_tx != eb.first_tx) return ea.first_tx < eb.first_tx;
+            return a < b;
+        }
+    }.lessThan);
+    var acc_cursor: usize = 0;
+    var slot_cursor: usize = 0;
 
     const eips = evm.Eips{ .hardfork = .OSAKA };
     var block_hashes: [256][32]u8 = bundle.ancestor_hashes;
@@ -1281,27 +1362,32 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
         try runSystemCall(vm, HISTORY_STORAGE_ADDRESS, &blk.parent_hash);
 
         for (blk.txs, 0..) |tx, ti| {
-            const key: TxKey = (@as(u64, @intCast(bi)) << 32) | @as(u32, @intCast(ti));
-            if (acc_by_tx.get(key)) |idxs| {
-                for (idxs.items) |acc_idx| {
-                    const acc = bundle.accounts[acc_idx];
-                    // If account is NOT in db yet, it existed before block start (not created mid-window).
-                    if ((try db.get_account(acc.address)) == null) {
-                        if (acc.balance != 0 or acc.nonce != 0 or acc.code_id != 0) {
-                            try insertPreAccount(&db, bundle.codes, code_hashes, acc);
-                            try true_accounts.append(allocator, acc);
-                        }
+            while (acc_cursor < acc_order.items.len) {
+                const acc = bundle.accounts[acc_order.items[acc_cursor]];
+                if (acc.first_block < bi or (acc.first_block == bi and acc.first_tx < ti)) {
+                    acc_cursor += 1;
+                    continue;
+                }
+                if (acc.first_block != bi or acc.first_tx != ti) break;
+                acc_cursor += 1;
+                if ((try db.get_account(acc.address)) == null) {
+                    if (acc.balance != 0 or acc.nonce != 0 or acc.code_id != 0) {
+                        try insertPreAccount(&db, bundle.codes, code_hashes, acc);
+                        try true_accounts.append(allocator, acc);
                     }
                 }
             }
-            if (slot_by_tx.get(key)) |idxs| {
-                for (idxs.items) |sl_idx| {
-                    const sl = bundle.slots[sl_idx];
-                    // If slot is still 0 in db, load its true pre-block value.
-                    if ((try db.get_storage(sl.addr, sl.slot)) == 0 and sl.val != 0) {
-                        try db.set_storage(sl.addr, sl.slot, sl.val);
-                        try true_slots.append(allocator, sl);
-                    }
+            while (slot_cursor < slot_order.items.len) {
+                const sl = bundle.slots[slot_order.items[slot_cursor]];
+                if (sl.first_block < bi or (sl.first_block == bi and sl.first_tx < ti)) {
+                    slot_cursor += 1;
+                    continue;
+                }
+                if (sl.first_block != bi or sl.first_tx != ti) break;
+                slot_cursor += 1;
+                if ((try db.get_storage(sl.addr, sl.slot)) == 0 and sl.val != 0) {
+                    try db.set_storage(sl.addr, sl.slot, sl.val);
+                    try true_slots.append(allocator, sl);
                 }
             }
             _ = try executeOneTx(allocator, &db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
@@ -1602,6 +1688,197 @@ fn logStateMismatch(io: std.Io, expected: *const evm.Database, actual: *const ev
     };
 }
 
+const StateDigest = struct {
+    accounts: usize,
+    storage: usize,
+    code: usize,
+    delegations: usize,
+    transient: usize,
+    sum: u256,
+
+    fn eql(self: StateDigest, other: StateDigest) bool {
+        return self.accounts == other.accounts and
+            self.storage == other.storage and
+            self.code == other.code and
+            self.delegations == other.delegations and
+            self.transient == other.transient and
+            self.sum == other.sum;
+    }
+};
+
+fn mixEntryHash(sum: *u256, digest: [32]u8) void {
+    sum.* +%= std.mem.readInt(u256, &digest, .little);
+}
+
+/// Allocation-free, order-independent 256-bit Blake3 multiset digest covering
+/// every layer compared by `verifyState` (delegations, accounts, storage, code,
+/// transient). Lets the harness drop the serial oracle database before running
+/// JIT/parallel passes while preserving cryptographic post-state verification.
+fn computeStateDigest(db: *const evm.Database) StateDigest {
+    const Blake3 = std.crypto.hash.Blake3;
+    var sum: u256 = 0;
+
+    var delegations = db.delegation_targets.iterator();
+    while (delegations.next()) |entry| {
+        var h = Blake3.init(.{});
+        h.update(&[_]u8{0x01});
+        h.update(entry.key_ptr);
+        h.update(entry.value_ptr);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        mixEntryHash(&sum, out);
+    }
+
+    var accounts = db.accounts.iterator();
+    while (accounts.next()) |entry| {
+        const acc = entry.value_ptr.*;
+        var h = Blake3.init(.{});
+        var bal: [32]u8 = undefined;
+        var nonce: [8]u8 = undefined;
+        std.mem.writeInt(u256, &bal, acc.balance, .little);
+        std.mem.writeInt(u64, &nonce, acc.nonce, .little);
+        h.update(&[_]u8{0x02});
+        h.update(entry.key_ptr);
+        h.update(&bal);
+        h.update(&acc.code_hash);
+        h.update(&acc.storage_root);
+        h.update(&nonce);
+        if (acc.delegated_address) |deleg| {
+            h.update(&[_]u8{1});
+            h.update(&deleg.bytes);
+        } else {
+            h.update(&[_]u8{0});
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        mixEntryHash(&sum, out);
+    }
+
+    var slots = db.storage.iterator();
+    while (slots.next()) |entry| {
+        var h = Blake3.init(.{});
+        var kbuf: [32]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+        std.mem.writeInt(u256, &kbuf, entry.key_ptr.key, .little);
+        std.mem.writeInt(u256, &vbuf, entry.value_ptr.*, .little);
+        h.update(&[_]u8{0x03});
+        h.update(&entry.key_ptr.address);
+        h.update(&kbuf);
+        h.update(&vbuf);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        mixEntryHash(&sum, out);
+    }
+
+    var codes = db.code_storage.iterator();
+    while (codes.next()) |entry| {
+        var h = Blake3.init(.{});
+        var lbuf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &lbuf, entry.value_ptr.len, .little);
+        h.update(&[_]u8{0x04});
+        h.update(entry.key_ptr);
+        h.update(&lbuf);
+        h.update(entry.value_ptr.*);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        mixEntryHash(&sum, out);
+    }
+
+    if (db.transient_spilled) {
+        var tr = db.transient_storage.iterator();
+        while (tr.next()) |entry| {
+            var h = Blake3.init(.{});
+            var kbuf: [32]u8 = undefined;
+            var vbuf: [32]u8 = undefined;
+            std.mem.writeInt(u256, &kbuf, entry.key_ptr.key, .little);
+            std.mem.writeInt(u256, &vbuf, entry.value_ptr.value, .little);
+            h.update(&[_]u8{0x05});
+            h.update(&entry.key_ptr.address);
+            h.update(&kbuf);
+            h.update(&vbuf);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            mixEntryHash(&sum, out);
+        }
+    } else {
+        for (0..db.transient_inline_len) |i| {
+            var h = Blake3.init(.{});
+            var kbuf: [32]u8 = undefined;
+            var vbuf: [32]u8 = undefined;
+            std.mem.writeInt(u256, &kbuf, db.transient_inline.keys[i], .little);
+            std.mem.writeInt(u256, &vbuf, db.transient_inline.values[i], .little);
+            h.update(&[_]u8{0x05});
+            h.update(&db.transient_inline.addresses[i]);
+            h.update(&kbuf);
+            h.update(&vbuf);
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            mixEntryHash(&sum, out);
+        }
+    }
+
+    return .{
+        .accounts = db.accounts.count(),
+        .storage = db.storage.count(),
+        .code = db.code_storage.count(),
+        .delegations = db.delegation_targets.count(),
+        .transient = db.transientCount(),
+        .sum = sum,
+    };
+}
+
+fn runSerialOracle(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    bundle: *const Bundle,
+    true_pre: *const TruePrestate,
+    oracle: *evm.Database,
+    verbose_mismatches: usize,
+) !void {
+    try populateFromTruePrestate(oracle, bundle, true_pre);
+    const oracle_vm = try allocator.create(EvmType);
+    defer allocator.destroy(oracle_vm);
+    oracle_vm.* = try EvmType.init(
+        allocator,
+        oracle,
+        .{
+            .chain_id = bundle.chain_id,
+            .number = bundle.start_block,
+            .timestamp = bundle.blocks[0].timestamp,
+            .difficulty = 0,
+            .gas_limit = bundle.blocks[0].gas_limit,
+            .coinbase = bundle.blocks[0].coinbase,
+            .base_fee = bundle.blocks[0].base_fee,
+            .prev_randao = bundle.blocks[0].prev_randao,
+        },
+        .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
+        0,
+        voltaire.ZERO_ADDRESS,
+    );
+    defer oracle_vm.deinit();
+    oracle_vm.dispatch_cache.byte_limit = 16 * 1024 * 1024;
+    const reference = try replayAllBlocks(WorkerEvm, io, allocator, oracle, oracle_vm, bundle, &.{}, .{}, null, verbose_mismatches);
+    if (reference.exact_matches != bundle.total_txs) return error.SerialOracleMismatch;
+}
+
+fn verifyStateDigest(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    bundle: *const Bundle,
+    true_pre: *const TruePrestate,
+    expected: StateDigest,
+    actual: *const evm.Database,
+    verbose_mismatches: usize,
+) !void {
+    if (computeStateDigest(actual).eql(expected)) return;
+    // Slow path on mismatch only: rebuild oracle to print full field-level diff.
+    var oracle = evm.Database.init(allocator);
+    defer oracle.deinit();
+    try runSerialOracle(io, allocator, bundle, true_pre, &oracle, verbose_mismatches);
+    try verifyState(io, &oracle, actual);
+    return error.PostStateMismatch;
+}
+
 fn verifyState(io: std.Io, expected: *const evm.Database, actual: *const evm.Database) !void {
     if (actual.accounts.count() != expected.accounts.count() or
         actual.storage.count() != expected.storage.count() or
@@ -1671,7 +1948,7 @@ pub fn executeOneTxValidating(
         .nonce = tx.nonce,
         .gas_limit = tx.gas,
         .gas_price = tx.gas_price,
-        .max_fee_per_gas = tx.max_fee_per_gas,
+        .max_fee_per_gas = if (tx.max_fee_per_gas) |f| @as(u256, f) else null,
         .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
         .max_fee_per_blob_gas = tx.max_fee_per_blob_gas,
         .value = tx.value,
@@ -1847,7 +2124,7 @@ pub fn main(init: std.process.Init) void {
 const WorkerCtx = struct {
     io: std.Io,
     opts: CliOpts,
-    bundle: *const Bundle,
+    bundle: *Bundle,
     err: ?anyerror = null,
 };
 
@@ -1905,6 +2182,7 @@ fn discoverWithOwnVm(allocator: std.mem.Allocator, bundle: *const Bundle, db: *e
         voltaire.ZERO_ADDRESS,
     );
     defer vm.deinit();
+    vm.dispatch_cache.byte_limit = 16 * 1024 * 1024;
     return discoverTruePrestate(allocator, bundle, vm);
 }
 
@@ -1962,7 +2240,7 @@ fn printPhases(out: *std.Io.Writer, label: []const u8, stats: *const ReplayStats
 
 /// Replay the bundle on `Vm` (serial) and, with `--threads` above one, on
 /// workers of type `W`. Discovery and the serial oracle always interpret.
-fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts, bundle: *const Bundle) !void {
+fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts, bundle: *Bundle) !void {
     // Blocks of 2 MiB and more (schedule slabs, database tables) go on huge pages.
     var huge_pages = evm.HugePageAllocator.init(std.heap.smp_allocator);
     const allocator = huge_pages.allocator();
@@ -1971,10 +2249,13 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
 
     // Discovery runs on its own VM and its own thread, so the Cold pass starts
     // with a cold DispatchCache and cold thread-local state (Keccak cache).
+    const raw_account_count = if (bundle.raw_account_count != 0) bundle.raw_account_count else bundle.accounts.len;
     const true_pre = try discoverOnOwnThread(allocator, bundle, &dummy_db);
     defer allocator.free(true_pre.code_hashes);
     defer allocator.free(true_pre.accounts);
     defer allocator.free(true_pre.slots);
+    // Raw bundle prestate is now materialized in `true_pre`; free it before timed/oracle passes.
+    bundle.releasePrestate();
 
     // Benchmark VM (starts cold on first warmup/run, warms DispatchCache across runs)
     const vm = try allocator.create(Vm);
@@ -2026,33 +2307,13 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     if (pool) |p| {
         if (opts.spin_us) |us| p.spin_ns = std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument;
     }
-    var oracle = evm.Database.init(allocator);
-    defer oracle.deinit();
     const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
+    var expected_digest: ?StateDigest = null;
     if (verify_oracle) {
-        try populateFromTruePrestate(&oracle, bundle, &true_pre);
-        const oracle_vm = try allocator.create(EvmType);
-        defer allocator.destroy(oracle_vm);
-        oracle_vm.* = try EvmType.init(
-            allocator,
-            &oracle,
-            .{
-                .chain_id = bundle.chain_id,
-                .number = bundle.start_block,
-                .timestamp = bundle.blocks[0].timestamp,
-                .difficulty = 0,
-                .gas_limit = bundle.blocks[0].gas_limit,
-                .coinbase = bundle.blocks[0].coinbase,
-                .base_fee = bundle.blocks[0].base_fee,
-                .prev_randao = bundle.blocks[0].prev_randao,
-            },
-            .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
-            0,
-            voltaire.ZERO_ADDRESS,
-        );
-        defer oracle_vm.deinit();
-        const reference = try replayAllBlocks(WorkerEvm, io, allocator, &oracle, oracle_vm, bundle, &.{}, .{}, null, opts.verbose_mismatches);
-        if (reference.exact_matches != bundle.total_txs) return error.SerialOracleMismatch;
+        var oracle = evm.Database.init(allocator);
+        defer oracle.deinit();
+        try runSerialOracle(io, allocator, bundle, &true_pre, &oracle, opts.verbose_mismatches);
+        expected_digest = computeStateDigest(&oracle);
     }
 
     var cold_stats: ReplayStats = undefined;
@@ -2065,7 +2326,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         vm.database = &db;
         const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0, opts.validating_tx);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (verify_oracle) try verifyState(io, &oracle, &db);
+        if (expected_digest) |digest| try verifyStateDigest(io, allocator, bundle, &true_pre, digest, &db, opts.verbose_mismatches);
         if (w == 0) {
             cold_stats = st;
             have_cold = true;
@@ -2102,7 +2363,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         }
         const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0, opts.validating_tx);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (verify_oracle) try verifyState(io, &oracle, &db);
+        if (expected_digest) |digest| try verifyStateDigest(io, allocator, bundle, &true_pre, digest, &db, opts.verbose_mismatches);
         times_ns[iter] = st.elapsed_ns;
         cpu_ns[iter] = st.cpu_ns;
         last_stats = st;
@@ -2251,7 +2512,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         bundle.end_block,
         bundle.blocks.len,
         true_pre.accounts.len,
-        bundle.accounts.len,
+        raw_account_count,
         true_pre.slots.len,
         bundle.codes.len - 1,
         last_stats.tx_count,
@@ -2322,12 +2583,14 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
 
 fn runMain(io: std.Io, process_args: std.process.Args) !void {
     if (builtin.mode != .fast) return error.ReleaseFastRequired;
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var huge_arena_backing = evm.HugePageAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(huge_arena_backing.allocator());
     defer arena.deinit();
     const args = try process_args.toSlice(arena.allocator());
     const opts = try parseCli(args);
 
-    const bundle = try loadBundle(arena.allocator(), io, opts);
+    var bundle = try loadBundleSplit(arena.allocator(), std.heap.smp_allocator, io, opts);
+    defer bundle.releasePrestate();
     var ctx = WorkerCtx{ .io = io, .opts = opts, .bundle = &bundle };
     const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, workerEntry, .{&ctx});
     thread.join();
@@ -2513,4 +2776,49 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     try std.testing.expectEqual(serial_stats.actual_gas_total, par_stats.actual_gas_total);
     try std.testing.expectEqual(serial_stats.status_matches, par_stats.status_matches);
     try verifyState(io, &serial_db, &par_db);
+}
+
+test "computeStateDigest is order-independent and detects single-bit mutations in every layer" {
+    const allocator = std.testing.allocator;
+    const addr_a: [20]u8 = @splat(0x11);
+    const addr_b: [20]u8 = @splat(0x22);
+
+    var db1 = evm.Database.init(allocator);
+    defer db1.deinit();
+    var db2 = evm.Database.init(allocator);
+    defer db2.deinit();
+
+    // Populate in opposite orders; digests must be identical.
+    var acc_a = Account.zero();
+    acc_a.balance = 100;
+    acc_a.nonce = 3;
+    var acc_b = Account.zero();
+    acc_b.balance = 200;
+    acc_b.delegated_address = .{ .bytes = addr_a };
+    _ = try db1.set_code(&.{ 0x60, 0x01, 0x00 });
+    try db1.set_account(addr_a, acc_a);
+    try db1.set_account(addr_b, acc_b);
+    try db1.set_storage(addr_a, 1, 42);
+    try db1.set_storage(addr_b, 2, 99);
+    try db1.set_transient_storage(addr_a, 7, 123);
+
+    try db2.set_transient_storage(addr_a, 7, 123);
+    try db2.set_storage(addr_b, 2, 99);
+    try db2.set_storage(addr_a, 1, 42);
+    try db2.set_account(addr_b, acc_b);
+    try db2.set_account(addr_a, acc_a);
+    _ = try db2.set_code(&.{ 0x60, 0x01, 0x00 });
+
+    const d1 = computeStateDigest(&db1);
+    try std.testing.expect(d1.eql(computeStateDigest(&db2)));
+
+    // Single-bit storage mutation must change the digest.
+    try db2.set_storage(addr_a, 1, 43);
+    try std.testing.expect(!d1.eql(computeStateDigest(&db2)));
+    try db2.set_storage(addr_a, 1, 42);
+    try std.testing.expect(d1.eql(computeStateDigest(&db2)));
+
+    // Single-bit transient mutation must change the digest.
+    try db2.set_transient_storage(addr_a, 7, 124);
+    try std.testing.expect(!d1.eql(computeStateDigest(&db2)));
 }

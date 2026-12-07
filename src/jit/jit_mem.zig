@@ -59,16 +59,26 @@ const slab_size: usize = 2 * 1024 * 1024;
 const slab_slot_align: usize = 64;
 /// Programs larger than this map their own pages directly.
 const max_slab_code: usize = 512 * 1024;
+/// Cap on open Linux `memfd` descriptors kept across retired slabs for
+/// `FALLOC_FL_PUNCH_HOLE` reclamation so heavy churn cannot exhaust `RLIMIT_NOFILE`.
+const max_open_slab_fds: u32 = 512;
+const falloc_fl_keep_size: u32 = 0x01;
+const falloc_fl_punch_hole: u32 = 0x02;
+var open_slab_fds: std.atomic.Value(u32) = .init(0);
 
 /// A reference-counted executable slab shared by small compiled programs.
 /// On macOS AArch64, `bytes` is a single `MAP_JIT` RWX mapping guarded by
 /// `pthread_jit_write_protect_np`. On Linux, `bytes` is the RX mapping and
 /// `write_bytes` is the twin RW mapping over the same anonymous `memfd`
 /// (strict W^X without per-contract `mmap`/`mprotect` TLB shootdowns).
+/// Keeping `fd` (up to `max_open_slab_fds`) lets evicted slots punch out their
+/// interior whole pages via `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`
+/// even after `retire()` has unmapped `write_bytes`.
 pub const ExecSlab = struct {
     allocator: std.mem.Allocator,
     bytes: []align(std.heap.page_size_min) u8,
     write_bytes: ?[]align(std.heap.page_size_min) u8 = null,
+    fd: std.posix.fd_t = -1,
     used: usize = 0,
     live: usize = 0,
     retired: bool = false,
@@ -78,8 +88,34 @@ pub const ExecSlab = struct {
         invariant.assert(self.retired, "ExecSlab destroy: active slab destroyed before retire");
         if (self.write_bytes) |rw| std.posix.munmap(rw);
         std.posix.munmap(self.bytes);
+        if (comptime is_linux) {
+            if (self.fd >= 0) {
+                _ = std.posix.system.close(self.fd);
+                _ = open_slab_fds.fetchSub(1, .monotonic);
+            }
+        }
         const alloc = self.allocator;
         alloc.destroy(self);
+    }
+
+    /// Returns whole 4 KiB pages strictly inside an evicted slab slot back to
+    /// Linux shmem while keeping strict W^X (`write_bytes` remains unmapped).
+    fn reclaimSlot(self: *ExecSlab, slot: []const u8) void {
+        if (comptime !is_linux) return;
+        if (self.fd < 0) return;
+        const page = std.heap.pageSize();
+        const base = @intFromPtr(self.bytes.ptr);
+        const start = @intFromPtr(slot.ptr) - base;
+        const end = start + slot.len;
+        const p_start = std.mem.alignForward(usize, start, page);
+        const p_end = end & ~(page - 1);
+        if (p_end <= p_start) return;
+        _ = std.os.linux.fallocate(
+            self.fd,
+            falloc_fl_punch_hole | falloc_fl_keep_size,
+            @intCast(p_start),
+            @intCast(p_end - p_start),
+        );
     }
 
     fn release(self: *ExecSlab) void {
@@ -140,7 +176,10 @@ pub const ExecPool = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            defer _ = std.posix.system.close(fd);
+            var keep_fd = false;
+            defer if (!keep_fd) {
+                _ = std.posix.system.close(fd);
+            };
             const trunc_rc = std.os.linux.ftruncate(fd, @intCast(len));
             if (std.os.linux.errno(trunc_rc) != .SUCCESS) return null;
             const rw = try std.posix.mmap(
@@ -162,7 +201,14 @@ pub const ExecPool = struct {
             );
             errdefer std.posix.munmap(rx);
             const fresh = self.allocator.create(ExecSlab) catch return error.OutOfMemory;
-            fresh.* = .{ .allocator = self.allocator, .bytes = rx, .write_bytes = rw };
+            var slab_fd: std.posix.fd_t = -1;
+            if (open_slab_fds.fetchAdd(1, .monotonic) < max_open_slab_fds) {
+                slab_fd = fd;
+                keep_fd = true;
+            } else {
+                _ = open_slab_fds.fetchSub(1, .monotonic);
+            }
+            fresh.* = .{ .allocator = self.allocator, .bytes = rx, .write_bytes = rw, .fd = slab_fd };
             return fresh;
         }
         return null;
@@ -258,6 +304,7 @@ pub const ExecMemory = struct {
         if (self.bytes.len == 0) return;
         invariant.assert(self.code_len <= self.bytes.len, "ExecMemory deinit: code_len exceeds mapped bytes");
         if (self.slab) |slab| {
+            if (!(slab.live == 1 and slab.retired)) slab.reclaimSlot(self.bytes);
             slab.release();
             self.slab = null;
         } else {
@@ -379,4 +426,29 @@ test "ExecPool sub-allocates 64-byte-aligned executable slots and releases clean
     m1.deinit();
     try std.testing.expectEqual(@as(u32, 7), f2());
     m2.deinit();
+}
+
+test "ExecPool reclaims evicted interior pages while preserving surviving neighbor slots" {
+    if (comptime !supported) return;
+    var pool = ExecPool.init(std.testing.allocator);
+    defer pool.deinit();
+
+    // Put a large slot (> 16 KiB) between two small executable functions in the same slab.
+    const small = if (is_aarch64) std.mem.sliceAsBytes(&[_]u32{ 0x52800540, 0xD65F03C0 }) else &[_]u8{ 0xB8, 42, 0, 0, 0, 0xC3 };
+    const filler = try std.testing.allocator.alloc(u8, 32 * 1024);
+    defer std.testing.allocator.free(filler);
+    @memset(filler, 0x90);
+
+    var m_before = try pool.create(small);
+    defer m_before.deinit();
+    var m_mid = try pool.create(filler);
+    var m_after = try pool.create(small);
+    defer m_after.deinit();
+
+    // Freeing the middle slot punches out its whole interior pages without harming neighbors.
+    m_mid.deinit();
+    const f_before: *const fn () callconv(.c) u32 = @ptrFromInt(@intFromPtr(m_before.ptr()));
+    const f_after: *const fn () callconv(.c) u32 = @ptrFromInt(@intFromPtr(m_after.ptr()));
+    try std.testing.expectEqual(@as(u32, 42), f_before());
+    try std.testing.expectEqual(@as(u32, 42), f_after());
 }

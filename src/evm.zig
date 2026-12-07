@@ -4275,6 +4275,8 @@ pub fn Evm(config: EvmConfig) type {
             free_slots: FreeSlots,
             /// Sum of `bytes` over the cached entries.
             bytes: usize,
+            /// Runtime ceiling on retained bytes; defaults to comptime `max_bytes`.
+            byte_limit: usize,
             /// State of the xorshift64 generator that picks eviction probes.
             random_state: u64,
             allocator: std.mem.Allocator,
@@ -4305,6 +4307,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.entries = .empty;
                 self.slots = &.{};
                 self.bytes = 0;
+                self.byte_limit = max_bytes;
                 self.random_state = 0x9E3779B97F4A7C15;
                 self.allocator = allocator;
                 self.slab_pool = SlabPool.init(allocator);
@@ -4542,8 +4545,8 @@ pub fn Evm(config: EvmConfig) type {
 
                 // Keep the cache within its byte budget. An analysis that still does
                 // not fit runs its frame uncached and is freed by `release`.
-                while (self.bytes + bytes > max_bytes) {
-                    if (bytes > max_bytes or !self.evictOne()) return entry;
+                while (self.bytes + bytes > self.byte_limit) {
+                    if (bytes > self.byte_limit or !self.evictOne()) return entry;
                 }
 
                 self.entries.put(self.allocator, hash, entry) catch return error.AllocationError;
@@ -4592,6 +4595,9 @@ pub fn Evm(config: EvmConfig) type {
                 self.free_slots.take(slot);
                 self.bytes += bytes;
                 invariant.assert(self.entries.count() <= max_entries, "DispatchCache: entry count exceeds max_entries");
+                while (self.bytes > self.byte_limit) {
+                    if (!self.evictOne()) break;
+                }
                 return entry;
             }
 
@@ -4610,7 +4616,7 @@ pub fn Evm(config: EvmConfig) type {
                     @branchHint(.unlikely);
                     self.bytes = self.bytes - entry.bytes + bytes;
                     entry.bytes = bytes;
-                    while (self.bytes > max_bytes) {
+                    while (self.bytes > self.byte_limit) {
                         if (!self.evictOne()) break;
                     }
                 }

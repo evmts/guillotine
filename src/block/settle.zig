@@ -84,8 +84,12 @@ pub fn apply(self: *const SpeculativeDb, base: *Database) !void {
 }
 
 fn collectSlots(db: *SpeculativeDb, allocator: Allocator, addr: Addr, slots: *std.ArrayList(u256)) Error!void {
-    try slots.appendSlice(allocator, db.base.storage.keysOf(addr));
-    if (db.base.overlay_active) try slots.appendSlice(allocator, db.base.overlay_storage.keysOf(addr));
+    var base_it = db.base.storage.accountIterator(addr);
+    while (base_it.next()) |slot| try slots.append(allocator, slot.key);
+    if (db.base.overlay_active) {
+        var ov_it = db.base.overlay_storage.accountIterator(addr);
+        while (ov_it.next()) |slot| try slots.append(allocator, slot.key);
+    }
     var i: u32 = 0;
     while (i < db.tx_idx) : (i += 1) {
         const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };

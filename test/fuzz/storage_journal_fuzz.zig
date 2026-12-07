@@ -423,13 +423,18 @@ pub fn fuzzSlotStoreAndOverlayDirtiness(_: void, input: []const u8) !void {
             }
             try std.testing.expectEqual(base_non_zero, db.storage.nonZeroCount(a_address));
             try std.testing.expectEqual(visible_non_zero, try db.has_storage(a_address));
-            // The key list names each held slot once.
-            const keys = db.storage.keysOf(a_address);
-            try std.testing.expect(keys.len <= NUM_SLOTS);
-            for (keys, 0..) |key, index| {
-                try std.testing.expect(key < NUM_SLOTS);
-                try std.testing.expect(std.mem.indexOfScalar(u256, keys[0..index], key) == null);
+            // The account chain names each held slot once.
+            var seen_mask: u32 = 0;
+            var key_count: usize = 0;
+            var key_it = db.storage.accountIterator(a_address);
+            while (key_it.next()) |held_slot| {
+                try std.testing.expect(held_slot.key < NUM_SLOTS);
+                const bit: u32 = @as(u32, 1) << @intCast(held_slot.key);
+                try std.testing.expectEqual(@as(u32, 0), seen_mask & bit);
+                seen_mask |= bit;
+                key_count += 1;
             }
+            try std.testing.expect(key_count <= NUM_SLOTS);
         }
         try std.testing.expectEqual(overlay_entries, db.overlay_storage.count());
         // A clean overlay holds nothing; a view that is not active shows nothing.

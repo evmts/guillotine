@@ -100,6 +100,7 @@ const EMPTY_STORAGE_ROOT = [_]u8{
 const slot_store = @import("slot_store.zig");
 const slot_hash = @import("slot_hash.zig");
 const code_pad = @import("code_pad.zig");
+const SlabPool = @import("../internal/slab_pool.zig").SlabPool;
 const slot_key = @import("slot_key.zig");
 const undo = @import("undo_log.zig");
 const SlotKey = slot_store.SlotKey;
@@ -128,6 +129,7 @@ pub const Database = struct {
     storage: SlotStore,
     transient_storage: TransientMap,
     code_storage: CodeMap,
+    code_pool: SlabPool,
     /// Open snapshots, oldest first. Each one is a position in `undo_log`.
     snapshots: std.ArrayList(Snapshot),
     /// Previous values of every write made while a snapshot is open, oldest first.
@@ -241,6 +243,8 @@ pub const Database = struct {
     /// `code_pad.free`), so Tier 0 dispatch and PUSH decoding omit their
     /// `pc < code_end` bounds checks without copying.
     pub const code_has_stop_sentinel = true;
+    /// Trailing zero bytes required past the end of every stored or borrowed code slice.
+    pub const code_pad_len: usize = code_pad.len;
 
     const CodeMap = std.HashMap([32]u8, [:0]const u8, CodeHashContext, std.hash_map.default_max_load_percentage);
 
@@ -386,6 +390,7 @@ pub const Database = struct {
             .storage = SlotStore.init(allocator),
             .transient_storage = TransientMap.init(allocator),
             .code_storage = CodeMap.init(allocator),
+            .code_pool = SlabPool.init(allocator),
             .snapshots = .empty,
             .undo_log = .empty,
             .delegation_targets = std.HashMap([32]u8, [20]u8, CodeHashContext, load).init(allocator),
@@ -555,9 +560,8 @@ pub const Database = struct {
         self.transient_storage.deinit();
         self.delegation_targets.deinit();
 
-        // Free all allocated code before deinitializing the hashmap
-        self.freeAllCodeInMap(&self.code_storage);
         self.code_storage.deinit();
+        self.code_pool.deinit();
 
         self.snapshots.deinit(self.allocator);
         self.undo_log.deinit(self.allocator);
@@ -961,7 +965,7 @@ pub const Database = struct {
                 }
             },
             .code => |e| switch (e.layer) {
-                .base => if (self.code_storage.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
+                .base => if (self.code_storage.fetchRemove(e.hash)) |removed| code_pad.free(self.code_pool.allocator(), removed.value),
                 .overlay => if (self.overlay_code.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
             },
         }
@@ -1270,10 +1274,11 @@ pub const Database = struct {
         // Hide every non-zero base slot the overlay does not already cover. The
         // writes change only the overlay, so the base key slice stays valid.
         if (self.storage.nonZeroCount(address) == 0) return;
-        for (self.storage.keysOf(address)) |key| {
-            const storage_key = StorageKey{ .address = address, .key = key };
+        var it = self.storage.accountIterator(address);
+        while (it.next()) |slot| {
+            if (slot.value == 0) continue;
+            const storage_key = StorageKey{ .address = address, .key = slot.key };
             const hash = storage_key.hash();
-            if ((self.storage.getHashed(storage_key, hash) orelse 0) == 0) continue;
             if (self.overlay_storage.getHashed(storage_key, hash) != null) continue;
             try self.writeSlot(&self.overlay_storage, .overlay, storage_key, hash, 0);
         }
@@ -1287,11 +1292,11 @@ pub const Database = struct {
     /// address without non-zero slots costs one index lookup.
     fn zeroSlots(self: *Database, store: *SlotStore, layer: Layer, address: [20]u8) Error!void {
         if (store.nonZeroCount(address) == 0) return;
-        for (store.keysOf(address)) |key| {
-            const storage_key = StorageKey{ .address = address, .key = key };
-            const hash = storage_key.hash();
-            if ((store.getHashed(storage_key, hash) orelse 0) == 0) continue;
-            try self.writeSlot(store, layer, storage_key, hash, 0);
+        var it = store.accountIterator(address);
+        while (it.next()) |slot| {
+            if (slot.value == 0) continue;
+            const storage_key = StorageKey{ .address = address, .key = slot.key };
+            try self.writeSlot(store, layer, storage_key, storage_key.hash(), 0);
         }
     }
 
@@ -1302,10 +1307,10 @@ pub const Database = struct {
         if (!self.overlay_active or !self.overlay_dirty.storage) return base_count != 0;
         if (self.overlay_storage.nonZeroCount(address) != 0) return true;
         if (base_count == 0) return false;
-        for (self.storage.keysOf(address)) |key| {
-            const storage_key = StorageKey{ .address = address, .key = key };
-            if ((self.storage.get(storage_key) orelse 0) == 0) continue;
-            if (self.overlay_storage.get(storage_key) == null) return true;
+        var it = self.storage.accountIterator(address);
+        while (it.next()) |slot| {
+            if (slot.value == 0) continue;
+            if (self.overlay_storage.get(.{ .address = address, .key = slot.key }) == null) return true;
         }
         return false;
     }
@@ -1639,6 +1644,26 @@ pub const Database = struct {
         return &.{};
     }
 
+    /// Register an immutable, caller-owned bytecode slice that already carries
+    /// `code_pad_len` trailing zero bytes and outlives `self`. Refused while an
+    /// overlay or snapshot is open so neither rollback nor `code_pool.deinit`
+    /// can ever free the borrowed slice.
+    pub fn set_code_borrowed_hashed(self: *Database, hash: [32]u8, code: [:0]const u8) Error!void {
+        if (self.overlay_active or self.recording()) return Error.WriteProtection;
+        errdefer self.noteAllocationFailure();
+        if (delegationTarget(code)) |target| try self.delegation_targets.put(hash, target);
+        if (self.code_storage.contains(hash)) return;
+        try self.code_storage.put(hash, code);
+    }
+
+    /// Hash and register an immutable, caller-owned padded bytecode slice.
+    pub fn set_code_borrowed(self: *Database, code: [:0]const u8) Error![32]u8 {
+        var hash: [32]u8 = undefined;
+        keccak_fast.keccak256Bytes(code, &hash);
+        try self.set_code_borrowed_hashed(hash, code);
+        return hash;
+    }
+
     /// Store contract code and return its hash. Designator code (EIP-7702) is also
     /// registered, so `set_account` stores an account that names it as a delegated EOA.
     pub fn set_code(self: *Database, code: []const u8) Error![32]u8 {
@@ -1664,8 +1689,9 @@ pub const Database = struct {
         try self.reserveUndo(.code);
 
         // Copy the code with its zero pad, which Tier 0 reads past the last opcode.
-        const code_copy = code_pad.alloc(self.allocator, code) catch return Error.OutOfMemory;
-        errdefer code_pad.free(self.allocator, code_copy);
+        const code_alloc = if (self.overlay_active) self.allocator else self.code_pool.allocator();
+        const code_copy = code_pad.alloc(code_alloc, code) catch return Error.OutOfMemory;
+        errdefer code_pad.free(code_alloc, code_copy);
 
         if (self.overlay_active) {
             self.overlay_dirty.code = true;
@@ -4748,4 +4774,31 @@ test "TransientInlineStore SoA packs tags into one 64B cache line, handles swap-
     for (4..8) |i| {
         try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr_b, i + 1));
     }
+}
+
+test "Database set_code_borrowed registers padded code without copying and refuses inside snapshots/overlays" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+
+    const raw = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    var padded: [raw.len + Database.code_pad_len]u8 = @splat(0);
+    @memcpy(padded[0..raw.len], &raw);
+    const slice: [:0]const u8 = padded[0..raw.len :0];
+
+    const hash = try db.set_code_borrowed(slice);
+    const fetched = try db.get_code(hash);
+    try testing.expectEqual(@intFromPtr(slice.ptr), @intFromPtr(fetched.ptr));
+    try testing.expectEqualSlices(u8, &raw, fetched);
+    // Subsequent set_code for identical bytes deduplicates without allocating in code_pool.
+    const dup_hash = try db.set_code(&raw);
+    try testing.expectEqual(hash, dup_hash);
+    try testing.expect(db.code_pool.slabs == null);
+
+    // Refused while a snapshot or ephemeral view is open.
+    const snap = try db.create_snapshot();
+    try testing.expectError(Database.Error.WriteProtection, db.set_code_borrowed(slice));
+    try db.commit_snapshot(snap);
+    try db.begin_ephemeral_view();
+    try testing.expectError(Database.Error.WriteProtection, db.set_code_borrowed(slice));
+    db.discard_ephemeral_view();
 }

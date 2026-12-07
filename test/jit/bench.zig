@@ -273,9 +273,12 @@ test "benchmark programs have the requested shape and size" {
             const emitted = (try Current.emit(counting.allocator(), code)).?;
             try std.testing.expectEqual(@as(usize, 0), counting.live);
             try std.testing.expect(counting.peak >= emitted.native + emitted.table);
-            // Only the dynamic shape pays for a runtime jump table.
-            const want_table: usize = if (shape == .dynamic_jump) 4 * code.len else 0;
-            try std.testing.expectEqual(want_table, emitted.table);
+            // Only the dynamic shape pays for a runtime jump table (sparse hash or dense <= 4 * code.len).
+            if (shape == .dynamic_jump) {
+                try std.testing.expect(emitted.table > 0 and emitted.table <= 4 * code.len);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), emitted.table);
+            }
         }
     }
 }

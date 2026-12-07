@@ -588,13 +588,28 @@ test "AsyncCompiler handles OOM on submit and deinit with undrained results with
         const pool = try AsyncCompiler.init(failing.allocator(), 1, 8);
         defer pool.deinit();
         // Force immediate OOM on the very next allocation (`dupe` or `ensureUnusedCapacity`).
+        // Retry if the freshly-spawned worker briefly holds `pool.lock` in `popJob()`.
         failing.fail_index = failing.alloc_index;
         const hash: [32]u8 = @splat(0xEE);
-        try std.testing.expect(!pool.submit(hash, 1, 1, opts, opts_bits, 1, &code));
-        try std.testing.expect(pool.submit_failures.load(.acquire) >= 1);
+        for (0..1_000_000) |_| {
+            try std.testing.expect(!pool.submit(hash, 1, 1, opts, opts_bits, 1, &code));
+            if (pool.submit_failures.load(.acquire) >= 1) break;
+            std.atomic.spinLoopHint();
+        }
+        const fails_after_oom = pool.submit_failures.load(.acquire);
+        try std.testing.expect(fails_after_oom >= 1);
         // Restore allocation and verify the pool remains healthy and drains cleanly.
         failing.fail_index = std.math.maxInt(usize);
-        try std.testing.expect(pool.submit(hash, 2, 2, opts, opts_bits, 1, &code));
+        var submitted = false;
+        for (0..1_000_000) |_| {
+            if (pool.submit(hash, 2, 2, opts, opts_bits, 1, &code)) {
+                submitted = true;
+                break;
+            }
+            try std.testing.expectEqual(fails_after_oom, pool.submit_failures.load(.acquire));
+            std.atomic.spinLoopHint();
+        }
+        try std.testing.expect(submitted);
         pool.waitIdle();
         var results: std.ArrayList(Result) = .empty;
         defer {

@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/slot_store.zig:303 (restore)
+;; --- src/storage/slot_store.zig:554 (restore)
 ;;   |     pub fn restore(self: *SlotStore, key: SlotKey, previous: ?u256) void {
 ;;   |         self.restoreHashed(key, key.hash(), previous);
 ;;   |     }

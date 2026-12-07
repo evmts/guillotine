@@ -10,10 +10,10 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/frame/block_schedule.zig:279 (reserveBucket)
+;; --- src/frame/block_schedule.zig:313 (reserveBucket)
 ;;   |         fn reserveBucket(self: *Self) Error!void {
 ;;   |             if ((@as(usize, self.ready) + 1) * 2 <= self.buckets.len) return;
-;;   |             const initial: usize = if (self.code_len >= 4096) 64 else if (self.code_len >= 1024) 32 else 16;
+;;   |             const initial: usize = 16;
 ;;   |             const doubled = std.math.mul(usize, self.buckets.len, 2) catch return error.AllocationError;
 ;;   |             const capacity = @max(initial, doubled);
 ;;   |             if (capacity > (@as(usize, 1) << 31)) return error.AllocationError;
@@ -32,7 +32,7 @@
 ;;   |             self.buckets = grown;
 ;;   |             self.shift = shift;
 ;;   |         }
-;; --- src/frame/block_schedule.zig:262 (insertAssumeCapacity)
+;; --- src/frame/block_schedule.zig:296 (insertAssumeCapacity)
 ;;   |         fn insertAssumeCapacity(buckets: []Bucket, shift: u5, entry: Bucket) void {
 ;;   |             const mask = buckets.len - 1;
 ;;   |             var index: usize = @intCast((entry.pc *% hash_mult) >> shift);

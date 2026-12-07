@@ -1,14 +1,20 @@
 //! Refcounted geometric bump-slab allocator for long-lived cache objects.
 //!
 //! Avoids per-allocation allocator overhead and 64 KiB aligned slab trimming in
-//! `std.heap.SmpAllocator` when populating `DispatchCache` schedules, while
-//! freeing retired slabs back to the backing allocator as soon as all live
-//! entries in a slab are evicted or destroyed.
+//! `std.heap.SmpAllocator` when populating `DispatchCache` schedules and
+//! `Database` contract code, while freeing retired slabs back to the backing
+//! allocator as soon as all live entries in a slab are evicted or destroyed.
 //!
 //! Slabs grow geometrically from 32 KiB to 2 MiB. A full-size slab is exactly
 //! one transparent huge page, so a backing `HugePageAllocator`
-//! (`huge_page_allocator.zig`) places the schedules of a large cache on 2 MiB
-//! pages; small caches never reach that size and stay on base pages.
+//! (`huge_page_allocator.zig`) places the allocations of a large pool on 2 MiB
+//! pages; small pools never reach that size and stay on base pages.
+//!
+//! Freed allocations at a slab tail rewind the bump pointer immediately. Freed
+//! interior allocations between 48 B and 64 KiB are linked into exact
+//! `2^k`/`3*2^(k-1)` size-class free bins (and into a per-slab list so an empty
+//! slab unlinks all its pooled blocks before being reset or returned to the
+//! backing allocator).
 const std = @import("std");
 const invariant = @import("invariant.zig");
 
@@ -20,10 +26,27 @@ pub const SlabPool = struct {
     const header_align = @alignOf(usize);
     const tag_size = @sizeOf(*Slab);
     const slab_header_len = std.mem.alignForward(usize, @sizeOf(Slab), @alignOf(*Slab));
+    const min_pooled_len: usize = 48;
+    const max_pooled_len: usize = 64 * 1024;
+    const num_bins: usize = 22;
+    const bin_scan_limit: usize = 4;
+
+    const FreeNode = struct {
+        prev_bin: ?*FreeNode,
+        next_bin: ?*FreeNode,
+        prev_slab: ?*FreeNode,
+        next_slab: ?*FreeNode,
+        bin: u8,
+    };
+
+    comptime {
+        if (@sizeOf(FreeNode) > min_pooled_len) @compileError("FreeNode exceeds min_pooled_len");
+    }
 
     const Slab = struct {
         prev: ?*Slab = null,
         next: ?*Slab = null,
+        pooled: ?*FreeNode = null,
         mem: []align(header_align) u8,
         offset: usize,
         live: usize,
@@ -33,6 +56,8 @@ pub const SlabPool = struct {
     slabs: ?*Slab = null,
     current: ?*Slab = null,
     next_slab_size: usize = initial_slab_size,
+    free_bins: [num_bins]?*FreeNode = @splat(null),
+    free_mask: u32 = 0,
 
     pub fn init(backing: std.mem.Allocator) Self {
         return .{ .backing = backing };
@@ -49,6 +74,8 @@ pub const SlabPool = struct {
         self.slabs = null;
         self.current = null;
         self.next_slab_size = initial_slab_size;
+        self.free_bins = @splat(null);
+        self.free_mask = 0;
     }
 
     pub fn allocator(self: *Self) std.mem.Allocator {
@@ -81,6 +108,100 @@ pub const SlabPool = struct {
         return sum & ~mask;
     }
 
+    inline fn freeBin(len: usize) ?u5 {
+        if (len < min_pooled_len or len > max_pooled_len) return null;
+        const bit: usize = (@bitSizeOf(usize) - 1) - @clz(len);
+        const half: usize = @as(usize, 3) << @intCast(bit - 1);
+        const idx: usize = (bit - 5) * 2 + @intFromBool(len >= half) - 1;
+        return @intCast(idx);
+    }
+
+    inline fn allocBin(len: usize) ?u5 {
+        if (len < 32 or len > max_pooled_len) return null;
+        if (len <= min_pooled_len) return 0;
+        const lower = freeBin(len - 1) orelse return null;
+        return lower + 1;
+    }
+
+    fn binSize(bin: u5) usize {
+        const b: usize = bin;
+        return if ((b & 1) == 0)
+            @as(usize, 3) << @intCast((b >> 1) + 4)
+        else
+            @as(usize, 2) << @intCast((b >> 1) + 5);
+    }
+
+    fn pushBin(self: *Self, slab: *Slab, ptr: [*]u8, bin: u5) void {
+        const node: *FreeNode = @ptrCast(@alignCast(ptr));
+        const bin_head = self.free_bins[bin];
+        const slab_head = slab.pooled;
+        node.* = .{
+            .prev_bin = null,
+            .next_bin = bin_head,
+            .prev_slab = null,
+            .next_slab = slab_head,
+            .bin = bin,
+        };
+        if (bin_head) |h| h.prev_bin = node;
+        self.free_bins[bin] = node;
+        self.free_mask |= @as(u32, 1) << bin;
+        if (slab_head) |h| h.prev_slab = node;
+        slab.pooled = node;
+    }
+
+    fn unlinkNode(self: *Self, slab: *Slab, node: *FreeNode) void {
+        const bin: u5 = @intCast(node.bin);
+        if (node.prev_bin) |p| p.next_bin = node.next_bin else self.free_bins[bin] = node.next_bin;
+        if (node.next_bin) |n| n.prev_bin = node.prev_bin;
+        if (self.free_bins[bin] == null) self.free_mask &= ~(@as(u32, 1) << bin);
+        if (node.prev_slab) |p| p.next_slab = node.next_slab else slab.pooled = node.next_slab;
+        if (node.next_slab) |n| n.prev_slab = node.prev_slab;
+    }
+
+    fn unlinkSlabPooled(self: *Self, slab: *Slab) void {
+        var cur = slab.pooled;
+        while (cur) |node| {
+            const next = node.next_slab;
+            const bin: u5 = @intCast(node.bin);
+            if (node.prev_bin) |p| p.next_bin = node.next_bin else self.free_bins[bin] = node.next_bin;
+            if (node.next_bin) |n| n.prev_bin = node.prev_bin;
+            if (self.free_bins[bin] == null) self.free_mask &= ~(@as(u32, 1) << bin);
+            cur = next;
+        }
+        slab.pooled = null;
+    }
+
+    fn popFromBin(self: *Self, bin: u5, align_mask: usize) ?[*]u8 {
+        var cur = self.free_bins[bin];
+        var scanned: usize = 0;
+        while (cur) |node| : (scanned += 1) {
+            if ((@intFromPtr(node) & align_mask) == 0) {
+                const ptr: [*]u8 = @ptrCast(node);
+                const slab = slabOf(ptr);
+                self.unlinkNode(slab, node);
+                slab.live += 1;
+                return ptr;
+            }
+            if (scanned + 1 >= bin_scan_limit) return null;
+            cur = node.next_bin;
+        }
+        return null;
+    }
+
+    fn tryPopBin(self: *Self, len: usize, eff_align: usize) ?[*]u8 {
+        const bin = allocBin(len) orelse return null;
+        const avail = self.free_mask & (@as(u32, 0b11) << bin);
+        if (avail == 0) return null;
+        const align_mask = eff_align - 1;
+        if ((avail & (@as(u32, 1) << bin)) != 0) {
+            if (self.popFromBin(bin, align_mask)) |ptr| return ptr;
+        }
+        if (bin + 1 < num_bins and (avail & (@as(u32, 1) << (bin + 1))) != 0) {
+            if (self.popFromBin(bin + 1, align_mask)) |ptr| return ptr;
+        }
+        return null;
+    }
+
     inline fn tryBump(slab: *Slab, len: usize, eff_align: usize) ?[*]u8 {
         const base = @intFromPtr(slab.mem.ptr);
         const cur, const ov0 = @addWithOverflow(base, slab.offset);
@@ -111,6 +232,7 @@ pub const SlabPool = struct {
         slab.* = .{
             .prev = null,
             .next = self.slabs,
+            .pooled = null,
             .mem = mem,
             .offset = slab_header_len,
             .live = 0,
@@ -125,11 +247,9 @@ pub const SlabPool = struct {
         if (self.slabs) |head| head.prev = slab;
         self.slabs = slab;
         if (!dedicated) {
-            // An empty slab is freed when its last allocation is, unless it is
-            // `current`. Once it stops being `current` nothing would free it
-            // before `deinit`, so release it here.
             if (self.current) |old| {
                 if (old.live == 0) {
+                    self.unlinkSlabPooled(old);
                     if (old.prev) |prev| prev.next = old.next else self.slabs = old.next;
                     if (old.next) |next| next.prev = old.prev;
                     self.backing.free(old.mem);
@@ -147,6 +267,9 @@ pub const SlabPool = struct {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const eff_align = @max(alignment.toByteUnits(), @alignOf(*Slab));
         if (len == 0) return @ptrFromInt(eff_align);
+        if (self.free_mask != 0) {
+            if (self.tryPopBin(len, eff_align)) |ptr| return ptr;
+        }
         if (self.current) |cur| {
             if (tryBump(cur, len, eff_align)) |ptr| return ptr;
         }
@@ -184,14 +307,24 @@ pub const SlabPool = struct {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const slab = slabOf(memory.ptr);
         slab.live -= 1;
-        if (slab.live != 0) return;
-        if (slab == self.current) {
-            slab.offset = slab_header_len;
+        if (slab.live == 0) {
+            self.unlinkSlabPooled(slab);
+            if (slab == self.current) {
+                slab.offset = slab_header_len;
+                return;
+            }
+            if (slab.prev) |prev| prev.next = slab.next else self.slabs = slab.next;
+            if (slab.next) |next| next.prev = slab.prev;
+            self.backing.free(slab.mem);
             return;
         }
-        if (slab.prev) |prev| prev.next = slab.next else self.slabs = slab.next;
-        if (slab.next) |next| next.prev = slab.prev;
-        self.backing.free(slab.mem);
+        const base = @intFromPtr(slab.mem.ptr);
+        const start = @intFromPtr(memory.ptr);
+        if (start + memory.len == base + slab.offset) {
+            slab.offset = (start - tag_size) - base;
+            return;
+        }
+        if (freeBin(memory.len)) |bin| self.pushBin(slab, memory.ptr, bin);
     }
 };
 
@@ -200,7 +333,6 @@ test "SlabPool allocates, aligns, resizes, reclaims retired slabs, and deinitial
     defer pool.deinit();
     const a = pool.allocator();
 
-    // Small aligned allocations across multiple slabs.
     var blocks = std.ArrayList([]align(32) u8).empty;
     defer blocks.deinit(std.testing.allocator);
     for (0..40) |i| {
@@ -212,12 +344,10 @@ test "SlabPool allocates, aligns, resizes, reclaims retired slabs, and deinitial
     try std.testing.expect(pool.slabs != null);
     try std.testing.expect(pool.slabs.?.next != null);
 
-    // Dedicated oversized allocation reclaims immediately on free.
     const big = try a.alloc(u8, 1200 * 1024);
     @memset(big, 0xAB);
     a.free(big);
 
-    // Freeing all earlier allocations frees retired slabs and resets current.
     for (blocks.items, 0..) |slice, i| {
         try std.testing.expectEqual(@as(u8, @truncate(i)), slice[0]);
         a.free(slice);
@@ -226,6 +356,7 @@ test "SlabPool allocates, aligns, resizes, reclaims retired slabs, and deinitial
     try std.testing.expectEqual(@as(usize, 0), pool.current.?.live);
     try std.testing.expect(pool.slabs == pool.current);
     try std.testing.expect(pool.current.?.next == null);
+    try std.testing.expectEqual(@as(u32, 0), pool.free_mask);
 }
 
 test "SlabPool handles zero-length alloc/resize/realloc and overflow cleanly" {
@@ -246,7 +377,6 @@ test "SlabPool handles zero-length alloc/resize/realloc and overflow cleanly" {
     try std.testing.expectEqual(@as(usize, 0), pool.current.?.live);
     a.free(shrunk);
 
-    // Extreme lengths near maxInt(usize) must return OutOfMemory, never overflow/panic.
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize)));
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize) - 64));
 }
@@ -256,11 +386,9 @@ test "SlabPool in-place tail resize, non-tail shrink/reject, remap, 64B align, a
     defer pool.deinit();
     const a = pool.allocator();
 
-    // 64-byte alignment check.
     const aligned64 = try a.alignedAlloc(u8, .fromByteUnits(64), 128);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(aligned64.ptr) % 64);
 
-    // Tail allocation can grow and shrink in place via resize & remap.
     const tail = try a.alloc(u8, 64);
     @memset(tail, 0x55);
     try std.testing.expect(a.resize(tail, 192));
@@ -270,7 +398,6 @@ test "SlabPool in-place tail resize, non-tail shrink/reject, remap, 64B align, a
     try std.testing.expectEqual(@intFromPtr(tail.ptr), @intFromPtr(remapped.ptr));
     try std.testing.expectEqual(@as(u8, 0x55), remapped[0]);
 
-    // Non-tail allocation can shrink in place but must refuse in-place grow.
     try std.testing.expect(a.resize(aligned64, 64));
     try std.testing.expect(!a.resize(aligned64[0..64], 256));
     try std.testing.expect(a.remap(aligned64[0..64], 256) == null);
@@ -278,7 +405,6 @@ test "SlabPool in-place tail resize, non-tail shrink/reject, remap, 64B align, a
     a.free(remapped);
     a.free(aligned64[0..64]);
 
-    // Backing allocator OOM returns OutOfMemory cleanly with zero leaks.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var oom_pool = SlabPool.init(failing.allocator());
     defer oom_pool.deinit();
@@ -290,7 +416,6 @@ test "SlabPool frees an empty current slab when a larger request replaces it" {
     defer pool.deinit();
     const a = pool.allocator();
 
-    // The first slab is 32 KiB. Empty it, then ask for more than it holds.
     const first = try a.alloc(u8, 1024);
     const first_slab = pool.current.?;
     a.free(first);
@@ -299,17 +424,67 @@ test "SlabPool frees an empty current slab when a larger request replaces it" {
     const second = try a.alloc(u8, 48 * 1024);
     defer a.free(second);
     @memset(second, 0xCD);
-    // Only the slab that serves `second` is left: the empty one was released
-    // instead of staying linked until `deinit`.
     try std.testing.expect(pool.current.? == pool.slabs.?);
     try std.testing.expect(pool.slabs.?.next == null);
     try std.testing.expectEqual(@as(usize, 1), pool.current.?.live);
 
-    // A current slab that still holds a live allocation is kept when replaced.
     const third = try a.alloc(u8, 100 * 1024);
     defer a.free(third);
     try std.testing.expect(pool.slabs.?.next != null);
     try std.testing.expectEqual(@as(u8, 0xCD), second[second.len - 1]);
+}
+
+test "SlabPool tail-rewinds and recycles interior frees without dangling pointers" {
+    for (0..65538) |n| {
+        if (SlabPool.freeBin(n)) |b| {
+            try std.testing.expect(SlabPool.binSize(b) <= n);
+            if (b + 1 < SlabPool.num_bins) try std.testing.expect(n < SlabPool.binSize(b + 1));
+        }
+        if (SlabPool.allocBin(n)) |b| {
+            try std.testing.expect(SlabPool.binSize(b) >= n);
+            if (b > 0) try std.testing.expect(SlabPool.binSize(b - 1) < n);
+        }
+    }
+
+    var pool = SlabPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    const anchor = try a.alloc(u8, 128);
+    const off_after_anchor = pool.current.?.offset;
+    for (0..32) |_| {
+        const tmp = try a.alloc(u8, 1024);
+        @memset(tmp, 0xAA);
+        a.free(tmp);
+    }
+    try std.testing.expectEqual(off_after_anchor, pool.current.?.offset);
+    try std.testing.expectEqual(@as(u32, 0), pool.free_mask);
+
+    const mid = try a.alloc(u8, 1024);
+    const tail = try a.alloc(u8, 256);
+    const mid_addr = @intFromPtr(mid.ptr);
+    a.free(mid);
+    try std.testing.expect(pool.free_mask != 0);
+    const reused = try a.alloc(u8, 768);
+    try std.testing.expectEqual(mid_addr, @intFromPtr(reused.ptr));
+    try std.testing.expectEqual(@as(u32, 0), pool.free_mask);
+
+    const unaligned = try a.alloc(u8, 512);
+    const pin = try a.alloc(u8, 64);
+    a.free(unaligned);
+    const high_align = try a.alignedAlloc(u8, .fromByteUnits(64), 512);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(high_align.ptr) % 64);
+
+    const big = try a.alloc(u8, 48 * 1024);
+    defer a.free(big);
+    a.free(reused);
+    a.free(tail);
+    a.free(pin);
+    a.free(high_align);
+    a.free(anchor);
+    try std.testing.expectEqual(@as(u32, 0), pool.free_mask);
+    try std.testing.expect(pool.slabs == pool.current);
+    try std.testing.expect(pool.current.?.next == null);
 }
 
 test "SlabPool full-size slabs are one huge page behind a HugePageAllocator" {
@@ -322,7 +497,6 @@ test "SlabPool full-size slabs are one huge page behind a HugePageAllocator" {
     var blocks = std.ArrayList([]u8).empty;
     defer blocks.deinit(std.testing.allocator);
     defer for (blocks.items) |block| a.free(block);
-    // 6 MiB of 64 KiB blocks walks the geometric growth up to full-size slabs.
     for (0..96) |i| {
         const block = try a.alloc(u8, 64 * 1024);
         @memset(block, @truncate(i));

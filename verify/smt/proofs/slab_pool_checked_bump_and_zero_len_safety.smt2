@@ -9,14 +9,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/internal/slab_pool.zig:77 (alignForwardChecked)
+;; --- src/internal/slab_pool.zig:104 (alignForwardChecked)
 ;;   |     inline fn alignForwardChecked(addr: usize, alignment: usize) ?usize {
 ;;   |         const mask = alignment - 1;
 ;;   |         const sum, const ov = @addWithOverflow(addr, mask);
 ;;   |         if (ov != 0) return null;
 ;;   |         return sum & ~mask;
 ;;   |     }
-;; --- src/internal/slab_pool.zig:84 (tryBump)
+;; --- src/internal/slab_pool.zig:205 (tryBump)
 ;;   |     inline fn tryBump(slab: *Slab, len: usize, eff_align: usize) ?[*]u8 {
 ;;   |         const base = @intFromPtr(slab.mem.ptr);
 ;;   |         const cur, const ov0 = @addWithOverflow(base, slab.offset);
@@ -32,18 +32,21 @@
 ;;   |         slab.live += 1;
 ;;   |         return @ptrFromInt(start);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:145 (alloc)
+;; --- src/internal/slab_pool.zig:265 (alloc)
 ;;   |     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
 ;;   |         _ = ra;
 ;;   |         const self: *Self = @ptrCast(@alignCast(ctx));
 ;;   |         const eff_align = @max(alignment.toByteUnits(), @alignOf(*Slab));
 ;;   |         if (len == 0) return @ptrFromInt(eff_align);
+;;   |         if (self.free_mask != 0) {
+;;   |             if (self.tryPopBin(len, eff_align)) |ptr| return ptr;
+;;   |         }
 ;;   |         if (self.current) |cur| {
 ;;   |             if (tryBump(cur, len, eff_align)) |ptr| return ptr;
 ;;   |         }
 ;;   |         return self.allocSlow(len, eff_align);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:156 (resize)
+;; --- src/internal/slab_pool.zig:279 (resize)
 ;;   |     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
 ;;   |         _ = ctx;
 ;;   |         _ = alignment;
@@ -62,7 +65,7 @@
 ;;   |         }
 ;;   |         return new_len <= memory.len;
 ;;   |     }
-;; --- src/internal/slab_pool.zig:180 (free)
+;; --- src/internal/slab_pool.zig:303 (free)
 ;;   |     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
 ;;   |         _ = alignment;
 ;;   |         _ = ra;
@@ -70,14 +73,24 @@
 ;;   |         const self: *Self = @ptrCast(@alignCast(ctx));
 ;;   |         const slab = slabOf(memory.ptr);
 ;;   |         slab.live -= 1;
-;;   |         if (slab.live != 0) return;
-;;   |         if (slab == self.current) {
-;;   |             slab.offset = slab_header_len;
+;;   |         if (slab.live == 0) {
+;;   |             self.unlinkSlabPooled(slab);
+;;   |             if (slab == self.current) {
+;;   |                 slab.offset = slab_header_len;
+;;   |                 return;
+;;   |             }
+;;   |             if (slab.prev) |prev| prev.next = slab.next else self.slabs = slab.next;
+;;   |             if (slab.next) |next| next.prev = slab.prev;
+;;   |             self.backing.free(slab.mem);
 ;;   |             return;
 ;;   |         }
-;;   |         if (slab.prev) |prev| prev.next = slab.next else self.slabs = slab.next;
-;;   |         if (slab.next) |next| next.prev = slab.prev;
-;;   |         self.backing.free(slab.mem);
+;;   |         const base = @intFromPtr(slab.mem.ptr);
+;;   |         const start = @intFromPtr(memory.ptr);
+;;   |         if (start + memory.len == base + slab.offset) {
+;;   |             slab.offset = (start - tag_size) - base;
+;;   |             return;
+;;   |         }
+;;   |         if (freeBin(memory.len)) |bin| self.pushBin(slab, memory.ptr, bin);
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

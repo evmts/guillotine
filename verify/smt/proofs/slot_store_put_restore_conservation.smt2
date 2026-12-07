@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/slot_store.zig:303 (restore)
+;; --- src/storage/slot_store.zig:554 (restore)
 ;;   |     pub fn restore(self: *SlotStore, key: SlotKey, previous: ?u256) void {
 ;;   |         self.restoreHashed(key, key.hash(), previous);
 ;;   |     }

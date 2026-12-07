@@ -125,6 +125,7 @@ pub const Routine = enum(u8) {
     mem_grow,
     binary,
     mul4x4,
+    jtab_hash,
 
     pub fn label(self: Routine) Label {
         return switch (self) {
@@ -133,6 +134,7 @@ pub const Routine = enum(u8) {
             .mem_grow => Codegen.routine_mem_grow,
             .binary => Codegen.routine_binary,
             .mul4x4 => Codegen.routine_mul4x4,
+            .jtab_hash => Codegen.routine_jtab_hash,
         };
     }
 };
@@ -196,6 +198,11 @@ pub const Codegen = struct {
     header_stubs: std.ArrayList(HeaderCheckStub) = .empty,
     /// Set by the first dynamic jump that needs the table.
     uses_jump_table: bool = false,
+    /// When non-zero, the jump table is an open-addressed power-of-2 hash table
+    /// of `{ pc: u32, rel: i32 }` 8-byte buckets instead of a dense `table_len * 4`
+    /// array, shrinking sparse Solidity jump tables by 10-25x into L1D cache.
+    jtab_hash_cap: u32 = 0,
+    jtab_hash_shift: u5 = 0,
     /// High-water mark of EVM `memory_len` (in bytes) proven along the current
     /// straight-line path; memory never shrinks within a frame.
     known_mem_bound: u64 = 0,
@@ -242,7 +249,10 @@ pub const Codegen = struct {
     pub const routine_mem_grow: Label = 11;
     pub const routine_binary: Label = 12;
     pub const routine_mul4x4: Label = 13;
-    const fixed_labels = 14;
+    pub const routine_jtab_hash: Label = 14;
+    const fixed_labels = 15;
+    const jtab_hash_mult: u32 = 0x9E3779B1;
+    const jtab_empty_pc: u32 = std.math.maxInt(u32);
     const routine_count = @typeInfo(Routine).@"enum".field_names.len;
 
     /// `an` may still be empty; it must be analyzed before `generate`.
@@ -454,6 +464,24 @@ pub const Codegen = struct {
         if (instr.kind == .host_exit) try self.exitWith(.stop);
     }
 
+    fn initJumpTableSpec(self: *Codegen) void {
+        self.jtab_hash_cap = 0;
+        self.jtab_hash_shift = 0;
+        if (!self.an.has_dynamic_jump or self.an.table_len == 0 or self.an.table_len >= jtab_empty_pc) return;
+        var dest_count: u32 = 0;
+        for (self.an.blocks.items) |blk| {
+            if (blk.is_dest) dest_count += 1;
+        }
+        if (dest_count == 0) return;
+        const min_cap: u64 = @max(@as(u64, dest_count) * 3, 16);
+        if (min_cap > (@as(u64, 1) << 27)) return;
+        const cap = std.math.ceilPowerOfTwo(u32, @intCast(min_cap)) catch return;
+        if (@as(u64, cap) * 8 + 128 > @as(u64, self.an.table_len) * 4) return;
+        const log2: u6 = @intCast(@ctz(cap));
+        self.jtab_hash_cap = cap;
+        self.jtab_hash_shift = @intCast(32 - log2);
+    }
+
     /// Jumps to the destination stored at `[r13 + at]` through the jump
     /// table. Without any JUMPDEST every destination is invalid and no table
     /// exists.
@@ -466,6 +494,10 @@ pub const Codegen = struct {
         try e.aluRM(.@"or", .rax, R.sp, at + 24);
         try self.jcc(.ne, exit_invalid_jump);
         try e.load(.rax, R.sp, at);
+        if (self.jtab_hash_cap != 0) {
+            try self.callRoutine(.jtab_hash);
+            return e.jmpReg(.rcx);
+        }
         try self.aluConst(.cmp, .rax, self.an.table_len);
         try self.jcc(.ae, exit_invalid_jump);
         const rel = try e.leaRipPlaceholder(.rcx);
@@ -1552,6 +1584,45 @@ pub const Codegen = struct {
             self.bind(routine_mul4x4);
             try lower.emitMul4x4Routine(self);
         }
+        if (self.routines[@backingInt(Routine.jtab_hash)]) {
+            self.bind(routine_jtab_hash);
+            const probe_lbl = try self.newLabel();
+            const miss_lbl = try self.newLabel();
+            const bad_lbl = try self.newLabel();
+            const mask_bytes: i32 = @intCast((@as(u64, self.jtab_hash_cap) - 1) * 8);
+            try self.aluConst(.cmp, .rax, self.an.table_len);
+            try self.jcc(.ae, bad_lbl);
+            // `(rax * (mult << 32)) >> (32 + shift - 3)` places `slot * 8` in bits [3..],
+            // and `and mask_bytes` clears bits [0..2] in one instruction (shift >= 5).
+            try e.movImm(.rdx, @as(u64, jtab_hash_mult) << 32);
+            try e.imulRR(.rdx, .rax);
+            try e.shrImm(.rdx, @intCast(32 + @as(u6, self.jtab_hash_shift) - 3));
+            try e.aluRI(.@"and", .rdx, mask_bytes);
+            const rel = try e.leaRipPlaceholder(.rcx);
+            try self.fixups.append(self.allocator, .{ .at = rel, .label = jump_table });
+            self.bind(probe_lbl);
+            try e.movRR(.rdi, .rcx);
+            try e.aluRR(.add, .rdi, .rdx);
+            try e.load32(.rsi, .rdi, 0);
+            try e.aluRR(.cmp, .rax, .rsi);
+            try self.jcc(.ne, miss_lbl);
+            // Hot path falls straight through (zero taken branches on 1st-probe hit).
+            try e.load(.r8, .rdi, 0);
+            try e.sarImm(.r8, 32);
+            try e.aluRR(.add, .rcx, .r8);
+            try e.ret();
+            self.bind(miss_lbl);
+            try e.load(.r8, .rdi, 0);
+            try e.testRR(.r8, .r8);
+            try self.jcc(.ns, bad_lbl);
+            try e.aluRI(.add, .rdx, 8);
+            try e.aluRI(.@"and", .rdx, mask_bytes);
+            try self.jmp(probe_lbl);
+            self.bind(bad_lbl);
+            // Discard return address pushed by `call routine_jtab_hash` before epilogue.
+            try e.aluRI(.add, .rsp, 8);
+            try self.jmp(exit_invalid_jump);
+        }
     }
 
     fn emitHeaderCheckStubs(self: *Codegen) Error!void {
@@ -1591,6 +1662,7 @@ pub const Codegen = struct {
     pub fn generate(self: *Codegen) Error!usize {
         self.st.e = &self.e;
         self.st.setBudgetMode(self.count_budget);
+        self.initJumpTableSpec();
         const blocks = self.an.blocks.items;
         const est_bytes = @min(
             self.code.len * 24 + 256,
@@ -1638,7 +1710,11 @@ pub const Codegen = struct {
             // Without a table (every dynamic jump was dead code) the prefetch
             // keeps its zero displacement and fetches the code after it.
             if (!self.uses_jump_table) break;
-            try self.e.patchRel32(p.at, self.labels.items[jump_table] + p.pc * 4);
+            const entry_off: u32 = if (self.jtab_hash_cap != 0)
+                ((p.pc *% jtab_hash_mult) >> self.jtab_hash_shift) * 8
+            else
+                p.pc * 4;
+            try self.e.patchRel32(p.at, self.labels.items[jump_table] + entry_off);
         }
         for (self.fixups.items) |f| {
             const target = self.labels.items[f.label];
@@ -1648,10 +1724,35 @@ pub const Codegen = struct {
         return native_len;
     }
 
-    /// Dense table indexed by pc: block offset minus table offset as a
-    /// little-endian i32, or 0 when the pc is not a JUMPDEST. Blocks precede
-    /// the table, so no valid entry is 0.
+    /// Emits either the sparse `{ pc: u32, rel: i32 }` hash jump table or the
+    /// dense `i32` table indexed by pc. Blocks precede the table, so every valid
+    /// entry carries a strictly negative relative offset.
     fn emitJumpTable(self: *Codegen) Error!void {
+        if (self.jtab_hash_cap != 0) {
+            while ((self.e.buf.items.len & 7) != 0) try self.e.buf.append(self.allocator, 0xCC);
+            self.bind(jump_table);
+            const table_offset: i64 = self.e.offset();
+            const table_start = self.e.buf.items.len;
+            const cap = self.jtab_hash_cap;
+            try self.e.buf.appendNTimes(self.allocator, 0, @as(usize, cap) * 8);
+            for (0..cap) |s| {
+                std.mem.writeInt(u32, self.e.buf.items[table_start + s * 8 ..][0..4], jtab_empty_pc, .little);
+            }
+            const mask = cap - 1;
+            for (self.an.blocks.items, 0..) |block, index| {
+                if (!block.is_dest) continue;
+                var slot: u32 = (block.start_pc *% jtab_hash_mult) >> self.jtab_hash_shift;
+                while (std.mem.readInt(u32, self.e.buf.items[table_start + @as(usize, slot) * 8 ..][0..4], .little) != jtab_empty_pc) {
+                    slot = (slot + 1) & mask;
+                }
+                const target: i64 = self.labels.items[blockLabel(index)];
+                const rel = std.math.cast(i32, target - table_offset) orelse return error.BranchOutOfRange;
+                const bucket = self.e.buf.items[table_start + @as(usize, slot) * 8 ..][0..8];
+                std.mem.writeInt(u32, bucket[0..4], block.start_pc, .little);
+                std.mem.writeInt(i32, bucket[4..8], rel, .little);
+            }
+            return;
+        }
         self.bind(jump_table);
         const table_offset: i64 = self.e.offset();
         const table_start = self.e.buf.items.len;

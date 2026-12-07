@@ -442,3 +442,48 @@ test "differential: seeded random internal-call programs agree in every jump mod
         try testing.expect(successes >= 16);
     }
 }
+
+test "differential: sparse hash jump table matches reference on valid, colliding, and invalid targets" {
+    const allocator = testing.allocator;
+    // Build a sparse contract (> 512 bytes, 10 spaced JUMPDESTs) so the JIT selects
+    // the open-addressed hash jump table instead of a dense 4*table_len array.
+    var code_buf = std.ArrayList(u8).empty;
+    defer code_buf.deinit(allocator);
+    // PC 0: PUSH1 0; CALLDATALOAD; JUMP
+    try code_buf.appendSlice(allocator, &[_]u8{ 0x60, 0x00, 0x35, 0x56 });
+    var dest_pcs: [10]usize = undefined;
+    for (0..10) |i| {
+        // Pad with PUSH32 <zeros> + POP to create sparse gaps between JUMPDESTs.
+        try code_buf.append(allocator, 0x7F);
+        try code_buf.appendNTimes(allocator, 0x5B, 32); // 0x5B inside PUSH32 data: must NOT be valid JUMPDEST!
+        try code_buf.append(allocator, 0x50);
+        try code_buf.append(allocator, 0x7F);
+        try code_buf.appendNTimes(allocator, 0x00, 32);
+        try code_buf.append(allocator, 0x50);
+        dest_pcs[i] = code_buf.items.len;
+        // JUMPDEST; PUSH1 (i + 1); PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+        try code_buf.appendSlice(allocator, &[_]u8{
+            0x5B, 0x60, @intCast(i + 1), 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+        });
+    }
+    const code = code_buf.items;
+    var loaded = (try support.Loaded.init(allocator, code, engines.optionsFor(.OSAKA))).?;
+    defer loaded.deinit();
+    // Sparse hash table must be strictly smaller than the old 4 * table_len dense table.
+    try testing.expect(loaded.assembly.tableLen() > 0);
+    try testing.expect(loaded.assembly.tableLen() < code.len);
+
+    // Every valid JUMPDEST, nearby invalid byte, embedded 0x5B push byte, and out-of-range PC must agree.
+    for (dest_pcs) |pc| {
+        for ([_]u256{ pc, pc - 1, pc + 1, pc - 40 }) |target| {
+            var cd: [32]u8 = undefined;
+            std.mem.writeInt(u256, &cd, target, .big);
+            _ = try engines.expectAgreement(.OSAKA, allocator, &loaded, code, 10_000, &cd);
+        }
+    }
+    for ([_]u256{ 0, 5, code.len, code.len + 100, std.math.maxInt(u32), max_u256 }) |target| {
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, target, .big);
+        _ = try engines.expectAgreement(.OSAKA, allocator, &loaded, code, 10_000, &cd);
+    }
+}

@@ -92,13 +92,28 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// PC a static stub carries for a pushed target no code can hold.
         const invalid_target: u64 = std.math.maxInt(u32);
 
+        /// Intrusive header stored at the start of every block or stub chunk so
+        /// schedules need no separate chunk-pointer `ArrayList` allocations.
+        const ChunkHeader = struct {
+            next: ?*ChunkHeader,
+            cap: u32,
+        };
+        const header_items: usize = (@sizeOf(ChunkHeader) + @sizeOf(Item) - 1) / @sizeOf(Item);
+
+        comptime {
+            if (@alignOf(Item) < @alignOf(ChunkHeader)) @compileError("Item alignment < ChunkHeader");
+        }
+
         /// Items of a fall-through stub and of a block head: one replaces the other.
         const stub_items = 2;
         /// Items of a static stub: handler, target PC, the jump item to patch.
         const static_stub_items = 3;
-        const first_chunk_items = 128;
-        const max_chunk_items = 2048;
-        const stub_chunk_stubs = 16;
+        /// Total chunk sizes (`48 -> 96 -> 192 -> 384 -> 512` items = `384 B .. 4 KiB`)
+        /// match exact `SlabPool` size-class bins with minimal tail slack.
+        const first_chunk_total = 48;
+        const max_chunk_total = 512;
+        /// `header_items(2) + STOP(1) + 3*3 = 12` items (`96 B`, exact `SlabPool` bin).
+        const stub_chunk_stubs = 3;
 
         /// Buffers one emission needs. The EVM owns one and lends it to every
         /// schedule, so a schedule retains nothing but its published blocks.
@@ -162,14 +177,17 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         seen: []u8 = &.{},
         /// The code's JUMPDESTs, validated lazily and kept for every frame.
         jumpdests: baseline.JumpDests,
-        /// Every chunk of published blocks. Chunks never move or shrink.
-        chunks: std.ArrayListAligned([]Item, null) = .empty,
-        /// Items used of the newest chunk.
-        tip_len: usize = 0,
+        /// Intrusive list of published block chunks (newest at head). Chunks never move.
+        chunks_head: ?*ChunkHeader = null,
+        /// Items used of the newest block chunk.
+        tip_len: u32 = 0,
         tip_stub: ?TipStub = null,
-        /// Chunks of static stubs; `stub_len` items of the newest are used.
-        stub_chunks: std.ArrayListAligned([]Item, null) = .empty,
-        stub_len: usize = 0,
+        /// Intrusive list of static stub chunks (newest at head); `stub_len` items used.
+        stub_head: ?*ChunkHeader = null,
+        stub_len: u32 = 0,
+        /// Freelist of static stubs reclaimed once `link(.static)` patches their site.
+        free_stub: ?[*]Item = null,
+        free_stub_count: u32 = 0,
         /// Set by a handler that leaves Tier 1, taken by the frame's driver at once.
         exit: Exit = .{},
         /// Bytes of code the published blocks cover.
@@ -192,11 +210,27 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             };
         }
 
+        inline fn chunkItems(header: *ChunkHeader) [*]Item {
+            return @as([*]Item, @ptrCast(@alignCast(header))) + header_items;
+        }
+
+        inline fn chunkTotalItems(header: *const ChunkHeader) usize {
+            return header_items + @as(usize, header.cap);
+        }
+
+        fn freeChunkList(self: *Self, head: ?*ChunkHeader) void {
+            var cur = head;
+            while (cur) |header| {
+                const next = header.next;
+                const raw: [*]Item = @ptrCast(@alignCast(header));
+                self.allocator.free(raw[0..chunkTotalItems(header)]);
+                cur = next;
+            }
+        }
+
         pub fn deinit(self: *Self) void {
-            for (self.chunks.items) |chunk| self.allocator.free(chunk);
-            self.chunks.deinit(self.allocator);
-            for (self.stub_chunks.items) |chunk| self.allocator.free(chunk);
-            self.stub_chunks.deinit(self.allocator);
+            self.freeChunkList(self.chunks_head);
+            self.freeChunkList(self.stub_head);
             self.allocator.free(self.buckets);
             if (self.seen.len != 0) self.allocator.free(self.seen);
             self.allocator.free(self.jumpdests.bits);
@@ -278,7 +312,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// Make room for one more ready block at <= 50% load factor.
         fn reserveBucket(self: *Self) Error!void {
             if ((@as(usize, self.ready) + 1) * 2 <= self.buckets.len) return;
-            const initial: usize = if (self.code_len >= 4096) 64 else if (self.code_len >= 1024) 32 else 16;
+            const initial: usize = 16;
             const doubled = std.math.mul(usize, self.buckets.len, 2) catch return error.AllocationError;
             const capacity = @max(initial, doubled);
             if (capacity > (@as(usize, 1) << 31)) return error.AllocationError;
@@ -343,39 +377,45 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
         /// The newest chunk with room for `count` more items.
         fn reserveItems(self: *Self, count: usize) Error!void {
-            if (self.chunks.items.len > 0) {
-                const tip = self.chunks.items[self.chunks.items.len - 1];
-                invariant.assert(self.tip_len <= tip.len, "BlockSchedule.reserveItems: tip_len exceeds chunk length");
-                if (tip.len - self.tip_len >= count) return;
+            if (self.chunks_head) |tip| {
+                invariant.assert(self.tip_len <= tip.cap, "BlockSchedule.reserveItems: tip_len exceeds chunk length");
+                if (tip.cap - self.tip_len >= count) return;
             }
-            const previous = if (self.chunks.items.len > 0) self.chunks.items[self.chunks.items.len - 1].len else 0;
-            const size = @max(count, @min(max_chunk_items, @max(first_chunk_items, previous * 2)));
-            self.chunks.ensureUnusedCapacity(self.allocator, 1) catch return error.AllocationError;
-            const chunk = self.allocator.alloc(Item, size) catch return error.AllocationError;
-            self.chunks.appendAssumeCapacity(chunk);
-            self.retained += std.mem.sliceAsBytes(chunk).len;
+            const prev_total: usize = if (self.chunks_head) |tip| chunkTotalItems(tip) else 0;
+            const need_total = std.math.add(usize, header_items, count) catch return error.AllocationError;
+            const target_total = @max(need_total, @min(max_chunk_total, @max(first_chunk_total, prev_total * 2)));
+            const cap = target_total - header_items;
+            if (cap > std.math.maxInt(u32)) return error.AllocationError;
+            const raw = self.allocator.alloc(Item, target_total) catch return error.AllocationError;
+            const header: *ChunkHeader = @ptrCast(@alignCast(raw.ptr));
+            header.* = .{ .next = self.chunks_head, .cap = @intCast(cap) };
+            self.chunks_head = header;
+            self.retained += std.mem.sliceAsBytes(raw).len;
             self.tip_len = 0;
             self.tip_stub = null;
         }
 
-        /// Room for `count` static stubs. A stub chunk starts with a STOP handler
-        /// that never runs: builds with instruction hooks read the tag of the item
-        /// before a static jump's target (`Jump.takeStaticJump`), and a stub must
-        /// not follow block metadata.
+        /// Room for `count` static stubs, preferring recycled stubs before allocating.
+        /// A stub chunk starts with a STOP handler that never runs: builds with
+        /// instruction hooks read the tag of the item before a static jump's target
+        /// (`Jump.takeStaticJump`), and a stub must not follow block metadata.
         fn reserveStubs(self: *Self, count: usize) Error!void {
-            const needed = count * static_stub_items;
-            if (needed == 0) return;
-            if (self.stub_chunks.items.len > 0) {
-                const tip = self.stub_chunks.items[self.stub_chunks.items.len - 1];
-                invariant.assert(self.stub_len <= tip.len, "BlockSchedule.reserveStubs: stub_len exceeds chunk length");
-                if (tip.len - self.stub_len >= needed) return;
+            if (count <= self.free_stub_count) return;
+            const extra = count - self.free_stub_count;
+            const needed = extra * static_stub_items;
+            if (self.stub_head) |tip| {
+                invariant.assert(self.stub_len <= tip.cap, "BlockSchedule.reserveStubs: stub_len exceeds chunk length");
+                if (tip.cap - self.stub_len >= needed) return;
             }
-            const size = 1 + @max(needed, stub_chunk_stubs * static_stub_items);
-            self.stub_chunks.ensureUnusedCapacity(self.allocator, 1) catch return error.AllocationError;
-            const chunk = self.allocator.alloc(Item, size) catch return error.AllocationError;
-            chunk[0] = .{ .opcode_handler = FrameType.opcode_handlers[@backingInt(opcode_data.Opcode.STOP)] };
-            self.stub_chunks.appendAssumeCapacity(chunk);
-            self.retained += std.mem.sliceAsBytes(chunk).len;
+            const body_items = 1 + @max(needed, stub_chunk_stubs * static_stub_items);
+            const total = std.math.add(usize, header_items, body_items) catch return error.AllocationError;
+            if (body_items > std.math.maxInt(u32)) return error.AllocationError;
+            const raw = self.allocator.alloc(Item, total) catch return error.AllocationError;
+            const header: *ChunkHeader = @ptrCast(@alignCast(raw.ptr));
+            header.* = .{ .next = self.stub_head, .cap = @intCast(body_items) };
+            raw[header_items] = .{ .opcode_handler = FrameType.opcode_handlers[@backingInt(opcode_data.Opcode.STOP)] };
+            self.stub_head = header;
+            self.retained += std.mem.sliceAsBytes(raw).len;
             self.stub_len = 1;
         }
 
@@ -428,8 +468,8 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             var fold: ?*Item = null;
             var extend = false;
             if (self.tip_stub) |waiting| {
-                const tip = self.chunks.items[self.chunks.items.len - 1];
-                if (waiting.pc == pc and tip.len - (self.tip_len - stub_items) >= source.len) {
+                const tip = self.chunks_head.?;
+                if (waiting.pc == pc and tip.cap - (self.tip_len - stub_items) >= source.len) {
                     extend = true;
                     // After a static conditional jump a block without a JUMPDEST
                     // needs no head: the jump charges it from its own last item.
@@ -440,17 +480,23 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                     }
                 }
             }
+            var unresolved_stubs: usize = 0;
+            for (scratch.jumps.items) |unresolved| {
+                const target: u64 = if (unresolved.target_pc) |target_pc| target_pc else invalid_target;
+                if (target < code.len and self.readyJumpTarget(@intCast(target)) != null) continue;
+                unresolved_stubs += 1;
+            }
             if (!extend) try self.reserveItems(source.len);
-            try self.reserveStubs(scratch.jumps.items.len);
+            try self.reserveStubs(unresolved_stubs);
             try self.reserveBucket();
 
             // Nothing below fails.
-            const tip = self.chunks.items[self.chunks.items.len - 1];
+            const tip = self.chunks_head.?;
             if (extend) self.tip_len -= stub_items;
-            const placed: [*]Item = tip.ptr + self.tip_len;
+            const placed: [*]Item = chunkItems(tip) + self.tip_len;
             if (fold) |slot_item| slot_item.* = scratch.items.items[1];
             @memcpy(placed[0..source.len], source);
-            self.tip_len += source.len;
+            self.tip_len += @intCast(source.len);
             // The replaced stub was counted when its block was published. A folded
             // block can be shorter than the stub, so add before subtracting.
             self.published_items += source.len;
@@ -473,13 +519,19 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                         continue;
                     }
                 }
-                const stubs = self.stub_chunks.items[self.stub_chunks.items.len - 1];
-                const stub: [*]Item = stubs.ptr + self.stub_len;
+                const stub: [*]Item = if (self.free_stub) |recycled| blk: {
+                    self.free_stub = @ptrFromInt(@as(usize, @intCast(recycled[1].push_inline.value)));
+                    self.free_stub_count -= 1;
+                    break :blk recycled;
+                } else blk: {
+                    const ptr = chunkItems(self.stub_head.?) + self.stub_len;
+                    self.stub_len += static_stub_items;
+                    self.published_items += static_stub_items;
+                    break :blk ptr;
+                };
                 stub[0] = .{ .opcode_handler = &leaveStatic };
                 stub[1] = .{ .push_inline = .{ .value = target } };
                 stub[2] = .{ .jump_static = .{ .dispatch = @ptrCast(site) } };
-                self.stub_len += static_stub_items;
-                self.published_items += static_stub_items;
                 site[0] = .{ .jump_static = .{ .dispatch = @ptrCast(stub) } };
             }
 
@@ -526,7 +578,12 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 },
                 .static => {
                     const site: [*]Item = @constCast(@as([*]const Item, @ptrCast(@alignCast(stub[2].jump_static.dispatch))));
+                    if (site[0].jump_static.dispatch != @as(*const anyopaque, @ptrCast(stub))) return;
                     linkSite(site, head);
+                    // Recycle the stub onto the freelist while keeping `stub[2]` non-metadata.
+                    stub[1] = .{ .push_inline = .{ .value = @intFromPtr(self.free_stub) } };
+                    self.free_stub = stub;
+                    self.free_stub_count += 1;
                 },
             }
         }

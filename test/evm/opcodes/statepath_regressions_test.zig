@@ -577,7 +577,7 @@ test "storage: SELFDESTRUCT of a contract created in the transaction zeroes ever
     while (slot < 500) : (slot += 1) {
         try std.testing.expectEqual(if (slot % 3 == 0) @as(u256, 0) else slot, try db.get_storage(address, slot));
     }
-    try std.testing.expectEqual(@as(usize, 500), db.storage.keysOf(address).len);
+    try std.testing.expectEqual(@as(usize, 500), db.storage.keyCount(address));
 }
 
 test "storage: an overlay shadows base slots and its counts never reach the base" {
