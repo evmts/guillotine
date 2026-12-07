@@ -87,3 +87,21 @@ test("bench/compare/run.mjs fails non-zero when verification discrepancies occur
   const src = fs.readFileSync(RUN_SCRIPT, "utf8");
   assert.match(src, /if \(!opts\.allowDiscrepancies\)\s*\{\s*process\.exitCode = 1;\s*\}/);
 });
+
+test("cleverEVM interpreter and JIT are registered, pinned and built", () => {
+  const versions = JSON.parse(fs.readFileSync(path.join(COMPARE_DIR, "versions.json"), "utf8"));
+  assert.equal(versions.engines.clever.tier, "interpreter");
+  assert.equal(versions.engines["clever-jit"].tier, "jit");
+  for (const id of ["clever", "clever-jit"]) {
+    assert.equal(versions.engines[id].repo, "https://github.com/cleverlang/clever-evm");
+    assert.match(versions.engines[id].rev, /^[0-9a-f]{12}$/);
+  }
+  const src = fs.readFileSync(RUN_SCRIPT, "utf8");
+  assert.match(src, /\{ id: "clever", bin: path\.join\(BIN_DIR, "compare-clever"\), engineArg: "clever" \}/);
+  assert.match(src, /\{ id: "clever-jit", bin: path\.join\(BIN_DIR, "compare-clever-jit"\), engineArg: "clever-jit" \}/);
+  const build = fs.readFileSync(path.join(COMPARE_DIR, "runners/c-clever/build.sh"), "utf8");
+  const pinned = build.match(/^CLEVER_EVM_REV=([0-9a-f]{40})$/m);
+  assert.ok(pinned, "build.sh pins a full clever-evm commit");
+  assert.equal(pinned[1].slice(0, 12), versions.engines.clever.rev);
+  assert.match(fs.readFileSync(path.join(COMPARE_DIR, "build-all.sh"), "utf8"), /runners\/c-clever\/build\.sh/);
+});

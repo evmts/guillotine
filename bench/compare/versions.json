@@ -104,6 +104,25 @@
       "repo": "https://github.com/ethereum/go-ethereum",
       "rev": "bbafd66b66f5",
       "notes": "Go-Ethereum canonical reference EVM (core.ApplyMessage)"
+    },
+    "clever": {
+      "name": "cleverEVM",
+      "language": "C (CleverLang)",
+      "tier": "interpreter",
+      "repo": "https://github.com/cleverlang/clever-evm",
+      "tag": "v0.2.0",
+      "rev": "01615f27a8bd",
+      "notes": "CleverLang-generated drop-in C interpreter (dist/clever_evm.c) with tier-1 fused schedules, clang -O3 -mcpu=native; Cancun/Prague only, OSAKA workloads execute under Prague rules (executed_hardfork) and stay subject to the 0-tolerance gate"
+    },
+    "clever-jit": {
+      "name": "cleverEVM JIT",
+      "language": "C (CleverLang)",
+      "tier": "jit",
+      "repo": "https://github.com/cleverlang/clever-evm",
+      "tag": "v0.2.0",
+      "rev": "01615f27a8bd",
+      "compiler_rev": "cleverlang/cleverlang@a28cb5ee",
+      "notes": "ARM64 Tier-2 JIT written in CleverLang (no LLVM), Apple Silicon macOS only, CLEVER_JIT_THRESHOLD=1; Cancun/Prague only, OSAKA workloads execute under Prague rules"
     }
   }
 }

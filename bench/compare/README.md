@@ -1,6 +1,6 @@
 # Cross-EVM Apples-to-Apples Benchmarks
 
-Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** against the fastest modern EVM implementations, including the revm/alloy team's **`alloy-rs/evm2`** (`v1.0.0`), **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline), **`lambdaclass/ethrex` (LEVM)**, **`Giulio2002/gevm`**, **`ethereum/go-ethereum` (geth)**, and the native JIT tier (**Guillotine AArch64 + x86_64 JIT**, **`evm2-jit`**, **`revmc`**).
+Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** against the fastest modern EVM implementations, including the revm/alloy team's **`alloy-rs/evm2`** (`v1.0.0`), **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline), **`lambdaclass/ethrex` (LEVM)**, **`Giulio2002/gevm`**, **`ethereum/go-ethereum` (geth)**, **`cleverlang/clever-evm`** (cleverEVM), and the native JIT tier (**Guillotine AArch64 + x86_64 JIT**, **`evm2-jit`**, **`revmc`**, **cleverEVM ARM64 JIT**).
 
 ## Design Principles for Legitimacy
 
@@ -11,7 +11,7 @@ Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** ag
    - **Warm steady-state:** Bytecode is pre-loaded/analyzed where supported; every measured transaction starts from an identical clean pre-state snapshot (zero state accumulation).
    - **Cold first-run:** Every sample starts from a fresh EVM instance with raw unanalyzed bytecode (empty dispatch/jumpdest caches), fairly capturing upfront analysis cost on short-lived contracts such as Seaport.
 5. **Strict tier separation for JIT compilers:** Native compilers (`guillotine-jit`, `evm2-jit`, `revmc`) are reported in their own Tier 2 table showing **both** one-time compile time and warm execution time, and explicitly flagging when a JIT falls back to its interpreter.
-6. **Comparable native compiler optimization:** Zig (`-OReleaseFast`, native CPU, ReleaseFast C/Rust crypto deps by default), Rust (`opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=abort`, `-C target-cpu=native`), C++ `evmone` (`-O3 -mcpu=native` + libsecp256k1), Go (`go build`).
+6. **Comparable native compiler optimization:** Zig (`-OReleaseFast`, native CPU, ReleaseFast C/Rust crypto deps by default), Rust (`opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=abort`, `-C target-cpu=native`), C++ `evmone` (`-O3 -mcpu=native` + libsecp256k1), CleverLang-generated C `clever-evm` (`clang -std=c11 -O3 -mcpu=native`), Go (`go build`).
 7. **Geometric means, not arithmetic averages:** Category and overall speedups use the geometric mean of per-workload ratios so one long-running workload (`snailtracer`) cannot dominate the aggregate score.
 
 ## Quick Start
@@ -95,6 +95,7 @@ node bench/evm2-publish.mjs --check
 - **`category-labs/monad`:** Explicitly requires Linux, `libstdc++`, and `-march=x86-64-v3`, so it cannot run natively on Apple Silicon macOS.
 - **`evmone`:** `evmone::state::TransactionReceipt` does not expose top-level return data bytes on the receipt struct, so `evmone` is verified on `EVMC_SUCCESS` and exact `gas_used`. `evmone` also performs single-pass analysis per `evmc_execute` call without cross-call caching.
 - **Guillotine JIT (`guillotine-jit`):** Zero-dependency AArch64 + x86_64 direct native JIT (`src/jit/`), wired into `Evm` via `EvmConfig.enable_jit = true` (opt-in `--jit` in `bench/compare/` and `bench/blocks/`). Compiles in `4–909 µs` (`1,000×–13,000×` faster than LLVM) and ranks `#1` on all `25 / 25` Apple M3 Max workloads against `evm2-jit` (LLVM 23) and `revmc` (LLVM 22).
+- **cleverEVM (`clever`, `clever-jit`):** [`cleverlang/clever-evm`](https://github.com/cleverlang/clever-evm) `v0.2.0` (`01615f27a8bd`), built by [`runners/c-clever/build.sh`](runners/c-clever/build.sh). `clever` links the committed drop-in C interpreter (`dist/clever_evm.c`) and runs anywhere `clang` does. `clever-jit` is its ARM64 Tier-2 JIT (Apple Silicon macOS only): the script builds the pinned CleverLang compiler (`a28cb5ee`, Lean 4 via `elan`/`lake`, about 5 minutes the first time; or set `CLEVER_BIN`) to emit the JIT compiler, runs with `CLEVER_JIT_THRESHOLD=1`, and counts native compilations to report `jit_compiled` / `compile_ns` without modifying clever-evm's sources. cleverEVM implements **Cancun and Prague only**: OSAKA workloads execute under Prague rules and record `executed_hardfork: "PRAGUE"`; the 0-tolerance gate disqualifies any workload that depends on an Osaka-only rule (e.g. `precompile_p256verify`, MODEXP repricing). Warm samples time `clever_evm_transact` + `clever_evm_rollback` over tables loaded once (the same loop as clever-evm's own `bench/c/txbench.c`, whose timings the runner reproduces). Cold samples start from an empty code store and re-add every account's code (JUMPDEST analysis + code hash) before the transaction.
 - **Zig version:** Requires stock Zig `0.17.1` (native `preserve_none` tail-call dispatch).
 
 ## Running Guillotine inside `alloy-rs/evm2`'s Own Criterion Suite

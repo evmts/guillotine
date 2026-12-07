@@ -96,12 +96,14 @@ const INTERPRETER_ENGINES = [
   { id: "ethrex-levm", bin: path.join(BIN_DIR, "compare-ethrex"), engineArg: "ethrex-levm" },
   { id: "gevm", bin: path.join(BIN_DIR, "compare-gevm"), engineArg: "gevm" },
   { id: "geth", bin: path.join(BIN_DIR, "compare-geth"), engineArg: "geth" },
+  { id: "clever", bin: path.join(BIN_DIR, "compare-clever"), engineArg: "clever" },
 ];
 
 const JIT_ENGINES = [
   { id: "guillotine-jit", bin: path.join(REPO_ROOT, "zig-out/bin/guillotine-compare"), engineArg: "guillotine-jit" },
   { id: "evm2-jit", bin: path.join(BIN_DIR, "compare-evm2-jit"), engineArg: "evm2-jit" },
   { id: "revmc", bin: path.join(BIN_DIR, "compare-revmc"), engineArg: "revmc" },
+  { id: "clever-jit", bin: path.join(BIN_DIR, "compare-clever-jit"), engineArg: "clever-jit" },
 ];
 
 function cmdOut(cmd, args) {
@@ -141,6 +143,7 @@ function collectEnvironment() {
       rust: "opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native'",
       cpp_evmone: "-DCMAKE_BUILD_TYPE=Release -O3 -mcpu=native -DEVMONE_PRECOMPILES_LIBSECP256K1=ON",
       go: "go build (default optimized Go 1.26)",
+      c_clever: "clang -std=c11 -O3 -mcpu=native (CleverLang-generated C; JIT adds -DCLEVER_EVM_JIT)",
     },
     evm2_builds: Object.fromEntries(evm2Pair.map(({ id, receipt, reason }) => [id,
       receipt ?? { status: "unavailable", reason },
@@ -641,7 +644,9 @@ function buildMarkdown() {
           ? envInfo.build_flags.rust
           : info.language === "C++"
             ? envInfo.build_flags.cpp_evmone
-            : envInfo.build_flags.go;
+            : info.language === "C (CleverLang)"
+              ? envInfo.build_flags.c_clever
+              : envInfo.build_flags.go;
     lines.push(`| **${info.name}** (\`${id}\`) | ${info.language} | ${info.tier} | ${info.repo} @ ${revStr} | ${flag} |`);
   }
   lines.push(``);
@@ -757,14 +762,15 @@ function buildMarkdown() {
     lines.push(``);
     lines.push(`Reported strictly separately from interpreters. Shows **one-time compile cost** alongside **warm steady-state execution latency**. Guillotine's zero-dependency native JIT (\`src/jit/\`, AArch64 & x86_64) compiles both pure and stateful contracts (via host trampolines) in sub-millisecond time — \`1,000×–17,000×\` faster compilation than LLVM — without pulling in LLVM.`);
     lines.push(``);
-    lines.push(`| Workload | Guillotine Interp | Guillotine JIT (run / compile) | \`evm2\` Interp | \`evm2-jit\` LLVM 23 (run / compile) | \`revmc\` LLVM 22 (run / compile) |`);
-    lines.push(`| :--- | ---: | ---: | ---: | ---: | ---: |`);
+    lines.push(`| Workload | Guillotine Interp | Guillotine JIT (run / compile) | \`evm2\` Interp | \`evm2-jit\` LLVM 23 (run / compile) | \`revmc\` LLVM 22 (run / compile) | cleverEVM JIT ARM64 (run / compile) |`);
+    lines.push(`| :--- | ---: | ---: | ---: | ---: | ---: | ---: |`);
     for (const w of workloads.filter((x) => x.category !== "precompile")) {
       const gInt = results.warm?.[w.name]?.["guillotine"];
       const eInt = results.warm?.[w.name]?.["evm2"];
       const gJit = results.jit?.[w.name]?.["guillotine-jit"];
       const eJit = results.jit?.[w.name]?.["evm2-jit"];
       const rJit = results.jit?.[w.name]?.["revmc"];
+      const cJit = results.jit?.[w.name]?.["clever-jit"];
       const fmtJit = (r) => {
         if (!r) return "—";
         if (!r.verified) return r.status === "ok" ? "MISMATCH" : r.status.toUpperCase();
@@ -772,7 +778,7 @@ function buildMarkdown() {
         return `**${fmtNs(r.median_ns)}** / ${fmtNs(r.compile_ns)}`;
       };
       lines.push(
-        `| \`${w.name}\` | ${gInt?.verified ? fmtNs(gInt.median_ns) : "—"} | ${fmtJit(gJit)} | ${eInt?.verified ? fmtNs(eInt.median_ns) : "—"} | ${fmtJit(eJit)} | ${fmtJit(rJit)} |`
+        `| \`${w.name}\` | ${gInt?.verified ? fmtNs(gInt.median_ns) : "—"} | ${fmtJit(gJit)} | ${eInt?.verified ? fmtNs(eInt.median_ns) : "—"} | ${fmtJit(eJit)} | ${fmtJit(rJit)} | ${fmtJit(cJit)} |`
       );
     }
     lines.push(``);
@@ -839,6 +845,11 @@ function buildMarkdown() {
   lines.push(`- **Platform note (\`category-labs/monad\`):** Monad's C++ execution engine explicitly requires Linux + \`libstdc++\` + \`-march=x86-64-v3\` and cannot build natively on Apple Silicon macOS. It is omitted on macOS ARM64 runs.`);
   lines.push(`- **\`evmone\` return output:** \`evmone::state::TransactionReceipt\` does not expose top-level return bytes on the receipt struct; \`evmone\` is verified on \`EVMC_SUCCESS\` and exact \`gas_used\`, while all other engines are verified on \`success\`, exact \`gas_used\`, and byte-for-byte \`output_hex\`.`);
   lines.push(`- **\`evmone\` bytecode analysis:** \`evmone\` does not cache analyzed bytecode across separate \`evmc_execute\` calls, so its warm and cold latencies reflect its native single-pass per-call analysis design.`);
+  if (activeInterpreters.some((e) => e.id === "clever") || activeJits.some((e) => e.id === "clever-jit")) {
+    lines.push(`- **\`cleverEVM\` hardforks:** cleverEVM implements Cancun and Prague only. OSAKA workloads execute under Prague rules (\`executed_hardfork: "PRAGUE"\` in \`latest.json\`); any workload whose gas or output depends on an Osaka-only rule (CLZ, EIP-7883 MODEXP pricing, P256VERIFY, ...) fails the 0-tolerance gate and is shown as \`MISMATCH\` rather than timed.`);
+    lines.push(`- **\`cleverEVM\` cold mode:** each cold sample starts from an empty code store over the same loaded account/storage tables and re-adds every account's code (\`account_put\` runs JUMPDEST analysis and hashes the code, which other engines precompute in their databases), so no analysis or tier-1 schedule survives between samples.`);
+    lines.push(`- **\`cleverEVM JIT\`:** Apple Silicon macOS only (MAP_JIT ARM64 code cache). \`jit_compiled\` means the target's code compiled natively; code over the JIT's 48 KiB limit stays on the interpreter.`);
+  }
   lines.push(`- **Reproducing:** Run \`node bench/compare/run.mjs\` from the repository root. See \`bench/compare/README.md\` for full build instructions.`);
   lines.push(``);
   return lines.join("\n");
@@ -978,6 +989,8 @@ const COLORS = {
   "ethrex-levm": "#f472b6",
   "gevm": "#fb7185",
   "geth": "#64748b",
+  "clever": "#22c55e",
+  "clever-jit": "#16a34a",
 };
 
 function fmtNs(ns) {

@@ -14,13 +14,13 @@ if [ -x "$HOME/.zvm/0.17.1/zig" ]; then
   ZIG_BIN="$HOME/.zvm/0.17.1/zig"
 fi
 
-echo "==> [1/7] Fetching/normalizing canonical workloads"
+echo "==> [1/8] Fetching/normalizing canonical workloads"
 node "$ROOT/fetch-workloads.mjs"
 
-echo "==> [2/7] Building Guillotine (Zig ReleaseFast)"
+echo "==> [2/8] Building Guillotine (Zig ReleaseFast)"
 (cd "$REPO_ROOT" && "$ZIG_BIN" build bench-compare-build -Doptimize=ReleaseFast)
 
-echo "==> [3/7] Building evm2 stable and nightly interpreters"
+echo "==> [3/8] Building evm2 stable and nightly interpreters"
 evm2_status=0
 node "$ROOT/../build-evm2.mjs" compare || evm2_status=$?
 
@@ -46,19 +46,19 @@ if [ -d "$LLVM23_PREFIX" ]; then
   cp "$ROOT/runners/rust-evm2/target/jit/release/compare-evm2" "$BIN_DIR/compare-evm2-jit"
 fi
 
-echo "==> [4/7] Building bluealloy/revm"
+echo "==> [4/8] Building bluealloy/revm"
 RUSTFLAGS="-C target-cpu=native" \
   cargo build --release --manifest-path "$ROOT/runners/rust-revm/Cargo.toml"
 cp "$ROOT/runners/rust-revm/target/release/compare-revm" "$BIN_DIR/compare-revm"
 rm -rf "$ROOT/runners/rust-revm/target"
 
-echo "==> [5/7] Building lambdaclass/ethrex (ethrex-levm)"
+echo "==> [5/8] Building lambdaclass/ethrex (ethrex-levm)"
 RUSTFLAGS="-C target-cpu=native" \
   cargo build --release --manifest-path "$ROOT/runners/rust-ethrex/Cargo.toml"
 cp "$ROOT/runners/rust-ethrex/target/release/compare-ethrex" "$BIN_DIR/compare-ethrex"
 rm -rf "$ROOT/runners/rust-ethrex/target"
 
-echo "==> [6/7] Building ipsilon/evmone (Advanced + Baseline)"
+echo "==> [6/8] Building ipsilon/evmone (Advanced + Baseline)"
 if [ ! -f "$ROOT/.cache/evmone/CMakeLists.txt" ]; then
   mkdir -p "$ROOT/.cache/evmone"
   curl -fsSL "https://github.com/ipsilon/evmone/archive/ba22a659174e.tar.gz" \
@@ -75,7 +75,7 @@ cmake --build "$ROOT/.cache/evmone/build" --target compare-evmone -j8
 cp "$ROOT/.cache/evmone/build/compare-evmone" "$BIN_DIR/compare-evmone"
 rm -rf "$ROOT/.cache/evmone/build"
 
-echo "==> [7/7] Building Go runners (gevm + geth) and optional revmc (LLVM 22)"
+echo "==> [7/8] Building Go runners (gevm + geth) and optional revmc (LLVM 22)"
 (cd "$ROOT/runners/go-evms" && go build -o "$BIN_DIR/compare-gevm" ./cmd/gevm && go build -o "$BIN_DIR/compare-geth" ./cmd/geth)
 
 LLVM22_PREFIX="${LLVM_SYS_221_PREFIX:-/opt/homebrew/opt/llvm@22}"
@@ -85,6 +85,9 @@ if [ -d "$LLVM22_PREFIX" ]; then
   cp "$ROOT/runners/rust-revmc/target/release/compare-revmc" "$BIN_DIR/compare-revmc"
   rm -rf "$ROOT/runners/rust-revmc/target"
 fi
+
+echo "==> [8/8] Building cleverlang/clever-evm (interpreter; ARM64 JIT on Apple Silicon)"
+"$ROOT/runners/c-clever/build.sh"
 
 echo "==> All benchmark binaries built in $BIN_DIR and zig-out/bin/guillotine-compare"
 exit "$evm2_status"
