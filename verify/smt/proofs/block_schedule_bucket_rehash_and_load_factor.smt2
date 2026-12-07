@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/frame/block_schedule.zig:313 (reserveBucket)
+;; --- src/frame/block_schedule.zig:324 (reserveBucket)
 ;;   |         fn reserveBucket(self: *Self) Error!void {
 ;;   |             if ((@as(usize, self.ready) + 1) * 2 <= self.buckets.len) return;
 ;;   |             const initial: usize = 16;
@@ -32,7 +32,7 @@
 ;;   |             self.buckets = grown;
 ;;   |             self.shift = shift;
 ;;   |         }
-;; --- src/frame/block_schedule.zig:296 (insertAssumeCapacity)
+;; --- src/frame/block_schedule.zig:307 (insertAssumeCapacity)
 ;;   |         fn insertAssumeCapacity(buckets: []Bucket, shift: u5, entry: Bucket) void {
 ;;   |             const mask = buckets.len - 1;
 ;;   |             var index: usize = @intCast((entry.pc *% hash_mult) >> shift);

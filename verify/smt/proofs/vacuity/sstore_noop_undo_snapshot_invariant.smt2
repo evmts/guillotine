@@ -246,7 +246,7 @@
 ;;   |             }
 ;;   |             return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:853 (sstoreMiss)
+;; --- src/jit/evm_bridge.zig:854 (sstoreMiss)
 ;;   |         noinline fn sstoreMiss(
 ;;   |             ctx: *JitContext,
 ;;   |             state: *State,

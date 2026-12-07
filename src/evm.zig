@@ -840,7 +840,13 @@ pub fn Evm(config: EvmConfig) type {
         /// True when `address` is an active built-in precompile for this chain/fork.
         pub inline fn isBuiltinPrecompileActive(address: primitives.Address) bool {
             if (isDisabledPrecompile(address)) return false;
-            return precompiles.isPrecompile(address, config.eips.hardfork);
+            const hi = std.mem.readInt(u128, address.bytes[0..16], .big) |
+                @as(u128, std.mem.readInt(u16, address.bytes[16..18], .big));
+            if (hi != 0) return false;
+            const lo = std.mem.readInt(u16, address.bytes[18..20], .big);
+            const last: u16 = comptime precompiles.lastContiguousPrecompile(config.eips.hardfork);
+            if (lo >= 0x01 and lo <= last) return true;
+            return (comptime config.eips.hardfork.isAtLeast(.OSAKA)) and lo == 0x0100;
         }
 
         /// True when this EVM has the point evaluation precompile (EIP-4844) and the

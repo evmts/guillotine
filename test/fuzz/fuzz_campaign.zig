@@ -162,6 +162,7 @@ const evm_targets = blk: {
         .{ .name = "tx_frame_eip8141", .weight = 6, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzFrameTxEip8141 },
         .{ .name = "pq_precompiles_and_kzg", .weight = 5, .max_len = 512, .func = tx_eips_pq_fuzz.fuzzPqPrecompilesAndKzg },
         .{ .name = "calls_eip161_eip3860", .weight = 10, .max_len = 128, .func = calls_eip161_eip3860_fuzz.fuzzCallsEip161AndEip3860 },
+        .{ .name = "low_addr_call_gate_precompile", .weight = 10, .max_len = 64, .func = calls_eip161_eip3860_fuzz.fuzzLowAddressCallGateAndDelegateHint },
     };
 };
 

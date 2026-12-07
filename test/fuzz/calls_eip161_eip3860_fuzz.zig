@@ -233,3 +233,213 @@ test "fuzz multi-contract CALL/DELEGATECALL/STATICCALL, EIP-161, RIPEMD-160, and
         },
     });
 }
+
+const LowGateTarget = struct {
+    addr: Address,
+    code: []const u8,
+};
+
+const Tier2JitOsakaVm = evm.Evm(.{ .enable_jit = true, .tier_policy = .eager, .eips = .{ .hardfork = .OSAKA } });
+const ShanghaiFastVm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .eips = .{ .hardfork = .SHANGHAI } });
+const PragueFastVm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .eips = .{ .hardfork = .PRAGUE } });
+
+fn runLowGateTier(
+    comptime Vm: type,
+    allocator: std.mem.Allocator,
+    caller_code: []const u8,
+    targets: []const LowGateTarget,
+    gas_limit: u64,
+    use_overlay: bool,
+) !Outcome {
+    var db = Database.init(allocator);
+    defer db.deinit();
+
+    try db.set_account(CALLER.bytes, .{ .balance = 10_000_000_000, .nonce = 1, .code_hash = @splat(0), .storage_root = @splat(0) });
+    const hash_a = try db.set_code(caller_code);
+    try db.set_account(CONTRACT_A.bytes, .{ .balance = 10_000, .nonce = 1, .code_hash = hash_a, .storage_root = @splat(0) });
+    for (targets) |t| {
+        const h = if (t.code.len > 0) try db.set_code(t.code) else @as([32]u8, @splat(0));
+        try db.set_account(t.addr.bytes, .{ .balance = 5_000, .nonce = 1, .code_hash = h, .storage_root = @splat(0) });
+    }
+    if (use_overlay) try db.begin_ephemeral_view();
+    defer if (use_overlay) db.discard_ephemeral_view();
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 24_000_000,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = Address.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @splat(0),
+        .blob_base_fee = 1,
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = gas_limit,
+        .coinbase = Address.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var vm = try Vm.init(allocator, &db, block_info, tx_ctx, 0, CALLER);
+    defer vm.deinit();
+
+    var res = vm.call(.{ .call = .{
+        .caller = CALLER,
+        .to = CONTRACT_A,
+        .value = 0,
+        .input = &.{},
+        .gas = gas_limit,
+    } });
+    defer res.deinit(allocator);
+
+    return .{
+        .success = res.success,
+        .gas_left = res.gas_left,
+        .output = try allocator.dupe(u8, res.output),
+        .state_root = try db.get_state_root(),
+    };
+}
+
+fn appendPushAddr(code: *std.ArrayList(u8), allocator: std.mem.Allocator, addr: Address) !void {
+    try code.append(allocator, 0x73);
+    try code.appendSlice(allocator, &addr.bytes);
+}
+
+fn checkLowGateFork(
+    comptime fork: evm.Hardfork,
+    allocator: std.mem.Allocator,
+    caller_code: []const u8,
+    targets: []const LowGateTarget,
+    gas_limit: u64,
+    use_overlay: bool,
+) !void {
+    var primary_owned = switch (fork) {
+        .SHANGHAI => try runLowGateTier(ShanghaiFastVm, allocator, caller_code, targets, gas_limit, use_overlay),
+        .PRAGUE => try runLowGateTier(PragueFastVm, allocator, caller_code, targets, gas_limit, use_overlay),
+        else => blk: {
+            var o_t0 = try runLowGateTier(Tier0Vm, allocator, caller_code, targets, gas_limit, use_overlay);
+            defer o_t0.deinit(allocator);
+            var o_t1f = try runLowGateTier(Tier1FusedVm, allocator, caller_code, targets, gas_limit, use_overlay);
+            defer o_t1f.deinit(allocator);
+            var o_t1u = try runLowGateTier(Tier1UnfusedVm, allocator, caller_code, targets, gas_limit, use_overlay);
+            errdefer o_t1u.deinit(allocator);
+            var o_t2j = try runLowGateTier(Tier2JitOsakaVm, allocator, caller_code, targets, gas_limit, use_overlay);
+            defer o_t2j.deinit(allocator);
+            for ([_]Outcome{ o_t0, o_t1f, o_t2j }) |cand| {
+                try std.testing.expectEqual(o_t1u.success, cand.success);
+                try std.testing.expectEqual(o_t1u.gas_left, cand.gas_left);
+                try std.testing.expectEqualSlices(u8, o_t1u.output, cand.output);
+                try std.testing.expectEqualSlices(u8, &o_t1u.state_root, &cand.state_root);
+            }
+            break :blk o_t1u;
+        },
+    };
+    defer primary_owned.deinit(allocator);
+
+    const minimal = try evm.MinimalEvm.initPtr(allocator);
+    defer minimal.deinitPtr(allocator);
+    minimal.setHardfork(fork);
+    minimal.setBlockchainContext(1, 24_000_000, 1_800_000_000, 0, 0, Address.ZERO_ADDRESS, 30_000_000, 7, 1);
+    minimal.setTransactionContext(CALLER, 0);
+    try minimal.setBalance(CALLER, 10_000_000_000);
+    try minimal.setNonce(CALLER, 1);
+    try minimal.setBalance(CONTRACT_A, 10_000);
+    try minimal.setNonce(CONTRACT_A, 1);
+    try minimal.setCode(CONTRACT_A, caller_code);
+    for (targets) |t| {
+        try minimal.setBalance(t.addr, 5_000);
+        try minimal.setNonce(t.addr, 1);
+        if (t.code.len > 0) try minimal.setCode(t.addr, t.code);
+    }
+    const mres = try minimal.execute(caller_code, @intCast(gas_limit), CALLER, CONTRACT_A, 0, &.{});
+    try std.testing.expectEqual(mres.success, primary_owned.success);
+    try std.testing.expectEqual(mres.gas_left, primary_owned.gas_left);
+    try std.testing.expectEqualSlices(u8, mres.output, primary_owned.output);
+}
+
+pub fn fuzzLowAddressCallGateAndDelegateHint(_: void, input: []const u8) anyerror!void {
+    if (input.len < 6) return;
+    const allocator = fuzz_alloc.get();
+
+    const low_candidates = [_]Address{
+        Address.fromU256(0x0000),
+        Address.fromU256(0x0004),
+        Address.fromU256(0x000a),
+        Address.fromU256(0x0012),
+        Address.fromU256(0x00ff),
+        Address.fromU256(0x0100),
+        Address.fromU256(0x0101),
+        Address.fromU256(0x2601),
+        Address.fromU256(0xffff),
+        .{ .bytes = .{ 0xee, 0, 0, 0, 0, 0, 0, 0, 0, 0xee, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12 } },
+    };
+
+    const target1_addr = low_candidates[input[1] % low_candidates.len];
+    const target2_addr = low_candidates[(input[1] +% 1 +% (input[2] % 3)) % low_candidates.len];
+    const sub_gas: u16 = 4_000 + (@as(u16, input[3] & 0x3f) * 256);
+    const gas_limit: u64 = 120_000 + (@as(u64, input[4] & 0x3f) * 4_096);
+    const use_overlay = (input[5] & 1) != 0;
+    const child_reverts = (input[5] & 2) != 0;
+    const child_writes_storage = (input[5] & 4) != 0;
+
+    var code1 = std.ArrayList(u8).empty;
+    defer code1.deinit(allocator);
+    if (child_writes_storage) {
+        try code1.appendSlice(allocator, &.{ 0x60, input[4], 0x5f, 0x55 });
+    }
+    try code1.appendSlice(allocator, &.{
+        0x30,                                                0x60, input[4], 0x18, 0x5f, 0x52, 0x60, 0x20, 0x5f,
+        if (child_reverts) @as(u8, 0xfd) else @as(u8, 0xf3),
+    });
+
+    const code2 = [_]u8{ 0x33, 0x60, input[5] | 1, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const targets = [_]LowGateTarget{
+        .{ .addr = target1_addr, .code = code1.items },
+        .{ .addr = target2_addr, .code = &code2 },
+    };
+
+    var caller_code = std.ArrayList(u8).empty;
+    defer caller_code.deinit(allocator);
+    try caller_code.appendSlice(allocator, &.{ 0x60, 0xab, 0x5f, 0x52, 0x5f, 0x60, 0x40, 0x52 });
+
+    const op: u8 = switch (input[2] % 3) {
+        0 => 0xf1,
+        1 => 0xf4,
+        else => 0xfa,
+    };
+    const call_targets = [4]Address{ target1_addr, target1_addr, target2_addr, target1_addr };
+    for (call_targets) |dst| {
+        try caller_code.appendSlice(allocator, &.{ 0x60, 0x20, 0x60, 0x20, 0x60, 0x20, 0x5f });
+        if (op == 0xf1) try caller_code.append(allocator, 0x5f);
+        try appendPushAddr(&caller_code, allocator, dst);
+        try caller_code.appendSlice(allocator, &.{ 0x61, @intCast(sub_gas >> 8), @intCast(sub_gas & 0xff), op });
+        try caller_code.appendSlice(allocator, &.{
+            0x3d, 0x01, 0x60, 0x20, 0x51, 0x18, 0x60, 0x40, 0x51, 0x18, 0x60, 0x40, 0x52,
+        });
+    }
+    try caller_code.appendSlice(allocator, &.{ 0x5f, 0x54, 0x60, 0x40, 0x51, 0x18, 0x60, 0x40, 0x52, 0x60, 0x20, 0x60, 0x40, 0xf3 });
+
+    switch (input[0] % 3) {
+        0 => try checkLowGateFork(.SHANGHAI, allocator, caller_code.items, &targets, gas_limit, use_overlay),
+        1 => try checkLowGateFork(.PRAGUE, allocator, caller_code.items, &targets, gas_limit, use_overlay),
+        else => try checkLowGateFork(.OSAKA, allocator, caller_code.items, &targets, gas_limit, use_overlay),
+    }
+}
+
+test "fuzz low-address call gate and precompile boundary parity" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzLowAddressCallGateAndDelegateHint), .{
+        .corpus = &.{
+            &.{ 0, 0, 0, 10, 0x11, 0 },
+            &.{ 0, 2, 1, 10, 0x22, 1 },
+            &.{ 1, 2, 2, 10, 0x33, 0 },
+            &.{ 1, 5, 1, 10, 0x44, 5 },
+            &.{ 2, 5, 2, 10, 0x55, 1 },
+            &.{ 2, 1, 0, 10, 0x66, 0 },
+            &.{ 2, 3, 1, 10, 0x77, 5 },
+            &.{ 2, 7, 0, 10, 0x88, 3 },
+            &.{ 2, 9, 1, 10, 0x99, 1 },
+        },
+    });
+}

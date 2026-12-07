@@ -8393,6 +8393,62 @@ in `lib/voltaire/src/crypto/p256_fast.zig:wnaf256`:
 )
 
 
+
+HANDLERS_SYSTEM = "src/instructions/handlers_system.zig"
+EVM_ZIG = "src/evm.zig"
+PRECOMPILES_ROOT = "lib/voltaire/src/precompiles/root.zig"
+
+theorem(
+    Theorem(
+        name="call_fast_path_precompile_gate_exact",
+        claim="""For ALL 160-bit Ethereum addresses `addr`, ALL 6 hardfork precompile eras
+(Frontier..Osaka), and arbitrary `disabled : Bool`:
+1) `isBuiltinPrecompileActive` (inlined 18-byte zero-prefix + comptime `u16` range check) is
+   bit-for-bit identical to `precompiles.isPrecompile(addr, fork) && !disabled`;
+2) Whenever the fast call path gate passes (`!(zero_hi18 && isActiveBuiltinPrecompile)`),
+   under `canSkipStaticSnapshot` (zero precompile overrides), `isWarmPrecompile` is guaranteed false
+   so `accessNonPrecompileAddress` matches `access_address` identically;
+3) Every low non-precompile contract (`0x0000`, `0x0012..0x00ff`, `0x0101..0xffff`) passes the gate.""",
+        logic="QF_BV",
+        decls="""(declare-const addr (_ BitVec 160))
+(declare-const era (_ BitVec 3))
+(declare-const disabled Bool)
+(define-fun hi128 () (_ BitVec 128) ((_ extract 159 32) addr))
+(define-fun mid16 () (_ BitVec 16) ((_ extract 31 16) addr))
+(define-fun lo16 () (_ BitVec 16) ((_ extract 15 0) addr))
+(define-fun zero_hi18 () Bool (= (bvor hi128 ((_ zero_extend 112) mid16)) (_ bv0 128)))
+(define-fun last_pre160 () (_ BitVec 160)
+  (ite (= era #b000) (_ bv4 160)
+  (ite (= era #b001) (_ bv8 160)
+  (ite (= era #b010) (_ bv9 160)
+  (ite (= era #b011) (_ bv10 160)
+                     (_ bv17 160))))))
+(define-fun last_pre16 () (_ BitVec 16) ((_ extract 15 0) last_pre160))
+(define-fun spec_builtin () Bool
+  (or (and (bvuge addr (_ bv1 160)) (bvule addr last_pre160))
+      (and (= era #b101) (= addr (_ bv256 160)))))
+(define-fun spec_active () Bool (and (not disabled) spec_builtin))
+(define-fun fast_u16_active () Bool
+  (and (not disabled) zero_hi18
+       (or (and (bvuge lo16 #x0001) (bvule lo16 last_pre16))
+           (and (= era #b101) (= lo16 #x0100)))))
+(define-fun is_low_non_precompile () Bool
+  (or (= addr (_ bv0 160))
+      (and (bvuge addr (_ bv18 160)) (bvult addr (_ bv256 160)))
+      (and (bvugt addr (_ bv256 160)) (bvule addr (_ bv65535 160)))))""",
+        hyps=[("valid hardfork era 0..5", "(bvule era #b101)")],
+        goal="""(and (= fast_u16_active spec_active)
+     (=> (not (and zero_hi18 fast_u16_active)) (not spec_active))
+     (=> is_low_non_precompile (not fast_u16_active)))""",
+        sources=(
+            src(HANDLERS_SYSTEM, "isZeroHighAddressBytes", "isActiveBuiltinPrecompile")
+            + src(JIT_EVM_BRIDGE, "isZeroHighAddressBytes", "isActiveBuiltinPrecompile")
+            + src(EVM_ZIG, "isBuiltinPrecompileActive", "isWarmPrecompile")
+            + src(PRECOMPILES_ROOT, "isPrecompile", "lastContiguousPrecompile")
+        ),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

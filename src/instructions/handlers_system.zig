@@ -511,7 +511,7 @@ pub fn Handlers(FrameType: type) type {
                             );
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
@@ -632,7 +632,7 @@ pub fn Handlers(FrameType: type) type {
                             );
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 if (comptime @hasDecl(FrameType.Evm, "executeNestedDelegateCode")) {
                     if (evm.database.cachedCode(addr.bytes)) |hit| {
@@ -775,7 +775,7 @@ pub fn Handlers(FrameType: type) type {
                             );
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
@@ -2461,4 +2461,200 @@ test "CALLCODE opcode - input past the memory limit halts" {
     });
     try program.op(.STOP);
     try expectHalt(&program);
+}
+
+test "CALL/STATICCALL/DELEGATECALL fast path - low non-precompile contracts below 2^16" {
+    const FastVm = @import("../evm.zig").Evm(.{
+        .enable_cold_tier0 = false,
+        .enable_fusion = true,
+        .eips = .{ .hardfork = .OSAKA },
+    });
+    const low_addrs = [_]Address{
+        Address.fromU256(0x0000),
+        Address.fromU256(0x0012),
+        Address.fromU256(0x00ff),
+        Address.fromU256(0x0101),
+        Address.fromU256(0x2601),
+        Address.fromU256(0xffff),
+    };
+    const callee_code = [_]u8{ 0x30, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    for ([_]Opcode{ .CALL, .STATICCALL, .DELEGATECALL }) |call_op| {
+        for (low_addrs) |target| {
+            var db = FastVm.Db.init(testing.allocator);
+            defer db.deinit();
+            try db.set_account(test_caller.bytes, .{ .balance = 1_000_000_000, .nonce = 1, .code_hash = @splat(0), .storage_root = @splat(0) });
+            const callee_hash = try db.set_code(&callee_code);
+            try db.set_account(target.bytes, .{ .balance = 1, .nonce = 1, .code_hash = callee_hash, .storage_root = @splat(0) });
+
+            var prog = TestProgram{};
+            for (0..4) |_| {
+                try prog.callWith(call_op, .{ .gas = 50_000, .to = target, .out_offset = 0, .out_size = 32 });
+                try prog.op(.POP);
+            }
+            try prog.push(32);
+            try prog.push(0);
+            try prog.op(.RETURN);
+            const caller_hash = try db.set_code(prog.code[0..prog.len]);
+            try db.set_account(test_contract.bytes, .{ .balance = 1, .nonce = 1, .code_hash = caller_hash, .storage_root = @splat(0) });
+
+            var evm = try FastVm.init(testing.allocator, &db, .{
+                .number = 1,
+                .timestamp = 1000,
+                .difficulty = 0,
+                .gas_limit = 30_000_000,
+                .coinbase = primitives.ZERO_ADDRESS,
+                .base_fee = 0,
+                .prev_randao = @as([32]u8, @splat(0)),
+            }, .{
+                .gas_limit = test_gas,
+                .coinbase = primitives.ZERO_ADDRESS,
+                .chain_id = 1,
+                .allow_gas_price_below_base_fee = true,
+            }, 0, test_caller);
+            defer evm.deinit();
+            var res = evm.call(.{ .call = .{ .caller = test_caller, .to = test_contract, .value = 0, .input = &.{}, .gas = test_gas } });
+            defer res.deinit(testing.allocator);
+            try testing.expect(res.success);
+            try testing.expectEqual(@as(usize, 32), res.output.len);
+            const expected_addr = if (call_op == .DELEGATECALL) test_contract else target;
+            try testing.expectEqual(test_address_utils.toWord(u256, expected_addr), std.mem.readInt(u256, res.output[0..32], .big));
+        }
+    }
+}
+
+test "CALL/STATICCALL/DELEGATECALL fast path - active precompile overrides deployed code" {
+    const FastVm = @import("../evm.zig").Evm(.{
+        .enable_cold_tier0 = false,
+        .enable_fusion = true,
+        .eips = .{ .hardfork = .OSAKA },
+    });
+    const identity_addr = Address.fromU256(0x0004);
+    const decoy_code = [_]u8{ 0x63, 0xde, 0xad, 0xbe, 0xef, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+
+    var db = FastVm.Db.init(testing.allocator);
+    defer db.deinit();
+    try db.set_account(test_caller.bytes, .{ .balance = 1_000_000_000, .nonce = 1, .code_hash = @splat(0), .storage_root = @splat(0) });
+    const decoy_hash = try db.set_code(&decoy_code);
+    try db.set_account(identity_addr.bytes, .{ .balance = 1, .nonce = 1, .code_hash = decoy_hash, .storage_root = @splat(0) });
+    db.rememberCode(identity_addr.bytes, decoy_hash, try db.get_code(decoy_hash));
+
+    var prog = TestProgram{};
+    try prog.push(0x11223344);
+    try prog.push(0);
+    try prog.op(.MSTORE);
+    for ([_]Opcode{ .CALL, .STATICCALL, .DELEGATECALL }) |call_op| {
+        try prog.callWith(call_op, .{ .gas = 50_000, .to = identity_addr, .in_offset = 0, .in_size = 32, .out_offset = 32, .out_size = 32 });
+        try prog.op(.POP);
+    }
+    try prog.push(32);
+    try prog.push(32);
+    try prog.op(.RETURN);
+    const caller_hash = try db.set_code(prog.code[0..prog.len]);
+    try db.set_account(test_contract.bytes, .{ .balance = 1, .nonce = 1, .code_hash = caller_hash, .storage_root = @splat(0) });
+
+    var evm = try FastVm.init(testing.allocator, &db, .{
+        .number = 1,
+        .timestamp = 1000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @as([32]u8, @splat(0)),
+    }, .{
+        .gas_limit = test_gas,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    }, 0, test_caller);
+    defer evm.deinit();
+    var res = evm.call(.{ .call = .{ .caller = test_caller, .to = test_contract, .value = 0, .input = &.{}, .gas = test_gas } });
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.success);
+    try testing.expectEqual(@as(usize, 32), res.output.len);
+    try testing.expectEqual(@as(u256, 0x11223344), std.mem.readInt(u256, res.output[0..32], .big));
+}
+
+test "CALL fast path - fork boundary precompiles 0x000a and 0x0100" {
+    const ShanghaiVm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .eips = .{ .hardfork = .SHANGHAI } });
+    const PragueVm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .eips = .{ .hardfork = .PRAGUE } });
+    const OsakaVm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .eips = .{ .hardfork = .OSAKA } });
+    const marker_code = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+
+    {
+        var db = ShanghaiVm.Db.init(testing.allocator);
+        defer db.deinit();
+        const addr_a = Address.fromU256(0x000a);
+        const h = try db.set_code(&marker_code);
+        try db.set_account(addr_a.bytes, .{ .balance = 1, .nonce = 1, .code_hash = h, .storage_root = @splat(0) });
+        var prog = TestProgram{};
+        for (0..3) |_| {
+            try prog.callWith(.STATICCALL, .{ .gas = 50_000, .to = addr_a, .out_offset = 0, .out_size = 32 });
+            try prog.op(.POP);
+        }
+        try prog.push(32);
+        try prog.push(0);
+        try prog.op(.RETURN);
+        try db.set_account(test_contract.bytes, .{ .balance = 1, .nonce = 1, .code_hash = try db.set_code(prog.code[0..prog.len]), .storage_root = @splat(0) });
+        var evm = try ShanghaiVm.init(testing.allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = test_gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, test_caller);
+        defer evm.deinit();
+        var res = evm.call(.{ .call = .{ .caller = test_caller, .to = test_contract, .value = 0, .input = &.{}, .gas = test_gas } });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.success);
+        try testing.expectEqual(@as(u256, 0x42), std.mem.readInt(u256, res.output[0..32], .big));
+    }
+
+    const addr_100 = Address.fromU256(0x0100);
+    inline for (.{ .{ PragueVm, true }, .{ OsakaVm, false } }) |pair| {
+        const Vm = pair[0];
+        const expect_bytecode = pair[1];
+        var db = Vm.Db.init(testing.allocator);
+        defer db.deinit();
+        const h = try db.set_code(&marker_code);
+        try db.set_account(addr_100.bytes, .{ .balance = 1, .nonce = 1, .code_hash = h, .storage_root = @splat(0) });
+        var prog = TestProgram{};
+        for (0..3) |_| {
+            try prog.callWith(.STATICCALL, .{ .gas = 50_000, .to = addr_100, .out_offset = 0, .out_size = 32 });
+            try prog.op(.POP);
+        }
+        try prog.op(.RETURNDATASIZE);
+        try prog.push(0);
+        try prog.op(.MSTORE);
+        try prog.push(32);
+        try prog.push(0);
+        try prog.op(.RETURN);
+        try db.set_account(test_contract.bytes, .{ .balance = 1, .nonce = 1, .code_hash = try db.set_code(prog.code[0..prog.len]), .storage_root = @splat(0) });
+        var evm = try Vm.init(testing.allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = test_gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, test_caller);
+        defer evm.deinit();
+        var res = evm.call(.{ .call = .{ .caller = test_caller, .to = test_contract, .value = 0, .input = &.{}, .gas = test_gas } });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res.success);
+        const rds = std.mem.readInt(u256, res.output[0..32], .big);
+        try testing.expectEqual(@as(u256, if (expect_bytecode) 32 else 0), rds);
+    }
 }

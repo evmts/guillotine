@@ -484,4 +484,135 @@ theorem modexp_mulAddRow_carry_fits_u64 (n acc a b : Nat)
     Nat.div_lt_of_lt_mul (by simpa [Nat.mul_comm] using hlt)
   exact ⟨by rwa [← hpow], hdiv⟩
 
+
+-- ============================================================================
+-- 6. Call Fast-Path Precompile Partition (`handlers_system.zig`, `evm_bridge.zig`, `evm.zig`)
+-- ============================================================================
+
+/-- Distinct built-in precompile eras across Ethereum hardforks (Frontier..Osaka). -/
+inductive PrecompileEra where
+  | frontier
+  | byzantium
+  | istanbul
+  | cancun
+  | prague
+  | osaka
+  deriving DecidableEq
+
+/-- Highest contiguous built-in precompile index (`precompiles.lastContiguousPrecompile`). -/
+def lastContiguousPrecompileNat : PrecompileEra → Nat
+  | .frontier  => 0x04
+  | .byzantium => 0x08
+  | .istanbul  => 0x09
+  | .cancun    => 0x0A
+  | .prague    => 0x11
+  | .osaka     => 0x11
+
+/-- Upper 18 big-endian address bytes are identically zero iff `a.toNat < 2^16`. -/
+def isZeroHighBytes160 (a : Addr) : Bool :=
+  decide (a.toNat / 2 ^ 16 = 0)
+
+/-- Built-in precompile membership (`precompiles.isPrecompile`). -/
+def isBuiltinPrecompile (era : PrecompileEra) (a : Addr) : Bool :=
+  (decide (1 ≤ a.toNat) && decide (a.toNat ≤ lastContiguousPrecompileNat era)) ||
+    (era == .osaka && decide (a.toNat = 0x100))
+
+/-- Active built-in precompile predicate (`Evm.isBuiltinPrecompileActive`). -/
+def isActiveBuiltinPrecompile (era : PrecompileEra) (disabled : Addr → Bool) (a : Addr) : Bool :=
+  !disabled a && isBuiltinPrecompile era a
+
+/-- Fast-path precompile gate (`isZeroHighAddressBytes` short-circuit + `isActiveBuiltinPrecompile`). -/
+def isActiveLowBuiltinPrecompile (era : PrecompileEra) (disabled : Addr → Bool) (a : Addr) : Bool :=
+  if isZeroHighBytes160 a then isActiveBuiltinPrecompile era disabled a else false
+
+/-- Every built-in precompile across all hardforks lies strictly below `2^16`, so its upper
+    18 big-endian bytes are zero. -/
+theorem builtinPrecompile_implies_zeroHighBytes (era : PrecompileEra) (a : Addr)
+    (h : isBuiltinPrecompile era a = true) :
+    isZeroHighBytes160 a = true := by
+  unfold isZeroHighBytes160
+  simp only [decide_eq_true_eq]
+  cases era
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨_, hle⟩ | ⟨heq, _⟩
+    · omega
+    · cases heq
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨_, hle⟩ | ⟨heq, _⟩
+    · omega
+    · cases heq
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨_, hle⟩ | ⟨heq, _⟩
+    · omega
+    · cases heq
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨_, hle⟩ | ⟨heq, _⟩
+    · omega
+    · cases heq
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨_, hle⟩ | ⟨heq, _⟩
+    · omega
+    · cases heq
+  · unfold isBuiltinPrecompile lastContiguousPrecompileNat at h
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_self_eq_true,
+      Bool.true_and] at h
+    omega
+
+/-- Exact equivalence: the 18-byte zero-prefix short-circuit followed by `isActiveBuiltinPrecompile`
+    is bit-for-bit identical to `isActiveBuiltinPrecompile` over all `2^160` addresses and forks. -/
+theorem fastPathPrecompileGate_exact (era : PrecompileEra) (disabled : Addr → Bool) (a : Addr) :
+    isActiveLowBuiltinPrecompile era disabled a = isActiveBuiltinPrecompile era disabled a := by
+  unfold isActiveLowBuiltinPrecompile isActiveBuiltinPrecompile
+  by_cases hz : isZeroHighBytes160 a = true
+  · simp [hz]
+  · simp only [hz, Bool.false_eq_true, ↓reduceIte]
+    cases hb : isBuiltinPrecompile era a
+    · simp
+    · exfalso
+      exact hz (builtinPrecompile_implies_zeroHighBytes era a hb)
+
+/-- Passing the fast-path gate guarantees `isActiveBuiltinPrecompile = false`, so under
+    `canSkipStaticSnapshot` (zero precompile overrides) `accessNonPrecompileAddress` matches
+    `access_address` identically. -/
+theorem fastPathPrecompileGate_pass_not_active (era : PrecompileEra) (disabled : Addr → Bool) (a : Addr)
+    (hpass : isActiveLowBuiltinPrecompile era disabled a = false) :
+    isActiveBuiltinPrecompile era disabled a = false := by
+  rw [← fastPathPrecompileGate_exact era disabled a]
+  exact hpass
+
+/-- Every low non-precompile contract address (`0x0000`, `0x0012..0x00FF`, `0x0101..0xFFFF`)
+    passes the fast-path gate across all hardforks. -/
+theorem lowNonPrecompile_passes_gate (era : PrecompileEra) (disabled : Addr → Bool) (a : Addr)
+    (hlow : a.toNat = 0 ∨ (0x12 ≤ a.toNat ∧ a.toNat < 0x100) ∨ (0x100 < a.toNat ∧ a.toNat ≤ 0xFFFF)) :
+    isActiveLowBuiltinPrecompile era disabled a = false := by
+  rw [fastPathPrecompileGate_exact]
+  unfold isActiveBuiltinPrecompile
+  have hnb : isBuiltinPrecompile era a = false := by
+    cases era
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by omega, Or.inl (by decide)⟩
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by omega, Or.inl (by decide)⟩
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by omega, Or.inl (by decide)⟩
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by omega, Or.inl (by decide)⟩
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by omega, Or.inl (by decide)⟩
+    · unfold isBuiltinPrecompile lastContiguousPrecompileNat
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, decide_eq_false_iff_not,
+        beq_self_eq_true, Bool.true_and]
+      omega
+  simp [hnb]
+
 end GuillotineVerify.PrecompilesL2FFI

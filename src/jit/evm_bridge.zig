@@ -35,6 +35,7 @@ const slot_key = @import("../storage/slot_key.zig");
 const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 const primitives = @import("voltaire");
+const precompiles = @import("precompiles");
 const log = @import("../log.zig");
 
 const JitContext = root.JitContext;
@@ -1696,6 +1697,19 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             return .{ .gas_left = 0, .success = false };
         }
 
+        inline fn isZeroHighAddressBytes(addr: primitives.Address) bool {
+            const hi = std.mem.readInt(u128, addr.bytes[0..16], .big) |
+                @as(u128, std.mem.readInt(u16, addr.bytes[16..18], .big));
+            return hi == 0;
+        }
+
+        inline fn isActiveBuiltinPrecompile(addr: primitives.Address) bool {
+            if (comptime @hasDecl(EvmType, "isBuiltinPrecompileActive")) {
+                return EvmType.isBuiltinPrecompileActive(addr);
+            }
+            return precompiles.isPrecompile(addr, hardfork);
+        }
+
         fn staticcallDirect(raw: *anyopaque) callconv(.c) u32 {
             const ctx: *JitContext = @ptrCast(@alignCast(raw));
             if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
@@ -1717,7 +1731,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const addr_int: u160 = @truncate(sp[1]);
                 var addr: primitives.Address = undefined;
                 std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
-                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) {
+                if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
                             const total_cost = fork_gas.warm_access_cost +| fm.mem_cost;
@@ -1741,7 +1755,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                             return 0;
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
@@ -1812,7 +1826,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const addr_int: u160 = @truncate(sp[1]);
                 var addr: primitives.Address = undefined;
                 std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
-                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) {
+                if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
                             const total_cost = fork_gas.warm_access_cost +| fm.mem_cost;
@@ -1836,7 +1850,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                             return 0;
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
@@ -1906,7 +1920,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const addr_int: u160 = @truncate(sp[1]);
                 var addr: primitives.Address = undefined;
                 std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
-                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) {
+                if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
                             const total_cost = fork_gas.warm_access_cost +| fm.mem_cost;
@@ -1930,7 +1944,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                             return 0;
                         }
                     }
-                    break :fast;
+                    if (isActiveBuiltinPrecompile(addr)) break :fast;
                 }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
