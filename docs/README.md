@@ -257,3 +257,11 @@ See [CLAUDE.md](../CLAUDE.md) for complete project instructions.
 - [GitHub Repository](https://github.com/evmts/guillotine)
 - [Ethereum Yellow Paper](https://ethereum.github.io/yellowpaper/paper.pdf)
 - [EVM.codes](https://www.evm.codes/)
+
+## Twenty landed chain integrations
+
+Ethereum, Base Denim, BSC, HyperEVM, Arbitrum One, Monad, Robinhood Chain, Polygon PoS, Avalanche C-Chain, Ink, Arc, Plasma, OP Mainnet, Mantle, X Layer, Tempo, Flare, Gnosis, Cronos, World Chain.
+
+The [capability and benchmark matrix](src/pages/guides/multi-chain.mdx) records scope and per-chain commands. Run `zig build test-chains` for chain tests, `zig build test-layer2` for L2 tests, and `zig build bench-chains` for benchmark sweeps.
+
+Release work is tracked in the [v1 readiness checklist](dev/V1-RELEASE-CHECKLIST.md).

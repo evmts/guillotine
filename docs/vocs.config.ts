@@ -87,7 +87,7 @@ export default defineConfig({
         { text: 'Post-quantum & Hegotá (EIP-8141)', link: '/guides/post-quantum' },
         { text: 'Parallel block execution (Block-STM)', link: '/guides/parallel-execution' },
         { text: 'Layer 2 (Base, OP Stack & Arbitrum)', link: '/guides/layer2' },
-        { text: 'Multi-chain EVMs (Polygon PoS & profiles)', link: '/guides/multi-chain' },
+        { text: 'Multi-chain EVMs (20 chains & profiles)', link: '/guides/multi-chain' },
         { text: 'Tracing and debugging', link: '/guides/tracing' },
         { text: 'Testing and verification', link: '/guides/testing-and-verification' },
         { text: 'Memory safety and audit', link: '/guides/memory-safety' },

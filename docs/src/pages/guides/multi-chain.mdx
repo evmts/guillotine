@@ -1,6 +1,6 @@
 ---
-title: Multi-chain EVMs (Polygon PoS & profiles)
-description: Configure comptime chain specifications, 7 EvmProfiles, ChainHost, and Polygon PoS (Bor) execution rules using Guillotine's chains module.
+title: Multi-chain EVMs (20 chains & profiles)
+description: Configure comptime chain specifications, 7 EvmProfiles, ChainHost, and 20 landed chain integrations using Guillotine's chains module.
 ---
 
 # Multi-chain EVMs
@@ -29,6 +29,46 @@ exe.root_module.addImport("voltaire", guillotine.module("voltaire"));
 | **`ChainHost`** | `src/chains/host_common.zig` | Reusable real-EVM transaction host with O(1) `Database` snapshots, `BaseFeeSink` (`.burn`, `.collector`, `.sponsored_zero`), EIP-2930/7702 intrinsic gas & authorization lists, EIP-7623 calldata floors, EIP-7825 gas caps, EIP-161 pruning, and zero-gas system calls. |
 | **Core EVM hooks** | `src/evm_config.zig`, `src/frame/frame_config.zig` | `EvmConfig.disabled_precompiles` (zero overhead when empty) and `FrameConfig.max_bytecode_size` ceiling raised to **256 KiB** (supporting Polygon 32 KiB and Monad 128 KiB), wired into EIP-170 and EIP-3860 enforcement. |
 
+## Top-20 Chains Capability & Benchmark Matrix
+
+The 20 landed chain integrations span `src/chains/` and `src/layer2/`.
+“Landed” describes implemented execution rules, not an external audit or support
+for every future network upgrade. Chain hosts and their pinned source references
+define the supported fork range; protocol-specific limitations remain below.
+
+Run `zig build test-chains` for chain unit and real-EVM host tests, and
+`zig build test-layer2` for the underlying L2 suites.
+`zig build bench-chains` runs the aggregate benchmark suite; each row names its
+individual target. These are reproducible entry points, not newly measured
+performance claims. Compare gas, balances and state parity before timings.
+
+| Chain | Landed capability / scope | Benchmark command |
+| --- | --- | --- |
+| Ethereum | Core L1 fork rules and transaction execution | `zig build bench-chain-ethereum` |
+| Base Denim | Bedrock–Denim stateful precompiles and OP fees | `zig build bench-chain-base` |
+| BSC | BEP-95 fee routing, zero base fee and custom precompiles | `zig build bench-chain-bsc` |
+| HyperEVM | Dual block classes, burned fees and HyperCore interfaces | `zig build bench-chain-hyperevm` |
+| Arbitrum One | Nitro/ArbOS execution; experimental integration | `zig build bench-chain-arbitrum` |
+| Monad | Gas-limit charging, 128 KiB code and staking precompile | `zig build bench-chain-monad` |
+| Robinhood Chain | Nitro-derived host, ArbSys and RWA execution fixtures | `zig build bench-chain-robinhood` |
+| Polygon PoS | Bor forks, fee sinks and StateSync | `zig build bench-chain-polygon` |
+| Avalanche C-Chain | Coreth rules, ACP-176 pricing and Warp | `zig build bench-chain-avalanche` |
+| Ink | OP fees through Jovian; Karst/Lagoon rejected | `zig build bench-chain-ink` |
+| Arc | Native USDC, fee routing and blocklist | `zig build bench-chain-arc` |
+| Plasma | Prague, XPL gas and USDT0 fee models | `zig build bench-chain-plasma` |
+| OP Mainnet | Bedrock–Jovian; Karst/Lagoon rejected | `zig build bench-chain-op_mainnet` |
+| Mantle | Arsia, MNT settlement and sponsored transactions | `zig build bench-chain-mantle` |
+| X Layer | OKB gas, OP fee vaults and minting deposits | `zig build bench-chain-xlayer` |
+| Tempo | T0 host, TIP-20 fees and type 0x76; T0–T14 schedule data | `zig build bench-chain-tempo` |
+| Flare | Coreth-derived rules and native asset interfaces | `zig build bench-chain-flare` |
+| Gnosis | xDAI gas, fee collector and Pectra/Osaka rules | `zig build bench-chain-gnosis` |
+| Cronos | Ethermint/Cosmos execution and IBC hooks | `zig build bench-chain-cronos` |
+| World Chain | OP fees and Priority Blockspace for Humans; Karst rejected | `zig build bench-chain-worldchain` |
+
+Sources: [chain implementation inventory](https://github.com/evmts/guillotine/blob/main/src/chains/README.md),
+[benchmark definitions](https://github.com/evmts/guillotine/blob/main/bench/bench_step.zig)
+and [benchmark methodology](https://github.com/evmts/guillotine/blob/main/bench/chains/README.md).
+
 ## Reference chain: Polygon PoS (`137` / `80002`)
 
 Polygon PoS (`src/chains/polygon/`) is Guillotine's reference multi-chain implementation, pinned directly to [`0xPolygon/bor`](https://github.com/0xPolygon/bor) across **18 Bor hardforks** (`London` through `Salvador`) for Mainnet (`137`) and Amoy (`80002`):
@@ -48,7 +88,7 @@ Polygon PoS (`src/chains/polygon/`) is Guillotine's reference multi-chain implem
 
 ## Testing, fuzzing, and benchmarks
 
-Every chain implementation enforces 0-tolerance wei, gas, fee-sink, and storage parity across all 7 comptime `EvmProfiles` and against tuned peer EVMs:
+The benchmark suites check exact parity for their covered workloads across profiles. Peer comparators have chain-specific coverage; see their methodology before interpreting timings:
 
 ```bash
 # Unit & real-EVM host tests (src/chains/ + src/chains_package.zig)

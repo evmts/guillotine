@@ -1,0 +1,35 @@
+---
+title: Browser, edge and native installation
+description: Choose native prebuilds, size-optimized embedding or a standalone WASM reference EVM.
+---
+
+# Browser, edge and native installation
+
+For prerequisites, native release downloads and Zig package setup, see
+[Installation](/installation). Native release prebuilds avoid a local Zig/Rust
+build only on the shipped platform/architecture combinations. A custom source
+build still requires the pinned toolchain.
+
+## Browser and edge WASM
+
+The native TypeScript SDK loads Node-API or Bun FFI and cannot run in a browser
+or an edge isolate without native-library support. For a standalone WASM ABI,
+start with [guillotine-mini](https://github.com/evmts/guillotine-mini), the compact
+reference EVM, and follow that repository's build and embedding instructions.
+
+The optimized Guillotine engine also has measured WASM builds. Commit
+[`c23a2689`](https://github.com/evmts/guillotine/commit/c23a2689c40156b86c34e45cc1cc3d01d24972d6)
+reduced size roughly **3–4×** with `ReleaseSmall`: its recorded Linux x86_64_v3
+two-fork (Osaka + Cancun) native builds were 1.00–1.27 MiB (3.1–4.8× smaller).
+The two-fork WASM experiment with `wasm-opt -Oz` was 644 KB raw / 172.9 KB
+Brotli-11, versus a 710 KB compressed baseline (4.1× smaller).
+These measurements depend on fork selection, optimizer and compression; they
+are not a size guarantee for arbitrary builds.
+
+There is currently no root WASM engine build target or published browser SDK.
+Embedding the optimized engine requires a custom WASM entry point, explicit
+state/allocator imports and exports, and validation on the target runtime.
+Enable WASM tail-call dispatch only where the runtime supports that feature;
+native JIT tiers are not a browser execution path. For native size-sensitive
+embedding, build `zig build static -Doptimize=ReleaseSmall`. Keep
+`ReleaseSafe` when runtime safety checks are required: `ReleaseSmall` omits them.

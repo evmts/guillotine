@@ -54,7 +54,7 @@ codebase:
   bit-exact serial consensus parity; `layer2` ships **Base** mainnet tip
   (Bedrock through Azul/Beryl/Cobalt/Denim stateful native precompiles & 200 ms `BaseTime`),
   **OP Stack** (Bedrock–Jovian), and experimental **Arbitrum Nitro**; `chains` provides
-  a comptime multi-chain framework with 7 `EvmProfiles` and **Polygon PoS** (`137`/`80002`);
+  a comptime multi-chain framework with 7 `EvmProfiles` and **20 landed integrations**;
   and `BOGOTA` implements **EIP-8141 Frame Transactions** plus opt-in PQ precompiles. See
   [Parallel block execution](/guides/parallel-execution),
   [Layer 2 chains](/guides/layer2),
@@ -123,3 +123,9 @@ Guillotine is the execution engine at the bottom of the Tevm stack. If you are
 trying to work out whether you want this repository, Tevm, ZEVM, Voltaire, or
 guillotine-mini, read [The stack](/stack) first. It is a two-minute page that
 will save you an afternoon.
+
+## Landed chain coverage
+
+Ethereum, Base Denim, BSC, HyperEVM, Arbitrum One, Monad, Robinhood Chain, Polygon PoS, Avalanche C-Chain, Ink, Arc, Plasma, OP Mainnet, Mantle, X Layer, Tempo, Flare, Gnosis, Cronos, World Chain.
+
+See the [capability and benchmark matrix](/guides/multi-chain#top-20-chains-capability--benchmark-matrix) for supported rules and limits. Run `zig build test-chains` and `zig build bench-chains` from the repository root.

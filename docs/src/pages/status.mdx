@@ -166,7 +166,7 @@ when a `v*` tag is pushed. See [Publishing and releases](/guides/publishing).
 | --- | --- |
 | Ethereum mainnet | Frontier through Osaka (`66,652 / 66,652` EEST); Amsterdam & Bogotá (EIP-8141 Frame Transactions, EIP-8250, EIP-8288, opt-in PQ precompiles `0x0200`–`0x0204`) available at comptime |
 | Base L2 / OP Stack | **Base** Bedrock through **Denim** mainnet tip (`Azul`, `Beryl`, `Cobalt`, `Denim` stateful native precompiles & 200 ms `BaseTime`); **OP Stack** Bedrock through Jovian. `src/layer2/evm_host.zig` runs them on real fork-specialized `Evm` instances. `zig build test-layer2` tests it. |
-| Multi-chain EVMs (`chains`) | Comptime `ChainSpec`, `ChainId` registry, 7 `EvmProfiles`, `ChainHost`, `disabled_precompiles`, 256 KiB bytecode cap, plus **Polygon PoS** (`137` / `80002`, 18 Bor hardforks, `zig build test-chains`, `zig build bench-chain-polygon`). See [Multi-chain EVMs](/guides/multi-chain). |
+| Multi-chain EVMs (`chains`) | Comptime `ChainSpec`, `ChainId` registry, 7 `EvmProfiles`, `ChainHost`, `disabled_precompiles`, 256 KiB bytecode cap, plus **20 landed chain integrations** across `src/chains/` and `src/layer2/` (matrix below). See [Multi-chain EVMs](/guides/multi-chain). |
 | Arbitrum Nitro | Experimental EVM host for One, Sepolia and Nova. L1 poster fees are estimates. Nitro fixture validation is outstanding. See `src/layer2/README.md`. |
 | Hardforks | `Hardfork` spans `FRONTIER` through `BOGOTA` (`21` variants); the default is `OSAKA`. `state-tests` covers Frontier through Osaka. |
 | Precompiles | `0x01`–`0x11` and `P256VERIFY` (`0x100`, Osaka) in `lib/voltaire/src/precompiles/`, plus opt-in PQ pack (`0x0200`–`0x0204`) |
@@ -182,3 +182,43 @@ when a `v*` tag is pushed. See [Publishing and releases](/guides/publishing).
 - Issues and roadmap: [github.com/evmts/guillotine/issues](https://github.com/evmts/guillotine/issues)
 - Telegram: [chat](https://t.me/+ANThR9bHDLAwMjUx)
 - Spec test instructions: `specs/README.md` in the repository
+
+## Top-20 Chains Capability & Benchmark Matrix
+
+The 20 landed chain integrations span `src/chains/` and `src/layer2/`.
+“Landed” describes implemented execution rules, not an external audit or support
+for every future network upgrade. Chain hosts and their pinned source references
+define the supported fork range; protocol-specific limitations remain below.
+
+Run `zig build test-chains` for chain unit and real-EVM host tests, and
+`zig build test-layer2` for the underlying L2 suites.
+`zig build bench-chains` runs the aggregate benchmark suite; each row names its
+individual target. These are reproducible entry points, not newly measured
+performance claims. Compare gas, balances and state parity before timings.
+
+| Chain | Landed capability / scope | Benchmark command |
+| --- | --- | --- |
+| Ethereum | Core L1 fork rules and transaction execution | `zig build bench-chain-ethereum` |
+| Base Denim | Bedrock–Denim stateful precompiles and OP fees | `zig build bench-chain-base` |
+| BSC | BEP-95 fee routing, zero base fee and custom precompiles | `zig build bench-chain-bsc` |
+| HyperEVM | Dual block classes, burned fees and HyperCore interfaces | `zig build bench-chain-hyperevm` |
+| Arbitrum One | Nitro/ArbOS execution; experimental integration | `zig build bench-chain-arbitrum` |
+| Monad | Gas-limit charging, 128 KiB code and staking precompile | `zig build bench-chain-monad` |
+| Robinhood Chain | Nitro-derived host, ArbSys and RWA execution fixtures | `zig build bench-chain-robinhood` |
+| Polygon PoS | Bor forks, fee sinks and StateSync | `zig build bench-chain-polygon` |
+| Avalanche C-Chain | Coreth rules, ACP-176 pricing and Warp | `zig build bench-chain-avalanche` |
+| Ink | OP fees through Jovian; Karst/Lagoon rejected | `zig build bench-chain-ink` |
+| Arc | Native USDC, fee routing and blocklist | `zig build bench-chain-arc` |
+| Plasma | Prague, XPL gas and USDT0 fee models | `zig build bench-chain-plasma` |
+| OP Mainnet | Bedrock–Jovian; Karst/Lagoon rejected | `zig build bench-chain-op_mainnet` |
+| Mantle | Arsia, MNT settlement and sponsored transactions | `zig build bench-chain-mantle` |
+| X Layer | OKB gas, OP fee vaults and minting deposits | `zig build bench-chain-xlayer` |
+| Tempo | T0 host, TIP-20 fees and type 0x76; T0–T14 schedule data | `zig build bench-chain-tempo` |
+| Flare | Coreth-derived rules and native asset interfaces | `zig build bench-chain-flare` |
+| Gnosis | xDAI gas, fee collector and Pectra/Osaka rules | `zig build bench-chain-gnosis` |
+| Cronos | Ethermint/Cosmos execution and IBC hooks | `zig build bench-chain-cronos` |
+| World Chain | OP fees and Priority Blockspace for Humans; Karst rejected | `zig build bench-chain-worldchain` |
+
+Sources: [chain implementation inventory](https://github.com/evmts/guillotine/blob/main/src/chains/README.md),
+[benchmark definitions](https://github.com/evmts/guillotine/blob/main/bench/bench_step.zig)
+and [benchmark methodology](https://github.com/evmts/guillotine/blob/main/bench/chains/README.md).
