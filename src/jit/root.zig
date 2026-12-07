@@ -58,6 +58,7 @@ pub const Fork = options.Fork;
 pub const compile = compiler.compile;
 pub const assemble = compiler.assemble;
 pub const assembleX86_64 = compiler.assembleX86_64;
+pub const assembleX86_64WithFeatures = compiler.assembleX86_64WithFeatures;
 pub const JitCache = jit_cache.JitCache;
 pub const AdmissionPolicy = tier_policy.AdmissionPolicy;
 pub const TierPolicy = tier_policy.TierPolicy;

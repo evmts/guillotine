@@ -552,4 +552,48 @@ theorem x86_byteReg64_window_iff (idxLo : Nat) (hlo : idxLo < 2 ^ 64) :
     rw [hdef]
     omega
 
+-- ============================================================================
+-- 7. Wave 7 x86-64 Tier 2 JIT: Branchless `LZCNT` `.reg64` & `MSTORE8` Fast Grow
+-- ============================================================================
+
+/-- Leading zero count of a `w`-bit natural number `x < 2^w`: `w` when `x = 0`,
+    otherwise `w - 1 - Nat.log2 x`. -/
+def clzBits (w x : Nat) : Nat :=
+  if x = 0 then w else w - 1 - Nat.log2 x
+
+/-- `x86_64_lower.zig:clz` `.reg64` `LZCNT` fast path:
+    For any 64-bit value `x < 2^64` zero-extended to 256 bits, `lzcnt64(x) + 192`
+    equals exact 256-bit `CLZ(x)` — including `x = 0` (`64 + 192 = 256`). -/
+theorem x86_clzReg64_lzcnt_exact (x : Nat) (hx : x < 2 ^ 64) :
+    clzBits 64 x + 192 = clzBits 256 x := by
+  unfold clzBits
+  by_cases hz : x = 0
+  · simp [hz]
+  · simp only [hz, ↓reduceIte]
+    have hlog : Nat.log2 x < 64 := Nat.log2_lt hz |>.mpr hx
+    omega
+
+/-- `x86_64_codegen.zig:emitMemFastGrow` (`last_byte = off + width - 1`):
+    For `width ∈ {1, 32}` (`MSTORE8` and `MLOAD`/`MSTORE`) and `off + width - 1 ≤ 0x10_0000`:
+    1. Rounding `(off + width - 1 + 32) / 32 * 32` equals EVM 32-byte word rounding
+       `((off + width) + 31) / 32 * 32`;
+    2. Whenever `32 ∣ memLen` and `off + width > memLen`, `newLen ≥ memLen + 32`,
+       guaranteeing at least one 32-byte iteration in the SSE2 `zero_loop`;
+    3. The quadratic memory cost `3 * nw + (nw * nw) / 512` never overflows 64 bits. -/
+theorem x86_memFastGrow_lastByte_round_exact (off width memLen : Nat)
+    (hw : width = 1 ∨ width = 32)
+    (hcap : off + width - 1 ≤ 0x10_0000) :
+    let lastByte := off + width - 1
+    let nw := (lastByte + 32) / 32
+    let newLen := nw * 32
+    newLen = ((off + width + 31) / 32) * 32 ∧
+    (memLen % 32 = 0 → off + width > memLen → newLen ≥ memLen + 32) ∧
+    nw * nw < 2 ^ 64 ∧
+    3 * nw + (nw * nw) / 512 < 2 ^ 63 := by
+  dsimp only
+  have hnw_le : (off + width - 1 + 32) / 32 ≤ 32769 := by omega
+  have hsq_le : ((off + width - 1 + 32) / 32) * ((off + width - 1 + 32) / 32) ≤ 32769 * 32769 :=
+    Nat.mul_le_mul hnw_le hnw_le
+  rcases hw with rfl | rfl <;> refine ⟨by omega, by omega, by omega, by omega⟩
+
 end GuillotineVerify.JitRuntime

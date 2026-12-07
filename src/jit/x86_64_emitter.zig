@@ -461,6 +461,45 @@ pub const Emitter = struct {
         try self.modrmReg(dst.low(), src.low());
     }
 
+    /// LZCNT dst, src (64-bit, requires LZCNT/ABM): leading zero count, 64 for src == 0.
+    pub fn lzcnt(self: *Emitter, dst: Reg, src: Reg) Error!void {
+        try self.byte(0xF3);
+        try self.rex(true, dst.ext(), 0, src.ext());
+        try self.byte(0x0F);
+        try self.byte(0xBD);
+        try self.modrmReg(dst.low(), src.low());
+    }
+
+    /// MOVBE dst, qword [base + disp] (requires MOVBE): 64-bit byte-swapping load.
+    pub fn movbeLoad(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
+        try self.ensure(10);
+        self.rexFast(true, dst.ext(), 0, base.ext());
+        self.byteFast(0x0F);
+        self.byteFast(0x38);
+        self.byteFast(0xF0);
+        self.modrmMemFast(dst.low(), base, disp);
+    }
+
+    /// MOVBE dst32, dword [base + disp] (requires MOVBE): 32-bit byte-swapping load, zero-extended to 64 bits.
+    pub fn movbeLoad32(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
+        try self.ensure(10);
+        if (dst.ext() != 0 or base.ext() != 0) self.rexFast(false, dst.ext(), 0, base.ext());
+        self.byteFast(0x0F);
+        self.byteFast(0x38);
+        self.byteFast(0xF0);
+        self.modrmMemFast(dst.low(), base, disp);
+    }
+
+    /// MOVBE qword [base + disp], src (requires MOVBE): 64-bit byte-swapping store.
+    pub fn movbeStore(self: *Emitter, base: Reg, disp: i32, src: Reg) Error!void {
+        try self.ensure(10);
+        self.rexFast(true, src.ext(), 0, base.ext());
+        self.byteFast(0x0F);
+        self.byteFast(0x38);
+        self.byteFast(0xF1);
+        self.modrmMemFast(src.low(), base, disp);
+    }
+
     /// BSWAP reg (64-bit).
     pub fn bswap(self: *Emitter, reg: Reg) Error!void {
         try self.rex(true, 0, 0, reg.ext());
@@ -678,6 +717,14 @@ pub const Emitter = struct {
     }
     pub fn pxor(self: *Emitter, dst: Xmm, src: Xmm) Error!void {
         try self.sse(0xEF, dst, src);
+    }
+
+    /// XORPS dst, src (SSE baseline; zero-latency zeroing idiom for dst == src).
+    pub fn xorpsRR(self: *Emitter, dst: Xmm, src: Xmm) Error!void {
+        if (dst >> 3 != 0 or src >> 3 != 0) try self.rex(false, dst >> 3, 0, src >> 3);
+        try self.byte(0x0F);
+        try self.byte(0x57);
+        try self.modrmReg(dst & 7, src & 7);
     }
 };
 
@@ -957,6 +1004,56 @@ test "x86_64 codegen encodings match clang" {
         .{ .text = "adcq $0, %r11", .want = &.{ 0x49, 0x83, 0xD3, 0x00 }, .emit = struct {
             fn f(e: *E) Error!void {
                 try e.aluRI(.adc, .r11, 0);
+            }
+        }.f },
+        .{ .text = "movbeq (%rax), %rcx", .want = &.{ 0x48, 0x0F, 0x38, 0xF0, 0x08 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeLoad(.rcx, .rax, 0);
+            }
+        }.f },
+        .{ .text = "movbeq 24(%r8), %r9", .want = &.{ 0x4D, 0x0F, 0x38, 0xF0, 0x48, 0x18 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeLoad(.r9, .r8, 24);
+            }
+        }.f },
+        .{ .text = "movbel (%rax), %ecx", .want = &.{ 0x0F, 0x38, 0xF0, 0x08 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeLoad32(.rcx, .rax, 0);
+            }
+        }.f },
+        .{ .text = "movbel 8(%rax), %r8d", .want = &.{ 0x44, 0x0F, 0x38, 0xF0, 0x40, 0x08 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeLoad32(.r8, .rax, 8);
+            }
+        }.f },
+        .{ .text = "movbeq %r8, 16(%rax)", .want = &.{ 0x4C, 0x0F, 0x38, 0xF1, 0x40, 0x10 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeStore(.rax, 16, .r8);
+            }
+        }.f },
+        .{ .text = "movbeq %rax, (%r12)", .want = &.{ 0x49, 0x0F, 0x38, 0xF1, 0x04, 0x24 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movbeStore(.r12, 0, .rax);
+            }
+        }.f },
+        .{ .text = "lzcntq %rax, %rax", .want = &.{ 0xF3, 0x48, 0x0F, 0xBD, 0xC0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.lzcnt(.rax, .rax);
+            }
+        }.f },
+        .{ .text = "lzcntq %r8, %r9", .want = &.{ 0xF3, 0x4D, 0x0F, 0xBD, 0xC8 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.lzcnt(.r9, .r8);
+            }
+        }.f },
+        .{ .text = "xorps %xmm0, %xmm0", .want = &.{ 0x0F, 0x57, 0xC0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.xorpsRR(0, 0);
+            }
+        }.f },
+        .{ .text = "xorps %xmm8, %xmm9", .want = &.{ 0x45, 0x0F, 0x57, 0xC8 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.xorpsRR(9, 8);
             }
         }.f },
     };

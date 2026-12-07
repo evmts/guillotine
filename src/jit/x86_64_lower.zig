@@ -3300,6 +3300,13 @@ pub fn clz(cg: *Codegen) Error!void {
         return st.pushConst(@clz(value));
     }
     const val = try st.popRaw();
+    if (cg.use_lzcnt and val == .reg64) {
+        const r = try st.allocOverAvoiding(val.reg64, null, null);
+        try e.lzcnt(r, val.reg64);
+        try e.aluRI(.add, r, 192);
+        st.releaseSlot(val);
+        return st.pushSlotOwned(.{ .reg64 = r });
+    }
     const r = try st.allocRegAvoiding(if (val == .mem) val.mem else null, null);
     const found = try cg.newLabel();
     const write = try cg.newLabel();
@@ -3312,10 +3319,15 @@ pub fn clz(cg: *Codegen) Error!void {
     try e.movImm(r, 256);
     try cg.jmp(write);
     cg.bind(found);
-    try e.bsr(.rax, .rax);
-    try e.aluRI(.xor, .rax, 63);
-    try e.aluRR(.add, .rax, .rcx);
-    try e.movRR(r, .rax);
+    if (cg.use_lzcnt) {
+        try e.lzcnt(r, .rax);
+        try e.aluRR(.add, r, .rcx);
+    } else {
+        try e.bsr(.rax, .rax);
+        try e.aluRI(.xor, .rax, 63);
+        try e.aluRR(.add, .rax, .rcx);
+        try e.movRR(r, .rax);
+    }
     cg.bind(write);
     st.releaseSlot(val);
     try st.pushSlotOwned(.{ .reg64 = r });
@@ -3447,13 +3459,23 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
     if (dest_regs) |regs| {
         for (0..4) |index| {
             const r = regs[3 - index];
-            try e.load(r, .rax, disp + @as(i32, @intCast(8 * index)));
-            try e.bswap(r);
+            const byte_off = disp + @as(i32, @intCast(8 * index));
+            if (cg.use_movbe) {
+                try e.movbeLoad(r, .rax, byte_off);
+            } else {
+                try e.load(r, .rax, byte_off);
+                try e.bswap(r);
+            }
         }
     } else {
         for (0..4) |index| {
-            try e.load(.rcx, .rax, disp + @as(i32, @intCast(8 * index)));
-            try e.bswap(.rcx);
+            const byte_off = disp + @as(i32, @intCast(8 * index));
+            if (cg.use_movbe) {
+                try e.movbeLoad(.rcx, .rax, byte_off);
+            } else {
+                try e.load(.rcx, .rax, byte_off);
+                try e.bswap(.rcx);
+            }
             try e.store(R.sp, limbDisp(dest, 3 - index), .rcx);
         }
     }
@@ -3485,6 +3507,7 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
 
 fn emitProjectedFastLoad(
     e: *Emitter,
+    use_movbe: bool,
     disp: i32,
     dest: i32,
     narrow32: bool,
@@ -3495,13 +3518,21 @@ fn emitProjectedFastLoad(
 ) Error!void {
     const dst_reg: Reg = r0 orelse .rcx;
     if (narrow32) {
-        try e.load32(dst_reg, .rax, disp);
-        try e.bswap32(dst_reg);
+        if (use_movbe) {
+            try e.movbeLoad32(dst_reg, .rax, disp);
+        } else {
+            try e.load32(dst_reg, .rax, disp);
+            try e.bswap32(dst_reg);
+        }
         const rem: u6 = amount - 32;
         if (rem != 0) try e.shrImm(dst_reg, rem);
     } else {
-        try e.load(dst_reg, .rax, disp);
-        try e.bswap(dst_reg);
+        if (use_movbe) {
+            try e.movbeLoad(dst_reg, .rax, disp);
+        } else {
+            try e.load(dst_reg, .rax, disp);
+            try e.bswap(dst_reg);
+        }
         if (amount != 0) {
             if (signed) try e.sarImm(dst_reg, amount) else try e.shrImm(dst_reg, amount);
         }
@@ -3558,7 +3589,7 @@ pub fn loadWordProjected(
         if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"),
         slow != null and off_op != .constant,
     );
-    try emitProjectedFastLoad(&cg.e, disp, dest, narrow32, signed, amount, r0, r1);
+    try emitProjectedFastLoad(&cg.e, cg.use_movbe, disp, dest, narrow32, signed, amount, r0, r1);
     if (slow) |s| {
         cg.bind(done.?);
         try cg.addMemSlowStub(.{
@@ -3605,7 +3636,7 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
         @as(u64, @intCast(off_op.constant)) + width <= cg.known_mem_bound;
     const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
     const done: ?codegen.Label = if (checked) null else try cg.newLabel();
-    const do_store: ?codegen.Label = if (!checked and word) try cg.newLabel() else null;
+    const do_store: ?codegen.Label = if (!checked) try cg.newLabel() else null;
     if (slow) |s| {
         try boundRange(cg, off_op, width, s, ctxOffset("memory_len"));
     }
@@ -3634,6 +3665,8 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
                 .reg64 => |r| {
                     if (limb > 0) {
                         try e.storeImm32(.rax, at, 0);
+                    } else if (cg.use_movbe) {
+                        try e.movbeStore(.rax, at, r);
                     } else {
                         try e.movRR(.rcx, r);
                         try e.bswap(.rcx);
@@ -3642,17 +3675,25 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
                 },
                 .reg256 => |ls| {
                     if (ls[limb]) |r| {
-                        try e.movRR(.rcx, r);
-                        try e.bswap(.rcx);
-                        try e.store(.rax, at, .rcx);
+                        if (cg.use_movbe) {
+                            try e.movbeStore(.rax, at, r);
+                        } else {
+                            try e.movRR(.rcx, r);
+                            try e.bswap(.rcx);
+                            try e.store(.rax, at, .rcx);
+                        }
                     } else {
                         try e.storeImm32(.rax, at, 0);
                     }
                 },
                 .mem => {
                     try loadLimb(e, .rcx, val_op, limb);
-                    try e.bswap(.rcx);
-                    try e.store(.rax, at, .rcx);
+                    if (cg.use_movbe) {
+                        try e.movbeStore(.rax, at, .rcx);
+                    } else {
+                        try e.bswap(.rcx);
+                        try e.store(.rax, at, .rcx);
+                    }
                 },
             }
         }

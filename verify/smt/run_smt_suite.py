@@ -8137,6 +8137,79 @@ theorem(
     )
 )
 
+theorem(
+    Theorem(
+        name="jit_x86_clz_reg64_lzcnt_equiv",
+        claim="""For ALL 64-bit values `x` zero-extended to 256 bits (`x256`), the 2-instruction
+branchless x86-64 `LZCNT` sequence `lzcnt r, x; add r, 192` in `x86_64_lower.zig:clz`
+produces exact EVM `CLZ(x256)` — including `x = 0` (`64 + 192 = 256`).""",
+        logic="QF_BV",
+        decls="\n".join(
+            [
+                "(declare-const x (_ BitVec 64))",
+                "(define-fun x256 () Word ((_ zero_extend 192) x))",
+                "(define-fun lz64 () (_ BitVec 64) "
+                + "".join(
+                    f"(ite (= ((_ extract {63 - i} {63 - i}) x) #b1) #x{i:016x} "
+                    for i in range(64)
+                )
+                + "#x0000000000000040"
+                + ")" * 64
+                + ")",
+                "(define-fun clz256_spec () Word "
+                + "".join(
+                    f"(ite (= ((_ extract {255 - i} {255 - i}) x256) #b1) {w(i)} "
+                    for i in range(256)
+                )
+                + w(256)
+                + ")" * 256
+                + ")",
+                "(define-fun fast_clz () Word ((_ zero_extend 192) (bvadd lz64 #x00000000000000c0)))",
+            ]
+        ),
+        hyps=[],
+        goal="(= fast_clz clz256_spec)",
+        sources=src(JIT_X86_LOWER, "clz"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_mem_fast_grow_lastbyte_equiv",
+        claim="""For ALL 64-bit offsets `off`, widths `w in {1, 32}` (`MSTORE8` and `MLOAD`/`MSTORE`),
+and 32-byte-aligned `mem_len`:
+1. The overflow-checked `last_byte = off + (w - 1)` in `x86_64_codegen.zig:emitMemSlowStubs`
+   never wraps when its carry check passes;
+2. When `last_byte <= 0x10_0000`, `new_words = (last_byte + 32) >> 5` and `new_len = new_words << 5`
+   equal exact EVM `ceil32(off + w)` with zero 64-bit overflow in `new_words * new_words`;
+3. Whenever `off + w > mem_len` and `mem_len % 32 == 0`, `new_len >= mem_len + 32` so the
+   SSE2 `zero_loop` runs at least one 32-byte iteration.""",
+        logic="QF_BV",
+        decls="""(declare-const off (_ BitVec 64))
+(declare-const is_byte Bool)
+(declare-const mem_len (_ BitVec 64))
+(define-fun extra () (_ BitVec 64) (ite is_byte #x0000000000000000 #x000000000000001f))
+(define-fun width () (_ BitVec 64) (ite is_byte #x0000000000000001 #x0000000000000020))
+(define-fun last_byte () (_ BitVec 64) (bvadd off extra))
+(define-fun no_wrap () Bool (bvuge last_byte off))
+(define-fun in_cap () Bool (and no_wrap (bvule last_byte #x0000000000100000)))
+(define-fun nw () (_ BitVec 64) (bvlshr (bvadd last_byte #x0000000000000020) #x0000000000000005))
+(define-fun new_len () (_ BitVec 64) (bvshl nw #x0000000000000005))
+(define-fun spec_end () (_ BitVec 64) (bvadd off width))
+(define-fun spec_nw () (_ BitVec 64) (bvlshr (bvadd spec_end #x000000000000001f) #x0000000000000005))
+(define-fun spec_len () (_ BitVec 64) (bvshl spec_nw #x0000000000000005))
+(define-fun nw128 () (_ BitVec 128) ((_ zero_extend 64) nw))""",
+        hyps=[
+            ("fast-grow guard passes (no wrap and last_byte <= 0x10_0000)", "in_cap"),
+            ("mem_len is 32-byte aligned", "(= (bvand mem_len #x000000000000001f) #x0000000000000000)"),
+            ("slow path entered because off + width > mem_len", "(bvugt spec_end mem_len)"),
+        ],
+        goal="""(and (= new_len spec_len)
+     (bvuge new_len (bvadd mem_len #x0000000000000020))
+     (= ((_ extract 127 64) (bvmul nw128 nw128)) #x0000000000000000))""",
+        sources=src(JIT_X86_CODEGEN, "emitMemFastGrow", "emitMemSlowStubs"),
+    )
+)
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

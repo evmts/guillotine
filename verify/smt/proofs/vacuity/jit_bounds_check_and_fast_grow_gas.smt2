@@ -13,7 +13,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/fast_paths.zig:140 (boundsCheck)
+;; --- src/jit/fast_paths.zig:179 (boundsCheck)
 ;;   | fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     switch (offset) {
@@ -23,23 +23,12 @@
 ;;   |             try cg.bcond(.lo, slow);
 ;;   |         },
 ;;   |         .limbs => |limbs| {
-;;   |             const high = try orLimbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
-;;   |             if (high != zr) try cg.cbnz(high, slow);
 ;;   |             try e.ldr(T.a, R.ctx, len_field);
-;;   |             if (width == 1) {
-;;   |                 try e.cmp(limbs[0], T.a);
-;;   |                 return cg.bcond(.hs, slow);
-;;   |             }
-;;   |             // offset <= length - width, with the subtraction checked first so
-;;   |             // that neither side can wrap.
-;;   |             try e.subsImm(T.a, T.a, width);
-;;   |             try cg.bcond(.lo, slow);
-;;   |             try e.cmp(limbs[0], T.a);
-;;   |             try cg.bcond(.hi, slow);
+;;   |             try emitLimbBoundsBranch(cg, limbs, width, slow);
 ;;   |         },
 ;;   |     }
 ;;   | }
-;; --- src/jit/fast_paths.zig:966 (emitMemFastGrow)
+;; --- src/jit/fast_paths.zig:991 (emitMemFastGrow)
 ;;   | fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     const max_inline_off: u64 = 0x10_0000;
@@ -106,7 +95,7 @@
 ;;   |     try cg.b(rejoin);
 ;;   |     cg.bind(fallback);
 ;;   | }
-;; --- src/jit/x86_64_codegen.zig:1214 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1284 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;
@@ -117,7 +106,7 @@
 ;;   |         try e.load(.rcx, R.ctx, ctxOffset("helpers"));
 ;;   |         try e.aluMI(.cmp, .rcx, helperOffset("memory_resize"), 0);
 ;;   |         try self.jcc(.ne, fail);
-;;   |         try e.aluRI(.add, .rax, 63);
+;;   |         try e.aluRI(.add, .rax, 32);
 ;;   |         try e.movRR(.rcx, .rax);
 ;;   |         try e.shrImm(.rcx, 5);
 ;;   |         try e.movRR(.rax, .rcx);
@@ -150,12 +139,10 @@
 ;;   |         try e.aluRR(.add, .rcx, .rax);
 ;;   |         try e.load(.rdx, .rsp, 8);
 ;;   |         try e.aluRR(.add, .rdx, .rax);
-;;   |         try e.aluRR(.xor, .rax, .rax);
+;;   |         try e.xorpsRR(0, 0);
 ;;   |         self.bind(zero_loop);
-;;   |         try e.store(.rcx, 0, .rax);
-;;   |         try e.store(.rcx, 8, .rax);
-;;   |         try e.store(.rcx, 16, .rax);
-;;   |         try e.store(.rcx, 24, .rax);
+;;   |         try e.movdquStore(.rcx, 0, 0);
+;;   |         try e.movdquStore(.rcx, 16, 0);
 ;;   |         try e.aluRI(.add, .rcx, 32);
 ;;   |         try e.aluRR(.cmp, .rcx, .rdx);
 ;;   |         try self.jcc(.b, zero_loop);

@@ -112,6 +112,17 @@ const X86Runner = struct {
         return .{ .loaded = loaded };
     }
 
+    fn initWithFeatures(
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        options: jit.Options,
+        use_movbe: bool,
+        use_lzcnt: bool,
+    ) !?X86Runner {
+        const loaded = (try x86_64_sim.Loaded(jit).initWithFeatures(allocator, code, options, use_movbe, use_lzcnt)) orelse return null;
+        return .{ .loaded = loaded };
+    }
+
     fn deinit(self: *X86Runner) void {
         self.loaded.deinit();
     }
@@ -653,4 +664,88 @@ test "fuzz dual-ISA JIT CFG & inline_return (AArch64 sim + x86-64 sim + Frame)" 
 
 test "fuzz dual-ISA JIT shifts, SIGNEXTEND, narrow ADDMOD/MULMOD, EXP(2^k) & spills" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzDualIsaShiftsSignextBytePressure), .{ .corpus = shift_corpus });
+}
+
+/// Wave 7 differential fuzzer: exercises x86-64 MOVBE loads/stores (MLOAD, CALLDATALOAD,
+/// projected SHR, masked AND, fused MLOAD+ADD/XOR, MSTORE .reg64/.reg256/.mem),
+/// LZCNT (.reg64 branchless + 256-bit), and MSTORE8 SSE2 fast grow with BOTH feature
+/// flags OFF and ON against Tier 1 Frame.
+pub fn fuzzWave7X86MovbeLzcntMstore8(_: void, input: []const u8) !void {
+    if (input.len < 6) return;
+    const allocator = fuzz_alloc.get();
+    var cur = ByteCursor{ .data = input };
+
+    var calldata: [128]u8 = undefined;
+    for (&calldata) |*b| b.* = cur.next();
+    const gas: u64 = 500_000;
+
+    var code = std.ArrayList(u8).empty;
+    defer code.deinit(allocator);
+    const mask64 = std.math.maxInt(u64);
+
+    // 1. MSTORE8 growth to a fuzzed dynamic offset in [0..2048] (tests SSE2 routine_mem_grow + MSIZE)
+    const m8_off: u16 = cur.nextU16() & 0x07FF;
+    const m8_val: u8 = cur.next();
+    std.mem.writeInt(u256, calldata[96..128], m8_off, .big);
+    try code.appendSlice(allocator, &.{ 0x60, m8_val, 0x60, 96, 0x35, 0x53 }); // MSTORE8(off, val)
+
+    // 2. MSTORE (.reg256 & .reg64) + MOVBE MLOAD + fused MLOAD+ADD/XOR + projected CALLDATALOAD+SHR
+    try code.appendSlice(allocator, &.{
+        0x5F, 0x35, 0x5F, 0x52, // MSTORE(0, CALLDATALOAD(0))
+        0x60, 32,   0x35,
+    });
+    try appendPush(allocator, &code, mask64);
+    try code.appendSlice(allocator, &.{
+        0x16, // .reg64
+        0x80, 0x1E, // DUP1; CLZ (.reg64 LZCNT non-reuse!)
+        0x60, 32, 0x52, // MSTORE(32, clz64) [.reg64 MOVBE store]
+        0x1E, // CLZ (.reg64 LZCNT single-ref reuse!)
+        0x60,
+        64,
+        0x52,
+        0x5F, 0x35, 0x1E, // CLZ(256-bit CALLDATALOAD(0))
+        0x60, 96,   0x52,
+        0x5F, 0x51, // MLOAD(0) (.reg256 MOVBE load)
+        0x60, 32, 0x51, 0x01, // fused MLOAD(32) + prev
+        0x60, 64,  0x51, 0x18, // fused MLOAD(64) ^ prev
+        0x60, 128, 0x52,
+    });
+    // Projected narrow32 & 64-bit CALLDATALOAD+SHR
+    const sh: u8 = 192 + (cur.next() & 63);
+    try code.appendSlice(allocator, &.{ 0x60, 64, 0x35, 0x60, sh, 0x1C, 0x60, 160, 0x52 });
+    // Masked MLOAD(0) & mask
+    const mask_choice: u64 = switch (cur.next() & 3) {
+        0 => 1,
+        1 => 0xFFFF,
+        2 => 0xFFFF_FFFF,
+        else => mask64,
+    };
+    try code.appendSlice(allocator, &.{ 0x5F, 0x51 });
+    try appendPush(allocator, &code, mask_choice);
+    try code.appendSlice(allocator, &.{ 0x16, 0x60, 192, 0x52 });
+    // Append MSIZE and return full active memory
+    try code.appendSlice(allocator, &.{ 0x59, 0x60, 224, 0x52, 0x59, 0x5F, 0xF3 });
+
+    const opts = optionsForFork(.OSAKA, true, false);
+    var ref = try runTier1Frame(.OSAKA, allocator, code.items, gas, &calldata);
+    defer ref.deinit(allocator);
+
+    for ([_]bool{ false, true }) |feat| {
+        var runner = (try X86Runner.initWithFeatures(allocator, code.items, opts, feat, feat)) orelse return error.BackendEligibilityMismatch;
+        defer runner.deinit();
+        var got = try runner.run(allocator, gas, &calldata);
+        defer got.deinit(allocator);
+        try ExecResult.expectEqual(ref, got);
+    }
+}
+
+test "fuzz Wave 7 x86-64 MOVBE, LZCNT, and MSTORE8 SSE2 fast grow" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzWave7X86MovbeLzcntMstore8), .{
+        .corpus = &.{
+            &.{ 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 },
+            &.{ 0, 31, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00 },
+            &.{ 0, 32, 0xAA, 0x80, 0x00, 0x00, 0x00, 0x01 },
+            &.{ 3, 255, 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE },
+        },
+    });
 }

@@ -329,12 +329,32 @@ pub fn assembleX86_64WithKinds(
     options: Options,
     kinds: *const analysis.KindTable,
 ) AssembleError!?X86_64Assembly {
+    return assembleX86_64WithFeatures(
+        allocator,
+        code,
+        options,
+        kinds,
+        x86_64_codegen.host_has_movbe,
+        x86_64_codegen.host_has_lzcnt,
+    );
+}
+
+pub fn assembleX86_64WithFeatures(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+    use_movbe: bool,
+    use_lzcnt: bool,
+) AssembleError!?X86_64Assembly {
     var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(allocator);
     var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.use_movbe = use_movbe;
+    cg.use_lzcnt = use_lzcnt;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
     return .{
         .code = try cg.e.buf.toOwnedSlice(allocator),

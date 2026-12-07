@@ -223,8 +223,12 @@ pub fn loadWordMasked(cg: *Codegen, which: lower.WordLoad, helper: u16, mask: u6
     const ptr_f = if (memory) lower.ctxOffset("memory_ptr") else lower.ctxOffset("calldata_ptr");
     const disp = try lower.addressForMem(cg, off_op, 32, ptr_f, slow != null and off_op != .constant);
     const dst_reg: Reg = r0 orelse .rcx;
-    try e.load(dst_reg, .rax, disp + 24);
-    try e.bswap(dst_reg);
+    if (cg.use_movbe) {
+        try e.movbeLoad(dst_reg, .rax, disp + 24);
+    } else {
+        try e.load(dst_reg, .rax, disp + 24);
+        try e.bswap(dst_reg);
+    }
     try applyMask64(e, dst_reg, mask);
     if (r0 == null) {
         try e.store(R.sp, dest, dst_reg);
@@ -295,8 +299,12 @@ pub fn tryLoadWordFusedAccum(
     const disp = try lower.addressForMem(cg, off_op, 32, ptr_f, slow != null and do_load == null and off_op != .constant);
     for (0..4) |limb| {
         const be_offset: i32 = disp + @as(i32, @intCast(8 * (3 - limb)));
-        try e.load(.rcx, .rax, be_offset);
-        try e.bswap(.rcx);
+        if (cg.use_movbe) {
+            try e.movbeLoad(.rcx, .rax, be_offset);
+        } else {
+            try e.load(.rcx, .rax, be_offset);
+            try e.bswap(.rcx);
+        }
         switch (op) {
             .add => try e.aluRR(if (limb == 0) .add else .adc, acc_regs[limb], .rcx),
             .@"and" => try e.aluRR(.@"and", acc_regs[limb], .rcx),

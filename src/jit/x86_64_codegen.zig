@@ -27,6 +27,7 @@
 //! aligned at every helper call.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const root = @import("root.zig");
 const x86 = @import("x86_64_emitter.zig");
 const analysis = @import("analysis.zig");
@@ -156,6 +157,11 @@ fn helperOffset(comptime name: []const u8) u16 {
     return @offsetOf(root.RuntimeHelpers, name);
 }
 
+pub const host_has_movbe: bool = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .movbe);
+pub const host_has_lzcnt: bool = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .lzcnt);
+
 pub const Codegen = struct {
     allocator: std.mem.Allocator,
     e: Emitter,
@@ -163,6 +169,10 @@ pub const Codegen = struct {
     kinds: *const analysis.KindTable,
     an: *const Analysis,
     exp_byte_gas: u8,
+    /// Emit `MOVBE` for big-endian loads/stores (gated on host CPU feature).
+    use_movbe: bool = host_has_movbe,
+    /// Emit `LZCNT` for `CLZ` (gated on host CPU feature).
+    use_lzcnt: bool = host_has_lzcnt,
     /// Charge every block against the instruction budget.
     count_budget: bool = true,
     /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
@@ -742,8 +752,12 @@ pub const Codegen = struct {
         const base: i32 = @intCast(pc + 1);
         inline for (0..4) |limb| {
             const byte_off: i32 = base + @as(i32, @intCast((3 - limb) * 8));
-            try e.load(.rax, .rcx, byte_off);
-            try e.bswap(.rax);
+            if (self.use_movbe) {
+                try e.movbeLoad(.rax, .rcx, byte_off);
+            } else {
+                try e.load(.rax, .rcx, byte_off);
+                try e.bswap(.rax);
+            }
             try e.store(R.sp, dest + @as(i32, @intCast(limb * 8)), .rax);
         }
     }
@@ -983,16 +997,27 @@ pub const Codegen = struct {
     }
 
     /// Pushes ADDRESS, CALLER (three limbs; the fourth is zero by contract)
-    /// or CALLVALUE from the context.
+    /// or CALLVALUE from the context. Uses `.reg256` directly when enough
+    /// allocatable registers are free so common guards (`CALLVALUE; ISZERO; JUMPI`,
+    /// `CALLER; EQ`) avoid stack round-trips.
     fn pushEnv(self: *Codegen, instr: Instr) Error!void {
         const e = &self.e;
         const field: i32 = instr.shape().helper;
-        const count: i32 = if (instr.kind == .env_address) 3 else 4;
+        const count: usize = if (instr.kind == .env_address) 3 else 4;
+        if (@popCount(self.st.free_mask) >= count) {
+            var limbs: lower.RegLimbs = .{ null, null, null, null };
+            for (0..count) |limb| {
+                const r = self.st.tryAllocFreeReg().?;
+                try e.load(r, R.ctx, field + @as(i32, @intCast(8 * limb)));
+                limbs[limb] = r;
+            }
+            return self.st.pushSlotOwned(.{ .reg256 = limbs });
+        }
         const dest = try self.st.allocPush();
-        var limb: i32 = 0;
-        while (limb < count) : (limb += 1) {
-            try e.load(.rax, R.ctx, field + 8 * limb);
-            try e.store(R.sp, dest + 8 * limb, .rax);
+        for (0..count) |limb| {
+            const off: i32 = @intCast(8 * limb);
+            try e.load(.rax, R.ctx, field + off);
+            try e.store(R.sp, dest + off, .rax);
         }
         if (count == 3) try e.storeImm32(R.sp, dest + 24, 0);
     }
@@ -1250,9 +1275,10 @@ pub const Codegen = struct {
         }
     }
 
-    /// Shared out-of-line within-capacity memory expansion routine for word
-    /// `MSTORE` and `MLOAD`: entered via `call rel32` with `rax = offset` (u64),
-    /// clobbers only `rax, rcx, rdx` plus caller scratch `[rsp+8..23]` (zero live-reg
+    /// Shared out-of-line within-capacity memory expansion routine for `MSTORE`,
+    /// `MLOAD`, and `MSTORE8`: entered via `call rel32` with `rax = last_byte`
+    /// (`offset + 31` for word ops, `offset` for `MSTORE8`), clobbers only
+    /// `rax, rcx, rdx, xmm0` plus caller scratch `[rsp+8..23]` (zero live-reg
     /// spills and zero C-ABI calls). Returns `ZF=1` (`eax=0`) on growth success or
     /// `ZF=0` (`eax=1`) when fallback to the C helper is required.
     fn emitMemFastGrow(self: *Codegen) Error!void {
@@ -1265,7 +1291,7 @@ pub const Codegen = struct {
         try e.load(.rcx, R.ctx, ctxOffset("helpers"));
         try e.aluMI(.cmp, .rcx, helperOffset("memory_resize"), 0);
         try self.jcc(.ne, fail);
-        try e.aluRI(.add, .rax, 63);
+        try e.aluRI(.add, .rax, 32);
         try e.movRR(.rcx, .rax);
         try e.shrImm(.rcx, 5);
         try e.movRR(.rax, .rcx);
@@ -1298,12 +1324,10 @@ pub const Codegen = struct {
         try e.aluRR(.add, .rcx, .rax);
         try e.load(.rdx, .rsp, 8);
         try e.aluRR(.add, .rdx, .rax);
-        try e.aluRR(.xor, .rax, .rax);
+        try e.xorpsRR(0, 0);
         self.bind(zero_loop);
-        try e.store(.rcx, 0, .rax);
-        try e.store(.rcx, 8, .rax);
-        try e.store(.rcx, 16, .rax);
-        try e.store(.rcx, 24, .rax);
+        try e.movdquStore(.rcx, 0, 0);
+        try e.movdquStore(.rcx, 16, 0);
         try e.aluRI(.add, .rcx, 32);
         try e.aluRR(.cmp, .rcx, .rdx);
         try self.jcc(.b, zero_loop);
@@ -1325,9 +1349,18 @@ pub const Codegen = struct {
             self.bind(stub.entry);
             if (stub.rejoin_op) |rejoin| {
                 const max_inline_off: u64 = 0x10_0000;
-                if (stub.off_op != .constant or stub.off_op.constant <= max_inline_off) {
+                const extra: u64 = if (stub.kind == .mstore8) 0 else 31;
+                if (stub.off_op != .constant or stub.off_op.constant +| extra <= max_inline_off) {
                     const fallback = try self.newLabel();
-                    try lower.offsetOpToRax(self, stub.off_op, fallback);
+                    if (stub.off_op == .constant) {
+                        try e.movImm(.rax, @intCast(stub.off_op.constant + extra));
+                    } else {
+                        try lower.offsetOpToRax(self, stub.off_op, fallback);
+                        if (extra != 0) {
+                            try e.aluRI(.add, .rax, @intCast(extra));
+                            try self.jcc(.b, fallback);
+                        }
+                    }
                     try self.callRoutine(.mem_grow);
                     try self.jcc(.e, rejoin);
                     self.bind(fallback);

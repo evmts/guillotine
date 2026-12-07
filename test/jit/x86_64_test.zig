@@ -1476,3 +1476,217 @@ test "x86_64: branchless dynamic SHR/SAR and BYTE on reg64 match reference acros
         }
     }
 }
+
+fn runX86Features(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    gas: i64,
+    calldata: []const u8,
+    options: Options,
+    use_movbe: bool,
+    use_lzcnt: bool,
+) !Outcome {
+    var loaded = (try Loaded.initWithFeatures(allocator, code, options, use_movbe, use_lzcnt)) orelse return error.NotCompiled;
+    defer loaded.deinit();
+    const frame = try allocator.create(Frame);
+    defer allocator.destroy(frame);
+    frame.init(gas, calldata, &support.default_helpers);
+    defer frame.deinit();
+    const exit = try loaded.run(&frame.ctx);
+    try testing.expectEqual(@backingInt(exit), frame.ctx.exit_code);
+    return Outcome.capture(allocator, frame, exit);
+}
+
+test "simulator: MOVBE, LZCNT, and XORPS instructions" {
+    var buf: [2]u64 align(16) = .{ 0x0102_0304_0506_0708, 0xAABB_CCDD_EEFF_0011 };
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    // Load 64-bit byte-swapped from [rdi+0], store byte-swapped back to [rdi+8],
+    // load 32-bit byte-swapped from [rdi+8] (zero-extended), combine with lzcnt(0)=64 and lzcnt(1<<40)=23,
+    // and zero xmm0 via xorps + store to [rdi+0] (16 bytes) after checking loaded value.
+    try e.movbeLoad(.r8, .rdi, 0);
+    try e.movbeStore(.rdi, 8, .r8);
+    // [rdi+8] holds little-endian u64 0x0102_0304_0506_0708, whose first 4 bytes in memory
+    // are [0x08, 0x07, 0x06, 0x05], so movbeLoad32 yields 0x0807_0605 (zero-extended to u64).
+    try e.movbeLoad32(.r9, .rdi, 8);
+    try e.movImm(.rax, 0);
+    try e.lzcnt(.rcx, .rax); // 64
+    try e.movImm(.rax, @as(u64, 1) << 40);
+    try e.lzcnt(.rdx, .rax); // 23
+    try e.aluRR(.add, .r9, .rcx);
+    try e.aluRR(.add, .r9, .rdx);
+    try e.xorpsRR(0, 0);
+    try e.movdquStore(.rdi, 0, 0);
+    try e.movRR(.rax, .r9);
+    try e.ret();
+
+    const got = try simulate(&e, @intFromPtr(&buf));
+    try testing.expectEqual(@as(u64, 0x0807_0605 + 64 + 23), got);
+    try testing.expectEqual(@as(u64, 0), buf[0]);
+    try testing.expectEqual(@as(u64, 0), buf[1]);
+}
+
+test "x86_64 Wave 7: MOVBE, LZCNT (.reg64 & 256-bit), MSTORE8 fast grow, and register pushEnv match reference" {
+    const allocator = testing.allocator;
+    const osaka = Options.forFork(.osaka);
+
+    // 1. CLZ on .reg64 (single-ref reuse & DUP1 non-reuse) and full 256-bit words under BOTH LZCNT=false and LZCNT=true.
+    const u64_mask = [_]u8{ 0x67, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const clz_cases = [_]u256{
+        0,
+        1,
+        2,
+        0x00FF_0000_0000_0000,
+        @as(u256, 1) << 63,
+        std.math.maxInt(u64),
+        @as(u256, 1) << 64,
+        @as(u256, 1) << 127,
+        @as(u256, 1) << 192,
+        @as(u256, 1) << 255,
+        std.math.maxInt(u256),
+    };
+    for ([_]bool{ false, true }) |narrow| {
+        for ([_]bool{ false, true }) |dup_keep| {
+            var code: std.ArrayList(u8) = .empty;
+            defer code.deinit(allocator);
+            try code.appendSlice(allocator, &.{ 0x5F, 0x35 }); // PUSH0 CALLDATALOAD
+            if (narrow) {
+                try code.appendSlice(allocator, &u64_mask);
+                try code.append(allocator, 0x16); // AND -> .reg64
+            }
+            if (dup_keep) try code.append(allocator, 0x80); // DUP1
+            try code.appendSlice(allocator, &.{ 0x1E, 0x00 }); // CLZ STOP
+
+            for (clz_cases) |v| {
+                var cd: [32]u8 = undefined;
+                std.mem.writeInt(u256, &cd, v, .big);
+                var ref = try support.runReference(allocator, code.items, 100_000, &cd, osaka);
+                defer ref.deinit(allocator);
+                for ([_]bool{ false, true }) |feat| {
+                    var got = try runX86Features(allocator, code.items, 100_000, &cd, osaka, feat, feat);
+                    defer got.deinit(allocator);
+                    try expectEqualOutcome(ref, got);
+                }
+            }
+        }
+    }
+
+    // 2. MOVBE across MLOAD, CALLDATALOAD, projected SHR(224)/SHR(192), masked AND(u64),
+    //    fused MLOAD+ADD/XOR into .reg256, and MSTORE (.reg64, .reg256, .mem, .constant).
+    {
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
+        // Store calldata[0..32] (.reg256) to mem[0], calldata[32..64] & u64_max (.reg64) to mem[32],
+        // projected 32-bit SHR 224 & 64-bit SHR 192, masked MLOAD(0) & 0xFFFF_FFFF_FFFF,
+        // fused MLOAD(0) + CALLDATALOAD(0) into .reg256, and RETURN 128 bytes.
+        try code.appendSlice(allocator, &.{
+            0x5F, 0x35, 0x5F, 0x52, // MSTORE(0, CALLDATALOAD(0)) [.reg256]
+            0x60, 32,   0x35,
+        });
+        try code.appendSlice(allocator, &u64_mask);
+        try code.appendSlice(allocator, &.{
+            0x16, 0x60, 32, 0x52, // MSTORE(32, CALLDATALOAD(32) & u64_max) [.reg64]
+            0x5F, 0x35, 0x60, 224, 0x1C, // CALLDATALOAD(0) >> 224 (narrow32 movbeLoad32)
+            0x60, 64,   0x52,
+            0x5F, 0x51, // MLOAD(0) (.reg256)
+            0x60, 32, 0x51, 0x01, // MLOAD(32) + prev (fused accum)
+            0x60, 32, 0x51, 0x18, // MLOAD(32) ^ prev (fused accum)
+            0x60, 96, 0x52,
+            0x60, 128, 0x5F, 0xF3, // RETURN(0, 128)
+        });
+        var cd: [64]u8 = undefined;
+        for (&cd, 0..) |*b, i| b.* = @truncate(i *% 37 +% 0xA5);
+        var ref = try support.runReference(allocator, code.items, 100_000, &cd, osaka);
+        defer ref.deinit(allocator);
+        for ([_]bool{ false, true }) |feat| {
+            var got = try runX86Features(allocator, code.items, 100_000, &cd, osaka, feat, feat);
+            defer got.deinit(allocator);
+            try expectEqualOutcome(ref, got);
+        }
+    }
+
+    // 3. MSTORE8 inline routine_mem_grow (SSE2 zeroing + last_byte rounding) across
+    //    exact word boundaries (0, 31, 32, 33, 63, 64, 512, 4096) and dynamic u64 wrap guard!
+    const mstore8_offsets = [_]u256{ 0, 1, 31, 32, 33, 63, 64, 127, 512, 4095, 4096 };
+    for (mstore8_offsets) |off| {
+        // Dynamic offset MSTORE8 + MSIZE + RETURN entire grown memory (verifies SSE2 zero-fill!)
+        const dyn_code = [_]u8{
+            0x60, 0xAB, // PUSH1 0xAB (val)
+            0x5F, 0x35, // CALLDATALOAD(0) (off)
+            0x53, // MSTORE8
+            0x59, // MSIZE
+            0x5F, // PUSH0
+            0xF3, // RETURN(0, MSIZE)
+        };
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, off, .big);
+        var ref = try support.runReference(allocator, &dyn_code, 200_000, &cd, osaka);
+        defer ref.deinit(allocator);
+        var got = try runX86Features(allocator, &dyn_code, 200_000, &cd, osaka, true, true);
+        defer got.deinit(allocator);
+        try expectEqualOutcome(ref, got);
+        // Tight OOG check: force MSTORE8 fast grow to fail gas check and halt with 0 gas.
+        var ref_oog = try support.runReference(allocator, &dyn_code, 10, &cd, osaka);
+        defer ref_oog.deinit(allocator);
+        var got_oog = try runX86Features(allocator, &dyn_code, 10, &cd, osaka, true, true);
+        defer got_oog.deinit(allocator);
+        try testing.expectEqual(ref_oog.code.isExceptional(), got_oog.code.isExceptional());
+        try testing.expectEqual(@as(i64, 0), got_oog.gas);
+    }
+    // Dynamic wraparound guard: MSTORE at offset = maxInt(u64) - 5 MUST NOT wrap `off + 31` into fast grow!
+    {
+        const wrap_code = [_]u8{ 0x60, 0x42, 0x5F, 0x35, 0x52, 0x00 };
+        var cd: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd, std.math.maxInt(u64) - 5, .big);
+        var ref = try support.runReference(allocator, &wrap_code, 100_000, &cd, osaka);
+        defer ref.deinit(allocator);
+        var got = try runX86Features(allocator, &wrap_code, 100_000, &cd, osaka, true, true);
+        defer got.deinit(allocator);
+        try testing.expect(got.code.isExceptional());
+        try testing.expectEqual(@as(i64, 0), got.gas);
+    }
+
+    // 4. Register-backed pushEnv (ADDRESS, CALLER, CALLVALUE) with stateful=true
+    {
+        var stateful_opts = osaka;
+        stateful_opts.stateful = true;
+        // Push CALLVALUE, ADDRESS, CALLER (all into registers when free_mask permits),
+        // write them to memory via MOVBE MSTORE and also test CALLVALUE; DUP1; ISZERO.
+        const env_code = [_]u8{
+            0x34, // CALLVALUE
+            0x80, 0x15, // DUP1, ISZERO
+            0x60, 96, 0x52, // MSTORE(96, iszero(callvalue))
+            0x5F, 0x52, // MSTORE(0, callvalue)
+            0x30, 0x60, 32, 0x52, // MSTORE(32, ADDRESS)
+            0x33, 0x60, 64, 0x52, // MSTORE(64, CALLER)
+            0x60, 128, 0x5F, 0xF3, // RETURN(0, 128)
+        };
+        const kinds = jit.analysis.kindTable(stateful_opts);
+        var assembly = (try jit.assembleX86_64WithFeatures(allocator, &env_code, stateful_opts, &kinds, true, true)) orelse return error.NotCompiled;
+        defer assembly.deinit(allocator);
+        const frame = try allocator.create(Frame);
+        defer allocator.destroy(frame);
+        frame.init(100_000, &.{}, &support.default_helpers);
+        defer frame.deinit();
+        frame.ctx.address = .{ 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x0000_0000_99AA_BBCC, 0 };
+        frame.ctx.caller = .{ 0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF, 0x0000_0000_1234_5678, 0 };
+        frame.ctx.callvalue = .{ 0x100, 0x200, 0x300, 0x400 };
+        const Engine = struct {
+            code_bytes: []const u8,
+            pub fn enter(self: *const @This(), ctx: *JitContext) sim.Error!u32 {
+                return @truncate(try sim.call(self.code_bytes, @intFromPtr(ctx), 1 << 24, null));
+            }
+        };
+        const exit = try assembly.guard().run(&frame.ctx, Engine{ .code_bytes = assembly.code });
+        try testing.expectEqual(ExitCode.return_ok, exit);
+        const out = frame.output();
+        try testing.expectEqual(@as(usize, 128), out.len);
+        const want_val: u256 = 0x100 | (@as(u256, 0x200) << 64) | (@as(u256, 0x300) << 128) | (@as(u256, 0x400) << 192);
+        const want_addr: u256 = 0x1111_2222_3333_4444 | (@as(u256, 0x5555_6666_7777_8888) << 64) | (@as(u256, 0x99AA_BBCC) << 128);
+        const want_caller: u256 = 0xDEAD_BEEF_CAFE_BABE | (@as(u256, 0x0123_4567_89AB_CDEF) << 64) | (@as(u256, 0x1234_5678) << 128);
+        try testing.expectEqual(want_val, std.mem.readInt(u256, out[0..32], .big));
+        try testing.expectEqual(want_addr, std.mem.readInt(u256, out[32..64], .big));
+        try testing.expectEqual(want_caller, std.mem.readInt(u256, out[64..96], .big));
+        try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, out[96..128], .big));
+    }
+}

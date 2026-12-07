@@ -441,6 +441,16 @@ const Machine = struct {
         const op = try self.byte();
         const wide = rex & 8 != 0;
         if (rep) {
+            if (op == 0xBD) {
+                // LZCNT r64, r/m64: returns leading zero count (64 for 0), CF=(src==0), ZF=(dst==0).
+                const m = try self.operands(rex, true);
+                const value = self.read(m.rm);
+                const cnt: u64 = @clz(value);
+                self.r[m.reg] = cnt;
+                self.flags = .{ .c = value == 0, .z = cnt == 0 };
+                self.flags_defined = true;
+                return;
+            }
             // MOVDQU load (6F) and store (7F).
             if (op != 0x6F and op != 0x7F) return error.UnsupportedInstruction;
             const m = try self.operands(rex, false);
@@ -455,9 +465,29 @@ const Machine = struct {
                 const m = try self.modrm(rex);
                 if (m.rm != .mem or m.reg != 1) return error.UnsupportedInstruction;
             },
+            0x38 => {
+                // MOVBE load (0F 38 F0) and store (0F 38 F1), 32-bit (zero-extended) or 64-bit.
+                const op3 = try self.byte();
+                if (op3 != 0xF0 and op3 != 0xF1) return error.UnsupportedInstruction;
+                const m = try self.operands(rex, false);
+                if (m.rm != .mem) return error.UnsupportedInstruction;
+                if (op3 == 0xF0) {
+                    self.r[m.reg] = if (wide) @byteSwap(load(u64, m.rm.mem)) else @byteSwap(load(u32, m.rm.mem));
+                } else if (wide) {
+                    store(u64, m.rm.mem, @byteSwap(self.r[m.reg]));
+                } else {
+                    store(u32, m.rm.mem, @byteSwap(@as(u32, @truncate(self.r[m.reg]))));
+                }
+            },
             0x40...0x4F => {
                 const m = try self.operands(rex, true);
                 if (try self.holds(op & 0xF)) self.r[m.reg] = self.read(m.rm);
+            },
+            0x57 => {
+                // XORPS xmm, xmm.
+                const m = try self.operands(rex, false);
+                if (m.rm != .reg or wide) return error.UnsupportedInstruction;
+                self.xmm[m.reg] ^= self.xmm[m.rm.reg];
             },
             0x80...0x8F => {
                 const delta = try self.int(i32);
@@ -566,6 +596,27 @@ pub fn Loaded(comptime jit: type) type {
         /// Returns null when the code is ineligible. `code` must outlive the result.
         pub fn init(allocator: std.mem.Allocator, code: []const u8, options: jit.Options) !?Self {
             const assembly = (try jit.assembleX86_64(allocator, code, options)) orelse return null;
+            return .{ .allocator = allocator, .assembly = assembly, .code = code, .options = options };
+        }
+
+        /// Assembles with explicit x86-64 CPU feature flags (`use_movbe`, `use_lzcnt`)
+        /// so tests exercise both baseline and MOVBE/LZCNT codegen in the simulator on every host.
+        pub fn initWithFeatures(
+            allocator: std.mem.Allocator,
+            code: []const u8,
+            options: jit.Options,
+            use_movbe: bool,
+            use_lzcnt: bool,
+        ) !?Self {
+            const kinds = jit.analysis.kindTable(options);
+            const assembly = (try jit.assembleX86_64WithFeatures(
+                allocator,
+                code,
+                options,
+                &kinds,
+                use_movbe,
+                use_lzcnt,
+            )) orelse return null;
             return .{ .allocator = allocator, .assembly = assembly, .code = code, .options = options };
         }
 
