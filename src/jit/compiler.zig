@@ -135,6 +135,7 @@ pub const Program = struct {
     mem: jit_mem.ExecMemory,
     entry: EntryFn,
     uses_keccak: bool,
+    uses_host: bool = true,
     uses_frame_env: bool = true,
     uses_tx_env: bool = true,
     env_mask: analysis.EnvMask = .{},
@@ -193,6 +194,7 @@ pub const CompileError = AssembleError || jit_mem.Error;
 pub const Built = struct {
     native_len: usize,
     uses_keccak: bool,
+    uses_host: bool,
     uses_frame_env: bool,
     uses_tx_env: bool,
     env_mask: analysis.EnvMask,
@@ -227,6 +229,7 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
     return .{
         .native_len = native_len,
         .uses_keccak = an.uses_keccak,
+        .uses_host = an.uses_host,
         .uses_frame_env = an.uses_frame_env,
         .uses_tx_env = an.uses_tx_env,
         .env_mask = an.env_mask,
@@ -309,6 +312,7 @@ fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Cod
     return .{
         .native_len = native_len,
         .uses_keccak = an.uses_keccak,
+        .uses_host = an.uses_host,
         .uses_frame_env = an.uses_frame_env,
         .uses_tx_env = an.uses_tx_env,
         .env_mask = an.env_mask,
@@ -379,6 +383,7 @@ pub fn mapProgram(
         .mem = mem,
         .entry = @ptrFromInt(@intFromPtr(mem.ptr())),
         .uses_keccak = built.uses_keccak,
+        .uses_host = built.uses_host,
         .uses_frame_env = built.uses_frame_env,
         .uses_tx_env = built.uses_tx_env,
         .env_mask = built.env_mask,

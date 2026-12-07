@@ -1011,6 +1011,27 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             _ = ctx;
         }
 
+        fn fallbackGrow(ctx: *JitContext, new_len: usize) callconv(.c) u32 {
+            _ = ctx;
+            _ = new_len;
+            return exitCode(.fallback);
+        }
+
+        /// Pure runtime helpers for frameless nested pure-leaf JIT execution (`!prog.uses_host`).
+        /// Any memory expansion past the inline stack buffer returns `.fallback` with zero side effects.
+        const leaf_helpers: root.RuntimeHelpers = blk: {
+            var table = root.default_helpers;
+            table.div = &arithmetic.div;
+            table.mod = &arithmetic.mod;
+            table.sdiv = &arithmetic.sdiv;
+            table.smod = &arithmetic.smod;
+            table.addmod = &arithmetic.addmod;
+            table.mulmod = &arithmetic.mulmod;
+            table.memory_grow = &fallbackGrow;
+            table.memory_free = &keepMemory;
+            break :blk table;
+        };
+
         /// Wide division and modular arithmetic: the routines the interpreter's
         /// handlers use, so both tiers compute these with the same code.
         const arithmetic = struct {
@@ -1491,6 +1512,116 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             }
         }
 
+        fn initEnvFieldsDirect(
+            mask: root.analysis.EnvMask,
+            caller: primitives.Address,
+            to: primitives.Address,
+            value: u256,
+            evm: *EvmType,
+            ctx: *JitContext,
+        ) void {
+            if (mask.address) ctx.address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &to.bytes, .big));
+            if (mask.caller) ctx.caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &caller.bytes, .big));
+            if (mask.callvalue) ctx.callvalue = handler_abi.toLimbs(u256, value);
+            if (!mask.anyTx()) return;
+            const block_info = evm.get_block_info();
+            if (mask.timestamp) ctx.timestamp = @intCast(block_info.timestamp);
+            if (mask.number) ctx.number = @intCast(block_info.number);
+            if (mask.gaslimit) ctx.gaslimit = @intCast(block_info.gas_limit);
+            if (mask.chainid) ctx.chainid = @intCast(evm.get_chain_id());
+            if (mask.origin) {
+                ctx.origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big));
+            }
+            if (mask.coinbase) {
+                ctx.coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big));
+            }
+            if (mask.gasprice) ctx.gasprice = handler_abi.toLimbs(u256, evm.get_gas_price());
+            if (mask.prevrandao) {
+                const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
+                    std.mem.readInt(u256, &block_info.prev_randao, .big)
+                else
+                    block_info.difficulty;
+                ctx.prevrandao = handler_abi.toLimbs(u256, randao_word);
+            }
+            if (mask.basefee) ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
+            if (mask.blobbasefee) ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
+        }
+
+        /// Executes an already-compiled pure-leaf callee (`!prog.uses_host`) directly on a
+        /// 512-byte stack buffer without creating a `Frame`, pinning `JitCache`, or
+        /// checkpointing `access_list`. Returns `null` (with zero side effects) on cache miss,
+        /// non-leaf callees, depth limit, or memory growth past 512 bytes so the caller runs
+        /// the full nested execution path.
+        fn tryRunPureLeaf(
+            evm: *EvmType,
+            caller: primitives.Address,
+            to: primitives.Address,
+            value: u256,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+            input: []const u8,
+            forwarded: u64,
+            out_buf: []u8,
+        ) ?EvmType.NestedCallOutcome {
+            if (comptime !supported or EvmType.jit_audit_enabled) return null;
+            if (evm.depth >= EvmType.max_call_depth_const or code_bytes.len == 0) return null;
+            const gas_i64 = std.math.cast(i64, forwarded) orelse return null;
+            const cache = if (evm.jit_bridge.cache) |*c| c else return null;
+            const prog = cache.lookupCompiledFast(&code_hash, code_bytes) orelse return null;
+            if (prog.uses_host or prog.replay_exceptional_halts) return null;
+
+            const stack_buf = evm.frame_stacks.acquire() catch return null;
+            defer evm.frame_stacks.release();
+            const stack_words: [*]align(32) u256 = @ptrCast(stack_buf);
+            var inline_mem: [512]u8 align(32) = undefined;
+            var child_ctx: JitContext = undefined;
+            child_ctx.stack_ptr = stack_words + root.stack_capacity;
+            child_ctx.stack_base = stack_words + root.stack_capacity;
+            child_ctx.stack_limit = stack_words;
+            child_ctx.gas_remaining = gas_i64;
+            child_ctx.memory_ptr = &inline_mem;
+            child_ctx.memory_len = 0;
+            child_ctx.memory_cap = inline_mem.len;
+            child_ctx.memory_cost = 0;
+            child_ctx.calldata_ptr = input.ptr;
+            child_ctx.calldata_len = input.len;
+            child_ctx.output_offset = 0;
+            child_ctx.output_len = 0;
+            child_ctx.exit_code = 0;
+            child_ctx._pad = 0;
+            child_ctx.helpers = &leaf_helpers;
+            child_ctx.host_ctx = null;
+            child_ctx.memory_limit = Frame.Memory.MEMORY_LIMIT;
+            child_ctx.instruction_budget = std.math.maxInt(u64);
+            child_ctx.returndata_len = 0;
+            child_ctx.code_ptr = code_bytes.ptr;
+            child_ctx.code_len = code_bytes.len;
+            if (prog.env_mask.any()) initEnvFieldsDirect(prog.env_mask, caller, to, value, evm, &child_ctx);
+
+            const rc = prog.entry(&child_ctx);
+            if (rc == exitCode(.fallback)) return null;
+            evm.jit_bridge.stats.native_frames += 1;
+
+            if (rc == exitCode(.return_ok) or rc == exitCode(.revert)) {
+                const off = child_ctx.output_offset;
+                const len = child_ctx.output_len;
+                if (off > inline_mem.len or len > inline_mem.len - off) return null;
+                const ret_slice = inline_mem[off .. off + len];
+                evm.set_return_data(ret_slice) catch return null;
+                const copy_len = @min(len, out_buf.len);
+                if (copy_len > 0) @memcpy(out_buf[0..copy_len], ret_slice[0..copy_len]);
+                return .{
+                    .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)),
+                    .success = rc == exitCode(.return_ok),
+                };
+            }
+            evm.clear_return_data();
+            if (rc == exitCode(.stop)) {
+                return .{ .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)), .success = true };
+            }
+            return .{ .gas_left = 0, .success = false };
+        }
+
         fn staticcallDirect(raw: *anyopaque) callconv(.c) u32 {
             const ctx: *JitContext = @ptrCast(@alignCast(raw));
             if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
@@ -1557,7 +1688,17 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = evm.executeNestedStaticCode(
+                const outcome = tryRunPureLeaf(
+                    evm,
+                    frame.contract_address,
+                    addr,
+                    0,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                ) orelse evm.executeNestedStaticCode(
                     frame.contract_address,
                     addr,
                     hit.hash,
@@ -1642,7 +1783,17 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = evm.executeNestedCallCode(
+                const outcome = tryRunPureLeaf(
+                    evm,
+                    frame.contract_address,
+                    addr,
+                    0,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                ) orelse evm.executeNestedCallCode(
                     frame.contract_address,
                     addr,
                     hit.hash,
@@ -1726,7 +1877,17 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = evm.executeNestedDelegateCode(
+                const outcome = tryRunPureLeaf(
+                    evm,
+                    frame.caller,
+                    frame.contract_address,
+                    frame.value,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                ) orelse evm.executeNestedDelegateCode(
                     frame.caller,
                     frame.contract_address,
                     addr,
@@ -2179,5 +2340,136 @@ test "evm_bridge: Tier 2 JIT direct trampolines match Tier 1 on storage, memory,
         try testing.expectEqualSlices(u8, r_ref.output, r_jit.output);
         try testing.expectEqual(@as(u256, 0x1111), try db_jit.get_storage(main_addr.bytes, 0));
         try testing.expectEqual(@as(u256, 0), try db_jit.get_storage(sub_addr.bytes, 0));
+    }
+}
+
+test "evm_bridge: pure-leaf nested STATICCALL/CALL/DELEGATECALL matches reference across return, revert, env, and >512B fallback" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const evm_mod = @import("../evm.zig");
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TxCtx = @import("../block/transaction_context.zig").TransactionContext;
+
+    const JitEvm = evm_mod.Evm(.{ .enable_jit = true, .tier_policy = .eager });
+    const RefEvm = evm_mod.Evm(.{ .enable_jit = false });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 77,
+        .timestamp = 1234,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @splat(0),
+    };
+    const caller = primitives.Address.fromU256(0x1111);
+    const tx_ctx = TxCtx{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    const main_addr = primitives.Address.fromU256(0xcccc);
+    const leaf_ret_addr = primitives.Address.fromU256(0x2222);
+    const leaf_env_addr = primitives.Address.fromU256(0x3333);
+    const leaf_rev_addr = primitives.Address.fromU256(0x4444);
+    const leaf_big_addr = primitives.Address.fromU256(0x5555);
+
+    // 0x2222: PUSH1 42, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN (pure leaf, <=512B)
+    const leaf_ret_code = [_]u8{ 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    // 0x3333: CALLER, ADDRESS, XOR, CALLVALUE, XOR, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN (env forwarding)
+    const leaf_env_code = [_]u8{ 0x33, 0x30, 0x18, 0x34, 0x18, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    // 0x4444: PUSH1 0xee, PUSH0, MSTORE, PUSH1 32, PUSH0, REVERT
+    const leaf_rev_code = [_]u8{ 0x60, 0xee, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xfd };
+    // 0x5555: PUSH1 0x77, PUSH2 0x0400, MSTORE, PUSH1 32, PUSH2 0x0400, RETURN (>512B fallback)
+    const leaf_big_code = [_]u8{ 0x60, 0x77, 0x61, 0x04, 0x00, 0x52, 0x60, 0x20, 0x61, 0x04, 0x00, 0xf3 };
+
+    // Main calls all four twice (call 1 compiles, call 2 hits pure-leaf fast path):
+    // STATICCALL(0x2222), DELEGATECALL(0x3333), STATICCALL(0x4444), CALL(0x5555, value=0)
+    // and accumulates the 4 outputs + revert success bit + RETURNDATASIZE into slot 0..32.
+    const main_code = [_]u8{
+        // acc = 0
+        0x5f,
+        // 1) STATICCALL(50000, 0x2222, 0, 0, 0, 32)
+        0x60,
+        0x20,
+        0x5f,
+        0x5f,
+        0x5f,
+        0x61,
+        0x22,
+        0x22,
+        0x61,
+        0xc3,
+        0x50,
+        0xfa,
+        0x5f, 0x51, 0x01, 0x01, // acc += ok + mload(0)
+        // 2) DELEGATECALL(50000, 0x3333, 0, 0, 0, 32)
+        0x60, 0x20, 0x5f, 0x5f,
+        0x5f, 0x61, 0x33, 0x33,
+        0x61, 0xc3, 0x50, 0xf4,
+        0x5f, 0x51, 0x01, 0x01,
+        // 3) STATICCALL(50000, 0x4444, 0, 0, 0, 32) -> reverts with 0xee
+        0x60, 0x20, 0x5f, 0x5f,
+        0x5f, 0x61, 0x44, 0x44,
+        0x61, 0xc3, 0x50, 0xfa,
+        0x3d, 0x01, 0x5f, 0x51, 0x01, 0x01, // acc += ok + rds + mload(0)
+        // 4) CALL(50000, 0x5555, 0, 0, 0, 0, 32) -> >512B fallback
+        0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f,
+        0x61, 0x55, 0x55, 0x61, 0xc3, 0x50,
+        0xf1, 0x5f, 0x51, 0x01, 0x01,
+        // return acc
+        0x5f,
+        0x52, 0x60, 0x20, 0x5f, 0xf3,
+    };
+
+    var db_jit = Database.init(allocator);
+    defer db_jit.deinit();
+    var db_ref = Database.init(allocator);
+    defer db_ref.deinit();
+    for ([_]*Database{ &db_jit, &db_ref }) |db| {
+        const mh = try db.set_code(&main_code);
+        const h2 = try db.set_code(&leaf_ret_code);
+        const h3 = try db.set_code(&leaf_env_code);
+        const h4 = try db.set_code(&leaf_rev_code);
+        const h5 = try db.set_code(&leaf_big_code);
+        try db.set_account(main_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
+        try db.set_account(leaf_ret_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h2, .storage_root = @splat(0) });
+        try db.set_account(leaf_env_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h3, .storage_root = @splat(0) });
+        try db.set_account(leaf_rev_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h4, .storage_root = @splat(0) });
+        try db.set_account(leaf_big_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h5, .storage_root = @splat(0) });
+        try db.set_account(caller.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    }
+
+    var vm_jit = try JitEvm.init(allocator, &db_jit, block_info, tx_ctx, 0, caller);
+    defer vm_jit.deinit();
+    var vm_ref = try RefEvm.init(allocator, &db_ref, block_info, tx_ctx, 0, caller);
+    defer vm_ref.deinit();
+
+    for (0..3) |_| {
+        var r_jit = vm_jit.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 123,
+            .input = &.{},
+            .gas = 500_000,
+        } });
+        defer r_jit.deinit(allocator);
+        var r_ref = vm_ref.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 123,
+            .input = &.{},
+            .gas = 500_000,
+        } });
+        defer r_ref.deinit(allocator);
+
+        try testing.expect(r_ref.success);
+        try testing.expectEqual(r_ref.success, r_jit.success);
+        try testing.expectEqual(r_ref.gas_left, r_jit.gas_left);
+        try testing.expectEqualSlices(u8, r_ref.output, r_jit.output);
     }
 }

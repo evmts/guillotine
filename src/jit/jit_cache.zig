@@ -977,6 +977,29 @@ pub fn Cache(comptime Backend: type) type {
             return self.lookupKeyed(hash, code, self.config.options, self.default_options_bits);
         }
 
+        /// Fast zero-maintenance lookup of an already-compiled program by `(hash, code)`.
+        /// Probes only the 64-entry direct-mapped `recent` cache without aging, LRU
+        /// relinking, or miss insertion. Callers must only use the returned pointer when
+        /// execution cannot trigger nested `JitCache` mutations (e.g. pure-leaf callees).
+        pub inline fn lookupCompiledFast(self: *const Self, hash: *const [32]u8, code: []const u8) ?*const Backend.Program {
+            if (comptime !Backend.available) return null;
+            if (comptime tiered) {
+                if (self.tier3 != null) return null;
+            }
+            const tag = makeTag(hash, self.default_options_bits);
+            const rec = self.recent[hash[0] & 63];
+            if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
+                const entry = &self.entries[rec.idx];
+                if (entry.live and entry.options_bits == self.default_options_bits and
+                    std.mem.eql(u8, &entry.hash, hash) and self.sameCode(entry, code))
+                {
+                    @branchHint(.likely);
+                    return &entry.program;
+                }
+            }
+            return null;
+        }
+
         /// Records a hit for `(hash, options)` and returns the compiled
         /// program once the code is hot, admitted, and eligible. A compiled hit
         /// also requires identical bytes (or matching length when

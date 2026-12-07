@@ -808,7 +808,7 @@ pub fn Evm(config: EvmConfig) type {
             /// Take the next stack, using `roots` for shallow depths when available and
             /// acquiring a chunk (from the thread-local cache or allocator) only when
             /// every retained stack is in use.
-            fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
+            pub fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
                 const depth = self.in_use;
                 if (self.roots) |roots| {
                     if (depth < inline_depths) {
@@ -841,7 +841,7 @@ pub fn Evm(config: EvmConfig) type {
 
             /// Give back the stack taken last. Every `acquire` is paired with one
             /// `release`; a `release` without one changes nothing.
-            fn release(self: *FrameStackPool) void {
+            pub fn release(self: *FrameStackPool) void {
                 invariant.assert(self.in_use > 0, "FrameStackPool: release without a matching acquire");
                 self.in_use -|= 1;
             }

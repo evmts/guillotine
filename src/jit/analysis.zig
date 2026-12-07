@@ -453,6 +453,8 @@ pub const Analysis = struct {
     /// With `call_scan`: every destination of each jump proven to have several.
     jump_sets: jump_scan.SiteSets = .{},
     uses_keccak: bool = false,
+    /// True when live code executes any host-trampoline opcode (`.host` / `.host_exit`).
+    uses_host: bool = false,
     /// True when live code executes ADDRESS, CALLER, or CALLVALUE.
     uses_frame_env: bool = false,
     /// True when live code executes ORIGIN, GASPRICE, COINBASE, TIMESTAMP,
@@ -905,6 +907,7 @@ pub fn analyzeWithParams(
         if (instr.kind.isHeavy()) out.live_heavy_ops += 1;
         if (instr.kind.isSlowStub()) out.live_slow_ops += 1;
         if (instr.kind == .keccak) out.uses_keccak = true;
+        if (instr.kind == .host or instr.kind == .host_exit) out.uses_host = true;
         if (instr.kind == .env_address or instr.kind == .env_word or instr.kind == .env_u64) {
             out.env_mask.record(instr.op);
         }
