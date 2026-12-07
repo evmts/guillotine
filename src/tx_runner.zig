@@ -96,11 +96,7 @@ pub const TxResult = struct {
 
     pub fn deinit(self: *TxResult, allocator: std.mem.Allocator) void {
         if (self.output.len > 0) allocator.free(self.output);
-        for (self.logs) |entry| {
-            if (entry.topics.len > 0) allocator.free(entry.topics);
-            if (entry.data.len > 0) allocator.free(entry.data);
-        }
-        if (self.logs.len > 0) allocator.free(self.logs);
+        if (self.logs.len > 0) call_result_mod.freeLogs(allocator, self.logs);
         if (self.trace) |*t| t.deinit();
         self.* = undefined;
     }
@@ -163,27 +159,6 @@ fn prewarmTransaction(comptime EvmType: type, vm: *EvmType, eips: eips_mod.Eips,
         try vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
         for (entry.storage_keys) |slot| _ = try vm.access_list.access_storage_slot(entry.address, slot);
     }
-}
-
-fn cloneLogs(allocator: std.mem.Allocator, logs: []const call_result_mod.Log) ![]call_result_mod.Log {
-    if (logs.len == 0) return &.{};
-    const out = try allocator.alloc(call_result_mod.Log, logs.len);
-    var copied: usize = 0;
-    errdefer {
-        for (out[0..copied]) |entry| {
-            if (entry.topics.len > 0) allocator.free(entry.topics);
-            if (entry.data.len > 0) allocator.free(entry.data);
-        }
-        allocator.free(out);
-    }
-    for (logs, 0..) |entry, idx| {
-        const topics = if (entry.topics.len > 0) try allocator.dupe(u256, entry.topics) else &.{};
-        errdefer if (topics.len > 0) allocator.free(topics);
-        const data = if (entry.data.len > 0) try allocator.dupe(u8, entry.data) else &.{};
-        out[idx] = .{ .address = entry.address, .topics = topics, .data = data };
-        copied += 1;
-    }
-    return out;
 }
 
 pub const ExecuteOptions = struct {
@@ -1455,4 +1430,27 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     try testing.expect(r4.created_address != null);
     const created_acc = (try db.get_account(r4.created_address.?.bytes)).?;
     try testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code(created_acc.code_hash));
+
+    // 7) Contract emitting LOG2 with topics + payload exercises packed-slab TxResult.deinit.
+    const log_contract = Address.fromU256(0x9003);
+    // PUSH1 0x42, PUSH0, MSTORE, PUSH1 0xaa, PUSH1 0xbb, PUSH1 32, PUSH0, LOG2, STOP
+    const log_code = [_]u8{ 0x60, 0x42, 0x5f, 0x52, 0x60, 0xaa, 0x60, 0xbb, 0x60, 0x20, 0x5f, 0xa2, 0x00 };
+    const log_code_hash = try db.set_code(&log_code);
+    try db.set_account(log_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = log_code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    var r5 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = log_contract,
+        .nonce = 5,
+        .gas_limit = 100_000,
+        .max_fee_per_gas = 20,
+    });
+    defer r5.deinit(allocator);
+    try testing.expect(r5.success);
+    try testing.expectEqual(@as(usize, 1), r5.logs.len);
+    try testing.expectEqual(@as(usize, 2), r5.logs[0].topics.len);
+    try testing.expectEqual(@as(u256, 0xbb), r5.logs[0].topics[0]);
+    try testing.expectEqual(@as(u256, 0xaa), r5.logs[0].topics[1]);
+    try testing.expectEqual(@as(usize, 32), r5.logs[0].data.len);
+    try testing.expectEqual(@as(u8, 0x42), r5.logs[0].data[31]);
 }

@@ -2314,7 +2314,7 @@ pub fn Evm(config: EvmConfig) type {
                     result.deinit(self.allocator);
                     return self.abortTransaction(preflight.tx_snapshot_depth, err);
                 };
-                self.allocator.free(result.logs);
+                call_result_module.freeLogs(self.allocator, result.logs);
                 result.logs = owned_logs;
             }
             if (self.self_destruct.count() > 0) {

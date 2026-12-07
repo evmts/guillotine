@@ -270,9 +270,10 @@ fn transaction(spec: TxSpec, sender: Address, to: Address, input: []const u8, no
 }
 
 /// `keccak256` over every log as `address ++ topic count ++ topics ++ data length ++ data`.
-fn hashLogs(logs: anytype) [32]u8 {
+fn hashLogs(vm: anytype) [32]u8 {
     var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
-    for (logs) |log| {
+    for (0..vm.logs.items.len) |i| {
+        const log = vm.logAt(i);
         hasher.update(&log.address.bytes);
         hasher.update(&.{@as(u8, @intCast(log.topics.len))});
         for (log.topics) |topic| {
@@ -375,7 +376,6 @@ pub fn run(
 
         var output_hash: [32]u8 = undefined;
         std.crypto.hash.sha3.Keccak256.hash(res.output, &output_hash, .{});
-        const logs = host.inner.vm.logs.items;
         digest = .{
             .success = res.success,
             .gas_used = res.gas_used,
@@ -386,8 +386,8 @@ pub fn run(
             .probe_value = try db.get_storage(spec.probe_address.bytes, spec.probe_slot),
             .total_supply = try db.get_storage(contracts.NATIVE_COIN_AUTHORITY.bytes, contracts.TOTAL_SUPPLY_SLOT),
             .output_hash = output_hash,
-            .log_count = @intCast(logs.len),
-            .logs_hash = hashLogs(logs),
+            .log_count = @intCast(host.inner.vm.logs.items.len),
+            .logs_hash = hashLogs(&host.inner.vm),
         };
         try db.revert_to_snapshot(snap);
         if (i >= warmup) samples[i - warmup] = dt;

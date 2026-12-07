@@ -278,6 +278,23 @@ fn logsHash(logs: anytype) [32]u8 {
     return out;
 }
 
+fn vmLogsHash(vm: anytype) [32]u8 {
+    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    for (0..vm.logs.items.len) |i| {
+        const log = vm.logAt(i);
+        hasher.update(&log.address.bytes);
+        hasher.update(&.{@intCast(log.topics.len)});
+        for (log.topics) |topic| hasher.update(&word(topic));
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(log.data.len), .big);
+        hasher.update(&len);
+        hasher.update(log.data);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 fn verifyNative(
     comptime chain: Chain,
     allocator: std.mem.Allocator,
@@ -392,7 +409,7 @@ fn run(comptime chain: Chain, comptime profile: EvmProfile, allocator: std.mem.A
             .operator_vault = word(try db.get_balance(fees.operator_vault.bytes)),
             .storage = try storageHash(&db, fixture),
             .output = hash(receipt.output),
-            .logs = logsHash(host.vm.logs.items),
+            .logs = vmLogsHash(&host.vm),
         };
         try db.revert_to_snapshot(snap);
         if (i == 0) {
