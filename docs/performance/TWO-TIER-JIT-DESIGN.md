@@ -20,8 +20,8 @@ Tier 0 cold ─► Tier 1 fused ─► Tier 2-Fast ─────────�
 |---|---|
 | Code generators | One emitter per ISA. Opt is a plan handed to the Fast emitter, never a second backend. |
 | Deoptimization | None. A frame finishes on the image it entered. Failed speculation branches to the generic native block. |
-| First change | ARM64 inline warm `SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`, ported from `x86_64_fast.zig`. It is the cause of the 3.88× `loop_storage` gap. |
-| Fast tier contents | Inline storage, single-compare stack check, inline memory growth up to `memory_limit`, 128-bit `DIV`/`SDIV`/`MOD`/`SMOD`, `(a*b)/a` elision, Keccak stubs, host per-transaction fixes. |
+| First change | ARM64 inline warm `SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`, ported from `x86_64_fast.zig`. Both designs named it the cause of the 3.88× `loop_storage` gap. Measured and discarded (section 5.1, F1). |
+| Fast tier contents | Single-compare stack check, inline memory growth up to `memory_limit`, 128-bit `DIV`/`SDIV`/`MOD`/`SMOD`, `(a*b)/a` elision, Keccak stubs, host per-transaction fixes. |
 | Opt tier contents | Width lattice with packed carries, memory forwarding, `CALLDATALOAD` CSE, leaf inlining, loop rotation and 2× unroll, Keccak pairing, return-set dispatch. |
 | `call_scan` | Opt only. It measured +60% compile time for no Tier 2 run-time gain (`options.zig`). |
 | Shared code cache | Share immutable machine code between Block-STM workers. Hot hits take no lock and write no shared line. Storage state, warm tables and counters stay per worker. |
@@ -52,6 +52,7 @@ Both designs checked the brief against the code. These claims were wrong and no 
 - JIT mode runs 38 workloads. 37 have a verified cleverEVM pair. cleverEVM reverts on `aggregation_router_v6`.
 - The replay calls `vm.inner_call` directly, so per-transaction host fixes change `bench/compare` and leave the replay at 0%.
 - cleverEVM has no x86-64 JIT. x86-64 gates compare against `evm2-jit`, `revmc` and the previous Guillotine build.
+- `loop_storage` is not 512 accesses to one slot, as the Fable design read it. Each transaction makes 128 cold `SLOAD`s and then 512 warm `SLOAD`/`SSTORE` pairs. A debugger count on the F1 build shows 128 `sloadMiss` calls and 1 `sstoreDirect` call per transaction. The cold accesses cost about 39 ns each in the host (`sloadMiss`, access-list insert, `populateWarmSlot`), about 5 µs of the remaining 10.1 µs.
 
 Two defects the brief missed:
 
@@ -65,7 +66,7 @@ Two defects the brief missed:
 | # | Change | Files | Compile cost |
 |---|---|---|---|
 | F0 | ARM64 skips the block-entry constant pass | `analysis.zig`, `compiler.zig` | −29% (measured) |
-| F1 | ARM64 inline warm storage; shared constants in `storage_abi.zig` | `arm64_storage.zig`, `codegen.zig`, `compiler.zig` | < 1 µs/KiB |
+| F1 | ARM64 inline warm storage. Discarded after measurement | not landed | +5.2% (measured) |
 | F2 | Single-compare stack check; x23 joins the allocator | `codegen.zig`, `x86_64_codegen.zig` | negative |
 | F3 | Inline memory growth to `memory_limit`; bounded nested retention | `fast_paths.zig`, `evm_bridge.zig`, `frame_memory_pool.zig` | 0 |
 | F4 | 128-bit division routines, signed 256 ÷ u64 constant, `lastmul` | `arm64_div.zig`, `fast_paths.zig` | 6 words per site |
@@ -80,6 +81,26 @@ F0 result, Apple M3 Max, 38 JIT workloads, 4 ABBA rounds:
 | ARM64 skips the pass | 0.999 | 0.714 |
 
 Both panel designs proposed the first variant. It moved no workload, and the pass costs 28% of an ARM64 compile. All 38 workloads stayed fully native with identical gas and output in every run. The second variant landed: `analyzeWithParams` takes `entry_consts`, and the ARM64 build passes `false`. x86-64 still runs and reads the pass. In Opt compiles `opt/width` replaces it on both ISAs. The discarded variant is entry 7 of `docs/research/failed-experiments.md`.
+
+F1 result, same host and protocol, plus the 100-block mainnet replay (blocks 26,498,000 to 26,498,099, 8 ABBA process rounds, `29,560/29,560` parity in every run):
+
+| Metric | Without | With ARM64 inline storage | Ratio |
+|---|---:|---:|---:|
+| `loop_storage` run | 15.33 µs | 10.13 µs | 0.660 |
+| `loop_transient_storage` run | 24.98 µs | 11.92 µs | 0.477 |
+| `erc20_transfer` run | 3.131 ms | 3.016 ms | 0.963 |
+| Suite run time (38, geomean) | | | 0.974 |
+| Suite compile time (38, geomean) | | | 1.052 |
+| Replay Cold | 1,092 ms | 1,109 ms | 1.015 |
+| Replay Realistic Warm | 523.5 ms | 529.0 ms | 1.010 |
+| Replay warm median | 959.3 ms | 967.6 ms | 1.009 |
+
+F1 missed its gate (`loop_storage` ≤ 6.5 µs, discard above 9 µs) and the replay no-harm condition, so it did not land. The port was functionally correct: every stateful differential test passed. Mainnet storage accesses are mostly first touches and version misses. Each one pays the 45-instruction probe and then the trampoline, which already has the same warm fast path. Entry 8 of `docs/research/failed-experiments.md` has the detail.
+
+Two consequences:
+
+- The `loop_storage` gap to cleverEVM now sits in the host cold-`SLOAD` path at about 39 ns per access. That is storage-layer work, measured with a Phase 0 counter before any change.
+- The x86-64 inline storage path shipped without a recorded replay A/B. It needs one on an x86-64 host. If it also loses, remove it.
 
 The pass is expensive because its abstract stack is 17 optional 256-bit words (816 bytes) that every `PUSH`, `POP` and block edge copies. A cheaper x86-64 pass is an open item: measure its x86-64 run-time gain first, on an x86-64 host.
 
@@ -122,7 +143,7 @@ Every phase passes `zig build check && zig build && zig build test-opcodes`, `te
 |---|---|---|---|
 | 0 | Matched compile metric; counters for dynamic jumps, warm hits and misses by cause, Keccak calls by size | A/A drift < 0.5% | n/a |
 | F0 | ARM64 block-entry constants: consume or skip | Done. Consume: no gain. Skip: compile −29%, run time unchanged | n/a |
-| F1 | ARM64 inline storage | `loop_storage` ≤ 6.5 µs from 15.2 µs | `loop_storage` > 9 µs |
+| F1 | ARM64 inline storage | `loop_storage` ≤ 6.5 µs from 15.2 µs. Result: 10.1 µs, replay +1% slower. Discarded | `loop_storage` > 9 µs |
 | F2 | Single-compare stack check | `factorial`, `fibonacci` −5% | Any row regresses > 2% |
 | F3 | Memory cap and retention | `snailtracer` −7%, `burntpix` −5%, replay RSS + ≤ 16 MiB | Either gain < 2% |
 | F4 | Division, `lastmul` | `snailtracer` −12%, `curve_stableswap` −10% | Both gains < 4% |
