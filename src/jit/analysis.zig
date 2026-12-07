@@ -421,6 +421,11 @@ pub const Block = extern struct {
 /// the seventeen allocatable AArch64 registers, so three leave five for lowering.
 pub const max_carry = 3;
 
+/// Number of top stack slots tracked by cross-block constant propagation
+/// (covers top + `DUP1..DUP16` + `SWAP1..SWAP16`).
+pub const const_depth = 17;
+pub const EntryConsts = [const_depth]?u256;
+
 fn carryOf(min_stack: u16) u8 {
     return @intCast(@min(min_stack, max_carry));
 }
@@ -469,6 +474,9 @@ pub const Analysis = struct {
     live_non_push: u32 = 0,
     live_heavy_ops: u32 = 0,
     live_slow_ops: u32 = 0,
+    /// Proven incoming constant stack values for blocks that have at least one
+    /// path-invariant constant in `0..const_depth`. Empty when no block has any.
+    block_consts: std.AutoHashMapUnmanaged(u32, EntryConsts) = .empty,
 
     pub const invalid_jump_pc: u16 = std.math.maxInt(u16);
 
@@ -479,6 +487,11 @@ pub const Analysis = struct {
         self.dest_map = &.{};
         self.resolved_jumps.deinit(allocator);
         self.jump_sets.deinit(allocator);
+        self.block_consts.deinit(allocator);
+    }
+
+    pub fn blockEntryConsts(self: *const Analysis, index: usize) ?*const EntryConsts {
+        return self.block_consts.getPtr(@intCast(index));
     }
 
     /// Returns the statically resolved jump target for a JUMP/JUMPI at `pc`, if known.
@@ -952,7 +965,198 @@ pub fn analyzeWithParams(
     for (out.blocks.items) |*blk| {
         if (blk.carry > 0) blk.is_cold = false;
     }
+    try propagateBlockConstants(allocator, code, kinds, out, param_pushes);
     return true;
+}
+
+const ConstAbsStack = struct {
+    vals: EntryConsts = @splat(null),
+
+    fn push(self: *ConstAbsStack, v: ?u256) void {
+        var i: usize = const_depth - 1;
+        while (i > 0) : (i -= 1) self.vals[i] = self.vals[i - 1];
+        self.vals[0] = v;
+    }
+
+    fn pop(self: *ConstAbsStack) ?u256 {
+        const top = self.vals[0];
+        for (0..const_depth - 1) |i| self.vals[i] = self.vals[i + 1];
+        self.vals[const_depth - 1] = null;
+        return top;
+    }
+
+    fn foldPureBinary(op: u8, a: u256, b: u256) ?u256 {
+        return switch (op) {
+            0x01 => a +% b,
+            0x02 => a *% b,
+            0x03 => a -% b,
+            0x10 => @intFromBool(a < b),
+            0x11 => @intFromBool(a > b),
+            0x14 => @intFromBool(a == b),
+            0x16 => a & b,
+            0x17 => a | b,
+            0x18 => a ^ b,
+            0x1A => if (a >= 32) 0 else (b >> @intCast((31 - a) * 8)) & 0xFF,
+            0x1B => if (a >= 256) 0 else b << @intCast(a),
+            0x1C => if (a >= 256) 0 else b >> @intCast(a),
+            0x1D => blk: {
+                const s: i256 = @bitCast(b);
+                if (a >= 256) break :blk if (s < 0) std.math.maxInt(u256) else 0;
+                break :blk @bitCast(s >> @intCast(a));
+            },
+            else => null,
+        };
+    }
+
+    fn step(
+        self: *ConstAbsStack,
+        code: []const u8,
+        instr: Instr,
+        param_pushes: ?*const template.ParamMask,
+    ) void {
+        if (instr.kind == .push) {
+            if (param_pushes) |mask| {
+                if (mask.contains(instr.pc)) {
+                    self.push(null);
+                    return;
+                }
+            }
+            self.push(instr.immediate(code));
+            return;
+        }
+        if (instr.op == 0x50) {
+            _ = self.pop();
+            return;
+        }
+        if (instr.op >= 0x80 and instr.op <= 0x8F) {
+            self.push(self.vals[instr.op - 0x80]);
+            return;
+        }
+        if (instr.op >= 0x90 and instr.op <= 0x9F) {
+            std.mem.swap(?u256, &self.vals[0], &self.vals[instr.op - 0x8F]);
+            return;
+        }
+        if (instr.kind == .jumpdest) return;
+        const shape = instr.shape();
+        if (shape.pops == 1 and shape.pushes == 1 and (instr.op == 0x15 or instr.op == 0x19)) {
+            const a = self.pop();
+            const res: ?u256 = if (a) |v| (if (instr.op == 0x15) @intFromBool(v == 0) else ~v) else null;
+            self.push(res);
+            return;
+        }
+        if (shape.pops == 2 and shape.pushes == 1) {
+            const a = self.pop();
+            const b = self.pop();
+            const res: ?u256 = if (a != null and b != null) foldPureBinary(instr.op, a.?, b.?) else null;
+            self.push(res);
+            return;
+        }
+        for (0..shape.pops) |_| _ = self.pop();
+        for (0..shape.pushes) |_| self.push(null);
+    }
+
+    fn joinInto(dst: *ConstAbsStack, src: ConstAbsStack) bool {
+        var changed = false;
+        for (&dst.vals, src.vals) |*d, s| {
+            if (d.* != null and d.* != s) {
+                d.* = null;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    fn hasAnyIn(self: *const ConstAbsStack, limit: usize) bool {
+        const n = @min(limit, const_depth);
+        for (self.vals[0..n]) |v| {
+            if (v != null) return true;
+        }
+        return false;
+    }
+};
+
+fn enqueueConstBlock(
+    allocator: std.mem.Allocator,
+    states: []?ConstAbsStack,
+    worklist: *std.ArrayList(u32),
+    idx: u32,
+    incoming: ConstAbsStack,
+) error{OutOfMemory}!void {
+    if (states[idx]) |*cur| {
+        if (cur.joinInto(incoming)) try worklist.append(allocator, idx);
+    } else {
+        states[idx] = incoming;
+        try worklist.append(allocator, idx);
+    }
+}
+
+/// Sound monotone dataflow pass over `out.blocks`: discovers stack slots in
+/// `0..const_depth` whose value is an identical compile-time constant on every
+/// path entering a block (e.g. hoisted bitmasks and shift amounts across loops).
+fn propagateBlockConstants(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    kinds: *const KindTable,
+    out: *Analysis,
+    param_pushes: ?*const template.ParamMask,
+) error{OutOfMemory}!void {
+    const blocks = out.blocks.items;
+    if (blocks.len <= 1 or blocks.len > 2048) return;
+    const states = try allocator.alloc(?ConstAbsStack, blocks.len);
+    defer allocator.free(states);
+    @memset(states, null);
+    var worklist: std.ArrayList(u32) = .empty;
+    defer worklist.deinit(allocator);
+
+    try enqueueConstBlock(allocator, states, &worklist, 0, .{});
+    if (out.has_dynamic_jump) {
+        for (blocks, 0..) |blk, i| {
+            if (out.dynamicDest(blk)) try enqueueConstBlock(allocator, states, &worklist, @intCast(i), .{});
+        }
+    }
+
+    var steps: usize = 0;
+    const max_worklist_pops = 4096;
+    while (worklist.items.len > 0) {
+        steps += 1;
+        if (steps > max_worklist_pops) return;
+        const idx = worklist.pop().?;
+        const blk = blocks[idx];
+        var stack = states[idx].?;
+        var pc: u32 = blk.start_pc;
+        var jumped = false;
+        while (pc < blk.end_pc) {
+            const instr = Instr.decode(code, kinds, pc);
+            pc = instr.next();
+            if (instr.kind == .jump or instr.kind == .jumpi) {
+                const popped = stack.pop();
+                if (instr.kind == .jumpi) _ = stack.pop();
+                const target_opt = popped orelse out.resolvedTarget(@intCast(instr.pc));
+                if (target_opt) |target| {
+                    if (out.destBlock(target)) |dst_idx| {
+                        try enqueueConstBlock(allocator, states, &worklist, dst_idx, stack);
+                    }
+                }
+                if (instr.kind == .jumpi and blk.falls_through and idx + 1 < blocks.len) {
+                    try enqueueConstBlock(allocator, states, &worklist, idx + 1, stack);
+                }
+                jumped = true;
+                break;
+            }
+            stack.step(code, instr, param_pushes);
+        }
+        if (!jumped and blk.falls_through and idx + 1 < blocks.len) {
+            try enqueueConstBlock(allocator, states, &worklist, idx + 1, stack);
+        }
+    }
+
+    for (blocks, 0..) |blk, i| {
+        if (blk.min_stack == 0) continue;
+        const st = states[i] orelse continue;
+        if (st.hasAnyIn(blk.min_stack)) {
+            try out.block_consts.put(allocator, @intCast(i), st.vals);
+        }
+    }
 }
 
 test "analysis splits blocks and drops dead code" {
@@ -1301,4 +1505,45 @@ test "scanJumpTargets handles multi-callsite bailout, SWAP16 widening, and coale
     defer an_trunc.deinit(allocator);
     try std.testing.expect(try analyze(allocator, &trunc_code, &kinds, &an_trunc));
     try std.testing.expectEqual(@as(usize, 1), an_trunc.blocks.items.len);
+}
+
+test "propagateBlockConstants preserves hoisted masks/shifts across loops and widens conflicting or dynamic paths" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(Options.forFork(.osaka));
+
+    // 1. Hoisted computed mask ((1 << 64) - 1) and shift (16) above a loop counter.
+    const code = [_]u8{
+        0x60, 0x01, 0x60, 0x01, 0x60, 0x40, 0x1B, 0x03, // 0..7: (1<<64) - 1 = 0xffff_ffff_ffff_ffff
+        0x60, 0x10, // 8..9: shift = 16
+        0x60, 0x08, // 10..11: counter = 8
+        0x5B, // 12: JUMPDEST (block 1)
+        0x80, 0x83, 0x16, 0x82, 0x1C, 0x50, // DUP1, DUP4(mask), AND, DUP3(shift), SHR, POP
+        0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x0C, 0x57, // PUSH1 1, SWAP1, SUB, DUP1, PUSH1 12, JUMPI
+        0x00,
+    };
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an));
+    const blk1 = an.destBlock(12).?;
+    const consts = an.blockEntryConsts(blk1).?;
+    try std.testing.expectEqual(@as(?u256, null), consts[0]);
+    try std.testing.expectEqual(@as(?u256, 16), consts[1]);
+    try std.testing.expectEqual(@as(?u256, std.math.maxInt(u64)), consts[2]);
+
+    // 2. Diamond merge: slot 1 agrees (0xAA), slot 0 disagrees (1 vs 2 -> widened to null).
+    const diamond_code = [_]u8{
+        0x60, 0xAA, // 0..1: shared constant 0xAA
+        0x5F, 0x35, // 2..3: CALLDATALOAD(0)
+        0x60, 12, 0x57, // 4..6: PUSH1 12 JUMPI
+        0x60, 0x01, 0x60, 15, 0x56, // 7..11: PUSH1 1; PUSH1 15; JUMP
+        0x5B, 0x60, 0x02, // 12..14: JUMPDEST; PUSH1 2 (falls through to 15)
+        0x5B, 0x01, 0x00, // 15..17: JUMPDEST; ADD; STOP
+    };
+    var an_d: Analysis = .{};
+    defer an_d.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &diamond_code, &kinds, &an_d));
+    const merge_blk = an_d.destBlock(15).?;
+    const dconsts = an_d.blockEntryConsts(merge_blk).?;
+    try std.testing.expectEqual(@as(?u256, null), dconsts[0]);
+    try std.testing.expectEqual(@as(?u256, 0xAA), dconsts[1]);
 }

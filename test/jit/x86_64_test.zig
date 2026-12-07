@@ -1690,3 +1690,194 @@ test "x86_64 Wave 7: MOVBE, LZCNT (.reg64 & 256-bit), MSTORE8 fast grow, and reg
         try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, out[96..128], .big));
     }
 }
+
+test "x86-64: cross-block hoisted constant propagation (Blake2b shifts/masks, dynamic jump, diamond merge)" {
+    const allocator = testing.allocator;
+    const osaka = Options.forFork(.osaka);
+
+    // 1. Blake2b-style loop: entry block computes mask64 = (1 << 64) - 1 and pushes
+    //    shift counts 32 and 16 below loop-carried (v0, v1, count). Inside the loop
+    //    header JUMPDEST, DUP fetches those hoisted constants for SHR/SHL/AND.
+    {
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
+        // Entry stack bottom-to-top: mask64, 32, 16, v1, v0, count
+        try code.appendSlice(allocator, &.{
+            0x60, 0x01, 0x60, 0x40, 0x1B, // 1 << 64
+            0x60, 0x01, 0x90, 0x03, // (1 << 64) - 1 = 0xFFFF_FFFF_FFFF_FFFF (mask64)
+            0x60, 0x20, // shift 32
+            0x60, 0x10, // shift 16
+            0x60, 0x20, 0x35, // v1 = CALLDATALOAD(32)
+            0x5F, 0x35, // v0 = CALLDATALOAD(0)
+            0x60, 0x06, // count = 6
+        });
+        const loop_pc: u8 = @intCast(code.items.len);
+        // Loop body (stack top->bottom: [count, v0, v1, 16, 32, mask64]):
+        //   v0 = (((v0 >> 32) | (v0 << 32)) ^ v1) & mask64
+        //   v1 = (((v1 >> 16) ^ v0) + 1) & mask64
+        //   count -= 1; if (count != 0) goto loop_pc
+        try code.appendSlice(allocator, &.{
+            0x5B, // JUMPDEST (loop_pc)
+            // Compute rot32(v0): [count, v0, v1, 16, 32, mask64]
+            0x81, // DUP2 -> [v0, count, v0, v1, 16, 32, mask64]
+            0x85, // DUP6 -> [32, v0, count, v0, v1, 16, 32, mask64]
+            0x1C, // SHR  -> [v0>>32, count, v0, v1, 16, 32, mask64]
+            0x82, // DUP3 -> [v0, v0>>32, count, v0, v1, 16, 32, mask64]
+            0x86, // DUP7 -> [32, v0, v0>>32, count, v0, v1, 16, 32, mask64]
+            0x1B, // SHL  -> [v0<<32, v0>>32, count, v0, v1, 16, 32, mask64]
+            0x17, // OR   -> [rot, count, v0, v1, 16, 32, mask64]
+            0x83, // DUP4 -> [v1, rot, count, v0, v1, 16, 32, mask64]
+            0x18, // XOR  -> [rot^v1, count, v0, v1, 16, 32, mask64]
+            0x86, // DUP7 -> [mask64, rot^v1, count, v0, v1, 16, 32, mask64]
+            0x16, // AND  -> [new_v0, count, v0, v1, 16, 32, mask64]
+            0x91, // SWAP2 -> [v0, count, new_v0, v1, 16, 32, mask64]
+            0x50, // POP   -> [count, new_v0, v1, 16, 32, mask64]
+            // Compute new_v1 = (((v1 >> 16) ^ new_v0) + 1) & mask64
+            0x82, // DUP3 -> [v1, count, new_v0, v1, 16, 32, mask64]
+            0x84, // DUP5 -> [16, v1, count, new_v0, v1, 16, 32, mask64]
+            0x1C, // SHR  -> [v1>>16, count, new_v0, v1, 16, 32, mask64]
+            0x82, // DUP3 -> [new_v0, v1>>16, count, new_v0, v1, 16, 32, mask64]
+            0x18, // XOR  -> [t, count, new_v0, v1, 16, 32, mask64]
+            0x60, 0x01, 0x01, // ADD 1
+            0x86, // DUP7 -> [mask64, t+1, count, new_v0, v1, 16, 32, mask64]
+            0x16, // AND  -> [new_v1, count, new_v0, v1, 16, 32, mask64]
+            0x92, // SWAP3 -> [v1, count, new_v0, new_v1, 16, 32, mask64]
+            0x50, // POP   -> [count, new_v0, new_v1, 16, 32, mask64]
+            // count = count - 1; if (count != 0) goto loop_pc
+            0x60, 0x01, 0x90, 0x03, // SUB(count, 1)
+            0x80, // DUP1
+            0x60, loop_pc, 0x57, // JUMPI(loop_pc, count)
+            // Epilogue: pop count, store v0 at mem[0], v1 at mem[32], return 64 bytes
+            0x50, // POP count
+            0x5F, 0x52, // MSTORE(0, v0)
+            0x60, 0x20, 0x52, // MSTORE(32, v1)
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+        });
+
+        var cd: [64]u8 = undefined;
+        std.mem.writeInt(u256, cd[0..32], 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210, .big);
+        std.mem.writeInt(u256, cd[32..64], 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788, .big);
+        var out = try expectSame(allocator, code.items, 100_000, &cd, osaka);
+        defer out.deinit(allocator);
+        try testing.expectEqual(ExitCode.return_ok, out.code);
+        try testing.expectEqual(@as(usize, 64), out.output.len);
+
+        // Verify hoisted SHL/SHR inside the loop are lowered inline (zero shift helper calls!).
+        const Counter = struct {
+            var shift_calls: usize = 0;
+            fn shlTrap(a: *const u256, b: *const u256, out_word: *u256) callconv(.c) void {
+                shift_calls += 1;
+                jit.helpers.shl(a, b, out_word);
+            }
+            fn shrTrap(a: *const u256, b: *const u256, out_word: *u256) callconv(.c) void {
+                shift_calls += 1;
+                jit.helpers.shr(a, b, out_word);
+            }
+        };
+        Counter.shift_calls = 0;
+        var counting_helpers = support.default_helpers;
+        counting_helpers.shl = &Counter.shlTrap;
+        counting_helpers.shr = &Counter.shrTrap;
+
+        var loaded = (try Loaded.init(allocator, code.items, osaka)) orelse return error.NotCompiled;
+        defer loaded.deinit();
+        const frame = try allocator.create(Frame);
+        defer allocator.destroy(frame);
+        frame.init(100_000, &cd, &counting_helpers);
+        defer frame.deinit();
+        const exit = try loaded.run(&frame.ctx);
+        try testing.expectEqual(ExitCode.return_ok, exit);
+        try testing.expectEqualSlices(u8, out.output, frame.output());
+        try testing.expectEqual(@as(usize, 0), Counter.shift_calls);
+    }
+
+    // 2. Diamond merge with conflicting constants must NOT specialize to either constant.
+    {
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
+        // Entry: if (CALLDATALOAD(0) != 0) goto right_pc else fallthrough to left
+        try code.appendSlice(allocator, &.{ 0x5F, 0x35, 0x60, 0x00, 0x57 });
+        const right_patch_idx = code.items.len - 2;
+        // Left branch: push 0xAA, jump to merge_pc
+        try code.appendSlice(allocator, &.{ 0x60, 0xAA, 0x60, 0x00, 0x56 });
+        const merge_patch_idx = code.items.len - 2;
+        // Right branch: JUMPDEST, push 0xBB, fallthrough to merge_pc
+        code.items[right_patch_idx] = @intCast(code.items.len);
+        try code.appendSlice(allocator, &.{ 0x5B, 0x60, 0xBB });
+        // Merge: JUMPDEST, ADD(val, 1), MSTORE(0), RETURN(0, 32)
+        code.items[merge_patch_idx] = @intCast(code.items.len);
+        try code.appendSlice(allocator, &.{ 0x5B, 0x60, 0x01, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 });
+
+        for ([_]u256{ 0, 1 }) |sel| {
+            var cd: [32]u8 = undefined;
+            std.mem.writeInt(u256, &cd, sel, .big);
+            var out = try expectSame(allocator, code.items, 100_000, &cd, osaka);
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            const want: u256 = if (sel == 0) 0xAB else 0xBC;
+            try testing.expectEqual(want, std.mem.readInt(u256, out.output[0..32], .big));
+        }
+    }
+
+    // 3. Dynamic JUMP destination must clear entry constants even if static path pushed one.
+    {
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
+        // Push calldata[0] (value), push calldata[32] (target pc), JUMP
+        try code.appendSlice(allocator, &.{ 0x5F, 0x35, 0x60, 0x20, 0x35, 0x56 });
+        const target_pc: u8 = @intCast(code.items.len);
+        // JUMPDEST, XOR with 0x55, MSTORE(0), RETURN(0, 32)
+        try code.appendSlice(allocator, &.{ 0x5B, 0x60, 0x55, 0x18, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 });
+
+        for ([_]u256{ 0x11, 0x99 }) |val| {
+            var cd: [64]u8 = undefined;
+            std.mem.writeInt(u256, cd[0..32], val, .big);
+            std.mem.writeInt(u256, cd[32..64], target_pc, .big);
+            var out = try expectSame(allocator, code.items, 100_000, &cd, osaka);
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            try testing.expectEqual(val ^ 0x55, std.mem.readInt(u256, out.output[0..32], .big));
+        }
+    }
+
+    // 4. MUL by (2^64 + 1) across extreme carry cases (0, maxU256, maxU64, mixed limbs)
+    //    and hoisted constants surviving a ctxCall (EXP) inside a loop!
+    {
+        const cases = [_]u256{
+            0,
+            1,
+            std.math.maxInt(u64),
+            (@as(u256, 1) << 64) - 1,
+            (@as(u256, 1) << 128) - 1,
+            std.math.maxInt(u256),
+            0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000_FFFF_FFFF_FFFF_FFFF,
+            0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210_DEAD_BEEF_CAFE_BABE_1122_3344_5566_7788,
+        };
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
+        // Entry pushes hoisted constants: (2^64 + 1) and shift 24, then dynamic input + EXP (ctxCall!)
+        // to force flush/sync/afterCall, then multiplies by hoisted (2^64 + 1) and shifts by hoisted 24.
+        try code.appendSlice(allocator, &.{
+            0x68, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // PUSH9 (2^64 + 1)
+            0x60, 0x18, // PUSH1 24
+            0x5F, 0x35, // x = CALLDATALOAD(0)
+            0x80, 0x60, 0x01, 0x16, 0x60, 0x02, 0x0A, // EXP(2, x & 1) -> forces dynamic ctxCall flush/afterCall!
+            0x01, // x + (1 << (x & 1))
+            0x82, 0x02, // DUP3 (2^64 + 1), MUL
+            0x81, 0x1C, // DUP2 (24), SHR
+            0x5F, 0x52,
+            0x60, 0x20,
+            0x5F, 0xF3,
+        });
+        for (cases) |v| {
+            var cd: [32]u8 = undefined;
+            std.mem.writeInt(u256, &cd, v, .big);
+            var out = try expectSame(allocator, code.items, 100_000, &cd, osaka);
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.return_ok, out.code);
+            const exp_val: u256 = if ((v & 1) == 1) 2 else 1;
+            const want = ((v +% exp_val) *% ((@as(u256, 1) << 64) + 1)) >> 24;
+            try testing.expectEqual(want, std.mem.readInt(u256, out.output[0..32], .big));
+        }
+    }
+}

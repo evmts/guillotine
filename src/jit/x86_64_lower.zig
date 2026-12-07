@@ -131,6 +131,11 @@ pub const Stack = struct {
     free_mask: u16 = alloc_mask_budget,
     /// Bit `i` is set when `slots.items[i]` is statically proven to be 0 or 1.
     bit_slots: u128 = 0,
+    /// Optional block-entry constant table from `analysis.propagateBlockConstants`.
+    entry_consts_ptr: ?*const analysis.EntryConsts = null,
+    /// Bit `d` (`0..const_depth`) is set while stack memory `[R.sp + d*32]` still
+    /// holds `entry_consts_ptr.?[d]` unmodified, letting `flushPrefix` skip writes.
+    entry_consts_clean: u32 = 0,
 
     pub fn deinit(self: *Stack) void {
         self.slots.deinit(self.allocator);
@@ -179,6 +184,8 @@ pub const Stack = struct {
         self.refs = @splat(0);
         self.free_mask = self.alloc_mask;
         self.bit_slots = 0;
+        self.entry_consts_ptr = null;
+        self.entry_consts_clean = 0;
         for (0..min_stack) |i| {
             const d: i32 = @intCast((@as(i64, @intCast(min_stack)) - 1 - @as(i64, @intCast(i))) * 32);
             try self.slots.append(self.allocator, .{ .mem = d });
@@ -186,6 +193,46 @@ pub const Stack = struct {
         self.synced = min_stack;
         self.min_disp = -@as(i32, @intCast(max_growth)) * 32;
         self.max_disp = (@as(i32, @intCast(min_stack)) - 1) * 32;
+    }
+
+    pub fn applyEntryConsts(self: *Stack, consts_opt: ?*const analysis.EntryConsts, carry: u8) void {
+        const consts = consts_opt orelse return;
+        self.entry_consts_ptr = consts;
+        self.entry_consts_clean = 0;
+        const len = self.slots.items.len;
+        const limit = @min(len, analysis.const_depth);
+        for (0..limit) |d| {
+            const val = consts[d] orelse continue;
+            const idx = len - 1 - d;
+            self.releaseSlot(self.slots.items[idx]);
+            self.slots.items[idx] = .{ .constant = val };
+            if (val <= 1) self.setBitAt(idx, true);
+            if (d >= carry) self.entry_consts_clean |= (@as(u32, 1) << @intCast(d));
+        }
+    }
+
+    fn entryConstSlotIndex(disp_val: i32) ?u5 {
+        if (disp_val < 0 or @mod(disp_val, 32) != 0) return null;
+        const d: i32 = @divExact(disp_val, 32);
+        if (d >= analysis.const_depth) return null;
+        return @intCast(d);
+    }
+
+    pub fn isCleanEntryConst(self: *const Stack, disp_val: i32, value: u256) bool {
+        const d = entryConstSlotIndex(disp_val) orelse return false;
+        if ((self.entry_consts_clean & (@as(u32, 1) << d)) == 0) return false;
+        const consts = self.entry_consts_ptr orelse return false;
+        return consts[d] == value;
+    }
+
+    pub fn isCleanEntryDisp(self: *const Stack, disp_val: i32) bool {
+        const d = entryConstSlotIndex(disp_val) orelse return false;
+        return (self.entry_consts_clean & (@as(u32, 1) << d)) != 0;
+    }
+
+    pub fn invalidateEntryConst(self: *Stack, disp_val: i32) void {
+        const d = entryConstSlotIndex(disp_val) orelse return;
+        self.entry_consts_clean &= ~(@as(u32, 1) << d);
     }
 
     pub fn setBitAt(self: *Stack, idx: usize, val: bool) void {
@@ -222,13 +269,19 @@ pub const Stack = struct {
     pub fn isFlushedSynced(self: *const Stack) bool {
         if (self.slots.items.len != self.synced) return false;
         for (self.slots.items, 0..) |sl, i| {
-            if (sl != .mem or sl.mem != self.homeAt(i)) return false;
+            const home = self.homeAt(i);
+            switch (sl) {
+                .mem => |m| if (m != home) return false,
+                .constant => |v| if (!self.isCleanEntryConst(home, v)) return false,
+                .reg64, .reg256 => return false,
+            }
         }
         return true;
     }
 
     pub fn extend(self: *Stack, extra: usize) Error!void {
         if (extra == 0) return;
+        self.entry_consts_clean = 0;
         const old_len = self.slots.items.len;
         try self.slots.ensureUnusedCapacity(self.allocator, extra);
         self.slots.items.len = old_len + extra;
@@ -284,6 +337,7 @@ pub const Stack = struct {
     }
 
     pub fn pushMemAt(self: *Stack, at: i32) Error!void {
+        self.invalidateEntryConst(at);
         try self.slots.append(self.allocator, .{ .mem = at });
         self.setBitAt(self.slots.items.len - 1, false);
     }
@@ -319,11 +373,12 @@ pub const Stack = struct {
         return false;
     }
 
-    pub fn allocDisp(self: *const Stack, keep_limit: usize, preferred: i32, avoid0: ?i32, avoid1: ?i32) Error!i32 {
+    pub fn allocDisp(self: *Stack, keep_limit: usize, preferred: i32, avoid0: ?i32, avoid1: ?i32) Error!i32 {
         if (preferred >= self.min_disp and preferred <= self.max_disp and
             (avoid0 == null or preferred != avoid0.?) and
             (avoid1 == null or preferred != avoid1.?) and
-            !self.isUsedBelow(keep_limit, preferred))
+            !self.isUsedBelow(keep_limit, preferred) and
+            !self.isCleanEntryDisp(preferred))
         {
             return preferred;
         }
@@ -331,8 +386,20 @@ pub const Stack = struct {
         while (d >= self.min_disp) : (d -= 32) {
             if ((avoid0 == null or d != avoid0.?) and
                 (avoid1 == null or d != avoid1.?) and
+                !self.isUsedBelow(keep_limit, d) and
+                !self.isCleanEntryDisp(d))
+            {
+                return d;
+            }
+        }
+        // Fallback: reuse a clean entry-constant slot and mark it dirty so flush rewrites it.
+        d = self.max_disp;
+        while (d >= self.min_disp) : (d -= 32) {
+            if ((avoid0 == null or d != avoid0.?) and
+                (avoid1 == null or d != avoid1.?) and
                 !self.isUsedBelow(keep_limit, d))
             {
+                self.invalidateEntryConst(d);
                 return d;
             }
         }
@@ -485,6 +552,7 @@ pub const Stack = struct {
                     }
                 }
                 if (!blocked) {
+                    self.invalidateEntryConst(dst);
                     try copySlot(e, dst, cur.mem);
                     self.slots.items[i] = .{ .mem = dst };
                     moved_one = true;
@@ -509,6 +577,7 @@ pub const Stack = struct {
             while (true) {
                 const dst = self.homeAt(cur_idx);
                 const src = self.slots.items[cur_idx].mem;
+                self.invalidateEntryConst(dst);
                 if (src == saved_disp) {
                     try e.movdquStore(R.sp, dst, 2);
                     try e.movdquStore(R.sp, dst + 16, 3);
@@ -533,6 +602,11 @@ pub const Stack = struct {
             const sl = self.slots.items[i];
             if (sl == .mem) continue;
             const dst = self.homeAt(i);
+            if (sl == .constant and self.isCleanEntryConst(dst, sl.constant)) {
+                self.slots.items[i] = .{ .mem = dst };
+                continue;
+            }
+            self.invalidateEntryConst(dst);
             try storeSlotTo(e, R.sp, dst, sl);
             self.releaseSlot(sl);
             self.slots.items[i] = .{ .mem = dst };
@@ -681,6 +755,7 @@ pub const Stack = struct {
     pub fn sync(self: *Stack) Error!void {
         const delta = self.disp(0);
         if (delta != 0) {
+            self.entry_consts_clean = 0;
             try self.e.lea(R.sp, R.sp, delta);
             for (self.slots.items) |*s| {
                 if (s.* == .mem) s.mem -= delta;
@@ -691,7 +766,45 @@ pub const Stack = struct {
         self.synced = self.slots.items.len;
     }
 
+    pub const SavedConsts = struct {
+        start: usize = 0,
+        len: usize = 0,
+        vals: [32]?u256 = @splat(null),
+    };
+
+    /// Snapshots known `.constant` stack slots strictly below the top `pops`
+    /// items before `flush()` turns them into `.mem`. Helpers only read/write
+    /// the top `pops`/`pushes` slots and never modify slots beneath them.
+    pub fn saveConstsBelow(self: *const Stack, pops: usize) SavedConsts {
+        var out: SavedConsts = .{};
+        if (pops >= self.slots.items.len) return out;
+        const keep = self.slots.items.len - pops;
+        const n = @min(keep, out.vals.len);
+        out.start = keep - n;
+        out.len = n;
+        for (0..n) |k| {
+            const sl = self.slots.items[out.start + k];
+            if (sl == .constant) out.vals[k] = sl.constant;
+        }
+        return out;
+    }
+
+    /// Restores preserved `.constant` values onto surviving `.mem` slots after
+    /// `afterCall(pops, pushes)` so hoisted constants survive `CALLDATACOPY`,
+    /// `MLOAD`/`MSTORE` fallbacks, and other host/helper calls.
+    pub fn restoreConsts(self: *Stack, saved: SavedConsts) void {
+        for (0..saved.len) |k| {
+            const v = saved.vals[k] orelse continue;
+            const idx = saved.start + k;
+            if (idx < self.slots.items.len and self.slots.items[idx] == .mem) {
+                self.slots.items[idx] = .{ .constant = v };
+                if (v <= 1) self.setBitAt(idx, true);
+            }
+        }
+    }
+
     pub fn afterCall(self: *Stack, pops: usize, pushes: usize) Error!void {
+        self.entry_consts_clean = 0;
         try self.drop(pops);
         const net_shift: i32 = (@as(i32, @intCast(pops)) - @as(i32, @intCast(pushes))) * 32;
         for (self.slots.items) |*s| {
@@ -1860,6 +1973,55 @@ pub fn emitMulSlowStub(cg: *Codegen, stub: codegen.MulSlowStub) Error!void {
     try cg.jmp(stub.done);
 }
 
+fn emitMulAddShl64(st: *Stack) Error!void {
+    const e = st.e;
+    const top = try st.popRaw();
+    const second = try st.popRaw();
+    const other = if (top == .constant) second else top;
+    const const_slot = if (top == .constant) top else second;
+    const dest_regs: ?[4]Reg = if (@popCount(st.free_mask) >= 4) blk: {
+        var rs: [4]Reg = undefined;
+        for (&rs) |*r| r.* = st.tryAllocFreeReg().?;
+        break :blk rs;
+    } else null;
+    const keep_len = st.slots.items.len;
+    const dest: i32 = if (dest_regs != null) 0 else if (other == .mem and !st.isUsedBelow(keep_len, other.mem))
+        other.mem
+    else
+        try st.allocDisp(keep_len, st.disp(-1), null, null);
+    try loadLimb(e, .rax, other, 0);
+    try loadLimb(e, .rcx, other, 1);
+    try loadLimb(e, .rdx, other, 2);
+    if (dest_regs) |regs| {
+        try e.movRR(regs[0], .rax);
+    } else {
+        st.invalidateEntryConst(dest);
+        try e.store(R.sp, dest, .rax);
+    }
+    try e.aluRR(.add, .rax, .rcx);
+    try e.aluRR(.adc, .rcx, .rdx);
+    switch (other) {
+        .mem => |base| try e.aluRM(.adc, .rdx, R.sp, limbDisp(base, 3)),
+        .reg256 => |ls| if (ls[3]) |r| try e.aluRR(.adc, .rdx, r) else try e.aluRI(.adc, .rdx, 0),
+        .reg64, .constant => try e.aluRI(.adc, .rdx, 0),
+    }
+    if (dest_regs) |regs| {
+        try e.movRR(regs[1], .rax);
+        try e.movRR(regs[2], .rcx);
+        try e.movRR(regs[3], .rdx);
+    } else {
+        try e.store(R.sp, limbDisp(dest, 1), .rax);
+        try e.store(R.sp, limbDisp(dest, 2), .rcx);
+        try e.store(R.sp, limbDisp(dest, 3), .rdx);
+    }
+    st.releaseSlot(const_slot);
+    st.releaseSlot(other);
+    if (dest_regs) |regs| {
+        return st.pushSlotOwned(.{ .reg256 = .{ regs[0], regs[1], regs[2], regs[3] } });
+    }
+    return st.pushMemAt(dest);
+}
+
 pub fn mul(cg: *Codegen) Error!void {
     const st = &cg.st;
     if (try foldTop(st, 0x02)) return;
@@ -1908,6 +2070,9 @@ pub fn mul(cg: *Codegen) Error!void {
             try st.pushSlotOwned(other);
             try st.pushConst(shift);
             return shiftOp(cg, .{ .pc = 0, .op = 0x1B, .kind = .binary_helper });
+        }
+        if (val == ((@as(u256, 1) << 64) + 1)) {
+            return emitMulAddShl64(st);
         }
     }
     if (top_peek.isNarrow() and sec_peek.isNarrow()) {

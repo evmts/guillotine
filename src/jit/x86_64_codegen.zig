@@ -146,6 +146,8 @@ const EdgeStub = struct {
     len: u32,
     synced: usize,
     carry: u8,
+    block_idx: u32,
+    clean_consts: u32,
 };
 
 const HeaderCheckStub = struct {
@@ -437,10 +439,12 @@ pub const Codegen = struct {
     }
 
     pub fn ctxCall(self: *Codegen, offset: u16, arg: ?u32, pops: usize, pushes: usize) Error!void {
+        const saved_consts = self.st.saveConstsBelow(pops);
         try self.st.flush();
         try self.st.sync();
         try self.ctxCallBody(offset, arg);
         try self.st.afterCall(pops, pushes);
+        self.st.restoreConsts(saved_consts);
     }
 
     /// Calls the opcode's host trampoline on the flushed stack. A null
@@ -457,6 +461,7 @@ pub const Codegen = struct {
         }
         const e = &self.e;
         const shape = instr.shape();
+        const saved_consts = self.st.saveConstsBelow(shape.pops);
         try self.st.flush();
         try self.st.sync();
         try e.load(.rax, R.ctx, ctxOffset("helpers"));
@@ -472,6 +477,7 @@ pub const Codegen = struct {
         try e.testRR32(.rax, .rax);
         try self.jcc(.ne, exit_helper_err);
         try self.st.afterCall(shape.pops, shape.pushes);
+        self.st.restoreConsts(saved_consts);
         if (instr.kind == .host_exit) try self.exitWith(.stop);
     }
 
@@ -616,6 +622,8 @@ pub const Codegen = struct {
             .len = @intCast(self.st.slots.items.len),
             .synced = self.st.synced,
             .carry = res.carry,
+            .block_idx = @intCast(self.cur_block_idx),
+            .clean_consts = self.st.entry_consts_clean,
         });
         try self.jcc(cond, entry);
     }
@@ -670,6 +678,7 @@ pub const Codegen = struct {
                 .carry = hdr_carry,
             });
             try self.st.beginCarried(block.min_stack, block.max_growth, hdr_carry);
+            self.st.applyEntryConsts(self.an.blockEntryConsts(index), hdr_carry);
         } else if (!continues) {
             if (continues_cfg) {
                 try self.st.flush();
@@ -696,6 +705,7 @@ pub const Codegen = struct {
                 try self.jcc(.b, exit_overflow);
             }
             try self.st.begin(block.min_stack, block.max_growth);
+            self.st.applyEntryConsts(self.an.blockEntryConsts(index), 0);
         } else {
             // Continuing from the fallthrough predecessor with live virtual slots!
             self.bind(blockLabel(index));
@@ -1308,6 +1318,8 @@ pub const Codegen = struct {
             try tmp.slots.appendSlice(self.allocator, slice);
             for (slice) |sl| tmp.retainSlot(sl);
             tmp.synced = edge.synced;
+            tmp.entry_consts_ptr = self.an.blockEntryConsts(edge.block_idx);
+            tmp.entry_consts_clean = edge.clean_consts;
             if (edge.carry > 0) {
                 try tmp.transferCarry(edge.carry);
             } else {
