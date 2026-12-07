@@ -54,7 +54,7 @@ const Fixup = struct { at: u32, label: Label };
 /// A PREFETCHT0 of the jump table entry of `pc`; `at` is its rel32 field.
 const DestPrefetch = struct { at: u32, pc: u32 };
 
-pub const MemSlowKind = enum { mload, calldataload, mstore, mstore8 };
+pub const MemSlowKind = enum { mload, calldataload, mstore, mstore8, storage_load, storage_store };
 
 pub const PostShift = struct {
     signed: bool,
@@ -179,6 +179,8 @@ pub const Codegen = struct {
     count_budget: bool = true,
     /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
     inline_return: bool = false,
+    /// Inline warm SLOAD/SSTORE and TLOAD/TSTORE cache probes with register-preserving slow stubs.
+    inline_storage: bool = false,
     /// Optional sorted list of `PUSH32` PCs loaded dynamically from `ctx.code_ptr`.
     param_pushes: ?*const template.ParamMask = null,
     /// True when compiling a shared template program (makes `CODESIZE` read `ctx.code_len`).
@@ -444,6 +446,15 @@ pub const Codegen = struct {
     /// Calls the opcode's host trampoline on the flushed stack. A null
     /// trampoline ends the run with a fallback before the call.
     fn emitHost(self: *Codegen, instr: Instr) Error!void {
+        if (self.inline_storage) {
+            switch (instr.op) {
+                0x54 => return x86_64_fast.emitInlineSload(self, instr.shape().helper),
+                0x55 => return x86_64_fast.emitInlineSstore(self, instr.shape().helper),
+                0x5C => return x86_64_fast.emitInlineTload(self, instr.shape().helper),
+                0x5D => return x86_64_fast.emitInlineTstore(self, instr.shape().helper),
+                else => {},
+            }
+        }
         const e = &self.e;
         const shape = instr.shape();
         try self.st.flush();
@@ -1399,7 +1410,7 @@ pub const Codegen = struct {
                 }
             }
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.off_op);
-            if (stub.kind == .mstore or stub.kind == .mstore8) {
+            if (stub.kind == .mstore or stub.kind == .mstore8 or stub.kind == .storage_store) {
                 try lower.Stack.storeSlotTo(e, .rsp, 32, stub.val_op);
             }
             const has_gas = stub.kind != .calldataload;
@@ -1408,11 +1419,15 @@ pub const Codegen = struct {
             }
             try e.load(.rax, R.ctx, ctxOffset("helpers"));
             try e.load(.rax, .rax, stub.helper);
+            if (stub.kind == .storage_load or stub.kind == .storage_store) {
+                try e.testRR(.rax, .rax);
+                try self.jcc(.e, exit_budget);
+            }
             try self.callRoutine(if (has_gas) .mem_gas else .mem_nogas);
             if (has_gas and stub.rem_gas > 0) {
                 try self.chargeGas(stub.rem_gas);
             }
-            if (stub.kind == .mload or stub.kind == .calldataload) {
+            if (stub.kind == .mload or stub.kind == .calldataload or stub.kind == .storage_load) {
                 if (stub.post_shift) |ps| {
                     try e.load(.rax, .rsp, 24);
                     if (ps.signed) {

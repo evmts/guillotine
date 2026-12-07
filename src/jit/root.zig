@@ -146,6 +146,64 @@ pub const JitContext = extern struct {
     prevrandao: [4]u64 = @splat(0),
     basefee: [4]u64 = @splat(0),
     blobbasefee: [4]u64 = @splat(0),
+    /// Inline storage / transient-storage fast-path state (after `blobbasefee`,
+    /// outside the AArch64 LDP +504 range; null disables inline probes).
+    transient_cache: ?[*]const u8 = null,
+    transient_epoch_ptr: ?*const u64 = null,
+    snapshot_epoch_ptr: ?*const u64 = null,
+    warm_slots: ?[*]const u8 = null,
+    journal_ver_ptr: ?*const u64 = null,
+    access_ver_ptr: ?*const u64 = null,
+    db_epoch_ptr: ?*const u64 = null,
+    /// Raw 20-byte contract address packed as little-endian words (matching
+    /// `Database.TransientCacheEntry.address` and `EvmWarmSlotEntry.address`).
+    raw_addr_lo: u64 = 0,
+    raw_addr_mid: u64 = 0,
+    /// Bytes 16..20 of `contract_address` as a zero-extended little-endian u64.
+    /// Byte +3 (`raw_addr_hi` offset +3) holds `address[19]` for `transientCacheIndex`.
+    raw_addr_hi: u64 = 0,
+    /// Pre-XORed address words (`a0 ^ a1 ^ a2`) for `Evm.warmSlotIndex`.
+    warm_addr_xor: u64 = 0,
+    /// Bit 0 = is_static_context.
+    storage_flags: u32 = 0,
+    _storage_pad: u32 = 0,
+};
+
+/// ABI-pinned 80-byte layout matching `Database.TransientCacheEntry` (verified by
+/// comptime assertions in `evm_bridge.zig`).
+pub const TransientCacheEntryAbi = extern struct {
+    key_limbs: [4]u64 = @splat(0),
+    epoch: u64 = 0,
+    undo_snap_ver: u64 = 0,
+    value_ptr: ?*anyopaque = null,
+    address: [20]u8 = @splat(0),
+    is_overlay: bool = false,
+    _pad: [3]u8 = @splat(0),
+
+    comptime {
+        if (@sizeOf(@This()) != 80) @compileError("TransientCacheEntryAbi must be 80 bytes");
+    }
+};
+
+/// ABI-pinned 128-byte layout matching `EvmWarmSlotEntry` (verified by comptime
+/// assertions in `evm_bridge.zig`).
+pub const WarmSlotEntryAbi = extern struct {
+    slot_limbs: [4]u64 = @splat(0),
+    original_limbs: [4]u64 = @splat(0),
+    journal_ver: u64 = 0,
+    access_ver: u64 = 0,
+    db_epoch: u64 = 0,
+    undo_snapshot_ver: u64 = 0,
+    slot_ptr: ?*anyopaque = null,
+    address: [20]u8 = @splat(0),
+    has_original: bool = false,
+    original_recorded: bool = false,
+    writable: bool = false,
+    _pad: u8 = 0,
+
+    comptime {
+        if (@sizeOf(@This()) != 128) @compileError("WarmSlotEntryAbi must be 128 bytes");
+    }
 };
 
 comptime {

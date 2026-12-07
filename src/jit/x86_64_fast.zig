@@ -3,6 +3,7 @@
 //! and bottom-64 masked MLOAD/CALLDATALOAD projections.
 
 const std = @import("std");
+const root = @import("root.zig");
 const x86 = @import("x86_64_emitter.zig");
 const analysis = @import("analysis.zig");
 const codegen = @import("x86_64_codegen.zig");
@@ -585,6 +586,381 @@ pub fn tryEmitExpPow2(cg: *Codegen, base_val: u256) Error!bool {
     st.releaseSlot(exp_slot);
     try st.pushMemAt(dest);
     return true;
+}
+
+const TAbi = root.TransientCacheEntryAbi;
+const WAbi = root.WarmSlotEntryAbi;
+const warm_storage_gas: i32 = 100;
+const sstore_sentry_gas: i32 = 2300;
+const warm_flags_writable_dirty: i32 = 0x00010101;
+
+fn cmpKeyAndAddr(
+    cg: *Codegen,
+    key_op: lower.Operand,
+    comptime key_off: i32,
+    comptime addr_off: i32,
+    slow: codegen.Label,
+) Error!void {
+    const e = &cg.e;
+    if (key_op.isNarrow()) {
+        try lower.loadLimb(e, .rdx, key_op, 0);
+        try e.aluRM(.xor, .rdx, .rcx, key_off);
+        try e.aluRR(.@"or", .rax, .rdx);
+        try e.aluRM(.@"or", .rax, .rcx, key_off + 8);
+        try e.aluRM(.@"or", .rax, .rcx, key_off + 16);
+        try e.aluRM(.@"or", .rax, .rcx, key_off + 24);
+    } else {
+        for (0..4) |limb| {
+            try lower.loadLimb(e, .rdx, key_op, limb);
+            try e.aluRM(.xor, .rdx, .rcx, key_off + @as(i32, @intCast(8 * limb)));
+            try e.aluRR(.@"or", .rax, .rdx);
+        }
+    }
+    try e.load(.rdx, .rcx, addr_off);
+    try e.aluRM(.xor, .rdx, R.ctx, lower.ctxOffset("raw_addr_lo"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load(.rdx, .rcx, addr_off + 8);
+    try e.aluRM(.xor, .rdx, R.ctx, lower.ctxOffset("raw_addr_mid"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load32(.rdx, .rcx, addr_off + 16);
+    try e.aluRM(.xor, .rdx, R.ctx, lower.ctxOffset("raw_addr_hi"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.testRR(.rax, .rax);
+    try cg.jcc(.ne, slow);
+}
+
+fn computeTransientEntry(cg: *Codegen, key_op: lower.Operand, slow: codegen.Label) Error!void {
+    const e = &cg.e;
+    try e.load(.rcx, R.ctx, lower.ctxOffset("transient_cache"));
+    try e.testRR(.rcx, .rcx);
+    try cg.jcc(.e, slow);
+    try lower.loadLimb(e, .rax, key_op, 0);
+    if (!key_op.isNarrow()) {
+        try lower.loadLimb(e, .rdx, key_op, 3);
+        try e.aluRR(.xor, .rax, .rdx);
+    }
+    try e.loadByteZero(.rdx, R.ctx, lower.ctxOffset("raw_addr_hi") + 3);
+    try e.aluRR(.xor, .rax, .rdx);
+    try e.aluRI(.@"and", .rax, 15);
+    // Entry stride is 80 bytes: (idx << 6) + (idx << 4).
+    comptime if (@sizeOf(TAbi) != 80) @compileError("expected 80-byte TransientCacheEntryAbi");
+    try e.movRR(.rdx, .rax);
+    try e.shlImm(.rax, 6);
+    try e.shlImm(.rdx, 4);
+    try e.aluRR(.add, .rax, .rdx);
+    try e.aluRR(.add, .rcx, .rax);
+}
+
+fn computeWarmEntry(cg: *Codegen, key_op: lower.Operand, slow: codegen.Label) Error!void {
+    const e = &cg.e;
+    try e.load(.rcx, R.ctx, lower.ctxOffset("warm_slots"));
+    try e.testRR(.rcx, .rcx);
+    try cg.jcc(.e, slow);
+    try lower.loadLimb(e, .rax, key_op, 0);
+    if (!key_op.isNarrow()) {
+        try lower.loadLimb(e, .rdx, key_op, 1);
+        try e.shlImm(.rdx, 1);
+        try e.aluRR(.add, .rax, .rdx);
+        try lower.loadLimb(e, .rdx, key_op, 2);
+        try e.shlImm(.rdx, 2);
+        try e.aluRR(.add, .rax, .rdx);
+        try lower.loadLimb(e, .rdx, key_op, 3);
+        try e.shlImm(.rdx, 3);
+        try e.aluRR(.add, .rax, .rdx);
+    }
+    try e.aluRM(.xor, .rax, R.ctx, lower.ctxOffset("warm_addr_xor"));
+    try e.movImm(.rdx, 0x9e3779b97f4a7c15);
+    try e.imulRR(.rax, .rdx);
+    try e.shrImm(.rax, 56);
+    comptime if (@sizeOf(WAbi) != 128) @compileError("expected 128-byte WarmSlotEntryAbi");
+    try e.shlImm(.rax, 7);
+    try e.aluRR(.add, .rcx, .rax);
+}
+
+fn emitLoad256FromPtrOrZero(
+    cg: *Codegen,
+    ptr_reg: Reg,
+    dest_regs: ?[4]Reg,
+    dest: i32,
+    done: codegen.Label,
+) Error!void {
+    const e = &cg.e;
+    const zero_lbl = try cg.newLabel();
+    try e.testRR(ptr_reg, ptr_reg);
+    try cg.jcc(.e, zero_lbl);
+    if (dest_regs) |regs| {
+        for (regs, 0..) |r, limb| try e.load(r, ptr_reg, @intCast(8 * limb));
+    } else {
+        try e.movdquLoad(0, ptr_reg, 0);
+        try e.movdquLoad(1, ptr_reg, 16);
+        try e.movdquStore(R.sp, dest, 0);
+        try e.movdquStore(R.sp, dest + 16, 1);
+    }
+    try cg.jmp(done);
+    cg.bind(zero_lbl);
+    if (dest_regs) |regs| {
+        for (regs) |r| try e.movImm(r, 0);
+    } else {
+        try e.xorpsRR(0, 0);
+        try e.movdquStore(R.sp, dest, 0);
+        try e.movdquStore(R.sp, dest + 16, 0);
+    }
+}
+
+fn allocLoadDest(st: *lower.Stack, key_op: lower.Operand) Error!struct { regs: ?[4]Reg, disp: i32 } {
+    const use_regs = @popCount(st.free_mask) >= 4;
+    const dest_regs: ?[4]Reg = if (use_regs) blk: {
+        var rs: [4]Reg = undefined;
+        for (&rs) |*r| r.* = st.tryAllocFreeReg().?;
+        break :blk rs;
+    } else null;
+    const keep_len = st.slots.items.len - 1;
+    const dest: i32 = if (use_regs) 0 else if (key_op == .mem and !st.isUsedBelow(keep_len, key_op.mem))
+        key_op.mem
+    else
+        try st.allocDisp(keep_len, st.disp(0), null, null);
+    return .{ .regs = dest_regs, .disp = dest };
+}
+
+fn finishStorageLoad(
+    cg: *Codegen,
+    helper: u16,
+    key_op: lower.Operand,
+    dest_regs: ?[4]Reg,
+    dest: i32,
+    slow: codegen.Label,
+    done: codegen.Label,
+) Error!void {
+    const st = &cg.st;
+    cg.bind(done);
+    try cg.addMemSlowStub(.{
+        .entry = slow,
+        .done = done,
+        .kind = .storage_load,
+        .helper = helper,
+        .off_op = key_op,
+        .val_op = .{ .constant = 0 },
+        .dest = dest,
+        .dest_regs = dest_regs,
+    });
+    try st.drop(1);
+    if (dest_regs) |regs| {
+        return st.pushSlotOwned(.{ .reg256 = .{ regs[0], regs[1], regs[2], regs[3] } });
+    }
+    try st.pushMemAt(dest);
+}
+
+/// Inline EIP-1153 `TLOAD` against `Database.transient_cache` without flushing
+/// register-allocated stack items; misses go through a register-preserving stub.
+pub fn emitInlineTload(cg: *Codegen, helper: u16) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const key_op = try st.operand(0);
+    const out = try allocLoadDest(st, key_op);
+    const slow = try cg.newLabel();
+    const done = try cg.newLabel();
+    try e.aluRI(.cmp, R.gas, warm_storage_gas);
+    try cg.jcc(.l, slow);
+    try computeTransientEntry(cg, key_op, slow);
+    try e.load(.rax, R.ctx, lower.ctxOffset("transient_epoch_ptr"));
+    try e.load(.rax, .rax, 0);
+    try e.aluRM(.xor, .rax, .rcx, @offsetOf(TAbi, "epoch"));
+    try cmpKeyAndAddr(cg, key_op, @offsetOf(TAbi, "key_limbs"), @offsetOf(TAbi, "address"), slow);
+    try e.aluRI(.sub, R.gas, warm_storage_gas);
+    try e.load(.rdx, .rcx, @offsetOf(TAbi, "value_ptr"));
+    try emitLoad256FromPtrOrZero(cg, .rdx, out.regs, out.disp, done);
+    try finishStorageLoad(cg, helper, key_op, out.regs, out.disp, slow, done);
+}
+
+/// Inline EIP-1153 `TSTORE` against `Database.transient_cache` when the slot is
+/// already cached in the current snapshot epoch; misses fall back to `tstoreDirect`.
+pub fn emitInlineTstore(cg: *Codegen, helper: u16) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const key_op = try st.operand(0);
+    const val_op = try st.operand(1);
+    const slow = try cg.newLabel();
+    const done = try cg.newLabel();
+    try e.aluRI(.cmp, R.gas, warm_storage_gas);
+    try cg.jcc(.l, slow);
+    try e.load32(.rax, R.ctx, lower.ctxOffset("storage_flags"));
+    try e.aluRI(.@"and", .rax, 1);
+    try cg.jcc(.ne, slow);
+    try computeTransientEntry(cg, key_op, slow);
+    try e.load(.rax, R.ctx, lower.ctxOffset("transient_epoch_ptr"));
+    try e.load(.rax, .rax, 0);
+    try e.aluRM(.xor, .rax, .rcx, @offsetOf(TAbi, "epoch"));
+    try e.load(.rdx, R.ctx, lower.ctxOffset("snapshot_epoch_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(TAbi, "undo_snap_ver"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try cmpKeyAndAddr(cg, key_op, @offsetOf(TAbi, "key_limbs"), @offsetOf(TAbi, "address"), slow);
+    try e.load(.rcx, .rcx, @offsetOf(TAbi, "value_ptr"));
+    try e.testRR(.rcx, .rcx);
+    try cg.jcc(.e, slow);
+    try e.aluRI(.sub, R.gas, warm_storage_gas);
+    try lower.Stack.storeSlotTo(e, .rcx, 0, val_op);
+    cg.bind(done);
+    try cg.addMemSlowStub(.{
+        .entry = slow,
+        .done = done,
+        .kind = .storage_store,
+        .helper = helper,
+        .off_op = key_op,
+        .val_op = val_op,
+        .dest = 0,
+    });
+    try st.drop(2);
+}
+
+/// Inline Berlin+ warm `SLOAD` against `Evm.warm_slots` without flushing the
+/// virtual register stack; cold accesses and misses use a register-preserving stub.
+pub fn emitInlineSload(cg: *Codegen, helper: u16) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const key_op = try st.operand(0);
+    const out = try allocLoadDest(st, key_op);
+    const slow = try cg.newLabel();
+    const done = try cg.newLabel();
+    try e.aluRI(.cmp, R.gas, warm_storage_gas);
+    try cg.jcc(.l, slow);
+    try computeWarmEntry(cg, key_op, slow);
+    try e.load(.rax, R.ctx, lower.ctxOffset("journal_ver_ptr"));
+    try e.load(.rax, .rax, 0);
+    try e.aluRM(.xor, .rax, .rcx, @offsetOf(WAbi, "journal_ver"));
+    try e.load(.rdx, R.ctx, lower.ctxOffset("access_ver_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(WAbi, "access_ver"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load(.rdx, R.ctx, lower.ctxOffset("db_epoch_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(WAbi, "db_epoch"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try cmpKeyAndAddr(cg, key_op, @offsetOf(WAbi, "slot_limbs"), @offsetOf(WAbi, "address"), slow);
+    try e.aluRI(.sub, R.gas, warm_storage_gas);
+    try e.load(.rdx, .rcx, @offsetOf(WAbi, "slot_ptr"));
+    try emitLoad256FromPtrOrZero(cg, .rdx, out.regs, out.disp, done);
+    try finishStorageLoad(cg, helper, key_op, out.regs, out.disp, slow, done);
+}
+
+fn jumpIfSlotZero(cg: *Codegen, op: lower.Operand, slow: codegen.Label) Error!void {
+    const e = &cg.e;
+    switch (op) {
+        .constant => |v| if (v == 0) try cg.jmp(slow),
+        .reg64 => |r| {
+            try e.testRR(r, r);
+            try cg.jcc(.e, slow);
+        },
+        .reg256 => |limbs| {
+            var loaded = false;
+            for (limbs) |mr| {
+                const r = mr orelse continue;
+                if (!loaded) {
+                    try e.movRR(.rax, r);
+                    loaded = true;
+                } else {
+                    try e.aluRR(.@"or", .rax, r);
+                }
+            }
+            if (!loaded) return cg.jmp(slow);
+            try e.testRR(.rax, .rax);
+            try cg.jcc(.e, slow);
+        },
+        .mem => |at| {
+            try e.load(.rax, R.sp, at);
+            try e.aluRM(.@"or", .rax, R.sp, at + 8);
+            try e.aluRM(.@"or", .rax, R.sp, at + 16);
+            try e.aluRM(.@"or", .rax, R.sp, at + 24);
+            try cg.jcc(.e, slow);
+        },
+    }
+}
+
+fn checkSstoreDirtyOverwrite(cg: *Codegen, val_op: lower.Operand, slow: codegen.Label) Error!void {
+    const e = &cg.e;
+    const orig_off = @offsetOf(WAbi, "original_limbs");
+    // Require cur != 0 and new != 0 (no zero-crossing or slot-count change).
+    try e.load(.rax, .rdx, 0);
+    try e.aluRM(.@"or", .rax, .rdx, 8);
+    try e.aluRM(.@"or", .rax, .rdx, 16);
+    try e.aluRM(.@"or", .rax, .rdx, 24);
+    try cg.jcc(.e, slow);
+    try jumpIfSlotZero(cg, val_op, slow);
+    // Require cur != orig (already dirty in this tx -> 100 gas, 0 refund).
+    const cur_dirty = try cg.newLabel();
+    for (0..4) |limb| {
+        const off: i32 = @intCast(8 * limb);
+        try e.load(.rax, .rdx, off);
+        try e.aluRM(.cmp, .rax, .rcx, orig_off + off);
+        try cg.jcc(.ne, cur_dirty);
+    }
+    try cg.jmp(slow);
+    cg.bind(cur_dirty);
+    // Require new != orig (no restore refund).
+    const new_ne_orig = try cg.newLabel();
+    for (0..4) |limb| {
+        const off: i32 = @intCast(8 * limb);
+        try lower.loadLimb(e, .rax, val_op, limb);
+        try e.aluRM(.cmp, .rax, .rcx, orig_off + off);
+        try cg.jcc(.ne, new_ne_orig);
+    }
+    try cg.jmp(slow);
+    cg.bind(new_ne_orig);
+}
+
+/// Inline Berlin+ dirty non-zero `SSTORE` overwrite (exact 100 gas, 0 refund)
+/// against `Evm.warm_slots`; cold, first-write, zero-crossing, restore, static,
+/// and sentry-failing writes fall back to `sstoreDirect` without flushing regs.
+pub fn emitInlineSstore(cg: *Codegen, helper: u16) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const key_op = try st.operand(0);
+    const val_op = try st.operand(1);
+    const slow = try cg.newLabel();
+    const done = try cg.newLabel();
+    try e.aluRI(.cmp, R.gas, sstore_sentry_gas);
+    try cg.jcc(.le, slow);
+    try e.load32(.rax, R.ctx, lower.ctxOffset("storage_flags"));
+    try e.aluRI(.@"and", .rax, 1);
+    try cg.jcc(.ne, slow);
+    try computeWarmEntry(cg, key_op, slow);
+    try e.load(.rax, R.ctx, lower.ctxOffset("journal_ver_ptr"));
+    try e.load(.rax, .rax, 0);
+    try e.aluRM(.xor, .rax, .rcx, @offsetOf(WAbi, "journal_ver"));
+    try e.load(.rdx, R.ctx, lower.ctxOffset("access_ver_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(WAbi, "access_ver"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load(.rdx, R.ctx, lower.ctxOffset("db_epoch_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(WAbi, "db_epoch"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load(.rdx, R.ctx, lower.ctxOffset("snapshot_epoch_ptr"));
+    try e.load(.rdx, .rdx, 0);
+    try e.aluRM(.xor, .rdx, .rcx, @offsetOf(WAbi, "undo_snapshot_ver"));
+    try e.aluRR(.@"or", .rax, .rdx);
+    try e.load32(.rdx, .rcx, @offsetOf(WAbi, "has_original"));
+    try e.aluRI(.xor, .rdx, warm_flags_writable_dirty);
+    try e.aluRR(.@"or", .rax, .rdx);
+    try cmpKeyAndAddr(cg, key_op, @offsetOf(WAbi, "slot_limbs"), @offsetOf(WAbi, "address"), slow);
+    try e.load(.rdx, .rcx, @offsetOf(WAbi, "slot_ptr"));
+    try e.testRR(.rdx, .rdx);
+    try cg.jcc(.e, slow);
+    try checkSstoreDirtyOverwrite(cg, val_op, slow);
+    try e.aluRI(.sub, R.gas, warm_storage_gas);
+    try e.movRR(.rcx, .rdx);
+    try lower.Stack.storeSlotTo(e, .rcx, 0, val_op);
+    cg.bind(done);
+    try cg.addMemSlowStub(.{
+        .entry = slow,
+        .done = done,
+        .kind = .storage_store,
+        .helper = helper,
+        .off_op = key_op,
+        .val_op = val_op,
+        .dest = 0,
+    });
+    try st.drop(2);
 }
 
 test "x86_64_fast whole-limb shift on reg256 emits zero bytes" {

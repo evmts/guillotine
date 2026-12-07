@@ -80,6 +80,54 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             !EvmType.tracing_enabled and
             EvmType.Inspector == void;
 
+        const inline_storage_supported = has_warm_slots and
+            @hasField(EvmType.Db, "transient_cache") and
+            @hasField(EvmType.Db, "transient_epoch") and
+            @hasField(EvmType.Db, "snapshot_epoch") and
+            @hasDecl(EvmType.Db, "get_transient_storage") and
+            @hasDecl(EvmType.Db, "set_transient_storage") and
+            fork_gas.hasAccessLists(hardfork) and
+            fork_gas.sstoreHasSentry(hardfork) and
+            fork_gas.sstoreNoopGas(hardfork) == 100 and
+            static_gas[0x54] == 100 and
+            static_gas[0x5C] == 100 and
+            static_gas[0x5D] == 100;
+
+        comptime {
+            if (inline_storage_supported) {
+                const TEntry = EvmType.Db.TransientCacheEntry;
+                const TAbi = root.TransientCacheEntryAbi;
+                if (@sizeOf(TEntry) != @sizeOf(TAbi) or
+                    @offsetOf(TEntry, "key_limbs") != @offsetOf(TAbi, "key_limbs") or
+                    @offsetOf(TEntry, "epoch") != @offsetOf(TAbi, "epoch") or
+                    @offsetOf(TEntry, "undo_snap_ver") != @offsetOf(TAbi, "undo_snap_ver") or
+                    @offsetOf(TEntry, "value_ptr") != @offsetOf(TAbi, "value_ptr") or
+                    @offsetOf(TEntry, "address") != @offsetOf(TAbi, "address"))
+                {
+                    @compileError("Database.TransientCacheEntry drifted from TransientCacheEntryAbi");
+                }
+                const WEntry = EvmType.WarmSlotEntry;
+                const WAbi = root.WarmSlotEntryAbi;
+                if (@sizeOf(WEntry) != @sizeOf(WAbi) or
+                    @offsetOf(WEntry, "slot_limbs") != @offsetOf(WAbi, "slot_limbs") or
+                    @offsetOf(WEntry, "original_limbs") != @offsetOf(WAbi, "original_limbs") or
+                    @offsetOf(WEntry, "journal_ver") != @offsetOf(WAbi, "journal_ver") or
+                    @offsetOf(WEntry, "access_ver") != @offsetOf(WAbi, "access_ver") or
+                    @offsetOf(WEntry, "db_epoch") != @offsetOf(WAbi, "db_epoch") or
+                    @offsetOf(WEntry, "undo_snapshot_ver") != @offsetOf(WAbi, "undo_snapshot_ver") or
+                    @offsetOf(WEntry, "slot_ptr") != @offsetOf(WAbi, "slot_ptr") or
+                    @offsetOf(WEntry, "address") != @offsetOf(WAbi, "address") or
+                    @offsetOf(WEntry, "has_original") != @offsetOf(WAbi, "has_original") or
+                    @offsetOf(WEntry, "original_recorded") != @offsetOf(WAbi, "original_recorded") or
+                    @offsetOf(WEntry, "writable") != @offsetOf(WAbi, "writable") or
+                    EvmType.warm_slots_bits != 8 or
+                    EvmType.Db.transient_cache_len != 16)
+                {
+                    @compileError("EvmWarmSlotEntry drifted from WarmSlotEntryAbi");
+                }
+            }
+        }
+
         /// The options native code is compiled with for this EVM's fork.
         pub const options: root.Options = blk: {
             var o = root.Options.forFork(jitFork());
@@ -87,6 +135,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             // Gas bounds a run: a block that can repeat starts with a JUMPDEST.
             o.instruction_budget = false;
             o.inline_return = true;
+            o.inline_storage = inline_storage_supported;
             break :blk o;
         };
 
@@ -626,12 +675,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
                         if (entry.journal_ver == evm.journal.version and
                             entry.access_ver == evm.access_list.version and
-                            entry.db_epoch == db.storage_epoch and entry.slot == slot and
+                            entry.db_epoch == db.storage_epoch and entry.slotU256() == slot and
                             slot_key.bytesEqual(20, &entry.address, &addr.bytes))
                         {
                             @branchHint(.likely);
                             ctx.gas_remaining -= @intCast(base_gas);
-                            sp[0] = if (entry.slot_ptr) |ptr| ptr.* else 0;
+                            sp[0] = if (entry.slotPtr()) |ptr| ptr.* else 0;
                             return 0;
                         }
                     }
@@ -641,6 +690,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
         }
 
         inline fn populateWarmSlot(
+            ctx: *JitContext,
             evm: *EvmType,
             db: *EvmType.Db,
             state: *State,
@@ -659,19 +709,23 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 return false;
             };
             const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
-            entry.* = .{
-                .slot = slot,
-                .original_value = original_value,
-                .journal_ver = evm.journal.version,
-                .access_ver = evm.access_list.version,
-                .db_epoch = db.storage_epoch,
-                .undo_snapshot_ver = undo_snapshot_ver,
-                .slot_ptr = slot_ptr,
-                .address = addr.bytes,
-                .has_original = has_original,
-                .original_recorded = original_recorded,
-                .writable = writable,
-            };
+            entry.* = EvmType.WarmSlotEntry.make(
+                slot,
+                original_value,
+                evm.journal.version,
+                evm.access_list.version,
+                db.storage_epoch,
+                undo_snapshot_ver,
+                slot_ptr,
+                addr.bytes,
+                has_original,
+                original_recorded,
+                writable,
+            );
+            if (comptime inline_storage_supported) {
+                const partition = if (comptime @hasField(EvmType.Db, "partition_storage")) db.partition_storage else false;
+                if (!partition) ctx.warm_slots = @ptrCast(&ws[0]);
+            }
             return true;
         }
 
@@ -707,6 +761,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         false;
                     const known_original = is_cold or !evm.journal.original_storage_dirty;
                     if (!populateWarmSlot(
+                        ctx,
                         evm,
                         db,
                         state,
@@ -738,9 +793,15 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
             const frame = state.frame;
             const evm = frame.getEvm();
-            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas)) or evm.is_static_context()) {
+            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas))) {
                 @branchHint(.cold);
-                return runOp(ctx, 0x55, true);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            if (evm.is_static_context()) {
+                @branchHint(.cold);
+                state.exit = .write_protection;
+                return haltCode(.write_protection);
             }
             const sp = ctx.stack_ptr;
             const slot = sp[0];
@@ -754,18 +815,19 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         if (entry.has_original and
                             entry.journal_ver == evm.journal.version and
                             entry.access_ver == evm.access_list.version and
-                            entry.db_epoch == db.storage_epoch and entry.slot == slot and
+                            entry.db_epoch == db.storage_epoch and entry.slotU256() == slot and
                             slot_key.bytesEqual(20, &entry.address, &addr.bytes))
                         {
-                            const current: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                            const slot_ptr = entry.slotPtr();
+                            const current: u256 = if (slot_ptr) |p| p.* else 0;
                             const can_inplace = (value == current) or
-                                (entry.writable and entry.original_recorded and entry.slot_ptr != null and
+                                (entry.writable and entry.original_recorded and slot_ptr != null and
                                     entry.undo_snapshot_ver == db.snapshot_epoch and
                                     (current == 0) == (value == 0));
                             if (can_inplace) {
                                 @branchHint(.likely);
                                 const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                    .original = entry.original_value,
+                                    .original = entry.originalU256(),
                                     .current = current,
                                     .new = value,
                                     .is_cold = false,
@@ -776,7 +838,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                                     return exitCode(.out_of_gas);
                                 }
                                 ctx.gas_remaining -= @intCast(cost.gas);
-                                if (value != current) entry.slot_ptr.?.* = value;
+                                if (value != current) slot_ptr.?.* = value;
                                 if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
                                 ctx.stack_ptr = sp + 2;
                                 return 0;
@@ -877,6 +939,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             if (comptime has_warm_slots) {
                 if (final_slot_ptr != null or value == 0) {
                     if (!populateWarmSlot(
+                        ctx,
                         evm,
                         db,
                         state,
@@ -2114,6 +2177,39 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             if (mask.blobbasefee) ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
         }
 
+        fn initStorageFields(frame: *Frame, ctx: *JitContext) void {
+            if (comptime !inline_storage_supported) {
+                ctx.transient_cache = null;
+                ctx.warm_slots = null;
+                return;
+            }
+            const evm = frame.getEvm();
+            const db = frame.getDatabase();
+            const addr = frame.contract_address.bytes;
+            const a0 = std.mem.readInt(u64, addr[0..8], .little);
+            const a1 = std.mem.readInt(u64, addr[8..16], .little);
+            const a2: u64 = std.mem.readInt(u32, addr[16..20], .little);
+            ctx.raw_addr_lo = a0;
+            ctx.raw_addr_mid = a1;
+            ctx.raw_addr_hi = a2;
+            ctx.warm_addr_xor = a0 ^ a1 ^ a2;
+            ctx.storage_flags = @intFromBool(evm.is_static_context());
+            ctx._storage_pad = 0;
+            ctx.transient_cache = @ptrCast(&db.transient_cache[0]);
+            ctx.transient_epoch_ptr = &db.transient_epoch;
+            ctx.snapshot_epoch_ptr = &db.snapshot_epoch;
+            const partition = if (comptime @hasField(EvmType.Db, "partition_storage")) db.partition_storage else false;
+            ctx.warm_slots = if (!partition) blk: {
+                if (evm.warm_slots) |ws| {
+                    if (evm.warm_slots_db_ptr == @intFromPtr(db)) break :blk @ptrCast(&ws[0]);
+                }
+                break :blk null;
+            } else null;
+            ctx.journal_ver_ptr = &evm.journal.version;
+            ctx.access_ver_ptr = &evm.access_list.version;
+            ctx.db_epoch_ptr = &db.storage_epoch;
+        }
+
         fn run(compiled: *const root.Program, frame: *Frame, code: []const u8) Frame.Error {
             frame.code = code;
             var state = State{ .frame = frame };
@@ -2142,6 +2238,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             ctx.code_ptr = code.ptr;
             ctx.code_len = code.len;
             syncReturnDataToCtx(frame.getEvm(), &ctx);
+            initStorageFields(frame, &ctx);
             if (compiled.env_mask.any()) initEnvFields(compiled.env_mask, frame, &ctx);
             const rc = compiled.entry(&ctx);
             syncMemoryFromCtx(frame, &ctx);
@@ -2471,5 +2568,188 @@ test "evm_bridge: pure-leaf nested STATICCALL/CALL/DELEGATECALL matches referenc
         try testing.expectEqual(r_ref.success, r_jit.success);
         try testing.expectEqual(r_ref.gas_left, r_jit.gas_left);
         try testing.expectEqualSlices(u8, r_ref.output, r_jit.output);
+    }
+}
+
+test "evm_bridge: inline JIT SLOAD/SSTORE/TLOAD/TSTORE matches reference across dirty, restore, clear, spill, static, and revert" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
+
+    const JitEvm = @import("../evm.zig").Evm(.{ .enable_jit = true, .tier_policy = .eager });
+    const RefEvm = @import("../evm.zig").Evm(.{ .enable_jit = false, .enable_cold_tier0 = false });
+
+    const caller = primitives.Address.fromU256(0x1111);
+    const main_addr = primitives.Address.fromU256(0x2222);
+    const child_addr = primitives.Address.fromU256(0x3333);
+
+    // Child: TSTORE(1, 0xdead), SSTORE(1, 0xbeef), REVERT(0, 0)
+    const child_code = [_]u8{
+        0x61, 0xde, 0xad, 0x60, 0x01, 0x5d,
+        0x61, 0xbe, 0xef, 0x60, 0x01, 0x55,
+        0x5f, 0x5f, 0xfd,
+    };
+
+    // Main exercises:
+    // 1. SLOAD(1) [cold -> 7], SSTORE(1, 8) [first dirty], loop 5x (SLOAD(1)+1 -> SSTORE(1)) [inline dirty],
+    //    SSTORE(1, 7) [restore to orig -> refund], SSTORE(1, 9) [dirty again], SSTORE(1, 0) [clear -> refund],
+    //    SSTORE(2, 0x42) [0->nonzero], SSTORE(2, 0x43) [dirty inline],
+    // 2. TSTORE/TLOAD across 10 distinct slots (0..9 -> spills 8-slot inline store mid-loop!),
+    //    plus repeated inline TLOAD/TSTORE loop over slots 0..7,
+    // 3. CALL(child_addr) that writes SSTORE/TSTORE and REVERTs -> verifies epoch invalidation,
+    // 4. STATICCALL(child_addr) -> verifies static write-protection returns 0,
+    // 5. Returns SLOAD(1) + SLOAD(2) + TLOAD(0) + TLOAD(9).
+    var main_code = std.ArrayList(u8).empty;
+    defer main_code.deinit(allocator);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x60, 0x01, 0x54, 0x50, // SLOAD(1); POP
+        0x60, 0x08, 0x60, 0x01, 0x55, // SSTORE(1, 8)
+        0x60, 0x05, // i = 5
+        0x5b, // pc=11 JUMPDEST: SLOAD(1)+1 -> SSTORE(1)
+        0x60,
+        0x01,
+        0x54,
+        0x60,
+        0x01,
+        0x01,
+        0x60,
+        0x01,
+        0x55,
+        0x60,
+        0x01,
+        0x90,
+        0x03,
+        0x80,
+        0x60,
+        0x0b,
+        0x57,
+        0x50,
+        // Restore to orig (7), dirty (9), clear (0), then slot 2: 0 -> 0x42 -> 0x43
+        0x60,
+        0x07,
+        0x60,
+        0x01,
+        0x55,
+        0x60,
+        0x09,
+        0x60,
+        0x01,
+        0x55,
+        0x5f,
+        0x60,
+        0x01,
+        0x55,
+        0x60,
+        0x42,
+        0x60,
+        0x02,
+        0x55,
+        0x60,
+        0x43,
+        0x60,
+        0x02,
+        0x55,
+        // Transient loop: 10 slots (0..9) twice to hit both inline and spilled transient store
+        0x60, 0x14, // j = 20
+        0x5b, // pc=56 JUMPDEST
+        0x80, 0x60, 0x0a, 0x06, // key = j % 10
+        0x80, 0x5c, 0x60, 0x03, 0x01, // val = TLOAD(key) + 3
+        0x90, 0x5d, // TSTORE(key, val)
+        0x60, 0x01,
+        0x90, 0x03,
+        0x80, 0x60,
+        0x38, 0x57,
+        0x50,
+        // CALL(50000, child_addr, 0, 0, 0, 0, 0) -> reverts
+        0x5f,
+        0x5f, 0x5f,
+        0x5f, 0x5f,
+        0x61, 0x33,
+        0x33, 0x61,
+        0xc3, 0x50,
+        0xf1,
+        // STATICCALL(50000, child_addr, 0, 0, 0, 0) -> write protection
+        0x5f,
+        0x5f, 0x5f,
+        0x5f, 0x61,
+        0x33, 0x33,
+        0x61, 0xc3,
+        0x50, 0xfa,
+        0x01,
+        // Accumulate SLOAD(1) + SLOAD(2) + TLOAD(0) + TLOAD(9)
+        0x60,
+        0x01, 0x54,
+        0x01, 0x60,
+        0x02, 0x54,
+        0x01, 0x5f,
+        0x5c, 0x01,
+        0x60, 0x09,
+        0x5c, 0x01,
+        0x5f, 0x52,
+        0x60, 0x20,
+        0x5f, 0xf3,
+    });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 99,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @splat(0),
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 1_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var db_jit = Database.init(allocator);
+    defer db_jit.deinit();
+    var db_ref = Database.init(allocator);
+    defer db_ref.deinit();
+    for ([_]*Database{ &db_jit, &db_ref }) |db| {
+        const mh = try db.set_code(main_code.items);
+        const ch = try db.set_code(&child_code);
+        try db.set_account(main_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
+        try db.set_account(child_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = ch, .storage_root = @splat(0) });
+        try db.set_account(caller.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+        try db.set_storage(main_addr.bytes, 1, 7);
+    }
+
+    var vm_jit = try JitEvm.init(allocator, &db_jit, block_info, tx_ctx, 0, caller);
+    defer vm_jit.deinit();
+    var vm_ref = try RefEvm.init(allocator, &db_ref, block_info, tx_ctx, 0, caller);
+    defer vm_ref.deinit();
+
+    for (0..3) |_| {
+        var r_jit = vm_jit.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 0,
+            .input = &.{},
+            .gas = 800_000,
+        } });
+        defer r_jit.deinit(allocator);
+        var r_ref = vm_ref.call(.{ .call = .{
+            .caller = caller,
+            .to = main_addr,
+            .value = 0,
+            .input = &.{},
+            .gas = 800_000,
+        } });
+        defer r_ref.deinit(allocator);
+
+        try testing.expect(r_ref.success);
+        try testing.expectEqual(r_ref.success, r_jit.success);
+        try testing.expectEqual(r_ref.gas_left, r_jit.gas_left);
+        try testing.expectEqualSlices(u8, r_ref.output, r_jit.output);
+        try testing.expectEqual(try db_ref.get_storage(main_addr.bytes, 1), try db_jit.get_storage(main_addr.bytes, 1));
+        try testing.expectEqual(try db_ref.get_storage(main_addr.bytes, 2), try db_jit.get_storage(main_addr.bytes, 2));
     }
 }

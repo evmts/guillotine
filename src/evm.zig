@@ -59,11 +59,11 @@ const evm_warm_slots_len: usize = 1 << evm_warm_slots_bits;
 /// pointer identity tracked once on `Evm.warm_slots_db_ptr`. Entries are validated in O(1)
 /// against live `journal.version`, `access_list.version`, and non-zero `database.storage_epoch`
 /// so rollbacks or map rehashes never require clearing the cache table.
-pub const EvmWarmSlotEntry = struct {
-    /// 256-bit storage slot key.
-    slot: u256 = 0,
+pub const EvmWarmSlotEntry = extern struct {
+    /// 256-bit storage slot key as 4 little-endian u64 limbs.
+    slot_limbs: [4]u64 = @splat(0),
     /// Transaction-start value of the slot (valid when `has_original` is true).
-    original_value: u256 = 0,
+    original_limbs: [4]u64 = @splat(0),
     /// Journal version when this entry was populated (invalidated on revert/new tx).
     journal_ver: u64 = 0,
     /// Access-list version when this entry was populated (invalidated on frame revert).
@@ -72,11 +72,11 @@ pub const EvmWarmSlotEntry = struct {
     db_epoch: u64 = 0,
     /// Database undo-snapshot version when this slot was last logged for rollback dedup.
     undo_snapshot_ver: u64 = 0,
-    /// Direct pointer into `Database` storage cell, or `null` for an unallocated zero slot.
-    slot_ptr: ?*u256 = null,
+    /// Direct pointer into `Database` storage cell (`*u256`), or `null` for an unallocated zero slot.
+    slot_ptr: ?*anyopaque = null,
     /// Contract address owning this storage slot.
     address: [20]u8 = @splat(0),
-    /// True if `original_value` holds the transaction-start value for EIP-2200/3529 gas rules.
+    /// True if `original_limbs` holds the transaction-start value for EIP-2200/3529 gas rules.
     has_original: bool = false,
     /// True if this slot's original value has already been recorded in the journal.
     original_recorded: bool = false,
@@ -84,6 +84,51 @@ pub const EvmWarmSlotEntry = struct {
     /// False for read-only base-layer pointers shadowed by an active ephemeral overlay.
     writable: bool = false,
     _pad: u8 = 0,
+
+    pub inline fn slotU256(self: *const EvmWarmSlotEntry) u256 {
+        return @bitCast(self.slot_limbs);
+    }
+
+    pub inline fn originalU256(self: *const EvmWarmSlotEntry) u256 {
+        return @bitCast(self.original_limbs);
+    }
+
+    pub inline fn slotPtr(self: *const EvmWarmSlotEntry) ?*u256 {
+        const raw = self.slot_ptr orelse return null;
+        return @ptrCast(@alignCast(raw));
+    }
+
+    pub inline fn setSlotPtr(self: *EvmWarmSlotEntry, ptr: ?*u256) void {
+        self.slot_ptr = if (ptr) |p| @ptrCast(p) else null;
+    }
+
+    pub inline fn make(
+        slot: u256,
+        original_value: u256,
+        journal_ver: u64,
+        access_ver: u64,
+        db_epoch: u64,
+        undo_snapshot_ver: u64,
+        slot_ptr: ?*u256,
+        address: [20]u8,
+        has_original: bool,
+        original_recorded: bool,
+        writable: bool,
+    ) EvmWarmSlotEntry {
+        return .{
+            .slot_limbs = @bitCast(slot),
+            .original_limbs = @bitCast(original_value),
+            .journal_ver = journal_ver,
+            .access_ver = access_ver,
+            .db_epoch = db_epoch,
+            .undo_snapshot_ver = undo_snapshot_ver,
+            .slot_ptr = if (slot_ptr) |p| @ptrCast(p) else null,
+            .address = address,
+            .has_original = has_original,
+            .original_recorded = original_recorded,
+            .writable = writable,
+        };
+    }
 
     comptime {
         if (@sizeOf(@This()) != 128) @compileError("WarmSlotEntry must stay 128 bytes (2 cache lines)");

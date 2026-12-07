@@ -357,6 +357,7 @@ pub fn assembleX86_64WithFeatures(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.inline_storage = options.inline_storage;
     cg.use_movbe = use_movbe;
     cg.use_lzcnt = use_lzcnt;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -458,6 +459,7 @@ fn assembleNativeX86_64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.inline_storage = options.inline_storage;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -500,6 +502,7 @@ fn compileX86_64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.inline_storage = options.inline_storage;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;

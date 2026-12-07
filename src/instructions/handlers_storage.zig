@@ -68,11 +68,11 @@ pub fn Handlers(FrameType: type) type {
                             const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
                             if (entry.journal_ver == evm.journal.version and
                                 entry.access_ver == evm.access_list.version and
-                                entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                                entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
                                 slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes))
                             {
                                 @branchHint(.likely);
-                                s.set_top_unsafe(if (entry.slot_ptr) |ptr| ptr.* else 0);
+                                s.set_top_unsafe(if (entry.slotPtr()) |ptr| ptr.* else 0);
                                 return N.next(self, .SLOAD, cursor, s, gas);
                             }
                         }
@@ -160,19 +160,19 @@ pub fn Handlers(FrameType: type) type {
             if (read_entry.slot_ptr != null or read_entry.value == 0) {
                 const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
-                entry.* = .{
-                    .slot = slot,
-                    .original_value = if (known_original) read_entry.value else 0,
-                    .journal_ver = evm.journal.version,
-                    .access_ver = evm.access_list.version,
-                    .db_epoch = database.storage_epoch,
-                    .undo_snapshot_ver = 0,
-                    .slot_ptr = read_entry.slot_ptr,
-                    .address = contract_addr.bytes,
-                    .has_original = known_original,
-                    .original_recorded = false,
-                    .writable = read_entry.writable,
-                };
+                entry.* = FrameType.Evm.WarmSlotEntry.make(
+                    slot,
+                    if (known_original) read_entry.value else 0,
+                    evm.journal.version,
+                    evm.access_list.version,
+                    database.storage_epoch,
+                    0,
+                    read_entry.slot_ptr,
+                    contract_addr.bytes,
+                    known_original,
+                    false,
+                    read_entry.writable,
+                );
             }
             s.set_top_unsafe(read_entry.value);
             return N.next(self, .SLOAD, cursor, s, gas_after);
@@ -220,19 +220,20 @@ pub fn Handlers(FrameType: type) type {
                             if (entry.has_original and
                                 entry.journal_ver == evm.journal.version and
                                 entry.access_ver == evm.access_list.version and
-                                entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                                entry.db_epoch == database.storage_epoch and entry.slotU256() == slot and
                                 slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
                             {
-                                const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                                const slot_ptr = entry.slotPtr();
+                                const current_value: u256 = if (slot_ptr) |p| p.* else 0;
                                 const can_inplace = (value == current_value) or
-                                    (entry.writable and entry.original_recorded and entry.slot_ptr != null and
+                                    (entry.writable and entry.original_recorded and slot_ptr != null and
                                         entry.undo_snapshot_ver == database.snapshot_epoch and
                                         (current_value == 0) == (value == 0));
                                 if (can_inplace) {
                                     @branchHint(.likely);
                                     s.drop_unsafe(2);
                                     const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                        .original = entry.original_value,
+                                        .original = entry.originalU256(),
                                         .current = current_value,
                                         .new = value,
                                         .is_cold = false,
@@ -245,7 +246,7 @@ pub fn Handlers(FrameType: type) type {
                                             return N.exit(self, .SSTORE, s, gas, .out_of_gas);
                                         };
                                     if (value != current_value) {
-                                        entry.slot_ptr.?.* = value;
+                                        slot_ptr.?.* = value;
                                     }
                                     if (cost.refund > 0) {
                                         evm.gas_refund_counter += @intCast(cost.refund);
@@ -306,12 +307,12 @@ pub fn Handlers(FrameType: type) type {
                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
                 if (entry.has_original and
                     entry.journal_ver == jv and entry.access_ver == av and
-                    entry.db_epoch == de and entry.slot == slot and
+                    entry.db_epoch == de and entry.slotU256() == slot and
                     slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
                 {
-                    const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                    const current_value: u256 = if (entry.slotPtr()) |p| p.* else 0;
                     const cost = fork_gas.sstoreCostFor(hardfork, .{
-                        .original = entry.original_value,
+                        .original = entry.originalU256(),
                         .current = current_value,
                         .new = value,
                         .is_cold = false,
@@ -325,7 +326,7 @@ pub fn Handlers(FrameType: type) type {
                         };
                     if (value != current_value) {
                         if (!entry.original_recorded) {
-                            evm.record_storage_change_hashed(contract_addr, slot, hash, entry.original_value) catch {
+                            evm.record_storage_change_hashed(contract_addr, slot, hash, entry.originalU256()) catch {
                                 @branchHint(.cold);
                                 return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
                             };
@@ -333,7 +334,7 @@ pub fn Handlers(FrameType: type) type {
                         }
                         const snap_ep = database.snapshot_epoch;
                         if (entry.writable) {
-                            if (entry.slot_ptr) |slot_ptr| {
+                            if (entry.slotPtr()) |slot_ptr| {
                                 const fast_ok = if (entry.undo_snapshot_ver == snap_ep and (current_value == 0) == (value == 0)) blk: {
                                     @branchHint(.likely);
                                     slot_ptr.* = value;
@@ -365,7 +366,7 @@ pub fn Handlers(FrameType: type) type {
                         };
                         entry.db_epoch = database.storage_epoch;
                         entry.undo_snapshot_ver = snap_ep;
-                        entry.slot_ptr = new_ptr;
+                        entry.setSlotPtr(new_ptr);
                         entry.writable = true;
                     }
                     if (cost.refund > 0) {
@@ -464,19 +465,19 @@ pub fn Handlers(FrameType: type) type {
                         return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
                     };
                     const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
-                    entry.* = .{
-                        .slot = slot,
-                        .original_value = original_value,
-                        .journal_ver = evm.journal.version,
-                        .access_ver = evm.access_list.version,
-                        .db_epoch = database.storage_epoch,
-                        .undo_snapshot_ver = if (value != current_value) database.snapshot_epoch else 0,
-                        .slot_ptr = final_slot_ptr,
-                        .address = contract_addr.bytes,
-                        .has_original = true,
-                        .original_recorded = true,
-                        .writable = final_writable,
-                    };
+                    entry.* = FrameType.Evm.WarmSlotEntry.make(
+                        slot,
+                        original_value,
+                        evm.journal.version,
+                        evm.access_list.version,
+                        database.storage_epoch,
+                        if (value != current_value) database.snapshot_epoch else 0,
+                        final_slot_ptr,
+                        contract_addr.bytes,
+                        true,
+                        true,
+                        final_writable,
+                    );
                 }
             }
             if (cost.refund > 0) {
