@@ -20,16 +20,27 @@ const TRUSTED_SETUP_TAU_G2_BYTES: [96]u8 = .{
     0x08, 0x70, 0x41, 0xde, 0x62, 0x10, 0x00, 0xed, 0xc9, 0x8e, 0xda, 0xda, 0x20, 0xc1, 0xde, 0xf2,
 };
 
-const Lines = [68]blst.blst_fp6;
-const G1_CHUNKS: usize = 8;
-const G1_CHUNK_BITS: usize = 256 / G1_CHUNKS;
-const G1_WBITS: usize = 6;
-const G1_TABLE_LEN: usize = G1_CHUNKS << (G1_WBITS - 1);
+const NormLines = [68 * 2]blst.blst_fp2;
+const G1_WIN_BITS: usize = 6;
+const G1_HALF_WIN: usize = 1 << (G1_WIN_BITS - 1); // 32: signed digits in [-31, 32]
+const G1_NUM_WINDOWS: usize = (256 + G1_WIN_BITS - 1) / G1_WIN_BITS; // 43 (43*6 = 258 >= 256)
+
+/// BLS12-381 `z^2 = (-0xd201000000010000)^2`, used for GLV scalar splitting `s = rem + quot * z^2`.
+const BLS_ZZ: u256 = 0xac45a4010001a402_0000000100000000;
+
+/// Cube root of unity `beta` in Montgomery form (`beta^3 == 1 mod p`, matching `blst/src/e1.c`).
+const BETA_MONT: blst.blst_fp = .{ .l = .{
+    0xcd03c9e48671f071, 0x5dab22461fcda5d2,
+    0x587042afd3851b95, 0x8eb60ebe01bacb9e,
+    0x03f97d6e83d050d2, 0x18f0206554638741,
+} };
 
 /// Precomputed tables for fast EIP-4844 point evaluation (`verify_kzg_proof`).
-/// Computed once in <0.3 ms; immutable while `point_eval_ready` is true.
-var g2_lines: [2]Lines = undefined;
-var g1_table: [G1_TABLE_LEN]blst.blst_p1_affine = undefined;
+/// Computed once in <0.5 ms; immutable while `point_eval_ready` is true.
+var g2_norm_lines: [2]NormLines = undefined;
+/// `g1_neg_table[w][k] = -[(k + 1) * 2^(6*w)] G1` for zero-doubling `-[y]G1`.
+var g1_neg_table: [G1_NUM_WINDOWS][G1_HALF_WIN]blst.blst_p1_affine = undefined;
+var beta_sq_mont: blst.blst_fp = undefined;
 var tables_computed: bool = false;
 
 /// Set once the full `c-kzg` trusted setup is loaded.
@@ -54,7 +65,25 @@ fn lockIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-/// Precompute the fixed-base `[y]G1` table and Miller-loop lines for `-G2` and `[tau]G2`.
+fn normalizeG2Lines(dst: *NormLines, q: *const blst.blst_p2_affine) !void {
+    var raw: [68]blst.blst_fp6 = undefined;
+    blst.blst_precompute_lines(&raw[0], q);
+    for (0..68) |i| {
+        const a = &raw[i].fp2[0];
+        if ((a.fp[0].l[0] | a.fp[0].l[1] | a.fp[0].l[2] | a.fp[0].l[3] | a.fp[0].l[4] | a.fp[0].l[5] |
+            a.fp[1].l[0] | a.fp[1].l[1] | a.fp[1].l[2] | a.fp[1].l[3] | a.fp[1].l[4] | a.fp[1].l[5]) == 0)
+        {
+            return error.TrustedSetupLoadFailed;
+        }
+        var inv: blst.blst_fp2 = undefined;
+        blst.blst_fp2_eucl_inverse(&inv, a);
+        blst.blst_fp2_mul(&dst[2 * i], &raw[i].fp2[1], &inv);
+        blst.blst_fp2_mul(&dst[2 * i + 1], &raw[i].fp2[2], &inv);
+    }
+}
+
+/// Precompute the zero-doubling `-[y]G1` table, `beta^2` GLV constant, and
+/// normalized Miller-loop lines for `-G2` and `[tau]G2`.
 /// Caller must hold `setup_lock` exclusively.
 fn computePointEvalTablesLocked() !void {
     if (tables_computed) return;
@@ -63,21 +92,27 @@ fn computePointEvalTablesLocked() !void {
     if (blst.blst_p2_uncompress(&tau_g2, &TRUSTED_SETUP_TAU_G2_BYTES) != blst.BLST_SUCCESS) {
         return error.TrustedSetupLoadFailed;
     }
-    blst.blst_precompute_lines(&g2_lines[0][0], &blst.BLS12_381_NEG_G2);
-    blst.blst_precompute_lines(&g2_lines[1][0], &tau_g2);
+    try normalizeG2Lines(&g2_norm_lines[0], &blst.BLS12_381_NEG_G2);
+    try normalizeG2Lines(&g2_norm_lines[1], &tau_g2);
+    blst.blst_fp_sqr(&beta_sq_mont, &BETA_MONT);
 
-    var points: [G1_CHUNKS]blst.blst_p1_affine = undefined;
-    var p: blst.blst_p1 = undefined;
-    blst.blst_p1_from_affine(&p, &blst.BLS12_381_G1);
-    for (&points) |*pt| {
-        blst.blst_p1_to_affine(pt, &p);
-        for (0..G1_CHUNK_BITS) |_| {
-            blst.blst_p1_double(&p, &p);
+    // Build `g1_neg_table[w][k] = -[(k + 1) * 2^(6*w)] G1` and batch-convert to affine.
+    var base: blst.blst_p1 = undefined;
+    blst.blst_p1_from_affine(&base, &blst.BLS12_381_G1);
+    blst.blst_p1_cneg(&base, true);
+    var jac_row: [G1_HALF_WIN]blst.blst_p1 = undefined;
+    const row_ptrs = [2][*c]const blst.blst_p1{ &jac_row[0], null };
+    for (0..G1_NUM_WINDOWS) |w| {
+        jac_row[0] = base;
+        for (1..G1_HALF_WIN) |k| {
+            blst.blst_p1_add_or_double(&jac_row[k], &jac_row[k - 1], &base);
+        }
+        blst.blst_p1s_to_affine(&g1_neg_table[w][0], &row_ptrs[0], G1_HALF_WIN);
+        if (w + 1 < G1_NUM_WINDOWS) {
+            // `jac_row[31] = 32 * base`, so one double yields `64 * base = 2^6 * base`.
+            blst.blst_p1_double(&base, &jac_row[G1_HALF_WIN - 1]);
         }
     }
-    var point_ptrs: [G1_CHUNKS][*c]const blst.blst_p1_affine = undefined;
-    for (0..G1_CHUNKS) |i| point_ptrs[i] = &points[i];
-    blst.blst_p1s_mult_wbits_precompute(&g1_table[0], G1_WBITS, &point_ptrs[0], G1_CHUNKS);
     tables_computed = true;
 }
 
@@ -161,8 +196,8 @@ pub fn deinitGeneration() u64 {
 
 fn parseG1Compressed(bytes: *const [48]u8) ?blst.blst_p1_affine {
     var point: blst.blst_p1_affine = undefined;
+    // `blst_p1_uncompress` already validates field bounds and `y^2 = x^3 + 4` (or infinity).
     if (blst.blst_p1_uncompress(&point, bytes) != blst.BLST_SUCCESS) return null;
-    if (!blst.blst_p1_affine_on_curve(&point)) return null;
     if (!blst.blst_p1_affine_in_g1(&point)) return null;
     return point;
 }
@@ -174,8 +209,128 @@ fn readScalarCanonical(bytes: *const [32]u8) ?blst.blst_scalar {
     return scalar;
 }
 
-/// Computes `commitment - [y]G1 + [z]proof` in G1 using the precomputed fixed-base
-/// table for `[y]G1` (with stack scratch buffer) and variable-time Fp inversion.
+inline fn scalarToU256(s: *const blst.blst_scalar) u256 {
+    return std.mem.readInt(u256, &s.b, .little);
+}
+
+/// Encodes a 128-bit unsigned scalar in width-5 wNAF (`digits` in `{-15,-13,...,-1,0,1,...,15}`).
+/// Returns the length (highest nonzero index + 1, or 0 for zero).
+fn encodeWnaf5(out: *[130]i8, scalar: u128) usize {
+    var n: u130 = scalar;
+    var i: usize = 0;
+    while (n != 0) : (i += 1) {
+        if ((n & 1) != 0) {
+            const mod32: i32 = @intCast(n & 31);
+            const digit: i8 = if (mod32 >= 16) @intCast(mod32 - 32) else @intCast(mod32);
+            out[i] = digit;
+            if (digit > 0) {
+                n -= @as(u130, @intCast(digit));
+            } else {
+                n += @as(u130, @intCast(-digit));
+            }
+        } else {
+            out[i] = 0;
+        }
+        n >>= 1;
+    }
+    return i;
+}
+
+inline fn addAffineSigned(acc: *blst.blst_p1, has_acc: *bool, pt: *const blst.blst_p1_affine, neg: bool) void {
+    var negated: blst.blst_p1_affine = undefined;
+    const src: *const blst.blst_p1_affine = if (neg) blk: {
+        negated.x = pt.x;
+        blst.blst_fp_cneg(&negated.y, &pt.y, true);
+        break :blk &negated;
+    } else pt;
+    if (!has_acc.*) {
+        blst.blst_p1_from_affine(acc, src);
+        has_acc.* = true;
+    } else {
+        blst.blst_p1_add_or_double_affine(acc, acc, src);
+    }
+}
+
+/// Variable-time 2D GLV width-5 wNAF scalar multiplication `[z]P` for public EIP-4844 inputs.
+/// Splits `z = rem + quot * z^2` and applies `psi(x, y) = (beta^2 * x, -y) = [+z^2]P`.
+fn glvMulP1Affine(acc: *blst.blst_p1, has_acc: *bool, p: *const blst.blst_p1_affine, z_val: u256) void {
+    if (z_val == 0) return;
+    if (z_val == 1) {
+        addAffineSigned(acc, has_acc, p, false);
+        return;
+    }
+    const rem: u128 = @intCast(z_val % BLS_ZZ);
+    const quot: u128 = @intCast(z_val / BLS_ZZ);
+
+    var wnaf0: [130]i8 = undefined;
+    var wnaf1: [130]i8 = undefined;
+    const len0 = encodeWnaf5(&wnaf0, rem);
+    const len1 = encodeWnaf5(&wnaf1, quot);
+    const top_len = @max(len0, len1);
+    if (top_len == 0) return;
+
+    // Build affine odd multiples `[1, 3, 5, 7, 9, 11, 13, 15] * P` with one batch inversion.
+    var odd0: [8]blst.blst_p1_affine = undefined;
+    odd0[0] = p.*;
+    var p_jac: blst.blst_p1 = undefined;
+    var p2: blst.blst_p1 = undefined;
+    blst.blst_p1_from_affine(&p_jac, p);
+    blst.blst_p1_double(&p2, &p_jac);
+    var odd_jac: [7]blst.blst_p1 = undefined;
+    blst.blst_p1_add_or_double_affine(&odd_jac[0], &p2, p);
+    for (1..7) |k| {
+        blst.blst_p1_add_or_double(&odd_jac[k], &odd_jac[k - 1], &p2);
+    }
+    const ptrs = [2][*c]const blst.blst_p1{ &odd_jac[0], null };
+    blst.blst_p1s_to_affine(&odd0[1], &ptrs[0], 7);
+
+    var odd1: [8]blst.blst_p1_affine = undefined;
+    if (len1 > 0) {
+        for (0..8) |k| {
+            blst.blst_fp_mul(&odd1[k].x, &odd0[k].x, &beta_sq_mont);
+            blst.blst_fp_cneg(&odd1[k].y, &odd0[k].y, true);
+        }
+    }
+
+    var idx: usize = top_len;
+    while (idx > 0) {
+        idx -= 1;
+        if (has_acc.*) blst.blst_p1_double(acc, acc);
+        if (idx < len0 and wnaf0[idx] != 0) {
+            const d = wnaf0[idx];
+            const k: usize = @intCast((@abs(d) - 1) >> 1);
+            addAffineSigned(acc, has_acc, &odd0[k], d < 0);
+        }
+        if (idx < len1 and wnaf1[idx] != 0) {
+            const d = wnaf1[idx];
+            const k: usize = @intCast((@abs(d) - 1) >> 1);
+            addAffineSigned(acc, has_acc, &odd1[k], d < 0);
+        }
+    }
+}
+
+/// Adds `-[y]G1` into `acc` with zero doublings via the 6-bit signed fixed-base table.
+fn addNegYG1(acc: *blst.blst_p1, has_acc: *bool, y_val: u256) void {
+    var rem: u256 = y_val;
+    var w: usize = 0;
+    while (rem != 0 and w < G1_NUM_WINDOWS) : (w += 1) {
+        const raw: u32 = @intCast(rem & 63);
+        rem >>= G1_WIN_BITS;
+        if (raw == 0) continue;
+        if (raw > G1_HALF_WIN) {
+            rem += 1;
+            const k: usize = @intCast(64 - raw - 1);
+            addAffineSigned(acc, has_acc, &g1_neg_table[w][k], true);
+        } else {
+            const k: usize = @intCast(raw - 1);
+            addAffineSigned(acc, has_acc, &g1_neg_table[w][k], false);
+        }
+    }
+}
+
+/// Computes `commitment - [y]G1 + [z]proof` in G1 using variable-time GLV wNAF
+/// for `[z]proof`, zero-doubling signed fixed-base lookup for `-[y]G1`, and
+/// variable-time Fp inversion.
 fn computeP1Lhs(
     commitment: *const blst.blst_p1_affine,
     proof: *const blst.blst_p1_affine,
@@ -183,29 +338,18 @@ fn computeP1Lhs(
     y: *const blst.blst_scalar,
 ) blst.blst_p1_affine {
     var acc: blst.blst_p1 = undefined;
-    // Exact stack scratch for `blst_p1s_mult_wbits`: `sizeof(blst_p1) * min(npoints, SCRATCH_SZ)`.
-    var scratch: [G1_CHUNKS]blst.blst_p1 = undefined;
-    const y_chunks = [2][*c]const u8{ &y.b[0], null };
-    blst.blst_p1s_mult_wbits(
-        &acc,
-        &g1_table[0],
-        G1_WBITS,
-        G1_CHUNKS,
-        &y_chunks[0],
-        G1_CHUNK_BITS,
-        @ptrCast(&scratch[0]),
-    );
-    blst.blst_p1_cneg(&acc, true);
-    blst.blst_p1_add_or_double_affine(&acc, &acc, commitment);
+    var has_acc: bool = false;
+
     if (!blst.blst_p1_affine_is_inf(proof)) {
-        var proof_jac: blst.blst_p1 = undefined;
-        var z_proof: blst.blst_p1 = undefined;
-        blst.blst_p1_from_affine(&proof_jac, proof);
-        blst.blst_p1_mult(&z_proof, &proof_jac, &z.b[0], 255);
-        blst.blst_p1_add_or_double(&acc, &acc, &z_proof);
+        glvMulP1Affine(&acc, &has_acc, proof, scalarToU256(z));
     }
+    if (!blst.blst_p1_affine_is_inf(commitment)) {
+        addAffineSigned(&acc, &has_acc, commitment, false);
+    }
+    addNegYG1(&acc, &has_acc, scalarToU256(y));
+
     var out: blst.blst_p1_affine = undefined;
-    if (blst.blst_p1_is_inf(&acc)) {
+    if (!has_acc or blst.blst_p1_is_inf(&acc)) {
         @memset(std.mem.asBytes(&out), 0);
         return out;
     }
@@ -215,78 +359,11 @@ fn computeP1Lhs(
     return out;
 }
 
-/// Checks `e(p0, -G2) * e(p1, [tau]G2) == 1` using precomputed G2 lines and a
-/// shared-squaring 2-pair Miller loop followed by a single `blst_final_exp`.
+/// Checks `e(p0, -G2) * e(p1, [tau]G2) == 1` using pre-normalized G2 lines and a
+/// single in-C shared-squaring 2-pair Miller loop followed by `blst_final_exp`.
 fn verifyPairingLines(p0: *const blst.blst_p1_affine, p1: *const blst.blst_p1_affine) bool {
-    const Term = struct {
-        x: blst.blst_fp,
-        y: blst.blst_fp,
-        lines: *const Lines,
-    };
-    var terms: [2]Term = undefined;
-    var count: usize = 0;
-
-    const pairs = [2]struct { p: *const blst.blst_p1_affine, lines: *const Lines }{
-        .{ .p = p0, .lines = &g2_lines[0] },
-        .{ .p = p1, .lines = &g2_lines[1] },
-    };
-    for (pairs) |pair| {
-        if (blst.blst_p1_affine_is_inf(pair.p)) continue;
-        var x: blst.blst_fp = undefined;
-        var y: blst.blst_fp = undefined;
-        blst.blst_fp_add(&x, &pair.p.x, &pair.p.x);
-        blst.blst_fp_cneg(&x, &x, true);
-        blst.blst_fp_add(&y, &pair.p.y, &pair.p.y);
-        terms[count] = .{ .x = x, .y = y, .lines = pair.lines };
-        count += 1;
-    }
-    if (count == 0) return true;
-
     var f: blst.blst_fp12 = undefined;
-    // Step 0: initialize `f` directly from the first sparse line (avoids 1 * line mul).
-    {
-        const t0 = &terms[0];
-        const l0 = &t0.lines[0];
-        var line: blst.blst_fp6 = undefined;
-        line.fp2[0] = l0.fp2[0];
-        blst.blst_fp_mul(&line.fp2[1].fp[0], &l0.fp2[1].fp[0], &t0.x);
-        blst.blst_fp_mul(&line.fp2[1].fp[1], &l0.fp2[1].fp[1], &t0.x);
-        blst.blst_fp_mul(&line.fp2[2].fp[0], &l0.fp2[2].fp[0], &t0.y);
-        blst.blst_fp_mul(&line.fp2[2].fp[1], &l0.fp2[2].fp[1], &t0.y);
-        @memset(std.mem.asBytes(&f), 0);
-        f.fp6[0].fp2[0] = line.fp2[0];
-        f.fp6[0].fp2[1] = line.fp2[1];
-        f.fp6[1].fp2[1] = line.fp2[2];
-        if (count == 2) {
-            const t1 = &terms[1];
-            const l1 = &t1.lines[0];
-            line.fp2[0] = l1.fp2[0];
-            blst.blst_fp_mul(&line.fp2[1].fp[0], &l1.fp2[1].fp[0], &t1.x);
-            blst.blst_fp_mul(&line.fp2[1].fp[1], &l1.fp2[1].fp[1], &t1.x);
-            blst.blst_fp_mul(&line.fp2[2].fp[0], &l1.fp2[2].fp[0], &t1.y);
-            blst.blst_fp_mul(&line.fp2[2].fp[1], &l1.fp2[2].fp[1], &t1.y);
-            blst.blst_fp12_mul_by_xy00z0(&f, &f, &line);
-        }
-    }
-
-    for (1..68) |i| {
-        // Lines 1, 4, 8, 18 and 51 are additions; the rest are doublings following a squaring.
-        if (i != 1 and i != 4 and i != 8 and i != 18 and i != 51) {
-            blst.blst_fp12_sqr(&f, &f);
-        }
-        for (terms[0..count]) |*t| {
-            const l = &t.lines[i];
-            var line: blst.blst_fp6 = undefined;
-            line.fp2[0] = l.fp2[0];
-            blst.blst_fp_mul(&line.fp2[1].fp[0], &l.fp2[1].fp[0], &t.x);
-            blst.blst_fp_mul(&line.fp2[1].fp[1], &l.fp2[1].fp[1], &t.x);
-            blst.blst_fp_mul(&line.fp2[2].fp[0], &l.fp2[2].fp[0], &t.y);
-            blst.blst_fp_mul(&line.fp2[2].fp[1], &l.fp2[2].fp[1], &t.y);
-            blst.blst_fp12_mul_by_xy00z0(&f, &f, &line);
-        }
-    }
-
-    blst.blst_fp12_conjugate(&f);
+    blst.blst_miller_loop_norm_lines_2(&f, &g2_norm_lines[0][0], p0, &g2_norm_lines[1][0], p1);
     var out: blst.blst_fp12 = undefined;
     blst.blst_final_exp(&out, &f);
     return blst.blst_fp12_is_one(&out);
@@ -598,4 +675,75 @@ test "KZG setup - verification runs concurrently with deinit and init" {
     try std.testing.expect(isInitialized());
     deinit(std.testing.allocator);
     try std.testing.expectError(error.TrustedSetupNotLoaded, verifyKZGProofThreadSafe(&commitment, &zero, &zero, &proof));
+}
+
+test "KZG fast GLV wNAF and zero-doubling table match blst reference" {
+    try initPointEval();
+    defer deinit(std.testing.allocator);
+
+    // Verify endomorphism identity: psi(G1) = (beta^2 * x, -y) == [z^2]G1.
+    var g1_jac: blst.blst_p1 = undefined;
+    blst.blst_p1_from_affine(&g1_jac, &blst.BLS12_381_G1);
+    var zz_bytes: [32]u8 = @splat(0);
+    std.mem.writeInt(u256, &zz_bytes, BLS_ZZ, .little);
+    var ref_psi_jac: blst.blst_p1 = undefined;
+    blst.blst_p1_mult(&ref_psi_jac, &g1_jac, &zz_bytes[0], 255);
+    var ref_psi: blst.blst_p1_affine = undefined;
+    blst.blst_p1_to_affine(&ref_psi, &ref_psi_jac);
+    var fast_psi: blst.blst_p1_affine = undefined;
+    blst.blst_fp_mul(&fast_psi.x, &blst.BLS12_381_G1.x, &beta_sq_mont);
+    blst.blst_fp_cneg(&fast_psi.y, &blst.BLS12_381_G1.y, true);
+    try std.testing.expect(blst.blst_p1_affine_is_equal(&ref_psi, &fast_psi));
+
+    // Differential test computeP1Lhs against naive blst_p1_mult on edge and random scalars.
+    const fr_mod: u256 = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    const edge_scalars = [_]u256{
+        0,
+        1,
+        2,
+        31,
+        32,
+        33,
+        63,
+        64,
+        BLS_ZZ - 1,
+        BLS_ZZ,
+        BLS_ZZ + 1,
+        fr_mod - 1,
+        fr_mod - 2,
+    };
+    var p_base_jac: blst.blst_p1 = undefined;
+    var s_seven: [32]u8 = @splat(0);
+    s_seven[0] = 7;
+    blst.blst_p1_mult(&p_base_jac, &g1_jac, &s_seven[0], 255);
+    var proof_pt: blst.blst_p1_affine = undefined;
+    blst.blst_p1_to_affine(&proof_pt, &p_base_jac);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_4844);
+    const rand = prng.random();
+    for (0..edge_scalars.len + 24) |idx| {
+        const zv: u256 = if (idx < edge_scalars.len) edge_scalars[idx] else rand.int(u256) % fr_mod;
+        const yv: u256 = if (idx < edge_scalars.len) edge_scalars[(idx + 5) % edge_scalars.len] else rand.int(u256) % fr_mod;
+        var zs: blst.blst_scalar = undefined;
+        var ys: blst.blst_scalar = undefined;
+        std.mem.writeInt(u256, &zs.b, zv, .little);
+        std.mem.writeInt(u256, &ys.b, yv, .little);
+
+        const got = computeP1Lhs(&blst.BLS12_381_G1, &proof_pt, &zs, &ys);
+
+        var ref_acc: blst.blst_p1 = undefined;
+        blst.blst_p1_mult(&ref_acc, &g1_jac, &ys.b[0], 255);
+        blst.blst_p1_cneg(&ref_acc, true);
+        blst.blst_p1_add_or_double_affine(&ref_acc, &ref_acc, &blst.BLS12_381_G1);
+        var z_p: blst.blst_p1 = undefined;
+        blst.blst_p1_mult(&z_p, &p_base_jac, &zs.b[0], 255);
+        blst.blst_p1_add_or_double(&ref_acc, &ref_acc, &z_p);
+        var expected: blst.blst_p1_affine = undefined;
+        if (blst.blst_p1_is_inf(&ref_acc)) {
+            @memset(std.mem.asBytes(&expected), 0);
+        } else {
+            blst.blst_p1_to_affine(&expected, &ref_acc);
+        }
+        try std.testing.expect(blst.blst_p1_affine_is_equal(&expected, &got));
+    }
 }

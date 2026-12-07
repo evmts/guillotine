@@ -395,6 +395,66 @@ static void mul_by_xy00z0_fp12(vec384fp12 ret, const vec384fp12 a,
     add_fp2x2(rr[2], t0[2], t1[1]);
     redc_fp6x2(ret[0], rr);
 }
+
+/*
+ * Multiply Fp12 element |a| by normalized sparse line (1 + y*v) + (z*v)*w.
+ * Uses 9 mul_fp2x2 + 6 redc_fp2x2 instead of 13 mul_fp2x2 + 6 redc_fp2x2.
+ * Safe when |ret| aliases |a|.
+ */
+static void mul_by_1y00z0_fp12(vec384fp12 ret, const vec384fp12 a,
+                               const vec384fp2 y, const vec384fp2 z)
+{
+    vec768fp6 y_a0, z_a1, rr;
+    vec768x d;
+    vec384fp6 aa, tmp;
+    vec384x yz;
+
+    mul_fp2x2(y_a0[0], a[0][0], y);
+    mul_fp2x2(y_a0[1], a[0][1], y);
+    mul_fp2x2(y_a0[2], a[0][2], y);
+
+    mul_fp2x2(z_a1[0], a[1][0], z);
+    mul_fp2x2(z_a1[1], a[1][1], z);
+    mul_fp2x2(z_a1[2], a[1][2], z);
+
+    /* ret[1] = a[1] + ((a[0] + a[1])*(y + z) - y*a[0] - z*a[1])*v */
+    add_fp2(aa[0], a[0][0], a[1][0]);
+    add_fp2(aa[1], a[0][1], a[1][1]);
+    add_fp2(aa[2], a[0][2], a[1][2]);
+    add_fp2(yz, y, z);
+
+    mul_fp2x2(rr[1], aa[0], yz);
+    sub_fp2x2(rr[1], rr[1], y_a0[0]);
+    sub_fp2x2(rr[1], rr[1], z_a1[0]);
+
+    mul_fp2x2(rr[2], aa[1], yz);
+    sub_fp2x2(rr[2], rr[2], y_a0[1]);
+    sub_fp2x2(rr[2], rr[2], z_a1[1]);
+
+    mul_fp2x2(d, aa[2], yz);
+    sub_fp2x2(d, d, y_a0[2]);
+    sub_fp2x2(d, d, z_a1[2]);
+    mul_by_u_plus_1_fp2x2(rr[0], d);
+
+    redc_fp6x2(tmp, rr);
+    add_fp2(ret[1][0], a[1][0], tmp[0]);
+    add_fp2(ret[1][1], a[1][1], tmp[1]);
+    add_fp2(ret[1][2], a[1][2], tmp[2]);
+
+    /* ret[0] = a[0] + (y*a[0])*v + (z*a[1])*v^2 */
+    add_fp2x2(d, y_a0[2], z_a1[1]);
+    mul_by_u_plus_1_fp2x2(rr[0], d);
+
+    mul_by_u_plus_1_fp2x2(d, z_a1[2]);
+    add_fp2x2(rr[1], y_a0[0], d);
+
+    add_fp2x2(rr[2], y_a0[1], z_a1[0]);
+
+    redc_fp6x2(tmp, rr);
+    add_fp2(ret[0][0], a[0][0], tmp[0]);
+    add_fp2(ret[0][1], a[0][1], tmp[1]);
+    add_fp2(ret[0][2], a[0][2], tmp[2]);
+}
 #else
 static void mul_fp12(vec384fp12 ret, const vec384fp12 a, const vec384fp12 b)
 {
@@ -490,6 +550,55 @@ static void mul_by_xy00z0_fp12(vec384fp12 ret, const vec384fp12 a,
     add_fp2(ret[0][1], t0[1], t1[0]);
     add_fp2(ret[0][2], t0[2], t1[1]);
 #endif
+}
+
+static void mul_by_1y00z0_fp12(vec384fp12 ret, const vec384fp12 a,
+                               const vec384fp2 y, const vec384fp2 z)
+{
+    vec384fp6 y_a0, z_a1, aa, tmp;
+    vec384x yz, d;
+
+    mul_fp2(y_a0[0], a[0][0], y);
+    mul_fp2(y_a0[1], a[0][1], y);
+    mul_fp2(y_a0[2], a[0][2], y);
+
+    mul_fp2(z_a1[0], a[1][0], z);
+    mul_fp2(z_a1[1], a[1][1], z);
+    mul_fp2(z_a1[2], a[1][2], z);
+
+    add_fp2(aa[0], a[0][0], a[1][0]);
+    add_fp2(aa[1], a[0][1], a[1][1]);
+    add_fp2(aa[2], a[0][2], a[1][2]);
+    add_fp2(yz, y, z);
+
+    mul_fp2(tmp[1], aa[0], yz);
+    sub_fp2(tmp[1], tmp[1], y_a0[0]);
+    sub_fp2(tmp[1], tmp[1], z_a1[0]);
+
+    mul_fp2(tmp[2], aa[1], yz);
+    sub_fp2(tmp[2], tmp[2], y_a0[1]);
+    sub_fp2(tmp[2], tmp[2], z_a1[1]);
+
+    mul_fp2(d, aa[2], yz);
+    sub_fp2(d, d, y_a0[2]);
+    sub_fp2(d, d, z_a1[2]);
+    mul_by_u_plus_1_fp2(tmp[0], d);
+
+    add_fp2(ret[1][0], a[1][0], tmp[0]);
+    add_fp2(ret[1][1], a[1][1], tmp[1]);
+    add_fp2(ret[1][2], a[1][2], tmp[2]);
+
+    add_fp2(d, y_a0[2], z_a1[1]);
+    mul_by_u_plus_1_fp2(tmp[0], d);
+
+    mul_by_u_plus_1_fp2(d, z_a1[2]);
+    add_fp2(tmp[1], y_a0[0], d);
+
+    add_fp2(tmp[2], y_a0[1], z_a1[0]);
+
+    add_fp2(ret[0][0], a[0][0], tmp[0]);
+    add_fp2(ret[0][1], a[0][1], tmp[1]);
+    add_fp2(ret[0][2], a[0][2], tmp[2]);
 }
 #endif
 

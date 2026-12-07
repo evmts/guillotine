@@ -468,6 +468,100 @@ void blst_miller_loop_lines(vec384fp12 ret, const vec384fp6 Qlines[68],
                                             const POINTonE1_affine *P)
 {   miller_loop_lines(ret, Qlines, P);   }
 
+static inline void norm_line_by_Px2(vec384fp2 y_out, vec384fp2 z_out,
+                                    const vec384fp2 *line,
+                                    const POINTonE1_affine *Px2)
+{
+    mul_fp(y_out[0], line[0][0], Px2->X);       /* y *= -2*P->X */
+    mul_fp(y_out[1], line[0][1], Px2->X);
+    mul_fp(z_out[0], line[1][0], Px2->Y);       /* z *=  2*P->Y */
+    mul_fp(z_out[1], line[1][1], Px2->Y);
+}
+
+static void post_norm_add_n_dbl_2(vec384fp12 ret,
+                                  const vec384fp2 *lines0,
+                                  const POINTonE1_affine *Px2_0,
+                                  const vec384fp2 *lines1,
+                                  const POINTonE1_affine *Px2_1,
+                                  size_t count, size_t n)
+{
+    vec384fp2 y, z;
+
+    norm_line_by_Px2(y, z, lines0, Px2_0);
+    mul_by_1y00z0_fp12(ret, ret, y, z);
+    lines0 += 2;
+    if (count == 2) {
+        norm_line_by_Px2(y, z, lines1, Px2_1);
+        mul_by_1y00z0_fp12(ret, ret, y, z);
+        lines1 += 2;
+    }
+    while (n--) {
+        sqr_fp12(ret, ret);
+        norm_line_by_Px2(y, z, lines0, Px2_0);
+        mul_by_1y00z0_fp12(ret, ret, y, z);
+        lines0 += 2;
+        if (count == 2) {
+            norm_line_by_Px2(y, z, lines1, Px2_1);
+            mul_by_1y00z0_fp12(ret, ret, y, z);
+            lines1 += 2;
+        }
+    }
+}
+
+/*
+ * Shared-squaring 1- or 2-pair Miller loop over pre-normalized G2 lines
+ * (68 pairs of (y, z) = (line[1]/line[0], line[2]/line[0]) stored as 136 fp2s).
+ * Null or infinity P0/P1 terms are skipped; if both are skipped returns 1.
+ */
+void blst_miller_loop_norm_lines_2(vec384fp12 ret,
+                                   const vec384fp2 *Qlines0,
+                                   const POINTonE1_affine *P0,
+                                   const vec384fp2 *Qlines1,
+                                   const POINTonE1_affine *P1)
+{
+    POINTonE1_affine Px2[2];
+    const vec384fp2 *L[2];
+    vec384fp2 y, z;
+    size_t count = 0;
+
+    if (P0 != NULL && !vec_is_zero(P0, sizeof(*P0))) {
+        add_fp(Px2[count].X, P0->X, P0->X);
+        neg_fp(Px2[count].X, Px2[count].X);
+        add_fp(Px2[count].Y, P0->Y, P0->Y);
+        L[count] = Qlines0;
+        count++;
+    }
+    if (P1 != NULL && !vec_is_zero(P1, sizeof(*P1))) {
+        add_fp(Px2[count].X, P1->X, P1->X);
+        neg_fp(Px2[count].X, Px2[count].X);
+        add_fp(Px2[count].Y, P1->Y, P1->Y);
+        L[count] = Qlines1;
+        count++;
+    }
+    if (count == 0) {
+        vec_copy(ret, BLS12_381_Rx.p12, sizeof(vec384fp12));
+        return;
+    }
+
+    /* Step 0: ret = (1, y0, 0) + (0, z0, 0)*w */
+    norm_line_by_Px2(y, z, L[0], &Px2[0]);
+    vec_zero(ret, sizeof(vec384fp12));
+    vec_copy(ret[0][0], BLS12_381_Rx.p2, sizeof(vec384fp2));
+    vec_copy(ret[0][1], y, sizeof(vec384fp2));
+    vec_copy(ret[1][1], z, sizeof(vec384fp2));
+    if (count == 2) {
+        norm_line_by_Px2(y, z, L[1], &Px2[1]);
+        mul_by_1y00z0_fp12(ret, ret, y, z);
+    }
+
+    post_norm_add_n_dbl_2(ret, L[0] + 2*1,  &Px2[0], count == 2 ? L[1] + 2*1  : NULL, &Px2[1], count, 2);
+    post_norm_add_n_dbl_2(ret, L[0] + 2*4,  &Px2[0], count == 2 ? L[1] + 2*4  : NULL, &Px2[1], count, 3);
+    post_norm_add_n_dbl_2(ret, L[0] + 2*8,  &Px2[0], count == 2 ? L[1] + 2*8  : NULL, &Px2[1], count, 9);
+    post_norm_add_n_dbl_2(ret, L[0] + 2*18, &Px2[0], count == 2 ? L[1] + 2*18 : NULL, &Px2[1], count, 32);
+    post_norm_add_n_dbl_2(ret, L[0] + 2*51, &Px2[0], count == 2 ? L[1] + 2*51 : NULL, &Px2[1], count, 16);
+    conjugate_fp12(ret);                /* account for z being negative */
+}
+
 static bool_t is_cyclotomic(const vec384fp12 f)
 {
     vec384fp12 a, b;
