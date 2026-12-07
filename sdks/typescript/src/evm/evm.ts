@@ -46,13 +46,15 @@ export enum CallType {
 }
 
 /** Supported hardforks for runtime fork selection (`guillotine_evm_create_with_fork`). */
-export type Hardfork = 'shanghai' | 'cancun' | 'prague' | 'osaka'
+export type Hardfork = 'shanghai' | 'cancun' | 'prague' | 'osaka' | 'amsterdam' | 'bogota'
 
 const HARDFORK_IDS: Record<Hardfork, number> = {
 	shanghai: 15,
 	cancun: 16,
 	prague: 17,
 	osaka: 18,
+	amsterdam: 19,
+	bogota: 20,
 }
 
 /** Parameters for one top-level message call or contract creation. */
@@ -69,6 +71,17 @@ export interface ExecutionParams {
 	callType?: CallType
 	/** CREATE2 salt; defaults to zero. */
 	salt?: U256
+}
+
+/** Experimental Hegotá frame transaction; nonceKey is a 192-bit nonce lane. */
+export interface FrameTransactionParams {
+    from: Address
+    nonce: bigint
+    nonceKey?: bigint
+    gasLimit: bigint
+    maxFeePerGas: U256
+    maxPriorityFeePerGas?: U256
+    frames: readonly { mode: 0 | 1 | 2; target: Address; gasLimit: bigint; data?: Bytes }[]
 }
 
 /** Parameters for full Ethereum transaction execution (`executeTx`). */
@@ -174,7 +187,7 @@ export interface CreateOptions extends ExecutionOptions {
 	tracing?: boolean
 	/** Enable structured Geth `callTracer` JSON without per-opcode `structLogs` overhead. */
 	callTracer?: boolean
-	/** Select a specific Ethereum hardfork (`shanghai`, `cancun`, `prague`, `osaka`). Defaults to `osaka`. */
+	/** Select Shanghai through Bogota. Defaults to Osaka; PQ precompiles require explicit opt-in. */
 	hardfork?: Hardfork
 	/** Path to `guillotine.node` or `libguillotine_ffi`. Defaults to env vars, then bundled prebuilds. */
 	libraryPath?: string
@@ -529,6 +542,40 @@ export class GuillotineEvm implements Disposable {
 		return this.runCall(params, (caller, to, value, input, gas, ct, salt) =>
 			this.backend.simulate(handle, caller, to, value, input, gas, ct, salt),
 		)
+	}
+
+	/** Mount or remove the experimental PQ precompile pack. */
+	enablePqPrecompiles(enabled = true): void {
+		this.check(this.backend.enablePqPrecompiles(this.open(), enabled), 'enable PQ precompiles')
+	}
+
+	async executeFrameTx(params: FrameTransactionParams): Promise<ExecutionResult> {
+		const handle = this.open()
+		if (params.frames.length < 1 || params.frames.length > 64) {
+			throw GuillotineError.invalidValue('Frame transaction requires 1..64 frames')
+		}
+		const key = params.nonceKey ?? 0n
+		if (key < 0n || key >= (1n << 192n)) throw GuillotineError.invalidValue('nonceKey exceeds u192')
+		const header = new Uint8Array(192)
+		const view = new DataView(header.buffer)
+		header.set(params.from.toBytes(), 0)
+		for (let i = 0; i < 24; i++) header[43 - i] = Number((key >> BigInt(8 * i)) & 255n)
+		view.setBigUint64(48, u64('nonce', params.nonce), true)
+		view.setBigUint64(56, u64('gasLimit', params.gasLimit), true)
+		header.set(params.maxFeePerGas.toBytes(), 64)
+		header.set((params.maxPriorityFeePerGas ?? U256.zero()).toBytes(), 96)
+		const records = new Uint8Array(params.frames.length * 48)
+		const fv = new DataView(records.buffer)
+		const inputs = params.frames.map((frame, index) => {
+			if (![0, 1, 2].includes(frame.mode)) throw GuillotineError.invalidValue('Invalid frame mode')
+			records[index * 48] = frame.mode
+			records.set(frame.target.toBytes(), index * 48 + 1)
+			fv.setBigUint64(index * 48 + 24, u64('frame gasLimit', frame.gasLimit), true)
+			return (frame.data ?? Bytes.empty()).toBytes()
+		})
+		const raw = this.backend.executeFrameTx(handle, header, records, inputs)
+		if (raw === null) throw GuillotineError.executionFailed(this.backend.getLastError())
+		return toExecutionResult(raw)
 	}
 
 	/**

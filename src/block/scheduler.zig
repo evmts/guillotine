@@ -159,6 +159,7 @@ pub fn Scheduler(comptime Context: type) type {
         rows: []Row,
         scratch: []SpeculativeDb,
         ctx: Context,
+        bal: ?[]const @import("bal_schedule.zig").Transaction = null,
         /// Rows awaiting validation. A set bit is a pending validation task.
         dirty: []Atomic(u64),
         /// Rows whose read set a lower publication may have replaced. An
@@ -219,6 +220,7 @@ pub fn Scheduler(comptime Context: type) type {
         /// row first executes once that row has published. A wrong hint costs
         /// time, never correctness. Call before the workers start.
         pub fn seed(self: *Self) void {
+            if (self.bal != null) return;
             const Hinted = if (@typeInfo(Context) == .pointer) std.meta.Child(Context) else Context;
             if (comptime !@hasDecl(Hinted, "hint")) return;
             for (self.rows, 0..) |*row, index| {
@@ -434,6 +436,12 @@ pub fn Scheduler(comptime Context: type) type {
             mark: *u64,
             spent: *Work,
         ) !?Task {
+            if (self.bal) |declared| {
+                for (declared[0..task.index], 0..) |previous, index| {
+                    if (!@import("bal_schedule.zig").conflict(previous, declared[task.index])) continue;
+                    if (try self.wait(task.index, @intCast(index))) return null;
+                }
+            }
             while (true) {
                 executions.* += 1;
                 // Publications from here on raise the alarm; earlier ones are visible.
@@ -441,6 +449,7 @@ pub fn Scheduler(comptime Context: type) type {
                 _ = alarm.fetchAnd(~(@as(u64, 1) << @intCast(task.index % 64)), .seq_cst);
                 db.reset(self.memory, self.base, task.index, self.coinbase);
                 db.alarm = alarm;
+                if (self.bal) |declared| db.bal = declared[task.index];
                 var failure: ?anyerror = null;
                 var result: Receipt = .{};
                 if (self.ctx.execute(worker, db, task.index)) |receipt| {
@@ -450,7 +459,7 @@ pub fn Scheduler(comptime Context: type) type {
                 if (failure) |err| {
                     result.deinit(self.allocator);
                     switch (err) {
-                        error.OutOfMemory, error.AllocationError => {
+                        error.BalViolation, error.OutOfMemory, error.AllocationError => {
                             self.recordFailure(err, task.index);
                             return err;
                         },

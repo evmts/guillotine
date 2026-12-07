@@ -6,6 +6,8 @@ import type { HandleToken, NativeBackend, RawBlockResult, RawExecutionResult } f
 interface NapiAddon {
 	init(): void
 	getLastError(): string
+	enablePqPrecompiles(handle: bigint, enabled: boolean): boolean
+	executeFrameTx(handle: bigint, header: Uint8Array, records: Uint8Array, inputs: readonly Uint8Array[]): RawExecutionResult | null
 	createEvm(blockInfoBuf: Uint8Array, configByte: number, hardforkId?: number): bigint | null
 	destroyEvm(handle: bigint): void
 	setBlockInfo(handle: bigint, blockInfoBuf: Uint8Array): boolean
@@ -86,6 +88,8 @@ export function loadNapiBackend(path: string): NativeBackend {
 		runtime: 'napi',
 		path,
 		getLastError: () => addon.getLastError() || 'unknown native error',
+		enablePqPrecompiles: (handle, enabled) => addon.enablePqPrecompiles(asBigInt(handle), enabled),
+		executeFrameTx: (handle, header, records, inputs) => addon.executeFrameTx(asBigInt(handle), header, records, inputs),
 		createEvm: (blockInfoBuf, configByte, hardforkId) => addon.createEvm(blockInfoBuf, configByte, hardforkId),
 		destroyEvm: (handle) => addon.destroyEvm(asBigInt(handle)),
 		setBlockInfo: (handle, blockInfoBuf) => addon.setBlockInfo(asBigInt(handle), blockInfoBuf),

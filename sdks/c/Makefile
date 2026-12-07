@@ -13,7 +13,7 @@ BUILDDIR = sdks/c/build
 #   make -f sdks/c/Makefile test ZIG=$$HOME/.zvm/0.17.1/zig
 ZIG ?= zig
 
-.PHONY: all test basic simple safety v2 v4 evmc clean build-core libs test-abi fmt-check help
+.PHONY: all test basic simple safety v2 v4 evmc pq clean build-core libs test-abi fmt-check help
 all: test
 
 build-core:
@@ -71,7 +71,13 @@ v4: $(BUILDDIR)/v4_test
 evmc: $(BUILDDIR)/evmc_test
 	./$(BUILDDIR)/evmc_test
 
-test: simple basic v2 v4 evmc safety
+test: simple basic v2 v4 evmc safety pq
+
+pq: $(BUILDDIR)/test_pq_hegota
+	./$(BUILDDIR)/test_pq_hegota
+
+$(BUILDDIR)/test_pq_hegota: sdks/c/test_pq_hegota.c sdks/c/include/guillotine.h build-core | $(BUILDDIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
 
 clean:
 	rm -rf $(BUILDDIR)

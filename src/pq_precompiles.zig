@@ -147,3 +147,18 @@ test "pq_precompiles all_overrides verify ML-DSA-44, NTT, and LeanSphincs" {
     try testing.expect(intt_out.success);
     try testing.expectEqualSlices(u8, ntt_in[2..], intt_out.output);
 }
+
+/// Static runtime table: enabling it borrows immutable storage and allocates nothing.
+pub const runtime_overrides = makeRuntime();
+
+fn makeRuntime() [all_overrides.len]EvmConfigMod.RuntimePrecompileOverride {
+    var table: [all_overrides.len]EvmConfigMod.RuntimePrecompileOverride = undefined;
+    for (all_overrides, 0..) |entry, index| {
+        table[index] = .{ .address = entry.address, .execute = struct {
+            fn call(_: ?*anyopaque, allocator: std.mem.Allocator, input: []const u8, gas: u64) !PrecompileOutput {
+                return entry.execute(allocator, input, gas);
+            }
+        }.call };
+    }
+    return table;
+}

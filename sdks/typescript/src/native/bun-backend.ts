@@ -65,6 +65,8 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 	const { dlopen, FFIType, ptr, read, toArrayBuffer } = ffi
 
 	const symbols = {
+		guillotine_enable_pq_precompiles: { args: [FFIType.ptr, FFIType.bool], returns: FFIType.bool },
+		guillotine_execute_frame_tx: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_init: { args: [], returns: FFIType.void },
 		guillotine_get_last_error: { args: [], returns: FFIType.ptr },
 		guillotine_evm_create_with_config: { args: [FFIType.ptr, FFIType.u8], returns: FFIType.ptr },
@@ -295,6 +297,35 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		getLastError(): string {
 			const message = toPointer(sym.guillotine_get_last_error())
 			return message === null ? 'unknown native error' : readCString(message, 'Native last-error message')
+		},
+		enablePqPrecompiles(handle, enabled) {
+			return sym.guillotine_enable_pq_precompiles(asPointer(handle), enabled)
+		},
+		executeFrameTx(handle, header, records, inputs) {
+			if (header.length !== 192 || inputs.length < 1 || inputs.length > 64 || records.length !== inputs.length * 48) {
+				throw GuillotineError.invalidValue('Invalid frame transaction buffers')
+			}
+			const tx = header.slice()
+			const frames = records.slice()
+			tx.fill(0, 128)
+			const tv = new DataView(tx.buffer)
+			const fv = new DataView(frames.buffer)
+			const pins = inputs.map(input => input.length === 0 ? SENTINEL : input)
+			pins.forEach((input, index) => {
+				fv.setBigUint64(index * 48 + 32, BigInt(ptr(input)), true)
+				fv.setBigUint64(index * 48 + 40, BigInt(inputs[index]!.length), true)
+			})
+			tv.setBigUint64(128, BigInt(ptr(frames)), true)
+			tv.setBigUint64(136, BigInt(inputs.length), true)
+			activeFfiPins = [tx, frames, ...pins]
+			let result: Pointer | null
+			try {
+				result = toPointer(sym.guillotine_execute_frame_tx(asPointer(handle), activeFfiPins[0] as Uint8Array))
+			} finally {
+				activeFfiPins = null
+			}
+			if (result === null) return null
+			try { return readResult(result) } finally { sym.guillotine_free_result(result) }
 		},
 		createEvm(blockInfoBuf, configByte, hardforkId): HandleToken | null {
 			const raw =

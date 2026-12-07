@@ -1,4 +1,5 @@
 //! Public exports and test root for deterministic Block-STM parallel execution.
+pub const bal_schedule = @import("bal_schedule.zig");
 pub const mv_memory = @import("mv_memory.zig");
 pub const MVMemory = mv_memory.MVMemory;
 pub const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
@@ -7,9 +8,11 @@ pub const WorkerPool = @import("worker_pool.zig").WorkerPool;
 pub const Work = @import("scheduler.zig").Work;
 
 test {
+    _ = bal_schedule;
     _ = @import("mv_memory.zig");
     _ = @import("speculative_db.zig");
     _ = @import("parallel_executor.zig");
+    _ = @import("parallel_executor_test.zig");
     _ = @import("worker_pool.zig");
     _ = @import("scheduler.zig");
     _ = @import("read_set.zig");

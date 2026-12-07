@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -361,4 +361,36 @@ test('Node.js native Node-API addon E2E: CREATE/CREATE2, DELEGATECALL, STATICCAL
 	// 7. Disposing twice is a no-op; calling after dispose throws VMNotInitialized
 	evm.dispose()
 	await assert.rejects(() => evm.getBalance(alice), { type: 'VMNotInitialized' })
+})
+
+test('Node Hegota frame transactions and opt-in PQ precompiles', async () => {
+    const evm = await GuillotineEvm.create({}, { hardfork: 'bogota' })
+    try {
+        evm.enablePqPrecompiles()
+        for (const suffix of ['0200', '0204']) {
+            const to = Address.fromHex('0x' + '0'.repeat(36) + suffix)
+            const result = await evm.call({ caller: alice, to, gas: 1n,
+                value: U256.zero(), input: Bytes.empty() })
+            assert.equal(result.success, false)
+        }
+        for (const [suffix, name] of [['0200', 'mldsa44'], ['0204', 'leansphincs']]) {
+            const to = Address.fromHex('0x' + '0'.repeat(36) + suffix)
+            const input = new Uint8Array(readFileSync(new URL('../../c/testdata/' + name + '.bin', import.meta.url)))
+            const result = await evm.call({ caller: alice, to, gas: 1000000n,
+                value: U256.zero(), input: Bytes.fromBytes(input) })
+            assert.equal(result.success, true)
+            assert.deepEqual(result.output.toBytes(), U256.fromBigInt(1n).toBytes())
+        }
+        await evm.setBalance(alice, U256.fromBigInt(10000000n))
+        await evm.setCode(alice, Bytes.fromHex('0x60025f5faa'))
+        await evm.setCode(target, Bytes.fromHex('0x602a5f5500'))
+        const tx = { from: alice, nonce: 0n, nonceKey: 9n, gasLimit: 300000n,
+            maxFeePerGas: U256.fromBigInt(1n),
+            frames: [{ mode: 1, target: alice, gasLimit: 100000n },
+                { mode: 2, target, gasLimit: 100000n }] }
+        assert.equal((await evm.executeFrameTx(tx)).success, true)
+        assert.equal((await evm.getStorage(target, U256.zero())).toBigInt(), 42n)
+        await assert.rejects(evm.executeFrameTx(tx))
+        evm.enablePqPrecompiles(false)
+    } finally { evm.dispose() }
 })

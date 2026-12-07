@@ -79,6 +79,8 @@ typedef uint8_t EvmConfiguration;
 #define GUILLOTINE_FORK_CANCUN 16
 #define GUILLOTINE_FORK_PRAGUE 17
 #define GUILLOTINE_FORK_OSAKA 18
+#define GUILLOTINE_FORK_AMSTERDAM 19
+#define GUILLOTINE_FORK_BOGOTA 20
 #define GUILLOTINE_CALL 0
 #define GUILLOTINE_CALLCODE 1
 #define GUILLOTINE_DELEGATECALL 2
@@ -303,6 +305,43 @@ StateDumpFFI * guillotine_dump_state_test(EvmHandle * handle);
 
 /* C ABI v2 additions (backwards-compatible). */
 EvmHandle * guillotine_evm_create_call_tracer(const BlockInfoFFI * block_info_ptr);
+typedef struct {
+    uint8_t mode; /* DEFAULT=0, VERIFY=1, SENDER=2 */
+    uint8_t target[20];
+    uint64_t gas_limit;
+    const uint8_t *data;
+    size_t data_len;
+} GuillotineFrameFFI;
+
+typedef struct {
+    uint8_t scheme;
+    uint8_t data_hash[32];
+    uint8_t vk_hash[32];
+} GuillotineClaimFFI;
+
+/* Synchronous, borrowed inputs. Must not reenter the same handle. */
+typedef bool (*GuillotineProofVerifier)(void *, const GuillotineClaimFFI *, size_t, const uint8_t *, size_t);
+typedef struct {
+    uint8_t from[20];
+    uint8_t nonce_key[24]; /* big endian u192 */
+    uint64_t nonce;
+    uint64_t gas_limit;
+    uint8_t max_fee_per_gas[32];
+    uint8_t max_priority_fee_per_gas[32];
+    const GuillotineFrameFFI *frames;
+    size_t frames_len;
+    const GuillotineClaimFFI *claims;
+    size_t claims_len;
+    const uint8_t *proof;
+    size_t proof_len;
+    GuillotineProofVerifier verifier;
+    void *verifier_context;
+} GuillotineFrameTxFFI;
+
+/* Opt-in devnet APIs. Free the transaction result with guillotine_free_result. */
+bool guillotine_enable_pq_precompiles(EvmHandle *handle, bool enabled);
+EvmResult *guillotine_execute_frame_tx(EvmHandle *handle, const GuillotineFrameTxFFI *tx);
+
 EvmHandle * guillotine_evm_create_with_fork(const BlockInfoFFI * block_info_ptr, uint8_t hardfork_id);
 EvmHandle * guillotine_evm_create_with_host(const BlockInfoFFI * block_info_ptr, const GuillotineHostVTable * vtable, void * user_ctx);
 /* Replace the block context. Also resets the v3 block extensions: the blob

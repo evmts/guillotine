@@ -13,6 +13,8 @@
 #include "guillotine.h"
 #include "node_api_subset.h"
 
+_Static_assert(sizeof(GuillotineFrameTxFFI) == 192, "Frame transaction size");
+_Static_assert(sizeof(GuillotineFrameFFI) == 48, "Frame size");
 _Static_assert(sizeof(BlockInfoFFI) == 104, "BlockInfoFFI ABI size mismatch");
 _Static_assert(sizeof(CallParams) == 136, "CallParams ABI size mismatch");
 _Static_assert(sizeof(TxParamsFFI) == 232, "TxParamsFFI ABI size mismatch");
@@ -582,6 +584,60 @@ static napi_value js_execute_tx(napi_env env, napi_callback_info info) {
   return js_res;
 }
 
+static napi_value js_enable_pq(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2], out;
+  EvmHandle *h = NULL;
+  bool enabled;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc != 2 || !get_handle(env, argv[0], &h) ||
+      napi_get_value_bool(env, argv[1], &enabled) != napi_ok) {
+    throw_type_error_if_none(env, "ERR_ARGS", "enablePqPrecompiles requires handle and boolean");
+    return NULL;
+  }
+  if (napi_get_boolean(env, guillotine_enable_pq_precompiles(h, enabled), &out) != napi_ok) return NULL;
+  return out;
+}
+
+static napi_value js_execute_frame(napi_env env, napi_callback_info info) {
+  size_t argc = 4, length = 0;
+  napi_value argv[4];
+  EvmHandle *h = NULL;
+  GuillotineFrameTxFFI tx;
+  GuillotineFrameFFI frames[64];
+  const uint8_t *records;
+  uint32_t count;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc != 4 || !get_handle(env, argv[0], &h) ||
+      !get_fixed_bytes(env, argv[1], (uint8_t *)&tx, sizeof(tx)) ||
+      !get_bytes_or_throw(env, argv[2], &records, &length) ||
+      napi_get_array_length(env, argv[3], &count) != napi_ok) return NULL;
+  if (count == 0 || count > 64 || length != count * sizeof(GuillotineFrameFFI)) {
+    throw_type_error_if_none(env, "ERR_ARGS", "Invalid frame count or record size");
+    return NULL;
+  }
+  memcpy(frames, records, length);
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value input;
+    if (napi_get_element(env, argv[3], i, &input) != napi_ok ||
+        !get_bytes_or_throw(env, input, &frames[i].data, &frames[i].data_len)) return NULL;
+  }
+  /* Never trust pointer fields from JavaScript buffers. */
+  tx.frames = frames;
+  tx.frames_len = count;
+  tx.claims = NULL;
+  tx.claims_len = 0;
+  tx.proof = NULL;
+  tx.proof_len = 0;
+  tx.verifier = NULL;
+  tx.verifier_context = NULL;
+  EvmResult *result = guillotine_execute_frame_tx(h, &tx);
+  if (result == NULL) return js_null(env);
+  napi_value output = convert_result(env, result);
+  guillotine_free_result(result);
+  return output;
+}
+
 /* The JS side packs GuillotineExecutionOptions in its native little-endian layout. */
 static napi_value js_default_execution_options(napi_env env, napi_callback_info info) {
   (void)info;
@@ -778,6 +834,8 @@ NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value e
     {"getCode", NULL, js_get_code, NULL, NULL, NULL, napi_default, NULL},
     {"call", NULL, js_call, NULL, NULL, NULL, napi_default, NULL},
     {"simulate", NULL, js_simulate, NULL, NULL, NULL, napi_default, NULL},
+    {"enablePqPrecompiles", NULL, js_enable_pq, NULL, NULL, NULL, napi_default, NULL},
+    {"executeFrameTx", NULL, js_execute_frame, NULL, NULL, NULL, napi_default, NULL},
     {"executeTx", NULL, js_execute_tx, NULL, NULL, NULL, napi_default, NULL},
     {"defaultExecutionOptions", NULL, js_default_execution_options, NULL, NULL, NULL, napi_default, NULL},
     {"jitSupported", NULL, js_jit_supported, NULL, NULL, NULL, napi_default, NULL},

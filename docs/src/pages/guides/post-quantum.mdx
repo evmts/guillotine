@@ -165,3 +165,38 @@ Because Ethereum's `LeanSphincs` and hash-based STARKs rely on **Keccak-256** (r
 
 - **Small-input `KECCAK256` fast path (`src/instructions/handlers_keccak.zig`):** Inputs ≤ 64 bytes bypass general memory slice dispatch and hash directly into a stack-resident Keccak state.
 - **Formal verification (`verify/smt/proofs/eip8141_frame_approval_invariants.smt2`):** Bitwuzla/Z3 SMT proofs verify the EIP-8141 approval state machine: `VERIFY` frames cannot mutate state, `SENDER` frames cannot execute without prior execution approval, and double-approval transitions are unreachable.
+
+## C and TypeScript devnet APIs
+
+Create a handle with `GUILLOTINE_FORK_BOGOTA` (20), or use
+`{ hardfork: 'bogota' }` in the TypeScript constructor options. Amsterdam is
+also available as fork 19 / `'amsterdam'`. PQ precompiles remain opt-in:
+
+```ts
+const vm = await GuillotineEvm.create({}, { hardfork: 'bogota' })
+vm.enablePqPrecompiles(true)
+// Addresses 0x0200..0x0204 now execute ML-DSA-44/65/87, NTT and LeanSphincs.
+vm.enablePqPrecompiles(false)
+vm.dispose()
+```
+
+The additive C functions are `guillotine_enable_pq_precompiles` and
+`guillotine_execute_frame_tx`. Existing v1–v4 structures retain their layouts.
+The new `GuillotineFrameTxFFI` contains sender, a big-endian 192-bit nonce key,
+nonce sequence, gas and fee caps, and 1–64 frames. Modes are DEFAULT=0,
+VERIFY=1 and SENDER=2. VERIFY must approve execution/payment before SENDER
+execution. Key zero uses the account nonce; other keys use EIP-8250 lanes.
+
+C callers may supply EIP-8288 claims, proof bytes and a synchronous verifier
+callback. Claims without a successful verifier are rejected. The callback must
+not reenter its own handle. All inputs are borrowed until return. Free successful
+result pointers with `guillotine_free_result`; NULL reports an error through
+`guillotine_get_last_error`. Execution and result-copy failures roll back state.
+
+TypeScript exposes `executeFrameTx({ from, nonce, nonceKey, gasLimit,
+maxFeePerGas, maxPriorityFeePerGas, frames })` on both Bun FFI and Node-API.
+Each frame supplies `mode`, `target`, `gasLimit` and optional `data`.
+The TypeScript frame API currently carries no aggregated-proof callback;
+use the C ABI for host-provided EIP-8288 verification. These interfaces expose
+the repository's experimental Hegotá reference rules, not a promise of finalized
+Ethereum consensus parameters.

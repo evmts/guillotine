@@ -295,3 +295,35 @@ bit-exact post-state vs single-threaded execution):
 Single-threaded and multi-threaded figures are always reported separately. See
 [Benchmarks and native JIT](/guides/benchmarks-and-jit) and
 [`docs/performance/PARALLEL-BLOCK-EXECUTION.md`](https://github.com/evmts/guillotine/blob/main/docs/performance/PARALLEL-BLOCK-EXECUTION.md).
+
+## BAL-directed execution (Glamsterdam)
+
+Zig callers can pass normalized per-transaction declarations to
+`ParallelExecutor.runWithBal(pool, db, coinbase, receipts, context, declarations)`.
+`evm.block.bal_schedule.Transaction` contains borrowed `reads` and `writes`
+slices of `mv_memory.Key`. Account keys cover balance, nonce and code-hash
+metadata; storage keys identify an address and slot. Include protocol accesses,
+storage-wipe markers, code hashes and reward keys as applicable. This is an
+execution dependency representation, not an EIP-7928 RLP decoder.
+
+The deterministic DAG orders every conflicting pair by transaction index.
+Independent transactions remain runnable together; a transaction waits for all
+its conflicting predecessors before executing. `bal_schedule.waves` writes
+earliest wave numbers into a caller-owned buffer for inspection. No schedule
+allocation is needed.
+
+Declarations remain immutable until the call returns. Undeclared reads or writes
+produce `BalViolation`; checks survive reverted writes and a final audit runs
+before installation. Whole-account enumeration is rejected. The base database
+and output receipts remain unchanged on rejection. Valid complete declarations
+avoid speculative aborts. Callers can retry with `runWithPool` if their policy
+permits an untrusted or incomplete hint; this API never silently accepts it.
+
+### Amsterdam EEST status
+
+The EEST runner currently recognizes Frontier–Osaka. Amsterdam and BPO posts
+remain unsupported and are counted separately. Enabling Amsterdam requires
+auditing the runner's intrinsic gas, state-creation accounting and fixture
+envelope validation against that fork, beyond adding an enum mapping. This
+change preserves existing fork selection; it does not claim a new
+66,652-case conformance run or Amsterdam fixture compliance.

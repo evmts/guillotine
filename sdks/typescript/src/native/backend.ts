@@ -65,6 +65,8 @@ export interface NativeBackend {
 	readonly runtime: 'napi' | 'bun-ffi'
 	readonly path: string
 	getLastError(): string
+	enablePqPrecompiles(handle: HandleToken, enabled: boolean): boolean
+	executeFrameTx(handle: HandleToken, header: Uint8Array, records: Uint8Array, inputs: readonly Uint8Array[]): RawExecutionResult | null
 	createEvm(blockInfoBuf: Uint8Array, configByte: number, hardforkId?: number): HandleToken | null
 	destroyEvm(handle: HandleToken): void
 	setBlockInfo(handle: HandleToken, blockInfoBuf: Uint8Array): boolean

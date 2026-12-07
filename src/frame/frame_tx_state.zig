@@ -29,7 +29,7 @@ pub const TxFrame = struct {
     data: []const u8 = &.{},
 };
 
-pub const Eip8288Claim = struct {
+pub const Eip8288Claim = extern struct {
     scheme: u8,
     data_hash: [32]u8,
     vk_hash: [32]u8,

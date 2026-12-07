@@ -11,6 +11,7 @@ export type {
 	JitStats,
 	ResolvedExecutionOptions,
 	TransactionParams,
+	FrameTransactionParams,
 } from './evm/evm.js'
 export { CallType, GuillotineEvm } from './evm/evm.js'
 export type { LogEntry, SelfDestructRecord, StorageAccessRecord } from './evm/execution-result.js'

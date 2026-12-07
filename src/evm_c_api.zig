@@ -78,6 +78,9 @@ const CallTracerEvm = evm.Evm(.{ .InspectorType = evm.CallTracer });
 const HostCallbackEvm = evm.Evm(.{ .DatabaseType = evm.CallbackHostDb });
 const ShanghaiEvm = evm.Evm(.{ .eips = .{ .hardfork = .SHANGHAI } });
 const CancunEvm = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN } });
+const AmsterdamEvm = evm.Evm(.{ .eips = .{ .hardfork = .AMSTERDAM } });
+const BogotaEvm = evm.Evm(.{ .eips = .{ .hardfork = .BOGOTA } });
+const frame_api = @import("evm_c_api_frame.zig");
 const PragueEvm = evm.Evm(.{ .eips = .{ .hardfork = .PRAGUE } });
 
 /// Osaka EVM for one choice of execution tiers (`guillotine_evm_create_with_options`).
@@ -389,6 +392,8 @@ const HandleBox = struct {
         shanghai: *ShanghaiEvm,
         cancun: *CancunEvm,
         prague: *PragueEvm,
+        amsterdam: *AmsterdamEvm,
+        bogota: *BogotaEvm,
         // Tier choices other than the default one (`mainnet`): fusion, Tier 0, JIT.
         fused_warm: *TierEvm(true, false, false),
         plain_cold: *TierEvm(false, true, false),
@@ -787,7 +792,7 @@ export fn guillotine_evm_create_call_tracer(block_info: ?*const BlockInfoFFI) ?*
     return createHandle(block_info, .call_tracer);
 }
 
-/// Create an EVM targeting a specific Ethereum hardfork (`15=SHANGHAI, 16=CANCUN, 17=PRAGUE, 18=OSAKA`).
+/// Create an EVM targeting fork IDs 15..20 (Shanghai, Cancun, Prague, Osaka, Amsterdam, Bogota).
 export fn guillotine_evm_create_with_fork(block_info: ?*const BlockInfoFFI, hardfork_id: u8) ?*EvmHandle {
     const info = block_info orelse {
         setError("block_info is NULL", .{});
@@ -798,9 +803,11 @@ export fn guillotine_evm_create_with_fork(block_info: ?*const BlockInfoFFI, hard
         16 => createBoxOnLargeStack(.cancun, info),
         17 => createBoxOnLargeStack(.prague, info),
         18 => createBoxOnLargeStack(.mainnet, info),
+        19 => createBoxOnLargeStack(.amsterdam, info),
+        20 => createBoxOnLargeStack(.bogota, info),
         else => {
             setError(
-                "Unsupported hardfork_id {d} (expected 15=SHANGHAI, 16=CANCUN, 17=PRAGUE, 18=OSAKA)",
+                "Unsupported hardfork_id {d} (expected 15..20: Shanghai through Bogota)",
                 .{hardfork_id},
             );
             return null;
@@ -2653,4 +2660,71 @@ test "evm_dispatch_pretty_print rejects empty bytecode gracefully" {
     const written = evm_dispatch_pretty_print(null, 0, &buf, buf.len);
     try std.testing.expect(written > 0);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..written], "Error:") != null);
+}
+
+/// Mount or remove the opt-in PQ devnet pack. The static table outlives every handle.
+export fn guillotine_enable_pq_precompiles(handle: ?*EvmHandle, enabled: bool) bool {
+    const box = acquireHandle(handle) orelse return false;
+    defer releaseHandle(box);
+    switch (box.variant) {
+        inline else => |instance| instance.setPrecompileOverrides(
+            if (enabled) &evm.pq_precompiles.runtime_overrides else &.{},
+        ),
+    }
+    return true;
+}
+
+/// Execute a Type 0x06 transaction atomically, including allocation of its owned result.
+export fn guillotine_execute_frame_tx(handle: ?*EvmHandle, tx: ?*const frame_api.Transaction) ?*EvmResult {
+    const input = tx orelse {
+        setError("frame transaction is NULL", .{});
+        return null;
+    };
+    const box = acquireHandle(handle) orelse return null;
+    defer releaseHandle(box);
+    switch (box.variant) {
+        .bogota => |instance| return executeFrame(instance, input),
+        else => {
+            setError("Frame transactions require a Bogota handle", .{});
+            return null;
+        },
+    }
+}
+
+fn executeFrame(instance: *BogotaEvm, input: *const frame_api.Transaction) ?*EvmResult {
+    var frames: [evm.tx_runner.MAX_FRAMES]evm.tx_runner.TxFrame = undefined;
+    const tx = frame_api.decode(input, &frames) catch |err| {
+        setError("Invalid frame transaction: {s}", .{@errorName(err)});
+        return null;
+    };
+    const saved_origin = instance.origin;
+    const saved_price = instance.gas_price;
+    const saved_context = instance.context;
+    defer {
+        instance.origin = saved_origin;
+        instance.gas_price = saved_price;
+        instance.context = saved_context;
+    }
+    const database = instance.database;
+    const depth = database.snapshot_depth();
+    _ = database.create_snapshot() catch |err| {
+        setError("Frame snapshot failed: {s}", .{@errorName(err)});
+        return null;
+    };
+    var committed = false;
+    defer if (!committed) database.revert_to_depth(depth);
+    var result = evm.tx_runner.executeFrameTx(BogotaEvm, ffi_allocator, instance, tx, .{
+        .proof_verifier = .{ .context = @ptrCast(@constCast(input)), .verify = frame_api.verify },
+    }) catch |err| {
+        setError("Frame transaction failed: {s}", .{@errorName(err)});
+        return null;
+    };
+    defer result.deinit(ffi_allocator);
+    const output = convertTxResult(instance, &result, null, traceStatus(instance, false)) catch |err| {
+        setError("Frame result allocation failed: {s}", .{@errorName(err)});
+        return null;
+    };
+    database.commit_to_depth(depth);
+    committed = true;
+    return output;
 }

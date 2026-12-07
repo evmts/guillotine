@@ -14,6 +14,7 @@ const code_pad = @import("../storage/code_pad.zig");
 const SlotKey = @import("../storage/slot_store.zig").SlotKey;
 const read_set = @import("read_set.zig");
 const settle = @import("settle.zig");
+const bal_schedule = @import("bal_schedule.zig");
 const publication = @import("publication.zig");
 
 pub const SpeculativeDb = struct {
@@ -34,6 +35,7 @@ pub const SpeculativeDb = struct {
     tx_idx: u32,
     coinbase: Addr,
     arena: std.heap.ArenaAllocator,
+    bal: ?bal_schedule.Transaction = null,
     failure: ?anyerror = null,
     dependency: ?u32 = null,
     /// Word holding this transaction's alarm bit. A lower publication of a key
@@ -80,6 +82,7 @@ pub const SpeculativeDb = struct {
         self.base = base;
         self.tx_idx = tx_idx;
         self.coinbase = coinbase;
+        self.bal = null;
         self.failure = null;
         self.dependency = null;
         self.alarm = null;
@@ -133,6 +136,7 @@ pub const SpeculativeDb = struct {
     }
 
     fn observeHashed(self: *Self, key: mv.Key, hash: u64) Error!Observed {
+        try self.checkBal(key, false);
         // A failed incarnation is discarded: unwind instead of reading on.
         if (self.failure != null) return error.DatabaseCorrupted;
         const context = mv.Hashed{ .hash_value = hash };
@@ -165,7 +169,15 @@ pub const SpeculativeDb = struct {
 
     fn writeHashed(self: *Self, key: mv.Key, hash: u64, value: mv.Value) Error!void {
         errdefer self.note(error.OutOfMemory);
+        try self.checkBal(key, true);
         try self.overlay.write(self.allocator, key, hash, value);
+    }
+
+    fn checkBal(self: *Self, key: mv.Key, writing: bool) Error!void {
+        const declared = self.bal orelse return;
+        if (bal_schedule.allows(declared, key, writing)) return;
+        self.note(error.BalViolation);
+        return error.DatabaseCorrupted;
     }
 
     pub fn baseAccount(self: *const Self, addr: Addr) ?Account {

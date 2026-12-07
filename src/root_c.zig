@@ -7,3 +7,7 @@ comptime {
 test "maintained C ABI declarations" {
     std.testing.refAllDecls(api);
 }
+
+test {
+    _ = @import("evm_c_api_frame.zig");
+}
