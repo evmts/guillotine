@@ -2,15 +2,16 @@
 ;; Theorem : arbitrum_2d_gas_conservation_and_alias  [VACUITY CHECK]
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   1) For ALL valid Arbitrum 2D gas settlements (total_used <= gas_limit, prepaid < 2^256):
-;;      caller_refund + l1_poster_fee + l2_base_fee_paid + l2_surplus_fee_paid == gas_limit * eff_price
+;;   1) For ALL valid Arbitrum 2D gas settlements with EIP-7623 floor applied AFTER EIP-3529 refunds
+;;      (total_used <= gas_limit, prepaid < 2^256):
+;;      l2_used >= floor_gas and caller_refund + l1_poster_fee + l2_base_fee_paid + l2_surplus_fee_paid == gas_limit * eff_price
 ;;      with zero overflow and exact wei conservation.
 ;;   2) For ALL 160-bit addresses: undoL1ToL2Alias(applyL1ToL2Alias(addr)) == addr and
 ;;      applyL1ToL2Alias(undoL1ToL2Alias(addr)) == addr.
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/layer2/arbitrum/gas_model.zig:184 (settle)
+;; --- src/layer2/arbitrum/gas_model.zig:152 (settle)
 ;;   | pub fn settle(
 ;;   |     gas_limit: u64,
 ;;   |     l1_poster_gas: u64,
@@ -19,9 +20,21 @@
 ;;   |     effective_price: u256,
 ;;   |     l2_base_fee: u256,
 ;;   | ) GasError!GasSettlement {
+;;   |     return settleWithFloor(gas_limit, l1_poster_gas, l2_gas_used_before_refund, refund_counter, 0, effective_price, l2_base_fee);
+;;   | }
+;; --- src/layer2/arbitrum/gas_model.zig:164 (settleWithFloor)
+;;   | pub fn settleWithFloor(
+;;   |     gas_limit: u64,
+;;   |     l1_poster_gas: u64,
+;;   |     l2_gas_used_before_refund: u64,
+;;   |     refund_counter: u64,
+;;   |     floor_gas: u64,
+;;   |     effective_price: u256,
+;;   |     l2_base_fee: u256,
+;;   | ) GasError!GasSettlement {
 ;;   |     const l2_refund_cap = l2_gas_used_before_refund / EIP3529_REFUND_QUOTIENT;
 ;;   |     const l2_refund = @min(refund_counter, l2_refund_cap);
-;;   |     const l2_used = l2_gas_used_before_refund - l2_refund;
+;;   |     const l2_used = @max(l2_gas_used_before_refund - l2_refund, floor_gas);
 ;;   |     const total_used = std.math.add(u64, l1_poster_gas, l2_used) catch return error.GasUsedExceedsGasLimit;
 ;;   |     if (total_used > gas_limit) return error.GasUsedExceedsGasLimit;
 ;;   | 
@@ -59,11 +72,13 @@
 (declare-const l1_gas Int)
 (declare-const l2_before Int)
 (declare-const refund_cnt Int)
+(declare-const floor_gas Int)
 (declare-const eff_price Int)
 (declare-const l2_base_fee Int)
 (define-fun l2_cap () Int (div l2_before 5))
 (define-fun l2_ref () Int (ite (<= refund_cnt l2_cap) refund_cnt l2_cap))
-(define-fun l2_used () Int (- l2_before l2_ref))
+(define-fun l2_after_ref () Int (- l2_before l2_ref))
+(define-fun l2_used () Int (ite (>= l2_after_ref floor_gas) l2_after_ref floor_gas))
 (define-fun total_used () Int (+ l1_gas l2_used))
 (define-fun eff_base () Int (ite (<= eff_price l2_base_fee) eff_price l2_base_fee))
 (define-fun tip () Int (- eff_price eff_base))
@@ -82,7 +97,7 @@
 
 ;; ---- Hypotheses
 ; u64 gas parameters and u256 prices
-(assert (and (<= 0 gas_limit) (<= gas_limit 18446744073709551615) (<= 0 l1_gas) (<= l1_gas 18446744073709551615) (<= 0 l2_before) (<= l2_before 18446744073709551615) (<= 0 refund_cnt) (<= refund_cnt 18446744073709551615) (<= 0 eff_price) (<= eff_price 115792089237316195423570985008687907853269984665640564039457584007913129639935) (<= 0 l2_base_fee) (<= l2_base_fee 115792089237316195423570985008687907853269984665640564039457584007913129639935)))
+(assert (and (<= 0 gas_limit) (<= gas_limit 18446744073709551615) (<= 0 l1_gas) (<= l1_gas 18446744073709551615) (<= 0 l2_before) (<= l2_before 18446744073709551615) (<= 0 refund_cnt) (<= refund_cnt 18446744073709551615) (<= 0 floor_gas) (<= floor_gas 18446744073709551615) (<= 0 eff_price) (<= eff_price 115792089237316195423570985008687907853269984665640564039457584007913129639935) (<= 0 l2_base_fee) (<= l2_base_fee 115792089237316195423570985008687907853269984665640564039457584007913129639935)))
 ; l1_gas + l2_used <= gas_limit and prepaid fits in u256
 (assert (and (<= total_used gas_limit) (<= prepaid 115792089237316195423570985008687907853269984665640564039457584007913129639935)))
 ; addr is a 160-bit address

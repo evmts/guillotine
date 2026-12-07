@@ -247,7 +247,10 @@ pub fn setBlock(box: *api.HandleBox, info: *const api.BlockInfoFFI) bool {
         inline else => |cid| {
             const hosts = @import("evm_c_api_chain_hosts.zig");
             const host: *hosts.Host(cid) = @ptrCast(@alignCast(box.chain_host.?));
-            const result = host.setBlock(execution.blockFor(cid, info));
+            const result = if (comptime cid == .robinhood or cid == .robinhood_testnet)
+                host.setBlock(execution.blockFor(cid, info), info.number)
+            else
+                host.setBlock(execution.blockFor(cid, info));
             if (@typeInfo(@TypeOf(result)) == .error_union) result catch |err| {
                 api.setError("Chain block rejected: {s}", .{@errorName(err)});
                 return false;

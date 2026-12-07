@@ -59,6 +59,8 @@ pub fn create(comptime chain: registry.ChainId, info: *const api.BlockInfoFFI) !
     const block = blockFor(chain, info);
     host.* = if (comptime chain == .cronos or chain == .cronos_testnet)
         try H.init(alloc, db, block, null)
+    else if (comptime chain == .robinhood or chain == .robinhood_testnet)
+        try H.init(alloc, db, block, info.number)
     else
         try H.init(alloc, db, block);
     if (@hasDecl(H, "bind")) host.bind();
@@ -244,7 +246,9 @@ pub fn execute(
         if (envelope.len == 0 and !meta.is_deposit) return error.MissingTxEnvelope;
     }
     if (comptime chain == .tempo or chain == .tempo_moderato) return error.TempoRequiresType76BatchMetadata;
-    if (comptime family == .arbitrum_orbit) {
+    if (comptime chain == .robinhood or chain == .robinhood_testnet) {
+        return executeRobinhood(host, tx, meta, envelope);
+    } else if (comptime family == .arbitrum_orbit) {
         return executeArbitrum(host, tx, meta, envelope);
     } else if (comptime chain == .mantle or chain == .mantle_sepolia) {
         if (!meta.is_deposit and try db.get_account(evm.chains.mantle.system_contracts.ORACLE.bytes) == null)
@@ -272,6 +276,50 @@ pub fn execute(
             receipt.gas_used = receipt.gas_billed;
         return copyReceipt(instance, receipt, p.gas_limit);
     }
+}
+
+fn executeRobinhood(
+    host: anytype,
+    tx: common.Transaction,
+    meta: Meta,
+    envelope: []const u8,
+) !*api.EvmResult {
+    const H = std.meta.Child(@TypeOf(host));
+    const instance = chains.vm(host);
+    if (meta.is_deposit) return error.DepositNotSupportedOnChain;
+    const kind: H.TxKind = switch (tx.kind) {
+        .legacy => .legacy,
+        .eip2930 => .eip2930,
+        .eip1559 => .eip1559,
+        .eip7702 => .eip7702,
+        .eip4844 => return error.TxTypeNotSupported,
+    };
+    const priority_fee: u256 = switch (tx.fee) {
+        .legacy => |price| price,
+        .dynamic => |dyn| dyn.max_priority_fee_per_gas,
+    };
+    const access = try alloc.alloc(evm.AccessListEntry, tx.access_list.len);
+    defer alloc.free(access);
+    for (access, tx.access_list) |*entry, src| entry.* = .{ .address = src.address, .storage_keys = src.storage_keys };
+    const res = try host.execute(.{
+        .kind = kind,
+        .sender = tx.sender,
+        .to = tx.to,
+        .value = tx.value,
+        .input = tx.input,
+        .gas_limit = tx.gas_limit,
+        .max_fee_per_gas = tx.fee.cap(),
+        .max_priority_fee_per_gas = priority_fee,
+        .nonce = tx.nonce,
+        .envelope = envelope,
+        .access_list = access,
+        .authorization_list = tx.authorization_list,
+    });
+    return copyReceipt(instance, .{
+        .success = res.success,
+        .gas_used = res.gas_used,
+        .output = res.output,
+    }, tx.gas_limit);
 }
 
 fn executeArbitrum(host: anytype, tx: common.Transaction, meta: Meta, envelope: []const u8) !*api.EvmResult {

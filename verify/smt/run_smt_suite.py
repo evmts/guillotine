@@ -5001,8 +5001,9 @@ base_fee <= eff <= max_fee and eff - base_fee <= max_priority_fee.""",
 theorem(
     Theorem(
         name="arbitrum_2d_gas_conservation_and_alias",
-        claim="""1) For ALL valid Arbitrum 2D gas settlements (total_used <= gas_limit, prepaid < 2^256):
-   caller_refund + l1_poster_fee + l2_base_fee_paid + l2_surplus_fee_paid == gas_limit * eff_price
+        claim="""1) For ALL valid Arbitrum 2D gas settlements with EIP-7623 floor applied AFTER EIP-3529 refunds
+   (total_used <= gas_limit, prepaid < 2^256):
+   l2_used >= floor_gas and caller_refund + l1_poster_fee + l2_base_fee_paid + l2_surplus_fee_paid == gas_limit * eff_price
    with zero overflow and exact wei conservation.
 2) For ALL 160-bit addresses: undoL1ToL2Alias(applyL1ToL2Alias(addr)) == addr and
    applyL1ToL2Alias(undoL1ToL2Alias(addr)) == addr.""",
@@ -5012,11 +5013,13 @@ theorem(
 (declare-const l1_gas Int)
 (declare-const l2_before Int)
 (declare-const refund_cnt Int)
+(declare-const floor_gas Int)
 (declare-const eff_price Int)
 (declare-const l2_base_fee Int)
 (define-fun l2_cap () Int (div l2_before 5))
 (define-fun l2_ref () Int (ite (<= refund_cnt l2_cap) refund_cnt l2_cap))
-(define-fun l2_used () Int (- l2_before l2_ref))
+(define-fun l2_after_ref () Int (- l2_before l2_ref))
+(define-fun l2_used () Int (ite (>= l2_after_ref floor_gas) l2_after_ref floor_gas))
 (define-fun total_used () Int (+ l1_gas l2_used))
 (define-fun eff_base () Int (ite (<= eff_price l2_base_fee) eff_price l2_base_fee))
 (define-fun tip () Int (- eff_price eff_base))
@@ -5033,11 +5036,12 @@ theorem(
 (define-fun applyAlias ((a Int)) Int (mod (+ a alias_off) {_U160_MOD}))
 (define-fun undoAlias ((a Int)) Int (mod (- a alias_off) {_U160_MOD}))""",
         hyps=[
-            ("u64 gas parameters and u256 prices", f"(and (<= 0 gas_limit) (<= gas_limit {_U64_MAX}) (<= 0 l1_gas) (<= l1_gas {_U64_MAX}) (<= 0 l2_before) (<= l2_before {_U64_MAX}) (<= 0 refund_cnt) (<= refund_cnt {_U64_MAX}) (<= 0 eff_price) (<= eff_price {_U256_MAX}) (<= 0 l2_base_fee) (<= l2_base_fee {_U256_MAX}))"),
+            ("u64 gas parameters and u256 prices", f"(and (<= 0 gas_limit) (<= gas_limit {_U64_MAX}) (<= 0 l1_gas) (<= l1_gas {_U64_MAX}) (<= 0 l2_before) (<= l2_before {_U64_MAX}) (<= 0 refund_cnt) (<= refund_cnt {_U64_MAX}) (<= 0 floor_gas) (<= floor_gas {_U64_MAX}) (<= 0 eff_price) (<= eff_price {_U256_MAX}) (<= 0 l2_base_fee) (<= l2_base_fee {_U256_MAX}))"),
             ("l1_gas + l2_used <= gas_limit and prepaid fits in u256", f"(and (<= total_used gas_limit) (<= prepaid {_U256_MAX}))"),
             ("addr is a 160-bit address", f"(and (<= 0 addr) (< addr {_U160_MOD}))"),
         ],
-        goal=f"""(and (<= 0 total_paid)
+        goal=f"""(and (>= l2_used floor_gas)
+     (<= 0 total_paid)
      (<= total_paid prepaid)
      (<= l1_fee {_U256_MAX})
      (<= l2_base {_U256_MAX})
@@ -5046,7 +5050,7 @@ theorem(
      (= (+ refund (+ l1_fee (+ l2_base l2_surplus))) prepaid)
      (= (undoAlias (applyAlias addr)) addr)
      (= (applyAlias (undoAlias addr)) addr))""",
-        sources=src(ARB_GAS_MODEL, "settle") + src(ARB_CHAIN_CONFIG, "applyL1ToL2Alias"),
+        sources=src(ARB_GAS_MODEL, "settle", "settleWithFloor") + src(ARB_CHAIN_CONFIG, "applyL1ToL2Alias"),
     )
 )
 

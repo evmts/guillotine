@@ -69,21 +69,7 @@ const Credits = struct {
     amounts: [5]u256 = @splat(0),
 };
 
-const FrameGas = struct { intrinsic: u64, floor: u64 };
-
-const FrameOutcome = struct { success: bool, reverted: bool, gas_left: u64 };
-
-/// EIP-2930 and EIP-7702 intrinsic gas; duplicates are charged. Saturating: a list
-/// whose cost does not fit is above every gas limit.
-fn listIntrinsicGas(tx: Transaction) u128 {
-    var gas: u128 = 0;
-    for (tx.access_list) |entry| {
-        gas +|= executor.ACCESS_LIST_ADDRESS_COST;
-        gas +|= @as(u128, executor.ACCESS_LIST_STORAGE_KEY_COST) *| entry.storage_keys.len;
-    }
-    gas +|= @as(u128, executor.AUTHORIZATION_COST) *| tx.authorization_list.len;
-    return gas;
-}
+const op_host = @import("../op_host_common.zig");
 
 fn makeBlockInfo(block: Block) evm.BlockInfo {
     return .{
@@ -192,7 +178,7 @@ pub fn XLayerHost(comptime chain: XLayerChain, comptime spec: OpSpecId, comptime
             self.vm.context.coinbase = resolved.coinbase;
         }
 
-        fn clearFrame(self: *Self) void {
+        pub fn clearFrame(self: *Self) void {
             if (self.frame_output.len > 0) self.allocator.free(self.frame_output);
             self.frame_output = &.{};
             self.frame_created = null;
@@ -327,17 +313,7 @@ pub fn XLayerHost(comptime chain: XLayerChain, comptime spec: OpSpecId, comptime
         /// Apply SELFDESTRUCT and EIP-161 pruning after fee settlement, so a touched
         /// fee vault is judged on its credited balance.
         pub fn finalize(self: *Self, effects: *const Finalization) !void {
-            if (effects.succeeded) {
-                var destroyed = self.vm.self_destruct.iterator();
-                while (destroyed.next()) |entry| {
-                    try self.database.delete_account(entry.key_ptr.bytes);
-                }
-            }
-            for (self.vm.consensus_touched.items) |addr| {
-                if (try self.database.get_account(addr.bytes)) |account| {
-                    if (account.is_empty()) try self.database.delete_account(addr.bytes);
-                }
-            }
+            try op_host.finalize(self.database, &self.vm, effects.succeeded);
         }
 
         pub fn executeFrame(self: *Self, tx: Transaction) !executor.Result {
@@ -347,132 +323,10 @@ pub fn XLayerHost(comptime chain: XLayerChain, comptime spec: OpSpecId, comptime
             return result;
         }
 
-        /// Intrinsic gas and EIP-7623 floor, or null for a deposit that fails validation
-        /// (a failed deposit on every spec). An invalid user transaction is an error.
-        fn validateFrame(tx: Transaction, origin: Account) !?FrameGas {
-            const is_create = !tx.is_call;
-            const eips = config.eips;
-            const tokens = eips.tokens_in_calldata(tx.input);
-            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
-            const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) + calldata_gas +| listIntrinsicGas(tx);
-            const floor = eips.floor_gas_cost(tokens);
-            const below_intrinsic = tx.gas_limit < intrinsic_wide or tx.gas_limit < floor;
-            // EIP-3860: every X Layer spec is past Canyon (Shanghai).
-            const initcode_too_large = is_create and tx.input.len > chain_spec.max_initcode_size;
-            if (tx.deposit != null) {
-                if (below_intrinsic or initcode_too_large or tx.value > origin.balance) return null;
-            } else {
-                if (below_intrinsic) return error.IntrinsicGasTooLow;
-                if (initcode_too_large) return error.CreateInitCodeSizeLimit;
-            }
-            return .{ .intrinsic = @intCast(intrinsic_wide), .floor = floor };
-        }
-
-        /// EIP-3607: a sender with code cannot originate, except an EIP-7702 delegated EOA.
-        fn checkSenderCode(self: *Self, origin: Account) !void {
-            if (std.mem.allEqual(u8, &origin.code_hash, 0)) return;
-            if (std.mem.eql(u8, &origin.code_hash, &primitives.EMPTY_CODE_HASH)) return;
-            const code = try self.database.get_code(origin.code_hash);
-            _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
-        }
-
-        fn applyAuthorizations(self: *Self, list: []const executor.Authorization) !u64 {
-            // The intrinsic gas check already paid for the list.
-            var unmetered: i64 = std.math.maxInt(i64);
-            var processor = evm.AuthorizationProcessor{
-                .db = self.database,
-                .chain_id = self.block.chain_id,
-                .gas_remaining = &unmetered,
-                .eips = config.eips,
-            };
-            var applied = try processor.processAuthorizationListWithResults(self.allocator, list);
-            defer applied.deinit(self.allocator);
-            for (applied.results) |tuple| {
-                if (tuple.authority) |authority| {
-                    try self.vm.access_list.pre_warm_addresses(&[_]Address{authority});
-                }
-            }
-            return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
-        }
-
-        /// EIP-2929 warm set: fork precompiles + OP Stack overrides (via zero-spill
-        /// `vm.warmPrecompiles()`), sender, destination, coinbase, then EIP-2930 list.
-        fn warmAccess(self: *Self, tx: Transaction) !void {
-            try self.vm.warmPrecompiles();
-            try config.eips.pre_warm_transaction_addresses(&self.vm.access_list, tx.sender, tx.to, self.block.coinbase);
-            for (tx.access_list) |entry| {
-                try self.vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
-                for (entry.storage_keys) |key| _ = try self.vm.access_list.access_storage_slot(entry.address, key);
-            }
-        }
-
-        fn runCall(self: *Self, tx: Transaction, gas: u64) !FrameOutcome {
-            const params: evm.CallParams = if (tx.to) |to|
-                .{ .call = .{ .caller = tx.sender, .to = to, .value = tx.value, .input = tx.input, .gas = gas } }
-            else
-                .{ .create = .{ .caller = tx.sender, .value = tx.value, .init_code = tx.input, .gas = gas } };
-            // The creation transaction's nonce is already incremented.
-            if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
-            self.database.failure = null;
-            const depth = self.database.snapshot_depth();
-            var res = self.vm.runInnerWithRoots(params);
-            defer if (res.trace) |*trace| trace.deinit();
-            if (self.vm.host_failure) |err| {
-                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
-                return err;
-            }
-            if (self.database.snapshot_depth() != depth) {
-                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
-                return error.FrameSnapshotImbalance;
-            }
-            if (res.gas_left > gas) return error.GasAccountingMismatch;
-            self.clearFrame();
-            if (res.output.len > 0) self.frame_output = try self.allocator.dupe(u8, res.output);
-            self.frame_created = res.created_address;
-            return .{ .success = res.success, .reverted = res.reverted, .gas_left = res.gas_left };
-        }
-
         /// One transaction's EVM execution in execution-specs `process_transaction`
-        /// order. Moves no gas money: the executor debits and settles fees.
+        /// order, delegated to `op_host_common`. Moves no gas money.
         pub fn executeFrameBeforeFees(self: *Self, tx: Transaction, effects: *Finalization) !executor.Result {
-            const is_deposit = tx.deposit != null;
-            const price = try executor.gasPrice(tx);
-            if (tx.base_fee != self.block.base_fee) return error.BaseFeeMismatch;
-            if (tx.gas_limit > self.block.gas_limit) return error.GasLimitExceedsBlockLimit;
-            var origin = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
-            const gas = (try validateFrame(tx, origin)) orelse {
-                return .{ .outcome = .halt, .gas_used = tx.gas_limit, .invalid = true };
-            };
-            if (!is_deposit) try self.checkSenderCode(origin);
-            // Every executed transaction increments the sender nonce once, before the
-            // authorization list. The executor already did so for a CALL deposit.
-            if (!(is_deposit and tx.is_call)) {
-                if (origin.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
-                origin.nonce += 1;
-                try self.database.set_account(tx.sender.bytes, origin);
-            }
-            defer self.database.clear_transient_storage();
-            self.vm.resetForTx();
-            self.vm.origin = tx.sender;
-            self.vm.gas_price = price;
-            self.vm.context.gas_limit = tx.gas_limit;
-            try self.warmAccess(tx);
-            const auth_refund: u64 = if (tx.authorization_list.len != 0)
-                try self.applyAuthorizations(tx.authorization_list)
-            else
-                0;
-            try self.vm.warmDelegatedTarget(tx.to);
-
-            const frame = try self.runCall(tx, tx.gas_limit - gas.intrinsic);
-            effects.succeeded = frame.success;
-            try self.vm.touchForPruning(self.block.coinbase);
-            // EIP-3529 cap on the whole transaction's gas. The authorization refund counts
-            // whatever the outcome; execution refunds only on success.
-            const used_before_refund = tx.gas_limit - frame.gas_left;
-            const refund_counter = auth_refund +| (if (frame.success) self.vm.gas_refund_counter else 0);
-            const refund = config.eips.eip_3529_gas_refund_cap(used_before_refund, refund_counter);
-            const outcome: Outcome = if (frame.success) .success else if (frame.reverted) .revert else .halt;
-            return .{ .outcome = outcome, .gas_used = @max(used_before_refund - refund, gas.floor) };
+            return op_host.executeFrameBeforeFees(Self, .{}, self, tx, effects, self.block.chain_id);
         }
     };
 }

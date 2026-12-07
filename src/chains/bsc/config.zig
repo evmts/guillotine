@@ -49,9 +49,10 @@ pub fn chainSpec(comptime chain: BscChain, comptime spec: BscSpecId) ChainSpec {
         .block_gas_limit = spec.blockGasLimit(),
         .tx_gas_limit_cap = spec.txGasLimitCap(),
         .block_time_ms = spec.blockIntervalMs(),
-        // BEP-226: the base fee is always zero, so there is nothing to burn or route here.
-        // The priority fee goes to `SystemAddress` through `Block.fee_recipient_override`.
+        // BEP-226: the base fee is always zero, so nothing burns here. Both execution
+        // priority fees and Cancun+ blob fees route to `SystemAddress` via `fee_recipient_override`.
         .base_fee_sink = .burn,
+        .collect_blob_fee = true,
         .gas_accounting = .gas_used,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = true,

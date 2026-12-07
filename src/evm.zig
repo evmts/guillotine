@@ -2877,6 +2877,11 @@ pub fn Evm(config: EvmConfig) type {
             const touched_mark = self.consensus_touched.items.len;
             const journal_mark = self.journal.next_snapshot_id;
             const database_depth = self.database.snapshot_depth();
+            const stateful_mark = self.statefulSnapshot() catch |err| {
+                @branchHint(.cold);
+                self.failHost(err);
+                return CallResult.failed(0);
+            };
 
             if (comptime config.InspectorType != void) {
                 if (self.inspector) |insp| {
@@ -2915,9 +2920,11 @@ pub fn Evm(config: EvmConfig) type {
 
             if (result.success) {
                 self.database.commit_to_depth(database_depth);
+                self.statefulCommit(stateful_mark);
             } else {
                 self.journal.revert_to_snapshot(journal_mark);
                 self.database.revert_to_depth(database_depth);
+                self.statefulRevert(stateful_mark);
                 self.gas_refund_counter = refund_before;
                 self.rollbackLogs(logs_before);
                 self.self_destruct.revert(destructions_mark);
@@ -3061,18 +3068,23 @@ pub fn Evm(config: EvmConfig) type {
                 fn createSnapshot(ctx: *anyopaque) anyerror!StatefulSnapshot {
                     const evm_self: *Self = @ptrCast(@alignCast(ctx));
                     const db_depth = evm_self.database.snapshot_depth();
+                    const stateful_mark = try evm_self.statefulSnapshot();
+                    errdefer evm_self.statefulRevert(stateful_mark);
                     _ = try evm_self.database.create_snapshot();
+                    errdefer evm_self.database.revert_to_depth(db_depth);
                     return .{
                         .journal_id = try evm_self.journal.create_snapshot(),
                         .db_depth = db_depth,
                         .logs_len = evm_self.logs.items.len,
                         .refund = evm_self.gas_refund_counter,
+                        .stateful_mark = stateful_mark,
                     };
                 }
                 fn revertSnapshot(ctx: *anyopaque, snap: StatefulSnapshot) anyerror!void {
                     const evm_self: *Self = @ptrCast(@alignCast(ctx));
                     evm_self.journal.revert_to_snapshot(@intCast(snap.journal_id));
                     evm_self.database.revert_to_depth(snap.db_depth);
+                    evm_self.statefulRevert(snap.stateful_mark);
                     evm_self.rollbackLogs(snap.logs_len);
                     evm_self.gas_refund_counter = snap.refund;
                 }
@@ -3089,6 +3101,29 @@ pub fn Evm(config: EvmConfig) type {
                 .create_snapshot = Adapter.createSnapshot,
                 .revert_snapshot = Adapter.revertSnapshot,
             };
+        }
+
+        inline fn statefulSnapshot(self: *Self) anyerror!?usize {
+            if (self.stateful_precompile_dispatcher) |d| {
+                if (d.on_snapshot) |snap_fn| return try snap_fn(d.context);
+            }
+            return null;
+        }
+
+        inline fn statefulCommit(self: *Self, maybe_mark: ?usize) void {
+            if (maybe_mark) |mark| {
+                if (self.stateful_precompile_dispatcher) |d| {
+                    if (d.on_commit) |commit_fn| commit_fn(d.context, mark);
+                }
+            }
+        }
+
+        inline fn statefulRevert(self: *Self, maybe_mark: ?usize) void {
+            if (maybe_mark) |mark| {
+                if (self.stateful_precompile_dispatcher) |d| {
+                    if (d.on_revert) |revert_fn| revert_fn(d.context, mark);
+                }
+            }
         }
 
         fn executeStatefulPrecompile(
@@ -5109,10 +5144,22 @@ pub fn Evm(config: EvmConfig) type {
                     .{ @errorName(err), code_len, gas, self.depth },
                 ),
                 else => {
-                    log.warn(
-                        "Frame execution failed with error: {s} (code_len={}, gas={}, depth={})",
-                        .{ @errorName(err), code_len, gas, self.depth },
-                    );
+                    const is_speculative_abort = if (comptime @hasField(Db, "dependency"))
+                        (self.database.dependency != null or
+                            if (self.database.failure) |f| (f == error.Dependency or f == error.Stale) else false)
+                    else
+                        false;
+                    if (is_speculative_abort) {
+                        log.debug(
+                            "Frame execution aborted speculatively: {s} (code_len={}, gas={}, depth={})",
+                            .{ @errorName(err), code_len, gas, self.depth },
+                        );
+                    } else {
+                        log.warn(
+                            "Frame execution failed with error: {s} (code_len={}, gas={}, depth={})",
+                            .{ @errorName(err), code_len, gas, self.depth },
+                        );
+                    }
                     if (isHostFailure(err)) {
                         self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
                     } else {
@@ -5926,11 +5973,13 @@ pub fn Evm(config: EvmConfig) type {
             touched_mark: usize,
             journal_mark: Journal.SnapshotIdType,
             database_depth: usize,
+            stateful_mark: ?usize,
         };
 
         inline fn revertNestedMutable(self: *Self, cp: MutableCheckpoints) void {
             self.journal.revert_to_snapshot(cp.journal_mark);
             self.database.revert_to_depth(cp.database_depth);
+            self.statefulRevert(cp.stateful_mark);
             self.gas_refund_counter = cp.refund_before;
             self.rollbackLogs(cp.logs_before);
             self.self_destruct.revert(cp.destructions_mark);
@@ -6161,6 +6210,11 @@ pub fn Evm(config: EvmConfig) type {
                 return self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
             }
 
+            const stateful_mark = self.statefulSnapshot() catch |err| {
+                @branchHint(.cold);
+                self.failHost(err);
+                return .{ .gas_left = 0, .success = false };
+            };
             const cp: MutableCheckpoints = .{
                 .refund_before = self.gas_refund_counter,
                 .logs_before = self.logs.items.len,
@@ -6170,13 +6224,16 @@ pub fn Evm(config: EvmConfig) type {
                 .touched_mark = self.consensus_touched.items.len,
                 .journal_mark = self.journal.next_snapshot_id,
                 .database_depth = self.database.snapshot_depth(),
+                .stateful_mark = stateful_mark,
             };
             const snapshot_id = self.journal.create_snapshot() catch |err| {
+                self.statefulRevert(cp.stateful_mark);
                 self.failHost(err);
                 return .{ .gas_left = 0, .success = false };
             };
             _ = self.database.create_snapshot() catch |err| {
                 self.journal.revert_to_snapshot(cp.journal_mark);
+                self.statefulRevert(cp.stateful_mark);
                 self.failHost(err);
                 return .{ .gas_left = 0, .success = false };
             };
@@ -6298,11 +6355,13 @@ pub fn Evm(config: EvmConfig) type {
                         return .{ .gas_left = 0, .success = false };
                     }
                     self.database.commit_to_depth(cp.database_depth);
+                    self.statefulCommit(cp.stateful_mark);
                     return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = true };
                 },
                 .stop, .self_destruct => {
                     self.clear_return_data();
                     self.database.commit_to_depth(cp.database_depth);
+                    self.statefulCommit(cp.stateful_mark);
                     return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = true };
                 },
                 .revert => {

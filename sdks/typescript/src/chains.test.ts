@@ -18,9 +18,10 @@ describe('native chain registry', () => {
 		expect((await getChainInfo('optimism')).chainId).toBe(10n)
 		expect(await getChainInfo('op_mainnet')).toEqual(await getChainInfo(10n))
 		expect((await getChainInfo('arbitrum')).chainId).toBe(42161n)
+		expect((await getChainInfo('robinhood')).chainId).toBe(4663n)
 	})
 	test('rejects unregistered IDs, names, and uint64 overflow', async () => {
-		for (const chain of [4663n, 'robinhood', '', 'base\0extra', -1n, 1n << 64n]) {
+		for (const chain of [999_999_999n, 'unregistered-chain', '', 'base\0extra', -1n, 1n << 64n]) {
 			await expect(getChainInfo(chain)).rejects.toThrow()
 		}
 	})
@@ -70,7 +71,7 @@ describe('chain consensus execution', () => {
 		expect(result.success).toBe(true)
 		expect(result.gasLeft).toBe(78_895n)
 	})
-	test('chain creation rejects Robinhood and unknown IDs', async () => {
-		await expect(GuillotineEvm.create({}, { chain: 4663n })).rejects.toThrow('registered')
+	test('chain creation rejects unknown IDs', async () => {
+		await expect(GuillotineEvm.create({}, { chain: 999_999_999n })).rejects.toThrow('registered')
 	})
 })

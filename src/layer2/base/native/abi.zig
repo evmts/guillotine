@@ -305,7 +305,7 @@ fn valid(kind: Kind, word: *const [32]u8, elements: Array, enumeration_max: u8) 
     return switch (kind) {
         .address => isZero(word[0..12]),
         .uint64 => isZero(word[0..24]),
-        .bool => isZero(word[0..31]),
+        .bool => isZero(word[0..31]) and word[31] <= 1,
         .enumeration => isZero(word[0..31]) and word[31] <= enumeration_max,
         .bytes32, .uint256 => true,
         .uint8 => isZero(word[0..31]),
@@ -363,6 +363,19 @@ test "native abi: static type validation, invalid UTF-8 string, uint64_array, an
     try testing.expect(decodeArguments(&word, &.{.bytes4}, 0, &failure) != null);
     word[4] = 0x01;
     try testing.expectEqual(@as(?Arguments, null), decodeArguments(&word, &.{.bytes4}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+
+    // bool validates only canonical 0 or 1 (rejects 2..255).
+    word = @splat(0);
+    word[31] = 0;
+    try testing.expect(decodeArguments(&word, &.{.bool}, 0, &failure) != null);
+    word[31] = 1;
+    try testing.expect(decodeArguments(&word, &.{.bool}, 0, &failure) != null);
+    word[31] = 2;
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&word, &.{.bool}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+    word[31] = 255;
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&word, &.{.bool}, 0, &failure));
     try testing.expectEqual(DecodeFailure.type_check, failure);
 
     // enumeration > enumeration_max fails .type_check.

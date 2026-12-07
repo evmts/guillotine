@@ -42,6 +42,8 @@ pub fn Host(comptime chain: registry.ChainId) type {
         .mantle_sepolia => hosts.mantle.MantleHost(.sepolia, .arsia, .portable),
         .base => @import("evm_c_api_base_host.zig").Host,
         .arbitrum_one, .arbitrum_nova => @import("evm_c_api_arb_host.zig").Host(chain),
+        .robinhood => hosts.robinhood.RobinhoodHost(.mainnet, .portable),
+        .robinhood_testnet => hosts.robinhood.RobinhoodHost(.testnet, .portable),
     };
 }
 

@@ -31,12 +31,26 @@ const RetryableMetaBackup = struct {
     prev_redeem_nonce: u64,
 };
 
+const ScalarBackup = struct {
+    l1_base_fee_estimate: u256,
+    l1_block_number: u64,
+    l2_block_number: u64,
+    timestamp: u64,
+    l2_base_fee: u256,
+    gas_backlog: u64,
+    storage_gas_available: u256,
+    stats: BlockStatistics,
+};
+
 const UndoEntry = union(enum) {
     address_table_pop,
     l2_to_l1_pop,
     scheduled_redeem_pop,
+    scheduled_redeem_push_front: ScheduledRedeem,
     retryable_remove: [32]u8,
     retryable_restore: RetryableMetaBackup,
+    donated_retry_gas_restore: u64,
+    scalars_restore: ScalarBackup,
 };
 
 pub const ArbOsError = error{
@@ -77,6 +91,8 @@ pub const ArbOsState = struct {
     /// Nitro `BacklogTolerance` in seconds of speed limit (initial value 10).
     backlog_tolerance: u64 = 10,
     storage_gas_available: u256 = 0,
+    /// Nitro Brotli compression level for L1 poster data pricing (0 on Arbitrum One/Nova).
+    brotli_compression_level: u32 = 0,
 
     // Per-transaction execution context
     current_tx_l1_gas_fees: u256 = 0,
@@ -200,6 +216,10 @@ pub const ArbOsState = struct {
                 }
             },
             .scheduled_redeem_pop => _ = self.scheduled_redeems.pop(),
+            .scheduled_redeem_push_front => |item| {
+                // Capacity was already held by `scheduled_redeems` before popping.
+                self.scheduled_redeems.insertAssumeCapacity(0, item);
+            },
             .retryable_remove => |ticket_id| {
                 if (self.retryables.fetchRemove(ticket_id)) |kv| {
                     if (kv.value.call_data.len > 0) self.allocator.free(kv.value.call_data);
@@ -213,7 +233,43 @@ pub const ArbOsState = struct {
                 }
                 self.redeem_nonce = backup.prev_redeem_nonce;
             },
+            .donated_retry_gas_restore => |prev| self.current_tx_donated_retry_gas = prev,
+            .scalars_restore => |backup| {
+                self.l1_base_fee_estimate = backup.l1_base_fee_estimate;
+                self.l1_block_number = backup.l1_block_number;
+                self.l2_block_number = backup.l2_block_number;
+                self.timestamp = backup.timestamp;
+                self.l2_base_fee = backup.l2_base_fee;
+                self.gas_backlog = backup.gas_backlog;
+                self.storage_gas_available = backup.storage_gas_available;
+                self.stats = backup.stats;
+            },
         }
+    }
+
+    pub fn recordScalarUndo(self: *ArbOsState) error{OutOfMemory}!void {
+        try self.recordUndo(.{ .scalars_restore = .{
+            .l1_base_fee_estimate = self.l1_base_fee_estimate,
+            .l1_block_number = self.l1_block_number,
+            .l2_block_number = self.l2_block_number,
+            .timestamp = self.timestamp,
+            .l2_base_fee = self.l2_base_fee,
+            .gas_backlog = self.gas_backlog,
+            .storage_gas_available = self.storage_gas_available,
+            .stats = self.stats,
+        } });
+    }
+
+    pub fn addDonatedRetryGas(self: *ArbOsState, donated: u64) error{OutOfMemory}!void {
+        if (donated == 0) return;
+        try self.recordUndo(.{ .donated_retry_gas_restore = self.current_tx_donated_retry_gas });
+        self.current_tx_donated_retry_gas +|= donated;
+    }
+
+    pub fn popScheduledRedeem(self: *ArbOsState) error{OutOfMemory}!?ScheduledRedeem {
+        if (self.scheduled_redeems.items.len == 0) return null;
+        try self.recordUndo(.{ .scheduled_redeem_push_front = self.scheduled_redeems.items[0] });
+        return self.scheduled_redeems.orderedRemove(0);
     }
 
     fn recordTicketUndo(self: *ArbOsState, ticket: *const RetryableTicket) error{OutOfMemory}!void {

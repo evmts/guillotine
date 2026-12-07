@@ -16,11 +16,10 @@
 //! | retry 0x68                 | escrow to sender, EVM call, ticket deleted on success       |
 //! | internal 0x6a              | `startBlock`: block numbers, time, L2 pricing model         |
 //!
-//! ArbOS precompiles are installed as runtime overrides in every frame. `Evm` does not
-//! tell an override who called it, with what value, or whether the call is static, so
-//! only a transaction that calls a precompile directly (depth 0) may change state
-//! through it; a nested state-changing call fails (`CallFrameInfo.caller_known`).
-//! View methods work at every depth.
+//! ArbOS precompiles are installed via `Evm.setStatefulPrecompileDispatcher` with
+//! call-frame snapshot/commit/revert hooks (`on_snapshot`, `on_commit`, `on_revert`),
+//! giving every ArbOS precompile exact caller, value, static flag, and atomic subcall
+//! rollback at every EVM call depth.
 const std = @import("std");
 const evm = @import("evm");
 const primitives = @import("voltaire");
@@ -65,6 +64,11 @@ pub const Transaction = struct {
     beneficiary: ?Address = null,
     /// 0x69 and 0x68: receives fee refunds; defaults to the sender.
     refund_to: ?Address = null,
+    /// Optional EIP-2930 access list and EIP-7702 authorization list (user transactions).
+    is_eip2930: bool = false,
+    is_eip7702: bool = false,
+    access_list: []const evm.AccessListEntry = &.{},
+    authorization_list: []const evm.Authorization = &.{},
 };
 
 pub const Result = struct {
@@ -122,20 +126,24 @@ pub const Host = struct {
         try self.logs.append(self.allocator, .{ .address = address, .topics = topics_copy, .data = data_copy });
     }
 
-    /// Execute one transaction, then every retry it scheduled. An error leaves
-    /// `database` and `arbos` as they were before the failing transaction or retry.
+    /// Execute one transaction, then every retry it scheduled, as one atomic unit.
+    /// Any fatal error rolls back `database`, `arbos`, and `logs` to pre-transaction state.
     pub fn execute(self: *Host, tx: Transaction) !Result {
         self.frame_output = &.{};
         self.frame_created = null;
         self.clearLogs();
-        errdefer self.arbos.scheduled_redeems.clearRetainingCapacity();
+        const outer_depth = self.database.snapshot_depth();
+        const outer_arbos = try self.arbos.snapshot();
+        errdefer self.arbos.rollback(outer_arbos);
+        const outer_db = try self.database.create_snapshot();
+        errdefer self.database.revert_to_depth(outer_depth);
+        errdefer self.clearLogs();
+
         var result = try self.atomic(.{ .tx = tx });
-        while (self.arbos.scheduled_redeems.items.len > 0) {
+        while (try self.arbos.popScheduledRedeem()) |redeem| {
             if (result.retries >= MAX_SCHEDULED_REDEEMS) {
-                self.arbos.scheduled_redeems.clearRetainingCapacity();
                 return error.TooManyScheduledRedeems;
             }
-            const redeem = self.arbos.scheduled_redeems.orderedRemove(0);
             const retried = self.atomic(.{ .redeem = redeem }) catch |err| switch (err) {
                 // A ticket redeemed or cancelled by an earlier retry is a no-op.
                 error.NoTicketWithID => continue,
@@ -144,6 +152,8 @@ pub const Host = struct {
             result.retries += 1;
             if (retried.outcome == .success) result.retries_succeeded += 1;
         }
+        try self.database.commit_snapshot(outer_db);
+        self.arbos.commit(outer_arbos);
         evm.invariant.assert(
             self.arbos.scheduled_redeems.items.len == 0,
             "Arbitrum Host.execute: scheduled_redeems not drained",
@@ -167,6 +177,9 @@ pub const Host = struct {
             .tx => |tx| try self.dispatch(tx),
             .redeem => |redeem| try self.retry(redeem.ticket_id, redeem.gas, redeem.refund_to),
         };
+        try self.arbos.recordScalarUndo();
+        self.arbos.stats.num_transactions +|= 1;
+        self.arbos.stats.total_gas_spent +|= result.gas_used;
         try self.database.commit_snapshot(snapshot);
         self.arbos.commit(arbos_mark);
         evm.invariant.assert(
@@ -177,8 +190,6 @@ pub const Host = struct {
             self.arbos.snapshot_marks.items.len == arbos_mark,
             "Arbitrum Host.atomic: arbos snapshot marks imbalanced after commit",
         );
-        self.arbos.stats.num_transactions +|= 1;
-        self.arbos.stats.total_gas_spent +|= result.gas_used;
         return result;
     }
 
@@ -241,7 +252,7 @@ pub const Host = struct {
         sender.balance -= @intCast(@as(u512, tx.gas_limit) * price);
         try self.database.set_account(tx.sender.bytes, sender);
 
-        const poster_cost = if (poster) gas_model.calculateL1PosterFeeWei(arbos, tx.envelope) else 0;
+        const poster_cost = if (poster) try gas_model.calculateL1PosterFeeWei(arbos, tx.envelope) else 0;
         const poster_gas = gas_model.l1PosterGas(poster_cost, price);
         arbos.current_tx_l1_gas_fees = price *| poster_gas;
         arbos.tx_caller_aliased = aliased;
@@ -259,20 +270,30 @@ pub const Host = struct {
             .gas_limit = tx.gas_limit,
             .poster_gas = poster_gas,
             .price = price,
+            .check_sender_eoa = tx.arb_type == null,
+            .is_eip2930 = tx.is_eip2930,
+            .is_eip7702 = tx.is_eip7702,
+            .access_list = tx.access_list,
+            .authorization_list = tx.authorization_list,
         });
-        // Poster gas is not refundable (Nitro `NonrefundableGas`).
-        const settled = try gas_model.settle(
+        // Poster gas is not refundable (Nitro `NonrefundableGas`); EIP-7623 floor
+        // applies AFTER EIP-3529 refunds.
+        const settled = try gas_model.settleWithFloor(
             tx.gas_limit,
             poster_gas,
             frame.gas_used,
             frame.refund_counter,
+            frame.floor_gas,
             price,
             price,
         );
         try self.mint(tx.sender, settled.caller_refund);
         try self.mint(arbos.network_fee_account, settled.l2_base_fee_paid + settled.l2_surplus_fee_paid);
         try self.mint(chain_config.L1_PRICER_FUNDS_POOL_ADDRESS, settled.l1_poster_fee);
+        // Defer EIP-161 empty-account pruning until after all fee refunds/credits settle.
+        try frames.pruneTouchedEmpty(self);
         // Donated retry gas is counted in the retry itself, not double-counted in gas_backlog.
+        try arbos.recordScalarUndo();
         const donated = if (frame.outcome == .success) arbos.current_tx_donated_retry_gas else 0;
         gas_model.addGasUsed(arbos, settled.l2_execution_gas -| donated);
         evm.invariant.assert(
@@ -317,8 +338,8 @@ pub const Host = struct {
         const id_word = arb.abi.bytes32ToU256(tx.ticket_id);
         try self.appendLog(chain_config.ARB_RETRYABLE_TX_ADDRESS, &.{ ops.TOPIC_TICKET_CREATED, id_word }, &.{});
 
-        // Auto-redeem when the sender can prepay the retry's gas at the base fee.
-        const price = arbos.l2_base_fee;
+        // Auto-redeem when the sender can prepay the retry's gas at the effective base fee floor.
+        const price = @max(arbos.l2_base_fee, arbos.min_l2_base_fee);
         const gas_cost = @as(u512, tx.gas_limit) * price;
         const affordable = gas_cost <= (try self.account(tx.sender)).balance;
         if (tx.gas_limit < gas_model.TX_BASE_GAS or tx.max_fee_per_gas < price or !affordable) {
@@ -375,11 +396,13 @@ pub const Host = struct {
         } else if (!try self.transfer(from, escrow, value)) {
             return error.RetryableEscrowRestoreFailed;
         }
-        const settled = try gas_model.settle(gas, 0, frame.gas_used, frame.refund_counter, price, price);
+        const settled = try gas_model.settleWithFloor(gas, 0, frame.gas_used, frame.refund_counter, frame.floor_gas, price, price);
         const available = (try self.account(arbos.network_fee_account)).balance;
         if (!try self.transfer(arbos.network_fee_account, refund_to, @min(settled.caller_refund, available))) {
             return error.RetryableRefundFailed;
         }
+        try frames.pruneTouchedEmpty(self);
+        try arbos.recordScalarUndo();
         gas_model.addGasUsed(arbos, settled.l2_execution_gas);
         return .{ .outcome = frame.outcome, .gas_used = settled.total_gas_used };
     }
@@ -395,6 +418,7 @@ pub const Host = struct {
         const l2_block = arb.abi.readU64(args, 2) orelse return error.MalformedInternalTx;
         const time_passed = arb.abi.readU64(args, 3) orelse return error.MalformedInternalTx;
         const arbos = self.arbos;
+        try arbos.recordScalarUndo();
         if (l1_base_fee > 0) arbos.l1_base_fee_estimate = l1_base_fee;
         if (l1_block > arbos.l1_block_number) arbos.l1_block_number = l1_block;
         arbos.l2_block_number = l2_block;
@@ -432,7 +456,7 @@ test "Arbitrum user transfer pays base fee times gas, split between network and 
     const envelope = [_]u8{0x02} ++ @as([100]u8, @splat(0x5a));
     const price = arbos.l2_base_fee;
     try testing.expectEqual(@as(u256, 100_000_000), price);
-    const units = gas_model.estimatePosterDataUnits(&envelope);
+    const units = try gas_model.posterDataUnits(testing.allocator, &envelope, arbos.brotli_compression_level);
     const poster_gas: u64 = @intCast(@as(u256, units) * 30_000_000_000 / price);
     try testing.expect(poster_gas > 0);
 
@@ -578,6 +602,7 @@ test "Arbitrum reused EVM and frameless transfers match a fresh EVM frame per tr
         const vm: *Vm = @ptrCast(@alignCast(reused.vm.ptr));
         try testing.expectEqual(!step.frameless, vm.access_list.is_address_warm(sender));
         try testing.expectEqual(@as(usize, 0), vm.runtime_precompile_overrides.len);
+        try testing.expect(vm.stateful_precompile_dispatcher == null);
 
         try testing.expectEqual(once.logs.items.len, reused.logs.items.len);
         try testing.expectEqual(once.logs.items.len, framed.logs.items.len);

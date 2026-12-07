@@ -359,7 +359,7 @@ fn writeChildren(context: *Context, id: u64, children: Array) Error!void {
         children.count() >= CHILDREN_MIN and children.count() <= CHILDREN_MAX,
         "PolicyRegistry.writeChildren: child count out of [2, 4] range",
     );
-    if (context.is_static) return context.revert(&.{});
+    if (context.is_static) return error.WriteProtection;
     const length_slot = childrenLengthSlot(id);
     const old_length = try context.sloadAt(ADDRESS, length_slot);
     if (old_length > std.math.maxInt(u32)) return context.revertWord(
@@ -553,6 +553,7 @@ pub fn isAuthorized(context: *Context, id: u64, account: [20]u8) Error!bool {
 fn authorizedPlain(context: *Context, version: Version, id: u64, account: [20]u8) Error!bool {
     if (!isComposite(id) or !isWellFormed(version, id)) return authorizedLeaf(context, version, id, account);
     const children = try readChildren(context, id);
+    if (children.count == 0) return false;
     const is_union = idType(id) == TYPE_UNION;
     for (children.ids[0..children.count]) |child| {
         const authorized = try authorizedLeaf(context, version, child, account);

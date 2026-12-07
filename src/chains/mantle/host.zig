@@ -177,6 +177,7 @@ fn executeUser(
     if (tx.kind == .eip4844) return error.TxTypeNotSupported;
     if (tx.kind == .legacy and encoded[0] < 0xc0) return error.WrongEnvelope;
     if (tx.kind != .legacy and encoded[0] != @backingInt(tx.kind)) return error.WrongEnvelope;
+    if (tx.kind == .eip1559 and tx.fee != .dynamic) return error.FeeTypeMismatch;
     const db = self.inner.database;
     const prices = try pricesForTx(self, fork);
     const l1 = try prices.dataFee(fork, encoded);
@@ -227,8 +228,10 @@ fn executeLegacy(
 ) !common.ExecutionReceipt {
     const db = self.inner.database;
     const price = try tx.fee.effectiveGasPrice(self.inner.block.base_fee);
+    const ratio_u64 = std.math.cast(u64, p.ratio) orelse return error.FeeOverflow;
+    const l1_gas_u64: u64 = if (price == 0) 0 else (std.math.cast(u64, l1 / price) orelse return error.FeeOverflow);
     self.inner.hook_state = .{
-        .gas = .{ .ratio = @truncate(p.ratio), .l1 = if (price == 0) 0 else @truncate(l1 / price) },
+        .gas = .{ .ratio = ratio_u64, .l1 = l1_gas_u64 },
         .input = if (sponsor != null and v3) tx.input else null,
     };
     defer self.inner.hook_state.input = null;
@@ -238,6 +241,7 @@ fn executeLegacy(
     try m.system_contracts.upgradeOwner(network, db, self.inner.block.timestamp);
     var message = tx;
     if (sponsor) |sp| {
+        if (message.fee != .dynamic) return error.FeeTypeMismatch;
         const cap = try std.math.mul(u256, tx.gas_limit, tx.fee.cap());
         const contribution = sp.share(cap);
         const sender = try db.get_balance(tx.sender.bytes);
@@ -253,6 +257,9 @@ fn executeLegacy(
     if (sponsor) |sp| {
         const refund = sp.share(try std.math.mul(u256, tx.gas_limit - receipt.gas_used, price));
         try move(db, tx.sender, sp.address, refund);
+        if (try db.get_account(sp.address.bytes)) |sp_acc| {
+            if (sp_acc.is_empty()) try db.delete_account(sp.address.bytes);
+        }
         if (v3) {
             const paid = sp.share(try std.math.mul(u256, tx.gas_limit, price)) -% refund;
             var bytes: [32]u8 = undefined;

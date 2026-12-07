@@ -1,5 +1,6 @@
-//! One EVM message call for the Arbitrum host: intrinsic gas, the sender nonce, the
-//! warm set, ArbOS precompile overrides bridged to `Database`, and the frame itself.
+//! One EVM message call for the Arbitrum host: intrinsic gas, EIP-3607/2930/7702 validation,
+//! sender nonce, warm set, stateful ArbOS precompile dispatch (at every call depth) with
+//! lockstep call-frame snapshot/rollback, and the frame itself.
 const std = @import("std");
 const evm = @import("evm");
 const primitives = @import("voltaire");
@@ -9,17 +10,19 @@ const Host = @import("host.zig").Host;
 const arb = evm.layer2.arbitrum;
 const chain_config = arb.chain_config;
 const ArbOsVersion = arb.ArbOsVersion;
-const CallFrameInfo = arb.precompiles.CallFrameInfo;
 const Address = primitives.Address;
 const Account = evm.Account;
 const PrecompileOverride = @typeInfo(@FieldType(evm.EvmConfig, "precompile_overrides")).pointer.child;
 
 /// Frame gas capacity: `block_gas_limit` sizes `Frame.GasType`.
-const EVM_GAS_CAPACITY: u64 = std.math.maxInt(u32);
+const EVM_GAS_CAPACITY: u64 = std.math.maxInt(i64);
 /// Nitro `l2pricing.GethBlockGasLimit`: the GASLIMIT opcode's value.
 const GETH_BLOCK_GAS_LIMIT: u64 = 1 << 50;
 /// EIP-3860 MAX_INITCODE_SIZE (every modeled ArbOS version is past Shanghai).
 const MAX_INITCODE_SIZE: usize = 49_152;
+const ACCESS_LIST_ADDRESS_GAS: u64 = 2_400;
+const ACCESS_LIST_STORAGE_KEY_GAS: u64 = 1_900;
+const PER_EMPTY_ACCOUNT_COST: u64 = 25_000;
 
 pub const Outcome = enum { success, revert, halt };
 
@@ -31,9 +34,21 @@ pub const FrameCall = struct {
     gas_limit: u64,
     poster_gas: u64 = 0,
     price: u256,
+    check_sender_eoa: bool = false,
+    is_eip2930: bool = false,
+    is_eip7702: bool = false,
+    access_list: []const evm.AccessListEntry = &.{},
+    authorization_list: []const evm.Authorization = &.{},
 };
 
-pub const FrameResult = struct { outcome: Outcome, gas_used: u64, refund_counter: u64 };
+pub const FrameResult = struct {
+    outcome: Outcome,
+    /// Intrinsic + execution gas BEFORE EIP-3529 refunds and EIP-7623 floor.
+    gas_used: u64,
+    refund_counter: u64,
+    /// EIP-7623 calldata floor gas (applied AFTER EIP-3529 refunds).
+    floor_gas: u64 = 0,
+};
 
 pub fn evmConfig(comptime version: ArbOsVersion) evm.EvmConfig {
     return .{
@@ -48,12 +63,11 @@ pub fn evmConfig(comptime version: ArbOsVersion) evm.EvmConfig {
     };
 }
 
-/// State access for ArbOS precompiles running inside `instance`.
+/// Stateful precompile bridge and lockstep ArbOS snapshot hooks for `instance`.
 pub fn Bridge(comptime Evm: type) type {
     return struct {
         instance: *Evm,
-        origin: Address,
-        value: u256,
+        arbos: *arb.ArbOsState,
 
         const Self = @This();
 
@@ -72,19 +86,68 @@ pub fn Bridge(comptime Evm: type) type {
             };
         }
 
-        /// Depth 0 is the transaction's own call: its caller and value are the
-        /// transaction's. Deeper, `Evm` exposes only the calling frame's caller.
-        pub fn frame(ptr: ?*anyopaque) CallFrameInfo {
-            const self: *Self = @ptrCast(@alignCast(ptr orelse return .{ .is_static = true, .caller_known = false }));
-            const depth = self.instance.depth;
-            if (depth == 0) return .{ .caller = self.origin, .origin = self.origin, .value = self.value };
+        pub fn dispatcher(self: *Self) evm.StatefulPrecompileDispatcher {
             return .{
-                .parent_caller = self.instance.get_caller(),
-                .origin = self.origin,
-                .depth = depth,
-                .is_static = self.instance.is_static_context(),
-                .caller_known = false,
+                .context = self,
+                .execute = executeStateful,
+                .on_snapshot = onSnapshot,
+                .on_commit = onCommit,
+                .on_revert = onRevert,
             };
+        }
+
+        fn executeStateful(
+            raw: ?*anyopaque,
+            call: evm.StatefulPrecompileCall,
+        ) anyerror!?evm.StatefulPrecompileOutput {
+            if (!arb.precompiles.isArbitrumPrecompile(call.address)) return null;
+            if (call.kind == .delegatecall or call.kind == .callcode) {
+                return .{ .status = .halt, .gas_used = call.gas_limit };
+            }
+            const self = try from(raw);
+            const depth = self.instance.depth;
+            var precompile_ctx = arb.PrecompileContext{
+                .arbos = self.arbos,
+                .host = self.callbacks(),
+                .direct_frame = .{
+                    .caller = call.caller,
+                    .parent_caller = if (depth == 0) null else self.instance.get_caller(),
+                    .origin = call.origin,
+                    .value = call.value,
+                    .depth = depth,
+                    .is_static = call.is_static,
+                    .caller_known = true,
+                },
+            };
+            const res = try arb.precompiles.execute(
+                call.address,
+                &precompile_ctx,
+                call.allocator,
+                call.input,
+                call.gas_limit,
+            );
+            return .{
+                .status = if (res.success) .success else .halt,
+                .gas_used = res.gas_used,
+                .output = res.output,
+            };
+        }
+
+        fn onSnapshot(raw: ?*anyopaque) anyerror!usize {
+            const self = try from(raw);
+            return self.arbos.snapshot();
+        }
+
+        fn onCommit(raw: ?*anyopaque, mark: usize) void {
+            const ptr = raw orelse return;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.arbos.commit(mark);
+        }
+
+        fn onRevert(raw: ?*anyopaque, mark: usize) void {
+            const ptr = raw orelse return;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.arbos.rollback(mark);
         }
 
         fn getBalance(ptr: ?*anyopaque, addr: Address) anyerror!u256 {
@@ -145,6 +208,18 @@ pub const VmSlot = struct {
     }
 };
 
+/// Prune EIP-161 touched empty accounts on the host's active EVM after fee settlement.
+pub fn pruneTouchedEmpty(host: *Host) !void {
+    const ptr = host.vm.ptr orelse return;
+    switch (host.vm.version) {
+        inline else => |version| {
+            const Evm = evm.Evm(evmConfig(version));
+            const instance: *Evm = @ptrCast(@alignCast(ptr));
+            try instance.pruneTouchedEmptyAccounts();
+        },
+    }
+}
+
 /// Addresses every transaction starts with warm: the fork's precompiles, the
 /// configured overrides and the ArbOS precompiles.
 fn warmSet(comptime version: ArbOsVersion) []const Address {
@@ -158,6 +233,16 @@ fn warmSet(comptime version: ArbOsVersion) []const Address {
         const final = list ++ arb.precompiles.PRECOMPILE_ADDRESSES;
         return final;
     }
+}
+
+fn listIntrinsicGas(access_list: []const evm.AccessListEntry, authorization_list: []const evm.Authorization) u128 {
+    var gas: u128 = 0;
+    for (access_list) |entry| {
+        gas += ACCESS_LIST_ADDRESS_GAS;
+        gas += @as(u128, entry.storage_keys.len) * ACCESS_LIST_STORAGE_KEY_GAS;
+    }
+    gas += @as(u128, authorization_list.len) * PER_EMPTY_ACCOUNT_COST;
+    return gas;
 }
 
 /// The host's `Evm` for `version`, ready for `call`: block and transaction context
@@ -191,6 +276,7 @@ fn acquire(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !*evm.E
         if (instance.database != host.database) break :reuse;
         instance.resetForTx();
         instance.setPrecompileOverrides(&.{});
+        instance.setStatefulPrecompileDispatcher(null);
         instance.block_info = block_info;
         instance.context = context;
         instance.gas_price = call.price;
@@ -211,23 +297,44 @@ pub fn run(host: *Host, call: FrameCall) !FrameResult {
     }
 }
 
-/// Intrinsic gas, sender nonce, warm set, ArbOS precompile overrides, then the
-/// message call. `gas_used` counts intrinsic and execution gas before refunds.
+/// Intrinsic gas, EIP-3607/2930/7702 validation, sender nonce, warm set, stateful
+/// ArbOS precompile dispatcher, then the message call.
 fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameResult {
     const hardfork = comptime version.toEthHardfork();
     comptime if (hardfork.isAtLeast(.OSAKA)) @compileError("runAt does not apply Osaka transaction rules");
     const Evm = evm.Evm(comptime evmConfig(version));
     const eips = evm.Eips{ .hardfork = hardfork };
+    if (call.is_eip2930 and comptime !hardfork.isAtLeast(.BERLIN)) return error.UnsupportedTransactionType;
+    if (call.is_eip7702 and comptime !hardfork.isAtLeast(.PRAGUE)) return error.UnsupportedTransactionType;
+    if (call.access_list.len != 0 and comptime !hardfork.isAtLeast(.BERLIN)) return error.AccessListUnsupported;
+    if (call.authorization_list.len != 0 and comptime !hardfork.isAtLeast(.PRAGUE)) return error.AuthorizationListUnsupported;
+    if (call.is_eip7702 and (call.to == null or call.authorization_list.len == 0)) return error.InvalidAuthorizationList;
+
     const is_create = call.to == null;
     const tokens = eips.tokens_in_calldata(call.input);
     const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) +
-        eips.calldata_gas_cost(tokens, is_create, call.input.len);
+        eips.calldata_gas_cost(tokens, is_create, call.input.len) +
+        listIntrinsicGas(call.access_list, call.authorization_list);
     const floor_gas: u64 = eips.floor_gas_cost(tokens);
+    if (intrinsic_wide > std.math.maxInt(u64)) return error.IntrinsicGasTooLow;
     if (call.gas_limit < @max(intrinsic_wide, floor_gas)) return error.IntrinsicGasTooLow;
     const intrinsic: u64 = @intCast(intrinsic_wide);
     // Nitro `GasChargingHook`: poster gas comes out of what intrinsic gas left.
     if (call.gas_limit - intrinsic < call.poster_gas) return error.IntrinsicGasTooLow;
     if (is_create and call.input.len > MAX_INITCODE_SIZE) return error.CreateInitCodeSizeLimit;
+
+    var origin = try host.account(call.sender);
+    if (call.check_sender_eoa and (origin.has_code() or origin.delegated_address != null)) {
+        if (comptime !hardfork.isAtLeast(.PRAGUE)) return error.SenderHasCode;
+        if (origin.delegated_address == null) {
+            const code = try host.database.get_code(origin.code_hash);
+            _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
+        }
+    }
+    if (origin.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+    origin.nonce += 1;
+    try host.database.set_account(call.sender.bytes, origin);
+
     // Compute gas above the per-transaction limit is held back and returned unused.
     const execution_gas = @min(
         call.gas_limit - intrinsic - call.poster_gas,
@@ -235,16 +342,12 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
         EVM_GAS_CAPACITY,
     );
 
-    var origin = try host.account(call.sender);
-    if (origin.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
-    origin.nonce += 1;
-    try host.database.set_account(call.sender.bytes, origin);
-
     const instance = try acquire(host, version, call);
     defer host.database.clear_transient_storage();
-    const base_used = @max(intrinsic, floor_gas);
-    if (host.plain_transfers and try plainTransfer(Evm, instance, call, execution_gas)) {
-        return .{ .outcome = .success, .gas_used = base_used, .refund_counter = 0 };
+    if (host.plain_transfers and call.access_list.len == 0 and call.authorization_list.len == 0 and
+        try plainTransfer(Evm, instance, call, execution_gas))
+    {
+        return .{ .outcome = .success, .gas_used = intrinsic, .refund_counter = 0, .floor_gas = floor_gas };
     }
 
     try instance.access_list.pre_warm_addresses(comptime warmSet(version));
@@ -254,22 +357,40 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
         call.to,
         chain_config.BATCH_POSTER_ADDRESS,
     );
-    var bridge = Bridge(Evm){ .instance = instance, .origin = call.sender, .value = call.value };
-    var precompile_context = arb.PrecompileContext{
-        .arbos = host.arbos,
-        .host = bridge.callbacks(),
-        .frame_provider = Bridge(Evm).frame,
-        .frame_provider_ptr = &bridge,
-    };
-    const overrides = arb.precompiles.buildRuntimeOverrides(evm.RuntimePrecompileOverride, &precompile_context);
-    instance.setPrecompileOverrides(&overrides);
-    // The overrides point into this stack frame.
-    defer instance.setPrecompileOverrides(&.{});
+    for (call.access_list) |entry| {
+        try instance.access_list.pre_warm_addresses(&[_]Address{entry.address});
+        for (entry.storage_keys) |slot| _ = try instance.access_list.access_storage_slot(entry.address, slot);
+    }
+    var auth_refund: u64 = 0;
+    if (comptime hardfork.isAtLeast(.PRAGUE)) {
+        if (call.authorization_list.len != 0) {
+            var unmetered: i64 = std.math.maxInt(i64);
+            var processor = evm.AuthorizationProcessor{
+                .db = host.database,
+                .chain_id = host.arbos.config.chainId(),
+                .gas_remaining = &unmetered,
+                .eips = eips,
+            };
+            var applied = try processor.processAuthorizationListWithResults(host.allocator, call.authorization_list);
+            defer applied.deinit(host.allocator);
+            for (applied.results) |tuple| {
+                if (tuple.authority) |auth| {
+                    try instance.access_list.pre_warm_addresses(&[_]Address{auth});
+                }
+            }
+            auth_refund = std.math.cast(u64, applied.refund) orelse return error.AuthorizationRefundOutOfRange;
+        }
+    }
+
+    var bridge = Bridge(Evm){ .instance = instance, .arbos = host.arbos };
+    instance.setStatefulPrecompileDispatcher(bridge.dispatcher());
+    defer instance.setStatefulPrecompileDispatcher(null);
     const frame = try runFrame(host, Evm, instance, call, execution_gas);
     return .{
         .outcome = frame.outcome,
-        .gas_used = @max(intrinsic + frame.gas_used, floor_gas),
-        .refund_counter = frame.refund_counter,
+        .gas_used = intrinsic + frame.gas_used,
+        .refund_counter = frame.refund_counter +| auth_refund,
+        .floor_gas = floor_gas,
     };
 }
 
@@ -278,15 +399,14 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
 /// and all execution gas is left. True when `Evm.plainTransfer` made it. False, with
 /// nothing changed, for every other transaction, which then runs as a frame.
 ///
-/// Called before the ArbOS runtime overrides are installed: `Evm.plainTransfer`
-/// declines while any runtime override is, so this checks their addresses itself.
+/// Called before the ArbOS stateful dispatcher is installed: `Evm.plainTransfer`
+/// declines while any stateful dispatcher is set, so this checks their addresses itself.
 fn plainTransfer(comptime Evm: type, instance: *Evm, call: FrameCall, execution_gas: u64) !bool {
     const to = call.to orelse return false;
     if (arb.precompiles.isArbitrumPrecompile(to)) return false;
     const result = (try instance.plainTransfer(call.sender, to, call.value, execution_gas)) orelse return false;
     // A transfer the EVM refuses wrote nothing; the frame reports it.
     if (!result.success) return false;
-    try instance.pruneTouchedEmptyAccounts();
     return true;
 }
 
@@ -323,7 +443,6 @@ fn runFrame(host: *Host, comptime Evm: type, instance: *Evm, call: FrameCall, ex
     if (!result.success) {
         arbos.rollback(arbos_mark);
         arbos_settled = true;
-        try instance.pruneTouchedEmptyAccounts();
         const outcome: Outcome = if (result.reverted) .revert else .halt;
         return .{ .outcome = outcome, .gas_used = used, .refund_counter = 0 };
     }
@@ -335,7 +454,6 @@ fn runFrame(host: *Host, comptime Evm: type, instance: *Evm, call: FrameCall, ex
     }
     var destructions = instance.self_destruct.iterator();
     while (destructions.next()) |entry| try host.database.delete_account(entry.key_ptr.bytes);
-    try instance.pruneTouchedEmptyAccounts();
     return .{ .outcome = .success, .gas_used = used, .refund_counter = instance.gas_refund_counter };
 }
 

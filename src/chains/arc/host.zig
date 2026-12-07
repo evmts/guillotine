@@ -265,6 +265,7 @@ pub fn ArcHost(
 
         fn validate(self: *Self, tx: Transaction) !?Address {
             if (tx.kind == .eip4844) return error.BlobTransactionsNotSupported;
+            if (tx.kind == .legacy and tx.access_list.len != 0) return error.AccessListUnsupported;
             const database = self.inner.database;
             if (try isBlocklisted(database, self.inner.block.coinbase)) return error.BlockedBeneficiary;
             if (try isBlocklisted(database, tx.sender)) return error.BlockedAddress;

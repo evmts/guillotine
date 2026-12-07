@@ -31,7 +31,7 @@ fn storedLength(context: *Context, value: u256) Error!u64 {
         return @intCast(length);
     }
     const length = @as(u8, @truncate(value)) / 2;
-    if (length > 31) return error.CorruptShortString;
+    if (length > 31) return context.revertWord(ctx_mod.ERROR_PANIC, ctx_mod.u256Word(PANIC_OVERFLOW));
     return length;
 }
 
@@ -58,14 +58,14 @@ pub fn load(context: *Context, base_slot: u256) Error![]const u8 {
 }
 
 pub fn store(context: *Context, base_slot: u256, bytes: []const u8) Error!void {
-    if (bytes.len > std.math.maxInt(u32)) return error.StringTooLarge;
+    if (bytes.len > BYTES_LENGTH_MAX) return context.revertWord(ctx_mod.ERROR_PANIC, ctx_mod.u256Word(PANIC_OVERFLOW));
     const new_chunks: u64 = if (bytes.len <= 31) 0 else chunks(bytes.len);
     invariant.assert(
         (bytes.len <= 31) == (new_chunks == 0),
         "native storage.store: chunk count inconsistent with short threshold",
     );
     if (context.isCobalt()) {
-        if (context.is_static) return context.revert(&.{});
+        if (context.is_static) return error.WriteProtection;
         try clearStaleTail(context, base_slot, new_chunks);
     }
     if (bytes.len <= 31) {

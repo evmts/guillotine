@@ -79,7 +79,8 @@ fn makeBlockInfo(block: Block) evm.BlockInfo {
     };
 }
 
-fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
+fn validateTxKind(comptime spec: ChainSpec, tx: Transaction) !void {
+    const hardfork = spec.hardfork;
     if (tx.kind != .eip4844 and (tx.blob_hashes.len != 0 or tx.max_fee_per_blob_gas != null)) {
         return error.BlobFieldsNotAllowed;
     }
@@ -90,6 +91,7 @@ fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
         .eip2930 => {
+            if (comptime !hardfork.isAtLeast(.BERLIN)) return error.TxTypeNotSupported;
             if (tx.fee != .legacy) return error.FeeTypeMismatch;
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
@@ -116,7 +118,13 @@ fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
 pub const NoHooks = struct {};
 
 /// Comptime-specialized host executing user and system transactions for `spec` + `profile`.
+/// Rejects L2 specs (`op_stack_l1_da`, `arbitrum_2d`) at comptime so callers cannot
+/// silently run L1 rules on an L2 chain; L2 wrappers use dedicated L2 hosts or `ChainHostWith`.
 pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
+    if (comptime spec.gas_accounting == .op_stack_l1_da or spec.gas_accounting == .arbitrum_2d) {
+        @compileError("ChainHost cannot execute L2 spec '" ++ spec.name ++
+            "' without L2 deposit/DA rules; use its dedicated L2 host or ChainHostWith");
+    }
     return ChainHostWith(spec, profile, NoHooks);
 }
 
@@ -204,7 +212,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
         fn validateTx(self: *const Self, tx: Transaction) !ValidatedTx {
             try spec.validateTxGasLimit(tx.gas_limit);
             if (tx.gas_limit > self.block.gas_limit) return error.GasLimitExceedsBlockLimit;
-            try validateTxKind(spec.hardfork, tx);
+            try validateTxKind(spec, tx);
             if (comptime spec.gas_accounting == .cosmos_ethermint) {
                 if (self.block.min_gas_multiplier > tx_types.fee_market_decimal_scale) return error.InvalidGasMultiplier;
             }
@@ -225,10 +233,12 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 if (is_create and tx.input.len > spec.max_initcode_size) return error.CreateInitCodeSizeLimit;
             }
             const sender_acc = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
-            if (hasNonEmptyCode(sender_acc)) {
+            if (hasNonEmptyCode(sender_acc) or sender_acc.delegated_address != null) {
                 if (comptime !spec.hardfork.isAtLeast(.PRAGUE)) return error.SenderHasCode;
-                const code = try self.database.get_code(sender_acc.code_hash);
-                _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
+                if (sender_acc.delegated_address == null) {
+                    const code = try self.database.get_code(sender_acc.code_hash);
+                    _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
+                }
             }
             if (sender_acc.nonce != tx.nonce) return error.NonceMismatch;
             if (sender_acc.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
@@ -322,6 +332,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             self: *Self,
             tx: Transaction,
             effective_price: u256,
+            blob_fee: u256,
             gas_used: u64,
             succeeded: bool,
             output: []const u8,
@@ -354,6 +365,16 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 .collector => |collector_addr| {
                     try creditAccount(self.database, collector_addr, settlement.base_fee_paid);
                 },
+            }
+            if (comptime spec.collect_blob_fee) {
+                const blob_sink = switch (sink) {
+                    .collector => |collector_addr| collector_addr,
+                    else => fee_recipient,
+                };
+                try creditAccount(self.database, blob_sink, blob_fee);
+            }
+            if (comptime spec.hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
+                try self.vm.touchForPruning(self.block.coinbase);
             }
             try self.prune(succeeded);
             return settlement;
@@ -429,11 +450,17 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
 
             const frame_snap = if (comptime has_frame_hook) try self.database.create_snapshot() else {};
+            const touched_len = if (comptime has_frame_hook) self.vm.consensus_touched.items.len else {};
+            const logs_len = if (comptime has_frame_hook) self.vm.logs.items.len else {};
+            const sd_mark = if (comptime has_frame_hook) self.vm.self_destruct.checkpoint() else {};
             var res = try self.runFrameChecked(params, execution_gas);
             errdefer if (res.trace) |*t| t.deinit();
             if (comptime has_frame_hook) {
                 if (try Hooks.revertAfterFrame(self, tx, v)) {
                     try self.database.revert_to_snapshot(frame_snap);
+                    self.vm.consensus_touched.shrinkRetainingCapacity(touched_len);
+                    self.vm.logs.shrinkRetainingCapacity(logs_len);
+                    self.vm.self_destruct.revert(sd_mark);
                     res.success = false;
                     res.gas_left = 0;
                     res.output = &.{};
@@ -459,11 +486,6 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             try self.database.set_account(tx.sender.bytes, sender);
 
             self.vm.resetForTx();
-            if (comptime spec.collect_blob_fee) try creditAccount(
-                self.database,
-                spec.base_fee_sink.collector,
-                v.blob_fee,
-            );
             self.vm.context.blob_versioned_hashes = tx.blob_hashes;
             defer self.vm.context.blob_versioned_hashes = &.{};
             self.vm.context.is_blob_transaction = tx.kind == .eip4844;
@@ -498,7 +520,14 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             } else @max(raw_used - capped_refund, v.floor_gas);
             const owned_out: []u8 = if (res.output.len > 0) try self.allocator.dupe(u8, res.output) else &.{};
             errdefer if (owned_out.len > 0) self.allocator.free(owned_out);
-            const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success, owned_out);
+            const settlement = try self.settleFeesAndPrune(
+                tx,
+                v.effective_price,
+                v.blob_fee,
+                gas_used,
+                res.success,
+                owned_out,
+            );
 
             try self.database.commit_snapshot(tx_snap);
             committed = true;
@@ -860,4 +889,89 @@ test "ChainHost plain transfer settles exact wei and keeps later transactions is
     try testing.expectEqual(funded - spent, try db.get_balance(sender.bytes));
     try testing.expectEqual(@as(u64, 2), try db.get_nonce(sender.bytes));
     try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "ChainHost prunes pre-existing empty coinbase on zero-tip tx and clears vm state on revertAfterFrame" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    const receiver = Address.fromU256(0x2222);
+    const coinbase = Address.fromU256(0x9999);
+    const empty_victim = Address.fromU256(0xEE01);
+    try db.set_account(sender.bytes, .{
+        .balance = 1_000_000_000_000,
+        .nonce = 0,
+        .code_hash = primitives.EMPTY_CODE_HASH,
+        .storage_root = @splat(0),
+    });
+    // Pre-existing empty coinbase must be pruned by EIP-161 on a 0-tip tx.
+    try db.set_account(coinbase.bytes, Account.zero());
+    const Host = ChainHost(evm.chains.registry.ETHEREUM_SPEC, .optimized);
+    var host = try Host.init(testing.allocator, &db, .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = coinbase,
+        .base_fee = 100,
+    });
+    defer host.deinit();
+    var r = try host.execute(.{
+        .kind = .eip1559,
+        .sender = sender,
+        .to = receiver,
+        .nonce = 0,
+        .gas_limit = 21_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 100, .max_priority_fee_per_gas = 0 } },
+        .value = 1,
+    });
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.success);
+    try testing.expect((try db.get_account(coinbase.bytes)) == null);
+
+    // revertAfterFrame must roll back vm.consensus_touched and vm.logs so reverted touches do not prune empty accounts.
+    try db.set_account(empty_victim.bytes, Account.zero());
+    // Call empty_victim with 0 value (touches it), emit LOG0, STOP.
+    const logger = Address.fromU256(0x1067);
+    const code = [_]u8{
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, // ret/arg/value = 0
+        0x61, 0xEE, 0x01, // addr = empty_victim
+        0x5a, 0xf1, 0x50, // GAS CALL POP
+        0x5f, 0x5f, 0xa0, // LOG0
+        0x00,
+    };
+    try db.set_account(logger.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = try db.set_code(&code),
+        .storage_root = @splat(0),
+    });
+    const RevertHook = struct {
+        pub fn revertAfterFrame(_: anytype, _: Transaction, _: ValidatedTx) !bool {
+            return true;
+        }
+    };
+    const HookHost = ChainHostWith(evm.chains.registry.ETHEREUM_SPEC, .optimized, RevertHook);
+    var hook_host = try HookHost.init(testing.allocator, &db, .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = coinbase,
+        .base_fee = 100,
+    });
+    defer hook_host.deinit();
+    var r2 = try hook_host.execute(.{
+        .kind = .eip1559,
+        .sender = sender,
+        .to = logger,
+        .nonce = 1,
+        .gas_limit = 100_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 100, .max_priority_fee_per_gas = 0 } },
+    });
+    defer r2.deinit(testing.allocator);
+    try testing.expect(!r2.success);
+    try testing.expectEqual(@as(usize, 0), hook_host.vm.logs.items.len);
+    // empty_victim was only touched inside the reverted frame so it must survive pruning!
+    try testing.expect((try db.get_account(empty_victim.bytes)) != null);
 }

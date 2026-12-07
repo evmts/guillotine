@@ -833,14 +833,13 @@ pub fn fuzzArbGasModelAndBacklog(_: void, input: []const u8) anyerror!void {
     const allocator = fuzz_alloc.get();
     const gm = arb.gas_model;
 
-    // 1. estimateBrotli0Size bounds.
-    try std.testing.expectEqual(@as(u64, 0), gm.estimateBrotli0Size(&.{}));
-    const est = gm.estimateBrotli0Size(input);
+    // 1. Real Nitro Brotli level-0 size bounds.
+    try std.testing.expectEqual(@as(u64, 0), try gm.brotli0Size(allocator, &.{}));
+    const est = try gm.brotli0Size(allocator, input);
     if (input.len == 0) {
         try std.testing.expectEqual(@as(u64, 0), est);
     } else {
         try std.testing.expect(est >= 1);
-        try std.testing.expect(est <= @as(u64, @intCast(input.len)) + 16);
     }
 
     // 2. gas_model.settle exact wei conservation.

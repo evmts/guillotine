@@ -357,12 +357,12 @@ pub fn main(init: std.process.Init) !void {
         const t0 = std.Io.Clock.awake.now(io);
         var acc: u64 = 0;
         for (0..1000) |_| {
-            const fee = gas_model.calculateL1PosterFeeWei(&gm_arbos, &payload_4k);
+            const fee = try gas_model.calculateL1PosterFeeWei(&gm_arbos, &payload_4k);
             acc +%= gas_model.l1PosterGas(fee, gm_arbos.l2_base_fee);
         }
         const dt: u64 = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
         std.mem.doNotOptimizeAway(acc);
-        const fee_once = gas_model.calculateL1PosterFeeWei(&gm_arbos, &payload_4k);
+        const fee_once = try gas_model.calculateL1PosterFeeWei(&gm_arbos, &payload_4k);
         last_poster = gas_model.l1PosterGas(fee_once, gm_arbos.l2_base_fee);
         gm_samples[s_i] = dt / 1000;
     }

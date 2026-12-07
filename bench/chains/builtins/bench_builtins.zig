@@ -223,7 +223,7 @@ fn execute(
             var state = arbState(host.allocator);
             defer state.deinit();
             const model = arb.gas_model;
-            fees.poster_gas = model.l1PosterGas(model.calculateL1PosterFeeWei(&state, envelope), chain.baseFee());
+            fees.poster_gas = model.l1PosterGas(try model.calculateL1PosterFeeWei(&state, envelope), chain.baseFee());
             fees.extra = @as(u256, fees.poster_gas) * chain.baseFee();
             state.current_tx_l1_gas_fees = fees.extra;
             var context = arb.PrecompileContext{
@@ -383,7 +383,7 @@ fn run(comptime chain: Chain, comptime profile: EvmProfile, allocator: std.mem.A
         .coinbase = if (chain == .arbitrum) arb.chain_config.BATCH_POSTER_ADDRESS else workloads.beneficiary,
         .base_fee_sink_override = if (chain == .ethereum) null else .{ .collector = fee_slots.base_vault },
     };
-    var host = try chains.host_common.ChainHost(specFor(chain), profile).init(allocator, &db, block);
+    var host = try chains.host_common.ChainHostWith(specFor(chain), profile, chains.host_common.NoHooks).init(allocator, &db, block);
     defer host.deinit();
     var times: [samples]u64 = undefined;
     var expected: Digest = undefined;

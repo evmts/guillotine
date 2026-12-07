@@ -380,8 +380,9 @@ test('Node-API enumerates and resolves the native chain registry', async () => {
 	}
 	assert.equal((await getChainInfo('optimism')).chainId, 10n)
 	assert.equal((await getChainInfo('arbitrum')).chainId, 42161n)
-	await assert.rejects(getChainInfo(4663n), /registered/)
-	await assert.rejects(getChainInfo('robinhood'), /registered/)
+	assert.equal((await getChainInfo('robinhood')).chainId, 4663n)
+	await assert.rejects(getChainInfo(999_999_999n), /registered/)
+	await assert.rejects(getChainInfo('unregistered-chain'), /registered/)
 	await assert.rejects(getChainInfo(1n << 64n), /uint64/)
 })
 
@@ -395,7 +396,7 @@ test('Node-API chain hosts route Polygon fees, bill Monad upfront, and reject un
 			assert.equal((await vm.getBalance(alice)).toBigInt(), (1n << 32n) - (chain === 'monad' ? 50_000n : 21_000n) * 100n)
 		} finally { vm.dispose() }
 	}
-	await assert.rejects(GuillotineEvm.create({}, { chain: 4663n }), /registered/)
+	await assert.rejects(GuillotineEvm.create({}, { chain: 999_999_999n }), /registered/)
 })
 
 test('Node-API Base metadata reaches L1 and operator fee settlement', async () => {

@@ -39,6 +39,7 @@ pub const hosts = @import("chains/host_root.zig");
 pub const evm_profiles = hosts.evm_profiles;
 pub const host_common = hosts.host_common;
 pub const CronosHost = hosts.cronos.CronosHost;
+pub const RobinhoodHost = hosts.robinhood.RobinhoodHost;
 pub const RobinhoodFeeState = hosts.robinhood.FeeState;
 pub const PolygonHost = hosts.polygon.PolygonHost;
 pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
@@ -132,4 +133,11 @@ test "chains_package re-exports xlayer and XLayerHost" {
     try std.testing.expectEqual(@as(u64, 210_000_000), cfg.block_gas_limit);
     try std.testing.expectEqual(@as(usize, 5), cfg.precompile_overrides.len);
     try std.testing.expectEqual(@as(u64, 196), XLayerHost(.mainnet, .JOVIAN, .optimized).Spec.chain_id);
+}
+
+test "chains_package re-exports robinhood and RobinhoodHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(robinhood.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u32, 98_304), cfg.max_bytecode_size);
+    try std.testing.expectEqual(@as(u64, 4_663), RobinhoodHost(.mainnet, .optimized).Spec.chain_id);
 }

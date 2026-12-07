@@ -239,23 +239,34 @@ pub const Context = struct {
         return self.inline_out[0..32];
     }
 
-    pub fn revert(self: *Context, data: []const u8) error{Revert} {
+    pub fn revert(self: *Context, data: []const u8) error{ Revert, OutOfMemory } {
         if (self.dyn_out.items.len > 0 and data.ptr == self.dyn_out.items.ptr and data.len <= self.dyn_out.items.len) {
             self.revert_in_dyn = true;
             self.revert_len = data.len;
             self.revert_custom = true;
             return error.Revert;
         }
-        const take = @min(data.len, self.inline_out.len);
-        if (data.ptr != &self.inline_out) @memmove(self.inline_out[0..take], data[0..take]);
-        self.revert_in_dyn = false;
-        self.revert_len = take;
+        if (data.len <= self.inline_out.len) {
+            if (data.ptr != &self.inline_out) @memmove(self.inline_out[0..data.len], data);
+            self.revert_in_dyn = false;
+            self.revert_len = data.len;
+            self.revert_custom = true;
+            return error.Revert;
+        }
+        try self.dyn_out.resize(self.allocator, data.len);
+        @memcpy(self.dyn_out.items[0..data.len], data);
+        self.revert_in_dyn = true;
+        self.revert_len = data.len;
         self.revert_custom = true;
         return error.Revert;
     }
 
     pub fn revertSelector(self: *Context, selector: [4]u8) error{Revert} {
-        return self.revert(&selector);
+        self.inline_out[0..4].* = selector;
+        self.revert_in_dyn = false;
+        self.revert_len = 4;
+        self.revert_custom = true;
+        return error.Revert;
     }
 
     pub fn revertWord(self: *Context, selector: [4]u8, word: [32]u8) error{Revert} {
@@ -287,7 +298,7 @@ pub const Context = struct {
         failure: DecodeFailure,
         data: []const u8,
         kinds: []const abi.Kind,
-    ) error{Revert} {
+    ) error{ Revert, OutOfMemory } {
         if (self.isCobalt()) return self.revertSelector(selector);
         var buf: [4096]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buf);
@@ -299,14 +310,11 @@ pub const Context = struct {
             @memcpy(self.inline_out[0..written.len], written);
             self.revert_in_dyn = false;
             self.revert_len = written.len;
-        } else if (self.dyn_out.resize(self.allocator, written.len)) |_| {
+        } else {
+            try self.dyn_out.resize(self.allocator, written.len);
             @memcpy(self.dyn_out.items[0..written.len], written);
             self.revert_in_dyn = true;
             self.revert_len = written.len;
-        } else |_| {
-            @memcpy(self.inline_out[0..self.inline_out.len], written[0..self.inline_out.len]);
-            self.revert_in_dyn = false;
-            self.revert_len = self.inline_out.len;
         }
         self.revert_custom = false;
         return error.Revert;
@@ -323,7 +331,7 @@ pub const Context = struct {
     }
 
     pub fn sstore(self: *Context, slot: u256, value: u256) Error!void {
-        if (self.is_static) return self.revert(&.{});
+        if (self.is_static) return error.WriteProtection;
         if (self.gas_limit - self.gas_used <= CALL_STIPEND_GAS) return error.OutOfGas;
         const read = try self.host.sload(self.host.context, self.address, slot);
         const cost = sstoreGas(read.original, read.value, value, read.is_cold);
@@ -337,7 +345,7 @@ pub const Context = struct {
     }
 
     pub fn tstore(self: *Context, slot: u256, value: u256) Error!void {
-        if (self.is_static) return self.revert(&.{});
+        if (self.is_static) return error.WriteProtection;
         try self.charge(WARM_STORAGE_READ_GAS);
         try self.host.tstore(self.host.context, self.address, slot, value);
     }
@@ -354,7 +362,7 @@ pub const Context = struct {
     }
 
     pub fn installMarkerAt(self: *Context, address: [20]u8) Error!void {
-        if (self.is_static) return self.revert(&.{});
+        if (self.is_static) return error.WriteProtection;
         try self.charge(CODE_DEPOSIT_BYTE_GAS);
         const installed = try self.host.install_marker(self.host.context, address, &MARKER_CODE);
         if (installed) {
@@ -363,7 +371,7 @@ pub const Context = struct {
     }
 
     pub fn emit(self: *Context, topics: []const [32]u8, data: []const u8) Error!void {
-        if (self.is_static) return self.revert(&.{});
+        if (self.is_static) return error.WriteProtection;
         const cost = LOG_GAS + LOG_TOPIC_GAS * @as(u64, topics.len) + LOG_DATA_BYTE_GAS * @as(u64, data.len);
         try self.charge(cost);
         var topic_words: [4]u256 = undefined;

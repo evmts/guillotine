@@ -13,6 +13,7 @@ const evm = @import("evm");
 const primitives = @import("voltaire");
 
 const op = evm.chains.op_mainnet;
+const op_host = @import("../op_host_common.zig");
 const optimism = evm.layer2.optimism;
 const executor = evm.layer2.executor;
 const deposits = optimism.deposit;
@@ -77,37 +78,11 @@ pub const Receipt = struct {
     created_address: ?Address = null,
 };
 
-const Validated = struct {
-    price: u256,
-    intrinsic: u64,
-    floor: u64,
-    origin: Account,
-};
-
-/// EIP-3860 limit, enforced from Canyon (Shanghai) on.
-const MAX_INITCODE_SIZE: usize = 49_152;
-
-fn listIntrinsicGas(tx: Transaction) u128 {
-    var gas: u128 = 0;
-    for (tx.access_list) |entry| {
-        gas +|= executor.ACCESS_LIST_ADDRESS_COST;
-        gas +|= @as(u128, executor.ACCESS_LIST_STORAGE_KEY_COST) *| entry.storage_keys.len;
-    }
-    gas +|= @as(u128, executor.AUTHORIZATION_COST) *| tx.authorization_list.len;
-    return gas;
-}
-
-fn hasNonEmptyCode(account: Account) bool {
-    return !std.mem.allEqual(u8, &account.code_hash, 0) and
-        !std.mem.eql(u8, &account.code_hash, &primitives.EMPTY_CODE_HASH);
-}
-
 /// Comptime-specialized host of `chain` at `fork` running `profile`.
 pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime profile: EvmProfile) type {
     const config = comptime precompiles.evmConfig(chain, fork, profile);
     const EvmType = evm.Evm(config);
     const op_spec = comptime precompiles.opSpecId(fork);
-    const hardfork = comptime fork.ethHardfork();
 
     return struct {
         const Self = @This();
@@ -291,15 +266,7 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
 
         /// SELFDESTRUCT removal and EIP-161 pruning, after the vaults were credited.
         pub fn finalize(self: *Self, effects: *const Finalization) !void {
-            if (effects.succeeded) {
-                var destroyed = self.vm.self_destruct.iterator();
-                while (destroyed.next()) |entry| try self.database.delete_account(entry.key_ptr.bytes);
-            }
-            for (self.vm.consensus_touched.items) |address| {
-                if (try self.database.get_account(address.bytes)) |account| {
-                    if (account.is_empty()) try self.database.delete_account(address.bytes);
-                }
-            }
+            try op_host.finalize(self.database, &self.vm, effects.succeeded);
         }
 
         pub fn executeFrame(self: *Self, tx: Transaction) !executor.Result {
@@ -309,148 +276,22 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
             return result;
         }
 
-        /// Transaction validity (revm `validate_env` and `validate_initial_tx_gas`). Null
-        /// is an invalid deposit, which the executor includes as a failed deposit.
-        fn validateFrame(self: *Self, tx: Transaction) !?Validated {
-            const eips = config.eips;
-            const is_deposit = tx.deposit != null;
-            const is_create = !tx.is_call;
-            const price = try executor.gasPrice(tx);
-            if (tx.base_fee != self.block.base_fee) return error.BaseFeeMismatch;
-            if (tx.gas_limit > precompiles.EVM_GAS_CAPACITY) return error.GasLimitExceedsEvmCapacity;
-            if (!is_deposit) try eips.validate_transaction_gas_limit(tx.gas_limit);
-            if (tx.is_call != (tx.to != null)) return error.CallTargetMismatch;
-            if (tx.authorization_list.len != 0 and (comptime !hardfork.isAtLeast(.PRAGUE))) {
-                return error.AuthorizationListUnsupported;
-            }
-            const origin = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
-            const tokens = eips.tokens_in_calldata(tx.input);
-            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
-            const intrinsic = @as(u128, eips.intrinsic_gas_cost(is_create)) + calldata_gas +| listIntrinsicGas(tx);
-            const floor = eips.floor_gas_cost(tokens);
-            const below_intrinsic = tx.gas_limit < intrinsic or tx.gas_limit < floor;
-            const has_shanghai = comptime hardfork.isAtLeast(.SHANGHAI);
-            const initcode_too_large = has_shanghai and is_create and tx.input.len > MAX_INITCODE_SIZE;
-            if (is_deposit) {
-                if (below_intrinsic or initcode_too_large or tx.value > origin.balance) return null;
-            } else {
-                if (below_intrinsic) return error.IntrinsicGasTooLow;
-                if (initcode_too_large) return error.CreateInitCodeSizeLimit;
-                if (hasNonEmptyCode(origin)) return error.SenderHasCode;
-            }
-            return .{ .price = price, .intrinsic = @intCast(intrinsic), .floor = floor, .origin = origin };
-        }
-
-        fn applyAuthorizations(self: *Self, list: []const Authorization) !u64 {
-            var unmetered: i64 = std.math.maxInt(i64);
-            var processor = evm.AuthorizationProcessor{
-                .db = self.database,
-                .chain_id = chain.chainId(),
-                .gas_remaining = &unmetered,
-                .eips = config.eips,
-            };
-            var applied = try processor.processAuthorizationListWithResults(self.allocator, list);
-            defer applied.deinit(self.allocator);
-            for (applied.results) |tuple| {
-                if (tuple.authority) |authority| try self.vm.access_list.pre_warm_addresses(&[_]Address{authority});
-            }
-            return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
-        }
-
-        /// EIP-2929 warm set: fork precompiles + OP overrides (via zero-spill
-        /// `vm.warmPrecompiles()`), sender, destination, coinbase (EIP-3651),
-        /// then the EIP-2930 access list.
-        fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
-            const list = &self.vm.access_list;
-            try self.vm.warmPrecompiles();
-            try config.eips.pre_warm_transaction_addresses(list, tx.sender, tx.to, self.block.coinbase);
-            for (tx.access_list) |entry| {
-                try list.pre_warm_addresses(&[_]Address{entry.address});
-                for (entry.storage_keys) |key| _ = try list.access_storage_slot(entry.address, key);
-            }
-        }
-
-        fn runFrameChecked(self: *Self, params: evm.CallParams, gas_budget: u64) !evm.CallResult {
-            self.database.failure = null;
-            const depth = self.database.snapshot_depth();
-            const result = self.vm.runInnerWithRoots(params);
-            if (self.vm.host_failure) |err| {
-                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
-                return err;
-            }
-            if (self.database.snapshot_depth() != depth) {
-                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
-                return error.FrameSnapshotImbalance;
-            }
-            if (result.gas_left > gas_budget) return error.GasAccountingMismatch;
-            return result;
-        }
-
-        /// The message of a plain value transfer or ETH deposit to a codeless account that
-        /// is no precompile, without the warm set and without a frame. Such a target runs
-        /// no code, so all of `gas` is left and the only state changes are the transfer
-        /// and its EIP-161 touches, which `Evm.plainTransfer` makes exactly as the
-        /// frame's CALL would. Null, with nothing changed, for every other transaction
-        /// and for a transfer the EVM refuses; `runMessage` then runs it in full.
-        fn plainTransferFrame(self: *Self, tx: Transaction, gas: u64) !?evm.CallResult {
-            if (!self.plain_transfers) return null;
-            const to = tx.to orelse return null;
-            if (tx.authorization_list.len != 0) return null;
-            const result = (try self.vm.plainTransfer(tx.sender, to, tx.value, gas)) orelse return null;
-            if (!result.success) return null;
-            return result;
-        }
-
-        /// The transaction's message in full: warm set, authorization list and the
-        /// top-level frame. Adds the authorization refund to `authorization_refund`.
-        fn runMessage(self: *Self, tx: Transaction, gas: u64, authorization_refund: *u64) !evm.CallResult {
-            try self.warmTransactionAccess(tx);
-            if (tx.authorization_list.len != 0) {
-                authorization_refund.* = try self.applyAuthorizations(tx.authorization_list);
-            }
-            try self.vm.warmDelegatedTarget(tx.to);
-            const params: evm.CallParams = if (tx.to) |to|
-                .{ .call = .{ .caller = tx.sender, .to = to, .value = tx.value, .input = tx.input, .gas = gas } }
-            else
-                .{ .create = .{ .caller = tx.sender, .value = tx.value, .init_code = tx.input, .gas = gas } };
-            if (!tx.is_call) self.vm.tx_sender_nonce_incremented = true;
-            return self.runFrameChecked(params, gas);
-        }
-
         /// One transaction's EVM execution in the order of execution-specs
-        /// `process_transaction`: validity, sender nonce, warm set, authorization list,
-        /// message call, refunds, EIP-7623 floor. Moves no gas money.
+        /// `process_transaction`, delegated to `op_host_common`.
         pub fn executeFrameBeforeFees(self: *Self, tx: Transaction, effects: *Finalization) !executor.Result {
-            self.vm.resetForTx();
-            const valid = (try self.validateFrame(tx)) orelse {
-                return .{ .outcome = .halt, .gas_used = tx.gas_limit, .invalid = true };
-            };
-            // The executor already incremented the nonce of a CALL deposit.
-            if (!(tx.deposit != null and tx.is_call)) {
-                var origin = valid.origin;
-                if (origin.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
-                origin.nonce += 1;
-                try self.database.set_account(tx.sender.bytes, origin);
-            }
-            defer self.database.clear_transient_storage();
-            self.vm.origin = tx.sender;
-            self.vm.gas_price = valid.price;
-            self.vm.context.gas_limit = tx.gas_limit;
-            const gas = tx.gas_limit - valid.intrinsic;
-            var authorization_refund: u64 = 0;
-            var result = (try self.plainTransferFrame(tx, gas)) orelse
-                try self.runMessage(tx, gas, &authorization_refund);
-            defer if (result.trace) |*trace| trace.deinit();
-            self.frame_output = result.output;
-            self.frame_created = result.created_address;
-            effects.succeeded = result.success;
-            try self.vm.touchForPruning(self.block.coinbase);
-
-            const used_before_refund = tx.gas_limit - result.gas_left;
-            const refund_counter = authorization_refund +| (if (result.success) self.vm.gas_refund_counter else 0);
-            const refund = config.eips.eip_3529_gas_refund_cap(used_before_refund, refund_counter);
-            const outcome: Outcome = if (result.success) .success else if (result.reverted) .revert else .halt;
-            return .{ .outcome = outcome, .gas_used = @max(used_before_refund - refund, valid.floor) };
+            return op_host.executeFrameBeforeFees(
+                Self,
+                .{
+                    .enforce_tx_gas_cap = true,
+                    .max_gas_capacity = precompiles.EVM_GAS_CAPACITY,
+                    .allow_plain_transfers = true,
+                    .capture_frame_output = true,
+                },
+                self,
+                tx,
+                effects,
+                chain.chainId(),
+            );
         }
     };
 }

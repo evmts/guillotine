@@ -55,7 +55,7 @@ pub const Block = struct {
     timestamp: u64,
     gas_limit: u64,
     coinbase: Address,
-    base_fee: u64,
+    base_fee: u256,
     prev_randao: [32]u8 = @as([32]u8, @splat(0)),
     /// BLOBBASEFEE. Null selects the spec default: 1 from Ecotone on (an L2 block has
     /// no blob gas, so its blob base fee is MIN_BASE_FEE_PER_BLOB_GAS), else 0.
@@ -67,7 +67,7 @@ pub const Block = struct {
 /// EIP-3860 MAX_INITCODE_SIZE. Enforced from Shanghai (OP Stack Canyon) on only.
 const MAX_INITCODE_SIZE: usize = 49_152;
 /// Frame gas capacity: `block_gas_limit` sizes `Frame.GasType` (i64 above 2^31-1).
-const EVM_GAS_CAPACITY: u64 = std.math.maxInt(u32);
+const EVM_GAS_CAPACITY: u64 = std.math.maxInt(i64);
 // Native stack protection for top-level frames is provided by `Evm.runInnerWithRoots`.
 
 /// EIP-2930 and EIP-7702 intrinsic gas. Every listed address, storage key and
@@ -227,6 +227,8 @@ pub const Host = struct {
     /// Database snapshot IDs of the open checkpoints, oldest first. Checkpoint i is
     /// the database snapshot at depth i: no foreign snapshot sits below or between them.
     saved: std.ArrayList(u64) = .empty,
+    /// First checkpoint rollback/commit failure recorded during host operation.
+    checkpoint_failure: ?anyerror = null,
 
     /// Opaque checkpoint handle. Valid until it or an older checkpoint is committed
     /// or rolled back.
@@ -273,6 +275,7 @@ pub const Host = struct {
     /// other than this host's own is open, or an ephemeral view is active: a
     /// rollback here would undo, or be undone by, that work.
     pub fn checkpoint(self: *Host) !Token {
+        if (self.checkpoint_failure) |err| return err;
         const db = self.database;
         if (db.overlay_active or !self.ownsSnapshots()) return error.DatabaseBusy;
         try self.saved.ensureUnusedCapacity(self.allocator, 1);
@@ -285,12 +288,18 @@ pub const Host = struct {
         return .{ .index = self.saved.items.len - 1 };
     }
 
+    /// Surface any recorded checkpoint rollback or commit error to callers.
+    pub fn checkFailure(self: *const Host) !void {
+        if (self.checkpoint_failure) |err| return err;
+    }
+
     /// Restore the state saved by `token` and drop it and every newer checkpoint.
     /// Restores accounts, storage (with its non-zero slot counts), transient storage
     /// and code; never allocates.
     pub fn rollback(self: *Host, token: Token) void {
         if (token.index >= self.saved.items.len) {
             evm.log.err("layer2 host: rollback of a released checkpoint {d}", .{token.index});
+            if (self.checkpoint_failure == null) self.checkpoint_failure = error.InvalidCheckpoint;
             return;
         }
         if (!self.ownsSnapshots()) {
@@ -298,6 +307,7 @@ pub const Host = struct {
                 "layer2 host: database snapshots changed under checkpoint {d}; not rolled back",
                 .{token.index},
             );
+            if (self.checkpoint_failure == null) self.checkpoint_failure = error.SnapshotOutOfSync;
             return;
         }
         self.database.revert_to_depth(token.index);
@@ -312,10 +322,12 @@ pub const Host = struct {
     pub fn commit(self: *Host, token: Token) void {
         if (token.index >= self.saved.items.len) {
             evm.log.err("layer2 host: commit of a released checkpoint {d}", .{token.index});
+            if (self.checkpoint_failure == null) self.checkpoint_failure = error.InvalidCheckpoint;
             return;
         }
         if (!self.ownsSnapshots()) {
             evm.log.err("layer2 host: database snapshots changed under checkpoint {d}; not committed", .{token.index});
+            if (self.checkpoint_failure == null) self.checkpoint_failure = error.SnapshotOutOfSync;
             return;
         }
         // Newest first, so each commit closes the top snapshot. `ownsSnapshots` proved
@@ -325,6 +337,7 @@ pub const Host = struct {
             const id = self.saved.items[self.saved.items.len - 1];
             self.database.commit_snapshot(id) catch |err| {
                 evm.log.err("layer2 host: commit of checkpoint {d} failed: {s}", .{ token.index, @errorName(err) });
+                if (self.checkpoint_failure == null) self.checkpoint_failure = err;
                 return;
             };
             self.saved.items.len -= 1;
@@ -462,17 +475,24 @@ pub const Host = struct {
         const has_shanghai = comptime hardfork.isAtLeast(.SHANGHAI);
         const initcode_too_large = has_shanghai and is_create and tx.input.len > MAX_INITCODE_SIZE;
         if (is_deposit) {
-            if (below_intrinsic or initcode_too_large or tx.value > origin.balance) {
+            const nonce_overflow = !tx.is_call and origin.nonce == std.math.maxInt(u64);
+            if (below_intrinsic or initcode_too_large or tx.value > origin.balance or nonce_overflow) {
                 return .{ .outcome = .halt, .gas_used = tx.gas_limit, .invalid = true };
             }
         } else {
             if (below_intrinsic) return error.IntrinsicGasTooLow;
             if (initcode_too_large) return error.CreateInitCodeSizeLimit;
-            // EIP-3607 (revm `RejectCallerWithCode`): a sender with code cannot originate.
-            // A delegated EOA has no code hash here (`Account.delegated_address`).
+            // EIP-3607 (revm `RejectCallerWithCode`): a sender with code cannot originate,
+            // except an EIP-7702 delegated EOA on Prague+.
             const has_non_empty_code = !std.mem.allEqual(u8, &origin.code_hash, 0) and
                 !std.mem.eql(u8, &origin.code_hash, &primitives.EMPTY_CODE_HASH);
-            if (has_non_empty_code) return error.SenderHasCode;
+            if (has_non_empty_code or origin.delegated_address != null) {
+                if (comptime !hardfork.isAtLeast(.PRAGUE)) return error.SenderHasCode;
+                if (origin.delegated_address == null) {
+                    const code = try self.database.get_code(origin.code_hash);
+                    _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
+                }
+            }
         }
         const intrinsic: u64 = @intCast(intrinsic_wide);
         const execution_gas = tx.gas_limit - intrinsic;

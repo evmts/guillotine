@@ -289,7 +289,7 @@ fn handleRetryableRedeem(
         error.OutOfMemory => return err,
         else => return Result.fail(gas_limit),
     };
-    ctx.arbos.current_tx_donated_retry_gas +|= donated;
+    try ctx.arbos.addDonatedRetryGas(donated);
 
     const log_data = try abi.encodeWords(allocator, &.{ donated, frame.caller.toU256(), 0, 0 });
     defer allocator.free(log_data);

@@ -1,8 +1,13 @@
 //! Canonical registry of implemented EVM chains in Guillotine.
 //!
-//! Only fully implemented, consensus-tested chains are listed here (zero stubs).
+//! Only implemented, consensus-tested chains are listed here (zero stubs).
+//! L1 chains execute through `ChainHost` (`src/chains/host_common.zig`) or their
+//! chain-specific host under `src/chains/<chain>/host.zig`. L2 rollups (`base`,
+//! `op-mainnet`, `ink`, `worldchain`, `xlayer`, `arbitrum-one`, `arbitrum-nova`,
+//! `robinhood`) execute through their dedicated L2 hosts in `src/layer2/` and
+//! `src/chains/<chain>/host.zig` (`ChainHost` rejects L2 specs at comptime).
 //! Adding a new chain requires one new directory `src/chains/<chain>/`, its
-//! entry in `ChainId` / `chainSpec`, its host in `host_root.zig`, fuzz targets,
+//! entry in `ChainId` / `specFor`, its host in `host_root.zig`, fuzz targets,
 //! and benchmark coverage.
 
 const std = @import("std");
@@ -11,6 +16,7 @@ const gnosis = @import("gnosis/mod.zig");
 const cronos = @import("cronos/mod.zig");
 const mantle = @import("mantle/mod.zig");
 const polygon = @import("polygon/mod.zig");
+const robinhood = @import("robinhood/mod.zig");
 const hyperevm = @import("hyperevm/mod.zig");
 const avalanche = @import("avalanche/mod.zig");
 const flare = @import("flare/mod.zig");
@@ -63,6 +69,8 @@ pub const ChainId = enum {
     worldchain_sepolia,
     xlayer,
     xlayer_testnet,
+    robinhood,
+    robinhood_testnet,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -100,6 +108,8 @@ pub const ChainId = enum {
         .worldchain_sepolia,
         .xlayer,
         .xlayer_testnet,
+        .robinhood,
+        .robinhood_testnet,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -139,6 +149,8 @@ pub const ChainId = enum {
             .worldchain_sepolia => 4_801,
             .xlayer => 196,
             .xlayer_testnet => 1_952,
+            .robinhood => 4_663,
+            .robinhood_testnet => 46_630,
         };
     }
 
@@ -179,6 +191,8 @@ pub const ChainId = enum {
             4_801 => .worldchain_sepolia,
             196 => .xlayer,
             1_952 => .xlayer_testnet,
+            4_663 => .robinhood,
+            46_630 => .robinhood_testnet,
             else => null,
         };
     }
@@ -220,6 +234,8 @@ pub const ChainId = enum {
             .worldchain_sepolia => "worldchain-sepolia",
             .xlayer => "xlayer",
             .xlayer_testnet => "xlayer-testnet",
+            .robinhood => "robinhood",
+            .robinhood_testnet => "robinhood-testnet",
         };
     }
 };
@@ -259,7 +275,8 @@ pub const BASE_SPEC = ChainSpec{
     .block_gas_limit = 150_000_000,
     .tx_gas_limit_cap = 16_777_216,
     .block_time_ms = 200,
-    .base_fee_sink = .burn,
+    .base_fee_sink = .{ .collector = chain_spec.Address.fromU256(0x4200000000000000000000000000000000000019) },
+    .priority_fee_collector = chain_spec.Address.fromU256(0x4200000000000000000000000000000000000011),
     .gas_accounting = .op_stack_l1_da,
     .recommended_dispatch_entries = 16_384,
     .recommended_dispatch_bytes = 512 * 1024 * 1024,
@@ -344,6 +361,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .worldchain_sepolia => worldchain.SEPOLIA_SPEC,
         .xlayer => xlayer.MAINNET_SPEC,
         .xlayer_testnet => xlayer.TESTNET_SPEC,
+        .robinhood => robinhood.MAINNET_SPEC,
+        .robinhood_testnet => robinhood.TESTNET_SPEC,
     };
 }
 

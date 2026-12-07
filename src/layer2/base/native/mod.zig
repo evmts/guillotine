@@ -93,7 +93,7 @@ pub fn execute(cfg: *const Config, call: context.Call) anyerror!?context.Output 
     };
     defer native_ctx.deinit();
     const output = handler(&native_ctx, call.input) catch |err| switch (err) {
-        error.OutOfGas => return .{
+        error.OutOfGas, error.WriteProtection => return .{
             .status = .halt,
             .gas_used = call.gas_limit,
             .refund = 0,
@@ -132,4 +132,122 @@ test "native router: warmAddresses and lookup gate by Beryl and Cobalt" {
     try testing.expect(lookup(.BERYL, tx_context.TX_CONTEXT_ADDRESS) == null);
     try testing.expect(lookup(.COBALT, tx_context.TX_CONTEXT_ADDRESS) != null);
     try testing.expect(lookup(.DENIM, tx_context.NONCE_MANAGER_ADDRESS) != null);
+}
+
+test "native Denim hardening: static write halts, missing intersect is false, storage bounds revert, long revert preserved" {
+    const MockHost = struct {
+        slot_value: u256 = 0,
+        fn host(self: *@This()) context.StatefulHost {
+            return .{
+                .context = self,
+                .sload = sload,
+                .sstore = sstore,
+                .tload = tload,
+                .tstore = tstore,
+                .account_has_code = hasCode,
+                .install_marker = installMarker,
+                .emit_log = emitLog,
+                .create_snapshot = createSnap,
+                .revert_snapshot = revertSnap,
+            };
+        }
+        fn sload(ptr: *anyopaque, addr: [20]u8, _: u256) anyerror!context.SlotRead {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const val: u256 = if (std.mem.eql(u8, &addr, &activation.ADDRESS)) 1 else self.slot_value;
+            return .{ .value = val, .original = val, .is_cold = false };
+        }
+        fn sstore(_: *anyopaque, _: [20]u8, _: u256, _: u256) anyerror!void {}
+        fn tload(_: *anyopaque, _: [20]u8, _: u256) anyerror!u256 {
+            return 0;
+        }
+        fn tstore(_: *anyopaque, _: [20]u8, _: u256, _: u256) anyerror!void {}
+        fn hasCode(_: *anyopaque, _: [20]u8) anyerror!context.AccountRead {
+            return .{ .has_code = false, .is_cold = false };
+        }
+        fn installMarker(_: *anyopaque, _: [20]u8, _: []const u8) anyerror!bool {
+            return false;
+        }
+        fn emitLog(_: *anyopaque, _: [20]u8, _: []const u256, _: []const u8) anyerror!void {}
+        fn createSnap(_: *anyopaque) anyerror!context.Snapshot {
+            return .{ .journal_id = 0, .db_depth = 0, .logs_len = 0, .refund = 0 };
+        }
+        fn revertSnap(_: *anyopaque, _: context.Snapshot) anyerror!void {}
+    };
+    var mock = MockHost{};
+    const cfg = Config{ .spec = .DENIM };
+
+    // 1. STATICCALL into PolicyRegistry.createPolicy must halt and consume all gas.
+    var create_in: [4 + 64]u8 = @splat(0);
+    create_in[0..4].* = context.keccak256("createPolicy(address,uint8)")[0..4].*;
+    create_in[4 + 31] = 0x11;
+    create_in[4 + 63] = 1;
+    const static_out = (try execute(&cfg, .{
+        .kind = .staticcall,
+        .address = policy.ADDRESS,
+        .caller = @splat(0x22),
+        .origin = @splat(0x22),
+        .value = 0,
+        .is_static = true,
+        .gas_limit = 100_000,
+        .chain_id = 8453,
+        .timestamp = 1,
+        .input = &create_in,
+        .allocator = testing.allocator,
+        .host = mock.host(),
+    })).?;
+    defer if (static_out.output.len > 0) testing.allocator.free(static_out.output);
+    try testing.expectEqual(context.Status.halt, static_out.status);
+    try testing.expectEqual(@as(u64, 100_000), static_out.gas_used);
+
+    // 2. Non-existent composite TYPE_INTERSECT (type=3, index=1 -> id = (3<<56)|1) must return false.
+    var auth_in: [4 + 64]u8 = @splat(0);
+    auth_in[0..4].* = context.keccak256("isAuthorized(uint64,address)")[0..4].*;
+    const missing_intersect_id: u64 = (@as(u64, 3) << 56) | 1;
+    std.mem.writeInt(u64, auth_in[4 + 24 .. 4 + 32], missing_intersect_id, .big);
+    auth_in[4 + 63] = 0x33;
+    const auth_out = (try execute(&cfg, .{
+        .kind = .staticcall,
+        .address = policy.ADDRESS,
+        .caller = @splat(0x22),
+        .origin = @splat(0x22),
+        .value = 0,
+        .is_static = true,
+        .gas_limit = 100_000,
+        .chain_id = 8453,
+        .timestamp = 1,
+        .input = &auth_in,
+        .allocator = testing.allocator,
+        .host = mock.host(),
+    })).?;
+    defer if (auth_out.output.len > 0) testing.allocator.free(auth_out.output);
+    try testing.expectEqual(context.Status.success, auth_out.status);
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, auth_out.output[0..32], .big));
+
+    // 3. Storage bounds (> BYTES_LENGTH_MAX and corrupt short length > 31) revert cleanly, never crash.
+    var ctx = Context{
+        .host = mock.host(),
+        .spec = .DENIM,
+        .address = @splat(0x44),
+        .caller = @splat(0x22),
+        .origin = @splat(0x22),
+        .value = 0,
+        .is_static = false,
+        .gas_limit = 500_000,
+        .chain_id = 8453,
+        .timestamp = 1,
+        .allocator = testing.allocator,
+    };
+    defer ctx.deinit();
+    var oversized: [storage.BYTES_LENGTH_MAX + 1]u8 = @splat('a');
+    try testing.expectError(error.Revert, storage.store(&ctx, 1, &oversized));
+    try testing.expect(ctx.panicked());
+    mock.slot_value = 64; // even low byte 64 -> short string length 32 > 31 (corrupt)
+    try testing.expectError(error.Revert, storage.load(&ctx, 1));
+    try testing.expect(ctx.panicked());
+
+    // 4. Long revert payload (>256 bytes) is preserved in full without truncation.
+    var long_rev: [300]u8 = @splat(0xab);
+    long_rev[299] = 0xcd;
+    try testing.expectEqual(error.Revert, ctx.revert(&long_rev));
+    try testing.expectEqualSlices(u8, &long_rev, ctx.revertBuffer());
 }

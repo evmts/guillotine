@@ -60,6 +60,8 @@ pub fn chainSpec(comptime chain: HyperEvmChain, comptime spec: HlSpecId) ChainSp
         .enable_validator_withdrawals = false,
         .disabled_precompiles = &.{},
         .precompile_entries = hyper_precompiles.entries(spec),
+        // HyperEVM does not accept EIP-4844 blob transactions (zero blob schedule).
+        .blob_schedule = .{ .target = 0, .max = 0, .base_fee_update_fraction = 1 },
         // 1 s small blocks at 3M gas plus 30M big blocks for deployments: a moderate active
         // contract set dominated by DeFi routers reading HyperCore prices.
         .recommended_dispatch_entries = 8_192,

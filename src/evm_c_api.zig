@@ -424,6 +424,8 @@ pub const HandleBox = struct {
         chain_worldchain_sepolia: *chain_hosts.Vm(chain_hosts.Host(.worldchain_sepolia)),
         chain_xlayer: *chain_hosts.Vm(chain_hosts.Host(.xlayer)),
         chain_xlayer_testnet: *chain_hosts.Vm(chain_hosts.Host(.xlayer_testnet)),
+        chain_robinhood: *chain_hosts.Vm(chain_hosts.Host(.robinhood)),
+        chain_robinhood_testnet: *chain_hosts.Vm(chain_hosts.Host(.robinhood_testnet)),
 
         mainnet: *MainnetEvm,
         mainnet_with_tracer: *TracerEvm,

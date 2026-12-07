@@ -48,63 +48,31 @@ pub const GasSettlement = struct {
     caller_refund: u256,
 };
 
-/// Estimate the size of a transaction envelope for Arbitrum L1 poster pricing.
-///
-/// This LZ77 heuristic uses a 4 KiB window. Its error relative to Nitro's Brotli
-/// compressor is unmeasured. Non-empty input yields between 1 and `data.len + 16`.
-pub fn estimateBrotli0Size(data: []const u8) u64 {
+/// Compress a transaction envelope with Arbitrum Nitro's Brotli encoder at `level` (0..=11).
+/// Empty input incurs zero poster bytes.
+pub fn brotliCompressedSize(allocator: std.mem.Allocator, data: []const u8, level: u32) !u64 {
     if (data.len == 0) return 0;
-    var compressed: u64 = 2; // Fixed framing allowance used by this heuristic
-    var pos: usize = 0;
-    while (pos < data.len) {
-        const match_len = findWindowMatch(data, pos);
-        if (match_len >= 4) {
-            compressed += 3; // back-reference token (length + distance)
-            pos += match_len;
-        } else {
-            compressed += 1;
-            pos += 1;
-        }
-    }
-    const out = @min(compressed, @as(u64, @intCast(data.len)) + 16);
-    invariant.assert(
-        out >= 1 and out <= @as(u64, @intCast(data.len)) + 16,
-        "estimateBrotli0Size: output outside [1, data.len + 16]",
-    );
-    return out;
+    const len = try @import("nitro_brotli").compressedSize(allocator, data, level);
+    invariant.assert(len >= 1, "brotliCompressedSize: non-empty input yielded 0 bytes");
+    return @intCast(len);
 }
 
-fn findWindowMatch(data: []const u8, pos: usize) usize {
-    if (pos + 4 > data.len) return 0;
-    const window_start = if (pos > 4096) pos - 4096 else 0;
-    const max_len = @min(@as(usize, 258), data.len - pos);
-    var best: usize = 0;
-    var cursor = pos;
-    var steps: usize = 0;
-    while (cursor > window_start and steps < 256) : (steps += 1) {
-        cursor -= 1;
-        if (data[cursor] != data[pos] or data[cursor + 1] != data[pos + 1]) continue;
-        var len: usize = 2;
-        while (len < max_len and data[cursor + len] == data[pos + len]) : (len += 1) {}
-        if (len > best) {
-            best = len;
-            if (best >= 64) break;
-        }
-    }
-    return best;
+/// Compress a transaction envelope with Arbitrum Nitro's level-0 fast Brotli encoder.
+pub fn brotli0Size(allocator: std.mem.Allocator, data: []const u8) !u64 {
+    return brotliCompressedSize(allocator, data, 0);
 }
 
-/// Arbitrum L1 poster data units for a transaction envelope: `compressed_bytes * 16`
-/// (compare Nitro's `getPosterUnitsWithoutCache`). An empty envelope incurs none.
-pub fn estimatePosterDataUnits(envelope: []const u8) u64 {
+/// Arbitrum L1 poster data units for a transaction envelope: `brotli_compressed_bytes * 16`
+/// (matching Nitro's `getPosterUnitsWithoutCache`). An empty envelope incurs none.
+pub fn posterDataUnits(allocator: std.mem.Allocator, envelope: []const u8, level: u32) !u64 {
     if (envelope.len == 0) return 0;
-    return estimateBrotli0Size(envelope) *| L1_GAS_PER_POSTER_BYTE;
+    return (try brotliCompressedSize(allocator, envelope, level)) *| L1_GAS_PER_POSTER_BYTE;
 }
 
 /// Calculate the L1 poster fee in wei for `envelope` under current `arbos` pricing.
-pub fn calculateL1PosterFeeWei(arbos: *const ArbOsState, envelope: []const u8) u256 {
+pub fn calculateL1PosterFeeWei(arbos: *const ArbOsState, envelope: []const u8) !u256 {
     if (envelope.len == 0) return 0;
-    const units = estimatePosterDataUnits(envelope);
+    const units = try posterDataUnits(arbos.allocator, envelope, arbos.brotli_compression_level);
     const base = @as(u256, units) *| arbos.l1_base_fee_estimate;
     const reward = @as(u256, units) *| @as(u256, arbos.l1_reward_rate);
     return base +| reward;
@@ -158,8 +126,8 @@ pub fn validateGasLimit(
     is_create: bool,
     gas_limit: u64,
     charge_l1_poster: bool,
-) GasError!struct { l1_poster_gas: u64, l1_poster_fee_wei: u256, l2_intrinsic: u64, execution_gas: u64 } {
-    const l1_fee = if (charge_l1_poster) calculateL1PosterFeeWei(arbos, envelope) else 0;
+) !struct { l1_poster_gas: u64, l1_poster_fee_wei: u256, l2_intrinsic: u64, execution_gas: u64 } {
+    const l1_fee = if (charge_l1_poster) try calculateL1PosterFeeWei(arbos, envelope) else 0;
     const poster_gas = if (charge_l1_poster) l1PosterGas(l1_fee, @max(arbos.l2_base_fee, arbos.min_l2_base_fee)) else 0;
     if (poster_gas > gas_limit) return error.GasLimitBelowPosterGas;
     const intrinsic = l2IntrinsicGas(input, is_create);
@@ -189,9 +157,22 @@ pub fn settle(
     effective_price: u256,
     l2_base_fee: u256,
 ) GasError!GasSettlement {
+    return settleWithFloor(gas_limit, l1_poster_gas, l2_gas_used_before_refund, refund_counter, 0, effective_price, l2_base_fee);
+}
+
+/// Settle 2D fees applying EIP-3529 refunds first and the EIP-7623 calldata floor afterwards.
+pub fn settleWithFloor(
+    gas_limit: u64,
+    l1_poster_gas: u64,
+    l2_gas_used_before_refund: u64,
+    refund_counter: u64,
+    floor_gas: u64,
+    effective_price: u256,
+    l2_base_fee: u256,
+) GasError!GasSettlement {
     const l2_refund_cap = l2_gas_used_before_refund / EIP3529_REFUND_QUOTIENT;
     const l2_refund = @min(refund_counter, l2_refund_cap);
-    const l2_used = l2_gas_used_before_refund - l2_refund;
+    const l2_used = @max(l2_gas_used_before_refund - l2_refund, floor_gas);
     const total_used = std.math.add(u64, l1_poster_gas, l2_used) catch return error.GasUsedExceedsGasLimit;
     if (total_used > gas_limit) return error.GasUsedExceedsGasLimit;
 
@@ -300,18 +281,20 @@ pub fn updatePricingModel(arbos: *ArbOsState, time_passed: u64) void {
 
 const testing = std.testing;
 
-test "estimateBrotli0Size compresses repeated runs vs incompressible data" {
+test "brotli0Size uses real Nitro Brotli compression on repeated runs vs incompressible data" {
     const zeros: [256]u8 = @splat(0);
     var mixed: [256]u8 = undefined;
     for (&mixed, 0..) |*byte, i| {
         byte.* = @truncate((i * 73 + 19) ^ (i >> 2));
     }
-    const zero_est = estimateBrotli0Size(&zeros);
-    const mixed_est = estimateBrotli0Size(&mixed);
-    try testing.expect(zero_est > 0);
-    try testing.expect(zero_est < 40);
-    try testing.expect(mixed_est > zero_est * 4);
-    try testing.expectEqual(@as(u64, 0), estimateBrotli0Size(&.{}));
+    const zero_q0 = try brotli0Size(testing.allocator, &zeros);
+    const zero_q1 = try brotliCompressedSize(testing.allocator, &zeros, 1);
+    const mixed_q0 = try brotli0Size(testing.allocator, &mixed);
+    try testing.expect(zero_q0 > 0 and zero_q0 < 80);
+    try testing.expect(zero_q1 > 0 and zero_q1 < zero_q0);
+    try testing.expect(mixed_q0 > zero_q0 * 3);
+    try testing.expect(mixed_q0 >= mixed.len);
+    try testing.expectEqual(@as(u64, 0), try brotli0Size(testing.allocator, &.{}));
 }
 
 test "Arbitrum 2D fee settlement strictly conserves wei and excludes L1 gas from EIP-3529 refund" {

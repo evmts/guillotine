@@ -17,8 +17,6 @@ pub fn Host(comptime chain: evm.chains.registry.ChainId) type {
         host: native.Host,
         vm: Evm,
         bridge: frames.Bridge(Evm) = undefined,
-        context: arb.PrecompileContext = undefined,
-        overrides: [arb.precompiles.PRECOMPILE_ADDRESSES.len]evm.RuntimePrecompileOverride = undefined,
 
         pub fn init(allocator: std.mem.Allocator, database: *evm.Database, block: common.Block) !Self {
             const state = arb.ArbOsState.init(allocator, .{
@@ -60,16 +58,9 @@ pub fn Host(comptime chain: evm.chains.registry.ChainId) type {
             self.host.vm = .{ .ptr = &self.vm, .version = .arbos_40_callisto };
         }
 
-        pub fn prepareCall(self: *Self, caller: common.Address, value: u256) void {
-            self.bridge = .{ .instance = &self.vm, .origin = caller, .value = value };
-            self.context = .{
-                .arbos = &self.state,
-                .host = self.bridge.callbacks(),
-                .frame_provider = frames.Bridge(Evm).frame,
-                .frame_provider_ptr = &self.bridge,
-            };
-            self.overrides = arb.precompiles.buildRuntimeOverrides(evm.RuntimePrecompileOverride, &self.context);
-            self.vm.setPrecompileOverrides(&self.overrides);
+        pub fn prepareCall(self: *Self, _: common.Address, _: u256) void {
+            self.bridge = .{ .instance = &self.vm, .arbos = &self.state };
+            self.vm.setStatefulPrecompileDispatcher(self.bridge.dispatcher());
         }
 
         pub fn setBlock(self: *Self, block: common.Block) void {

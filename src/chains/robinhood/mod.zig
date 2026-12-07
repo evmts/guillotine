@@ -3,6 +3,9 @@ pub const hardforks = @import("hardforks.zig");
 pub const config = @import("config.zig");
 pub const fees = @import("fees.zig");
 pub const Network = hardforks.Network;
+pub const MAINNET_SPEC = config.MAINNET_SPEC;
+pub const TESTNET_SPEC = config.TESTNET_SPEC;
+pub const chainSpec = config.chainSpec;
 
 test "Robinhood Chain L1 parents" {
     const std = @import("std");

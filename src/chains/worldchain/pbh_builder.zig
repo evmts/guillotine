@@ -159,6 +159,13 @@ pub const BlockSpace = struct {
         return self.spent.keys();
     }
 
+    /// Roll back speculative nullifier insertions made for a transaction that failed to execute.
+    pub fn rollbackSpentTo(self: *BlockSpace, prev_count: usize) void {
+        if (prev_count < self.spent.count()) {
+            self.spent.shrinkRetainingCapacity(prev_count);
+        }
+    }
+
     /// Gas limit of the block's `spendNullifierHashes` transaction, or null when none is due.
     pub fn spendGasLimit(self: *const BlockSpace) ?u64 {
         if (self.spent.count() == 0) return null;

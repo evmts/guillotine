@@ -103,6 +103,8 @@ pub fn chainSpec(comptime chain: MonadChain, comptime rev: MonadRevision) ChainS
         .cold_account_access_cost = fees.coldAccountAccessCost(rev),
         .cold_sload_cost = fees.coldSloadCost(rev),
         .forbid_create_in_delegated = true,
+        // Monad does not accept EIP-4844 blob transactions (zero blob schedule).
+        .blob_schedule = .{ .target = 0, .max = 0, .base_fee_update_fraction = 1 },
         // 128 KiB contracts and 150M to 200M gas blocks every 400 ms: large schedules
         // and a broad set of hot contracts per block.
         .recommended_dispatch_entries = 16_384,

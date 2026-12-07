@@ -3,6 +3,7 @@
 pub const evm_profiles = @import("evm_profiles.zig");
 pub const tx_types = @import("tx_types.zig");
 pub const host_common = @import("host_common.zig");
+pub const op_host_common = @import("op_host_common.zig");
 pub const gnosis = @import("gnosis/host.zig");
 pub const cronos = @import("cronos/host.zig");
 pub const mantle = @import("mantle/host.zig");
@@ -32,6 +33,7 @@ test {
     _ = evm_profiles;
     _ = tx_types;
     _ = host_common;
+    _ = op_host_common;
     _ = mantle;
     _ = robinhood;
     _ = polygon;

@@ -134,11 +134,13 @@ pub fn isZero(account: [20]u8) bool {
 
 pub fn revertWords(context: *Context, selector: [4]u8, words: []const [32]u8) error{Revert} {
     invariant.assert(words.len <= 3, "b20_core.revertWords: words.len exceeds 3-word buffer");
-    var buffer: [4 + 32 * 3]u8 = undefined;
-    buffer[0..4].* = selector;
     const count: usize = @min(words.len, 3);
-    for (words[0..count], 0..) |item, index| buffer[4 + 32 * index ..][0..32].* = item;
-    return context.revert(buffer[0 .. 4 + 32 * count]);
+    context.inline_out[0..4].* = selector;
+    for (words[0..count], 0..) |item, index| context.inline_out[4 + 32 * index ..][0..32].* = item;
+    context.revert_in_dyn = false;
+    context.revert_len = 4 + 32 * count;
+    context.revert_custom = true;
+    return error.Revert;
 }
 
 pub fn balanceSlot(account: [20]u8) u256 {

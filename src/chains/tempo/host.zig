@@ -308,6 +308,8 @@ pub fn TempoHost(
             var settled = false;
             errdefer if (!settled) rollback(db, snap);
             const logs_len = vm.logs.items.len;
+            const touched_len = vm.consensus_touched.items.len;
+            const sd_mark = vm.self_destruct.checkpoint();
             var out = BatchResult{
                 .success = true,
                 .gas_left = execution_gas,
@@ -343,6 +345,8 @@ pub fn TempoHost(
             } else {
                 try db.revert_to_snapshot(snap);
                 vm.logs.shrinkRetainingCapacity(logs_len);
+                vm.consensus_touched.shrinkRetainingCapacity(touched_len);
+                vm.self_destruct.revert(sd_mark);
                 out.created_address = null;
             }
             return out;

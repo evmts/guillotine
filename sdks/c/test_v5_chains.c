@@ -28,9 +28,10 @@ int main(void) {
     GuillotineChainInfo out;
     memset(&out, 0xa5, sizeof(out));
     GuillotineChainInfo saved = out;
-    assert(!guillotine_chain_info(4663, &out));
+    assert(!guillotine_chain_info(999999999, &out));
     assert(strstr(guillotine_get_last_error(), "registered"));
     assert(memcmp(&out, &saved, sizeof(out)) == 0);
+    assert(guillotine_chain_info(4663, &out) && out.chain_id == 4663);
     assert(!guillotine_chain_info_at(count, &out));
     assert(!guillotine_chain_info_at(SIZE_MAX, &out));
     assert(!guillotine_chain_info(1, NULL));
@@ -38,8 +39,9 @@ int main(void) {
     uint64_t id = 123;
     assert(!guillotine_chain_id_from_name(NULL, 1, &id));
     assert(!guillotine_chain_id_from_name(NULL, 0, &id));
-    assert(!guillotine_chain_id_from_name("robinhood", 9, &id));
+    assert(!guillotine_chain_id_from_name("unregistered-chain", 18, &id));
     assert(id == 123);
+    assert(guillotine_chain_id_from_name("robinhood", 9, &id) && id == 4663);
     assert(!guillotine_chain_id_from_name("ethereum", 8, NULL));
     assert(guillotine_chain_id_from_name("optimism", 8, &id) && id == 10);
     assert(guillotine_chain_id_from_name("op_mainnet", 10, &id) && id == 10);
@@ -64,7 +66,7 @@ int main(void) {
     block.timestamp = 1800000000;
     block.base_fee = 100;
     block.gas_limit = 60000000;
-    assert(guillotine_evm_create_for_chain(&block, 4663, NULL) == NULL);
+    assert(guillotine_evm_create_for_chain(&block, 999999999, NULL) == NULL);
     assert(strstr(guillotine_get_last_error(), "registered"));
     for (size_t which = 0; which < 2; ++which) {
         uint64_t chain = which ? 143 : 137;

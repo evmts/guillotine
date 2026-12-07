@@ -155,6 +155,7 @@ pub fn execute(host: anytype, info: fees.L1BlockInfo, spec: OpSpecId, tx: Transa
             error.DepositSystemTxPostRegolith => {
                 try host.setCaller(tx.sender, deposits.failedDeposit(before, parts));
                 host.commit(checkpoint);
+                if (comptime @hasDecl(@TypeOf(host.*), "checkFailure")) try host.checkFailure();
                 active = false;
                 return .{ .outcome = .halt, .gas_used = deposits.failedDepositGasUsed(spec, parts, tx.gas_limit) };
             },
@@ -168,14 +169,17 @@ pub fn execute(host: anytype, info: fees.L1BlockInfo, spec: OpSpecId, tx: Transa
             deposits.finalize(spec, parts, result.outcome, tx.gas_limit, result.gas_used);
         if (final.failed) {
             host.rollback(checkpoint);
+            if (comptime @hasDecl(@TypeOf(host.*), "checkFailure")) try host.checkFailure();
             active = false;
             const recovery = try host.checkpoint();
             errdefer host.rollback(recovery);
             try host.setCaller(tx.sender, deposits.failedDeposit(before, parts));
             host.commit(recovery);
+            if (comptime @hasDecl(@TypeOf(host.*), "checkFailure")) try host.checkFailure();
             return .{ .outcome = result.outcome, .gas_used = final.gas_used };
         }
         host.commit(checkpoint);
+        if (comptime @hasDecl(@TypeOf(host.*), "checkFailure")) try host.checkFailure();
         active = false;
         return .{ .outcome = result.outcome, .gas_used = final.gas_used };
     }
@@ -218,6 +222,7 @@ pub fn execute(host: anytype, info: fees.L1BlockInfo, spec: OpSpecId, tx: Transa
     try host.credit(constants.OPERATOR_FEE_VAULT_ADDRESS, settlement.operator_fee_vault);
     if (Effects != void) try host.finalize(&effects);
     host.commit(checkpoint);
+    if (comptime @hasDecl(@TypeOf(host.*), "checkFailure")) try host.checkFailure();
     active = false;
     return result;
 }

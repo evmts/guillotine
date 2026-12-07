@@ -1,12 +1,39 @@
 //! Immutable parameters from Robinhood's Nitro chain info files and genesis headers.
 const std = @import("std");
 const Address = @import("voltaire").Address;
+const chain_spec = @import("../chain_spec.zig");
 const Network = @import("hardforks.zig").Network;
 
 /// Sequencer block production target. Nitro pricing advances by elapsed header seconds.
 pub const TARGET_BLOCK_TIME_MS: u64 = 100;
 pub const MAX_CODE_SIZE: u32 = 98_304;
 pub const MAX_INIT_CODE_SIZE: u32 = 196_608;
+
+/// Canonical `ChainSpec` for Robinhood Orbit (`mainnet = 4663`, `testnet = 46630`).
+pub fn chainSpec(comptime network: Network) chain_spec.ChainSpec {
+    const built = chain_spec.ChainSpec{
+        .name = if (network == .mainnet) "robinhood" else "robinhood-testnet",
+        .chain_id = @backingInt(network),
+        .native_symbol = "ETH",
+        .family = .arbitrum_orbit,
+        .hardfork = .OSAKA,
+        .gas_accounting = .arbitrum_2d,
+        .block_gas_limit = 1 << 50,
+        .max_bytecode_size = MAX_CODE_SIZE,
+        .max_initcode_size = MAX_INIT_CODE_SIZE,
+        .block_time_ms = TARGET_BLOCK_TIME_MS,
+        .base_fee_sink = .burn,
+        .blob_schedule = .{ .target = 0, .max = 0, .base_fee_update_fraction = 1 },
+        .recommended_dispatch_entries = 16_384,
+        .recommended_dispatch_bytes = 512 * 1024 * 1024,
+        .recommended_jit_capacity = 8_192,
+    };
+    comptime built.validate();
+    return built;
+}
+
+pub const MAINNET_SPEC: chain_spec.ChainSpec = chainSpec(.mainnet);
+pub const TESTNET_SPEC: chain_spec.ChainSpec = chainSpec(.testnet);
 
 pub const Genesis = struct {
     hash: [32]u8,

@@ -102,12 +102,13 @@ pub fn baseFees(_: void, input: []const u8) anyerror!void {
 }
 
 pub fn arbitrumFees(_: void, input: []const u8) anyerror!void {
+    const allocator = fuzz_alloc.get();
     const model = arb.gas_model;
     const n = prefix(input);
     const price = 100_000_000;
     const l1_price = 1 + n % 1_000_000_000;
     const wire = input[0..@min(input.len, 256)];
-    const units = model.estimatePosterDataUnits(wire);
+    const units = try model.posterDataUnits(allocator, wire, 0);
     const fee = @as(u256, units) * l1_price;
     const poster = model.l1PosterGas(fee, price);
     const used = 21_000 + (n >> 16) % 100_000;

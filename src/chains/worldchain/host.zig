@@ -239,26 +239,41 @@ pub fn WorldChainHost(comptime chain: WorldChain, comptime spec: OpSpecId, compt
         }
 
         /// Reserve verified blockspace for a PBH transaction and record its nullifier hashes.
+        /// Also rejects any nullifier hash already spent on-chain in `PBHEntryPoint`.
         fn admitPbh(self: *Self, tx: Transaction, bundle: pbh.PbhTransaction) !void {
             const hashes = try self.allocator.alloc(u256, bundle.payload_count);
             defer self.allocator.free(hashes);
             try bundle.nullifierHashes(hashes);
+            for (hashes) |hash| {
+                if ((try self.nullifierSpentAt(hash)) != 0) return error.NullifierAlreadySpent;
+            }
+            const prev_spent = self.space.spent.count();
             switch (try self.space.admitPbh(self.allocator, tx.gas_limit, hashes)) {
                 .admitted => {},
-                .rejected => |reason| switch (reason) {
-                    .verified_gas_limit => return error.VerifiedGasLimitExceeded,
-                    .duplicate_nullifier => return error.DuplicateNullifierInBlock,
+                .rejected => |reason| {
+                    self.space.rollbackSpentTo(prev_spent);
+                    return switch (reason) {
+                        .verified_gas_limit => error.VerifiedGasLimitExceeded,
+                        .duplicate_nullifier => error.DuplicateNullifierInBlock,
+                    };
                 },
             }
         }
 
         /// Builder path (`execute_best_transactions`): skip a transaction that does not
         /// fit the block, give a valid PBH bundle verified blockspace, execute, then
-        /// reserve the gas its nullifier hashes cost to spend. A rejection is an error
-        /// and leaves state untouched.
+        /// reserve the gas its nullifier hashes cost to spend. A rejection or execution
+        /// error rolls back `space` and nullifiers so state and blockspace stay untouched.
         pub fn include(self: *Self, tx: Transaction) !Inclusion {
             const is_deposit = tx.deposit != null;
             if (!is_deposit and !self.space.fits(tx.gas_limit)) return error.BlockGasLimitExceeded;
+            const prev_spent = self.space.spent.count();
+            const prev_eff_limit = self.space.effective_gas_limit;
+            var space_committed = false;
+            errdefer if (!space_committed) {
+                self.space.rollbackSpentTo(prev_spent);
+                self.space.effective_gas_limit = prev_eff_limit;
+            };
             var payload_count: usize = 0;
             switch (try self.classify(tx)) {
                 .ordinary => {},
@@ -271,6 +286,7 @@ pub fn WorldChainHost(comptime chain: WorldChain, comptime spec: OpSpecId, compt
             errdefer receipt.deinit(self.allocator);
             if (payload_count != 0) try self.space.reserveSpendGas(payload_count);
             try self.space.commit(receipt.gas_used);
+            space_committed = true;
             return .{ .receipt = receipt, .is_pbh = payload_count != 0, .payload_count = payload_count };
         }
 

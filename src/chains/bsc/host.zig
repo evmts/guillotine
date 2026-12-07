@@ -97,8 +97,14 @@ pub fn BscHost(
             self.inner.setBlock(resolved);
         }
 
-        /// Execute a user transaction; its fee is credited to `SystemAddress`.
+        /// Execute a user transaction; its fee (including Cancun+ blob fee) is credited
+        /// to `SystemAddress`, enforcing the BEP-657 blob-eligible block interval from Mendel.
         pub fn execute(self: *Self, tx: Transaction) !ExecutionReceipt {
+            if (tx.kind == .eip4844) {
+                if (comptime bsc_spec.blobEligibleBlockInterval()) |interval| {
+                    if (self.inner.block.number % interval != 0) return error.BlobTxNotAllowedInBlock;
+                }
+            }
             return self.inner.execute(tx);
         }
 
@@ -125,6 +131,8 @@ pub fn BscHost(
             if (isEmptyAccount(drained)) try db.delete_account(system.bytes) else try db.set_account(system.bytes, drained);
             var payer = (try db.get_account(coinbase.bytes)) orelse Account.zero();
             payer.balance = std.math.add(u256, payer.balance, amount) catch return error.BalanceOverflow;
+            // Parlia increments the coinbase nonce when the system transaction starts (rolled back on failure).
+            payer.nonce = std.math.add(u64, payer.nonce, 1) catch return error.NonceOverflow;
             try db.set_account(coinbase.bytes, payer);
 
             const calldata = bsc.system_contracts.encodeDeposit(validator);
@@ -138,10 +146,6 @@ pub fn BscHost(
             defer receipt.deinit(self.inner.allocator);
             if (!receipt.success) return error.SystemTransactionFailed;
 
-            // Parlia increments the coinbase nonce once the system transaction is included.
-            var signer = (try db.get_account(coinbase.bytes)) orelse Account.zero();
-            signer.nonce = std.math.add(u64, signer.nonce, 1) catch return error.NonceOverflow;
-            try db.set_account(coinbase.bytes, signer);
             try db.commit_snapshot(snap);
             return .{ .amount = amount, .gas_used = receipt.gas_used };
         }

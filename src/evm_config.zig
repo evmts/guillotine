@@ -75,6 +75,7 @@ pub const StatefulSnapshot = struct {
     db_depth: usize,
     logs_len: usize,
     refund: u64,
+    stateful_mark: ?usize = null,
 };
 
 /// Host operations exposed to stateful native precompiles (e.g. Base Beryl+ precompiles).
@@ -119,6 +120,13 @@ pub const StatefulPrecompileDispatcher = struct {
     /// so the default leaves them alone; Monad rejects a delegation to `0x1000`.
     handles_delegated: bool = false,
     execute: *const fn (ctx: ?*anyopaque, call: StatefulPrecompileCall) anyerror!?StatefulPrecompileOutput,
+    /// Optional call-frame snapshot lifecycle hooks for stateful precompiles backed by
+    /// out-of-database state (e.g. Arbitrum `ArbOsState`). When set, `Evm` opens a
+    /// snapshot at every mutable call frame boundary and commits or reverts it in
+    /// lockstep with the EVM journal and database.
+    on_snapshot: ?*const fn (ctx: ?*anyopaque) anyerror!usize = null,
+    on_commit: ?*const fn (ctx: ?*anyopaque, mark: usize) void = null,
+    on_revert: ?*const fn (ctx: ?*anyopaque, mark: usize) void = null,
 };
 
 pub const EvmConfig = struct {

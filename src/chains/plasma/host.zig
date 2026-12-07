@@ -201,9 +201,12 @@ pub fn PlasmaHost(comptime chain: PlasmaChain, comptime profile: EvmProfile) typ
             const db = self.inner.database;
             const now = self.inner.block.timestamp;
             const max_fee = tx.fee.cap();
+            const effective_price = try tx.fee.effectiveGasPrice(self.inner.block.base_fee);
             try gt.validateQuote(cfg.limits, quote, now);
             const token_prepay = try gt.prepay(quote, tx.gas_limit, max_fee);
-            const reserved = std.math.mul(u256, @as(u256, tx.gas_limit), max_fee) catch return error.FeeOverflow;
+            // Prefund only `gas_limit * effective_price` (the exact upfront deduction) so
+            // `tx.sender` never observes inflated XPL balance from `(max_fee - effective_price)` mid-tx.
+            const upfront = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch return error.FeeOverflow;
             const sender_word = addressWord(tx.sender);
 
             const depth = db.snapshot_depth();
@@ -212,11 +215,19 @@ pub fn PlasmaHost(comptime chain: PlasmaChain, comptime profile: EvmProfile) typ
             const collector = addressWord(cfg.paymaster);
             const pull = abiCall(pm.SELECTOR_TRANSFER_FROM, 3, .{ sender_word, collector, token_prepay });
             try self.tokenCall(cfg, &pull);
-            moveBalance(db, cfg.paymaster, tx.sender, reserved) catch |err| switch (err) {
+            moveBalance(db, cfg.paymaster, tx.sender, upfront) catch |err| switch (err) {
                 error.InsufficientBalance => return error.PaymasterInsufficientBalance,
                 else => return err,
             };
-            var receipt = try self.inner.execute(tx);
+            var exec_tx = tx;
+            exec_tx.fee = switch (tx.fee) {
+                .legacy => .{ .legacy = effective_price },
+                .dynamic => |d| .{ .dynamic = .{
+                    .max_fee_per_gas = effective_price,
+                    .max_priority_fee_per_gas = @min(d.max_priority_fee_per_gas, effective_price),
+                } },
+            };
+            var receipt = try self.inner.execute(exec_tx);
             errdefer receipt.deinit(self.inner.allocator);
 
             const settlement = try gt.settle(
@@ -228,7 +239,7 @@ pub fn PlasmaHost(comptime chain: PlasmaChain, comptime profile: EvmProfile) typ
                 max_fee,
                 receipt.effective_gas_price,
             );
-            moveBalance(db, tx.sender, cfg.paymaster, reserved - settlement.xpl_spent) catch |err| switch (err) {
+            moveBalance(db, tx.sender, cfg.paymaster, upfront - settlement.xpl_spent) catch |err| switch (err) {
                 error.InsufficientBalance => return error.SenderSpentGasReserve,
                 else => return err,
             };
