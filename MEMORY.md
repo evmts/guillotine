@@ -1183,6 +1183,10 @@ Every single production Zig allocation, reallocation, container growth, OS virtu
 | `src/chains/xlayer/host.zig` | `XLayerReceipt.deinit` | `free:1` | [FUZZ] `test/fuzz/chains/xlayer_fuzz.zig`; [TEST] `src/chains/xlayer/host_e2e.zig`; [ARG] | Frees the caller-owned `self.output` slice via the matching `allocator` only when `self.output.len > 0` and resets `self.output = &.{}` for double-free safety. |
 
 | `lib/nitro-brotli/encoder.zig` | `compressedSize` | `alloc:1, free:1` | [TEST] `src/chains/robinhood/fees.zig`; [ARG] | Checks the output bound before allocating scratch. The caller’s allocator frees scratch on every exit. Brotli owns its internal allocations and destroys them with the encoder, including on compression failure. Only the byte count escapes. |
+| `src/shadow_verifier/main.zig` | `main` | `free:1, readFileAlloc:1` | [TEST](src/shadow_verifier/main.zig) | Input is bounded to 64 MiB and freed by defer; process Init owns the argument arena until exit. |
+| `src/shadow_verifier/main.zig` | `process` | `deinit:1, parseFromSlice:1` | [TEST](src/shadow_verifier/main.zig) | Each parsed row owns a JSON arena, released by defer before advancing or propagating any error. |
+| `src/shadow_verifier/runner.zig` | `production` | `deinit:3` | [TEST](src/shadow_verifier/runner.zig) | Database, EVM and call result have separate owners and reverse-order defers, including divergence exits. |
+| `src/shadow_verifier/runner.zig` | `run` | `alloc:1, create:1, destroy:1, free:1` | [TEST](src/shadow_verifier/runner.zig) | Witness bytes and workspace are disjoint owned allocations with immediate defers; oracle output stays borrowed until its deferred deinitPtr. |
 <!-- MEMORY_AUDIT_REGISTRY_END -->
 
 ---

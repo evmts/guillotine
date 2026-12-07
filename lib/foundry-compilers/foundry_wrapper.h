@@ -107,7 +107,7 @@ int32_t foundry_install_solc_version(const char *version_str,
 /**
  * Free a string allocated by Rust
  */
-void foundry_free_string(char *str);
+void foundry_free_string(char *s);
 
 /**
  * Free compilation result

@@ -1,0 +1,124 @@
+---
+title: Fault-proof guests and shadow verification
+description: RV32 witnessed-frame execution, three-engine replay, and the concrete host-op proof roadmap.
+---
+
+# Fault-proof guests and shadow verification
+
+The fault-proof guest executes the original `src/core/verified_evm.zig` kernel,
+including its Zean-lifted arithmetic and memory helpers. It adds a canonical frame
+witness and allocation-free host adapters. This is a frame execution component;
+it does not by itself establish Stage-2 rollup status or validate a rollup block.
+
+## Build and ABI
+
+```sh
+zig build fault-proof-riscv
+wc -c zig-out/bin/fault-proof-riscv
+zig build test-fault-proof
+```
+
+The stripped `riscv32-freestanding-none` ELF is **119,288 bytes** with Zig 0.17.1,
+ReleaseSmall, using RV32IM with the soft-float ABI. The target forces ReleaseSmall independently of the host build mode,
+and uses no JIT, threads, libc, filesystem, or operating-system calls. It imports
+only the kernel and Zig standard-library arithmetic/hash support. The earlier
+`c23a2689` size work concerns production dispatch and precompiles; this target
+avoids those subsystems altogether.
+
+The exported C ABI is:
+
+```c
+size_t fault_proof_workspace_size(void);
+size_t fault_proof_workspace_alignment(void);
+void fault_proof_execute(const uint8_t *witness, size_t length,
+                         struct Workspace *workspace, struct Result *result);
+```
+
+The same build installs `zig-out/lib/libfault-proof-riscv.a`, preserving public
+symbols for linking the C ABI into a platform runtime. The stripped ELF retains
+its execution entry address but no symbol-name lookup table.
+
+The embedding VM allocates aligned, disjoint buffers and invokes the entry as a
+function. This ELF does not install a platform boot sequence, syscall ABI, or
+preimage-oracle transport. `Result` is the extern layout in `guest.zig`; workspace
+is opaque. Memory capacity is 0xFFFFE0 bytes, stack capacity is 1024 words, gas is
+bounded at 538443775, code at 24576 bytes, and persistent slots at 1024.
+
+## Witness and claims
+
+`src/fault_proof/witness.zig` defines GFPW v1: big-endian gas and environment,
+code/calldata lengths, block/blob hashes, and strictly sorted 32-byte storage
+key/value pairs. All slots begin cold; transient storage begins empty. Missing
+persistent keys or in-range historical block hashes reject rather than inventing
+zero state. The entire witness is the preimage of `witness_hash`.
+
+A successful evaluation binds the witness hash, success, remaining gas, refund,
+output hash, ordered log commitment and storage-diff hash into a Keccak claim.
+Rejected evaluations carry an all-zero claim and a rejection status. RETURN and
+REVERT output borrows workspace memory. Failed frames retain no writes or logs.
+
+The embedding verifier must authenticate the witness against its agreed input
+commitment and validate account/storage proofs against the agreed pre-state root.
+A self-consistent witness hash is not evidence that its state is canonical.
+The 25 environment, keccak, storage and log adapters are concrete Zig code with
+tests; they are **not** covered by the kernel's Zean refinement theorem.
+
+Cannon/Kona integrations need their specific machine/boot and oracle adapters;
+Arbitrum BoLD needs its machine and challenge protocol adapter; SP1, Jolt and
+LeanVM need their own guest runtime, input/output commitments and proving harness.
+No drop-in binary compatibility with those systems is claimed.
+
+## Shadow appliance
+
+```sh
+zig build shadow-verify test-shadow-verify
+printf '%s\n' '{"code":[96,7,96,35,1,95,82,96,32,95,243],"gas":100000}' > frames.jsonl
+zig-out/bin/shadow-verify frames.jsonl
+```
+
+Each JSON/JSONL row is an independent frame. `code` and `calldata` are byte arrays;
+`gas` is frame gas. Optional `slots` contains objects with 32-byte `key` and `value`
+arrays, and `block_hashes` contains newest-first hashes. Caller/origin are repeated
+0x11 bytes, contract is repeated 0x22, chain ID and block number are 1, block gas
+limit is 1000000000, and value, fees and other block fields are zero.
+
+The runner executes MainnetEvm, MinimalEvm and the witnessed verified kernel on
+separate state. It requires exact success/output parity, exact gas after explicitly
+accounting for intrinsic calldata gas, refund caps and the EIP-7623 floor, matching
+ordered log commitments, and matching witnessed persistent-state diffs. The
+MinimalEvm log transcript is restored with its state checkpoints. No tolerance is
+applied. Unsupported account reads/subcalls, missing witness data, parse errors,
+empty input and divergences fail closed with nonzero exit status.
+
+A divergence emits JSON naming the engine and field, plus the verified kernel's
+last executed PC/opcode and complete pre-instruction stack, bottom first. This
+snapshot is exact for that instruction; it does not identify the optimized
+engine's first divergent instruction. An injected-divergence regression checks
+both the structured report and the error return.
+
+Current boundaries: execution is serial fixture replay; there is no RPC ingestion,
+shared state between rows, account/subcall witness schema, sequencer service, or
+full block transaction validation. These require further implementation before
+this can act as a general-purpose live sequencer appliance.
+
+## Lifting the 37 host opcodes
+
+The existing `verify/lean/GuillotineEthLib/AUDIT.md` partitions the remaining
+assume-guarantee host contract into six categories:
+
+| Category | Count | Concrete next proof work |
+| --- | ---: | --- |
+| Environment | 15 | Lift fixed-width environment reads, range-checked BLOCKHASH/BLOBHASH selection, gas and stack effects. Prove witness completeness separately from execution. |
+| Keccak | 1 | Prove memory expansion and transcript slicing; connect the hash implementation to an explicit Keccak specification rather than assuming digest correctness. |
+| Account reads | 5 | Add authenticated account/code witnesses and EIP-2929 warmth; lift BALANCE, EXTCODE*, SELFBALANCE and absence semantics. |
+| Storage | 4 | Lift slot lookup, cold/warm tracking, EIP-2200/2929/3529 charging/refunds, transient storage and rollback. |
+| Logs | 5 | Lift topic ordering, memory ranges, gas, static-context rejection and rollback; prove the commitment encodes the receipt log sequence. |
+| Calls/create/selfdestruct | 7 | Lift frame setup, gas forwarding/stipends, depth/balance checks, creation/code deposit, journaling and EIP-6780 lifecycle rules. |
+
+For each category: first add negative and differential vectors, capture fresh
+Zig 0.17.1 AIR with Zean, prove the corresponding local EthLib host contract, then
+replace that assumption in HostComposition/MessageRefinement. Register every new
+module in the axiom audit and pass the pure-kernel and 23-linter gates. Finally
+connect witness authentication, full transaction processing, block state roots and
+platform machine semantics to the frame proof. Backend code generation and
+platform runtime correctness remain explicit trust boundaries.

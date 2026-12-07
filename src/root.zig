@@ -53,6 +53,7 @@ pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
 pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
 pub const layer2 = @import("layer2/mod.zig");
 pub const chains = @import("chains/mod.zig");
+pub const verified_evm_memory = @import("core/verified_evm_mem.zig");
 pub const verified_evm = @import("core/verified_evm.zig");
 
 // Build-configured EVM: `zig build -Devm-hardfork=... -Devm-enable-fusion=...`
@@ -420,4 +421,8 @@ test {
     _ = @import("frame/frame_tx_state.zig");
     _ = @import("jit/evm_bridge.zig");
     _ = @import("pq_precompiles.zig");
+}
+
+test {
+    _ = @import("tracer/minimal_logs.zig");
 }
