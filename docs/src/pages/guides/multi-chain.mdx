@@ -20,7 +20,53 @@ exe.root_module.addImport("voltaire", guillotine.module("voltaire"));
 
 `evm.chains` exposes pure comptime consensus modules (`chain_spec`, `registry`, `tx_types`, `polygon`). The `chains` package module additionally exports `evm_profiles` (`buildEvmConfig`, `EvmFor`), `host_common.ChainHost`, and concrete chain hosts such as `PolygonHost`.
 
-## Core building blocks
+## Native registry discovery
+
+The C ABI exposes `registry.ChainId.ALL` through `guillotine_chain_count`,
+`guillotine_chain_info`, `guillotine_chain_info_at`, and
+`guillotine_chain_id_from_name`. Enumerate the loaded library instead of assuming
+a fixed count. The registry currently contains 35 mainnet and testnet entries.
+Robinhood (`4663`) is absent; lookup fails with an error until it is registered.
+
+Both TypeScript backends expose the same metadata:
+
+```typescript
+import { listChains, getChainInfo } from '@tevm/guillotine'
+
+const chains = await listChains()
+const polygon = await getChainInfo('polygon')
+const base = await getChainInfo(8453n)
+```
+
+Names use canonical registry slugs. `optimism` and `op_mainnet` resolve to
+`op-mainnet`; `arbitrum` resolves to `arbitrum-one`. Metadata describes the
+registered chain tip, including code limits, fee routing, and gas accounting.
+Select native execution with `GuillotineEvm.create(blockInfo, { chain: 'polygon' })`
+or a registered bigint ID such as `137n`. C callers use
+`guillotine_evm_create_for_chain`. The existing `blockInfo.chainId` field on a
+legacy handle still controls only CHAINID.
+
+Chain handles retain concrete hosts: Polygon routes base fees to BurntContract,
+Monad bills the gas limit up front, and OP/Base hosts debit L1 data and operator
+fees and credit their fee vaults. ChainSpec code limits, hardforks, and disabled
+precompiles apply to message calls as well as transactions.
+
+Use `executeChainTx(params, metadata)` / `guillotine_execute_chain_tx` for
+transactions. Every normal L2 transaction requires its authenticated wire envelope;
+missing bytes produce an error before execution. OP metadata can supply L1 fee
+attributes, or the host reads initialized L1Block storage. Mantle uses its own
+oracle storage and Arbitrum uses explicit L1 pricing context. Zero metadata is a
+normal user transaction on L1/sidechains. Deposits require authenticated deposit
+envelopes and source/mint context. Input bytes are borrowed only for the call.
+
+The API pins registry tip forks; headers must satisfy the selected host's rules.
+It does not infer historical forks. Tempo's type-0x76 batch transactions need a
+richer transaction shape and fail explicitly at this boundary; discovery,
+creation, calls and simulation are supported. Nondefault tier combinations and
+Ethereum parallel block execution are rejected for chain handles. See
+[Bindings](/guides/bindings) for layouts, ownership and error handling.
+
+## Chain specifications and profiles
 
 | Component | File | Role |
 | --- | --- | --- |

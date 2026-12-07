@@ -88,6 +88,10 @@ pub fn FlareHost(comptime fork: flare.Fork, comptime profile: common.EvmProfile)
             self.p_chain_height = null;
         }
 
+        pub fn attachPrecompiles(self: *Self) void {
+            self.inner.setStatefulPrecompileDispatcher(.{ .context = self, .execute = dispatch });
+        }
+
         fn dispatch(ptr: ?*anyopaque, call: evm.StatefulPrecompileCall) anyerror!?evm.StatefulPrecompileOutput {
             const self: *Self = @ptrCast(@alignCast(ptr orelse return error.MissingContext));
             return self.native(call) catch |err| {

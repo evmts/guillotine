@@ -87,6 +87,9 @@ pub const Host = struct {
     logs: std.ArrayList(Log) = .empty,
     /// The EVM, created by the first message call and reused by later ones.
     vm: frames.VmSlot = .{},
+    /// Borrowed from the EVM until the next execution.
+    frame_output: []const u8 = &.{},
+    frame_created: ?Address = null,
     /// Run a plain value transfer to a codeless account without an EVM frame. Both
     /// settings give the same state and gas; tests turn it off to prove that.
     plain_transfers: bool = true,
@@ -122,6 +125,8 @@ pub const Host = struct {
     /// Execute one transaction, then every retry it scheduled. An error leaves
     /// `database` and `arbos` as they were before the failing transaction or retry.
     pub fn execute(self: *Host, tx: Transaction) !Result {
+        self.frame_output = &.{};
+        self.frame_created = null;
         self.clearLogs();
         errdefer self.arbos.scheduled_redeems.clearRetainingCapacity();
         var result = try self.atomic(.{ .tx = tx });

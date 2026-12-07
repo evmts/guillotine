@@ -126,6 +126,7 @@ pub fn build(b: *std.Build) void {
     shared_lib_mod.addImport("evm", modules.evm_mod);
     shared_lib_mod.addImport("voltaire", modules.primitives_mod);
     shared_lib_mod.addImport("crypto", modules.crypto_mod);
+    shared_lib_mod.addImport("precompiles", modules.precompiles_mod);
     shared_lib_mod.addImport("build_options", options_mod);
     if (llvm_link) |link| link.apply(shared_lib_mod);
 
@@ -352,6 +353,7 @@ pub fn build(b: *std.Build) void {
     c_abi_test_mod.addImport("evm", modules.evm_mod);
     c_abi_test_mod.addImport("voltaire", modules.primitives_mod);
     c_abi_test_mod.addImport("crypto", modules.crypto_mod);
+    c_abi_test_mod.addImport("precompiles", modules.precompiles_mod);
     c_abi_test_mod.addImport("build_options", options_mod);
     if (llvm_link) |link| link.apply(c_abi_test_mod);
     c_abi_test_mod.link_libc = true;

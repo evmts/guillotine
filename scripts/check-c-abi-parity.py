@@ -28,6 +28,7 @@ HEADER_GROUPS: Sequence[Tuple[str, Sequence[str], str]] = (
         (
             "src/evm_c_api.zig",
             "src/evm_c_api_block.zig",
+            "src/evm_c_api_chains.zig",
             "src/bytecode/bytecode_c.zig",
         ),
         "sdks/c/include/guillotine.h",

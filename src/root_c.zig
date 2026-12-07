@@ -7,4 +7,9 @@ comptime {
 }
 test "maintained C ABI declarations" {
     std.testing.refAllDecls(api);
+    std.testing.refAllDecls(api.chains_api);
+    _ = @import("evm_c_api_chain_hosts.zig");
+    _ = @import("evm_c_api_chain_execution.zig");
+    _ = @import("evm_c_api_base_host.zig");
+    _ = @import("evm_c_api_arb_host.zig");
 }

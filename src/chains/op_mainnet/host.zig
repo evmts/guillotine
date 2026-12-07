@@ -72,6 +72,9 @@ pub const Receipt = struct {
     gas_used: u64,
     /// `Settlement.ZERO` for a deposit.
     settlement: fees.Settlement,
+    /// Borrowed from the EVM until its next execution.
+    output: []const u8 = &.{},
+    created_address: ?Address = null,
 };
 
 const Validated = struct {
@@ -120,6 +123,8 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
         block: Block,
         vm: EvmType,
         usage: BlockUsage = .{},
+        frame_output: []const u8 = &.{},
+        frame_created: ?Address = null,
         /// Run a plain transfer or ETH deposit to a codeless account without an EVM
         /// frame. Both settings give the same state and gas; tests turn it off to prove that.
         plain_transfers: bool = true,
@@ -202,6 +207,8 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
 
         /// Execute one deposit or user transaction under `info`.
         pub fn execute(self: *Self, info: L1BlockInfo, tx: Transaction) !Receipt {
+            self.frame_output = &.{};
+            self.frame_created = null;
             const footprint = try self.reserveBlockSpace(info, tx);
             const result = try executor.execute(self, info, op_spec, tx, self.block.coinbase);
             self.usage.gas_used += result.gas_used;
@@ -223,6 +230,8 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
                 .outcome = result.outcome,
                 .gas_used = result.gas_used,
                 .settlement = settlement,
+                .output = self.frame_output,
+                .created_address = self.frame_created,
             };
         }
 
@@ -432,6 +441,8 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
             var result = (try self.plainTransferFrame(tx, gas)) orelse
                 try self.runMessage(tx, gas, &authorization_refund);
             defer if (result.trace) |*trace| trace.deinit();
+            self.frame_output = result.output;
+            self.frame_created = result.created_address;
             effects.succeeded = result.success;
             try self.vm.touchForPruning(self.block.coinbase);
 

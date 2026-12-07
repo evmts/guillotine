@@ -362,3 +362,58 @@ test('Node.js native Node-API addon E2E: CREATE/CREATE2, DELEGATECALL, STATICCAL
 	evm.dispose()
 	await assert.rejects(() => evm.getBalance(alice), { type: 'VMNotInitialized' })
 })
+
+test('Node-API enumerates and resolves the native chain registry', async () => {
+	const { listChains, getChainInfo } = await import('../dist/index.js')
+	const evm = await GuillotineEvm.create({ chainId: (1n << 64n) - 1n })
+	try {
+		assert.equal(await evm.getChainId(), (1n << 64n) - 1n)
+	} finally {
+		evm.dispose()
+	}
+	const chains = await listChains()
+	assert.ok(chains.length > 0)
+	assert.equal(new Set(chains.map((chain) => chain.chainId)).size, chains.length)
+	for (const chain of chains) {
+		assert.deepEqual(await getChainInfo(chain.name), chain)
+		assert.deepEqual(await getChainInfo(chain.chainId), chain)
+	}
+	assert.equal((await getChainInfo('optimism')).chainId, 10n)
+	assert.equal((await getChainInfo('arbitrum')).chainId, 42161n)
+	await assert.rejects(getChainInfo(4663n), /registered/)
+	await assert.rejects(getChainInfo('robinhood'), /registered/)
+	await assert.rejects(getChainInfo(1n << 64n), /uint64/)
+})
+
+test('Node-API chain hosts route Polygon fees, bill Monad upfront, and reject unknown chains', async () => {
+	for (const chain of ['polygon', 'monad']) {
+		const vm = await GuillotineEvm.create({ number: 90_000_000n, timestamp: 1_800_000_000n, baseFee: 100n, gasLimit: 60_000_000n }, { chain })
+		try {
+			await vm.setBalance(alice, U256.fromBigInt(1n << 32n))
+			const result = await vm.executeChainTx({ from: alice, to: target, gasLimit: 50_000n, gasPrice: U256.fromBigInt(100n) })
+			assert.equal(result.success, true)
+			assert.equal((await vm.getBalance(alice)).toBigInt(), (1n << 32n) - (chain === 'monad' ? 50_000n : 21_000n) * 100n)
+		} finally { vm.dispose() }
+	}
+	await assert.rejects(GuillotineEvm.create({}, { chain: 4663n }), /registered/)
+})
+
+test('Node-API Base metadata reaches L1 and operator fee settlement', async () => {
+	const from = Address.fromHex('0x7e5f4552091a69125d5dfcb7b8c2659029395bdf')
+	const to = Address.fromHex('0x00000000000000000000000000000000000000c2')
+	const vault = Address.fromHex('0x4200000000000000000000000000000000000011')
+	const vm = await GuillotineEvm.create({ number: 90_000_000n, timestamp: 1_800_000_000n, baseFee: 100n, coinbase: vault }, { chain: 'base' })
+	try {
+		await vm.setBalance(from, U256.fromBigInt(10_000_000_000n))
+		const tx = { from, to, gasLimit: 50_000n, gasPrice: U256.fromBigInt(103n) }
+		await assert.rejects(vm.executeChainTx(tx), /MissingTxEnvelope/)
+		const result = await vm.executeChainTx(tx, {
+			txEnvelope: new Uint8Array(Buffer.from('f861806782c3509400000000000000000000000000000000000000c2808082422da079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798a02bf141f48f6d392a50eb4279be11e99106a2d4474b911c930731f8964667fd6e', 'hex')),
+			hasL1Context: true, l1BaseFee: 1000n, l1BaseFeeScalar: 1_000_000, operatorFeeConstant: 7n,
+		})
+		assert.equal(result.success, true)
+		assert.equal((await vm.getBalance(vault)).toBigInt(), 63_000n)
+		assert.ok((await vm.getBalance(Address.fromHex('0x420000000000000000000000000000000000001a'))).toBigInt() > 0n)
+		assert.equal((await vm.getBalance(Address.fromHex('0x420000000000000000000000000000000000001b'))).toBigInt(), 7n)
+	} finally { vm.dispose() }
+})

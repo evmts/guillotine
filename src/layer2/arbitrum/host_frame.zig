@@ -40,6 +40,7 @@ pub fn evmConfig(comptime version: ArbOsVersion) evm.EvmConfig {
         .eips = .{ .hardfork = version.toEthHardfork() },
         .block_gas_limit = EVM_GAS_CAPACITY,
         .precompile_overrides = arb.precompiles.staticOverrides(PrecompileOverride, version),
+        .stateful_precompile_addresses = &arb.precompiles.PRECOMPILE_ADDRESSES,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = false,
         .enable_validator_deposits = false,
@@ -48,7 +49,7 @@ pub fn evmConfig(comptime version: ArbOsVersion) evm.EvmConfig {
 }
 
 /// State access for ArbOS precompiles running inside `instance`.
-fn Bridge(comptime Evm: type) type {
+pub fn Bridge(comptime Evm: type) type {
     return struct {
         instance: *Evm,
         origin: Address,
@@ -60,7 +61,7 @@ fn Bridge(comptime Evm: type) type {
             return @ptrCast(@alignCast(ptr orelse return error.MissingArbitrumBridge));
         }
 
-        fn callbacks(self: *Self) arb.precompiles.HostCallbacks {
+        pub fn callbacks(self: *Self) arb.precompiles.HostCallbacks {
             return .{
                 .ptr = self,
                 .get_balance = getBalance,
@@ -73,7 +74,7 @@ fn Bridge(comptime Evm: type) type {
 
         /// Depth 0 is the transaction's own call: its caller and value are the
         /// transaction's. Deeper, `Evm` exposes only the calling frame's caller.
-        fn frame(ptr: ?*anyopaque) CallFrameInfo {
+        pub fn frame(ptr: ?*anyopaque) CallFrameInfo {
             const self: *Self = @ptrCast(@alignCast(ptr orelse return .{ .is_static = true, .caller_known = false }));
             const depth = self.instance.depth;
             if (depth == 0) return .{ .caller = self.origin, .origin = self.origin, .value = self.value };
@@ -312,6 +313,8 @@ fn runFrame(host: *Host, comptime Evm: type, instance: *Evm, call: FrameCall, ex
     errdefer if (!arbos_settled) arbos.rollback(arbos_mark);
     var result = try op_host.innerCallOnFrameStack(host.allocator, Evm, instance, params);
     defer if (result.trace) |*trace| trace.deinit();
+    host.frame_output = result.output;
+    host.frame_created = result.created_address;
     if (instance.host_failure) |err| return err;
     if (host.database.snapshot_depth() != depth) return error.FrameSnapshotImbalance;
     if (result.gas_left > execution_gas) return error.GasAccountingMismatch;

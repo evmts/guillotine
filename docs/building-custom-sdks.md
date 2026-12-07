@@ -16,7 +16,7 @@ to your language before you ship a binding.
 | Interface | Source of truth | Use |
 | --- | --- | --- |
 | Zig | `src/root.zig`, `src/evm.zig` | Import the EVM directly and configure it at compile time (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`). |
-| C ABI v4 | `src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `sdks/c/include/guillotine.h` | Embed the EVM from any language with a C FFI (external host callbacks, `execute_tx`, v3 setters, execution tiers, Block-STM parallel blocks). |
+| C ABI v5 | `src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `sdks/c/include/guillotine.h` | Embed the EVM from any language with a C FFI (external host callbacks, `execute_tx`, v3 setters, execution tiers, Block-STM parallel blocks). |
 | EVMC ABI v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Drop-in EVMC v12 shared library (`evmc_create_guillotine`). |
 | TypeScript | `sdks/typescript` (`@tevm/guillotine`) | Node.js ≥ 20 (zero-`node-gyp` Node-API `guillotine.node`) & Bun ≥ 1.1 (Node-API & Bun FFI over `libguillotine_ffi`). |
 
@@ -30,7 +30,7 @@ to your language before you ship a binding.
 Run from the repository root with the Zig version pinned in `build.zig.zon`:
 
 ```sh
-zig build shared -Doptimize=ReleaseFast   # shared C ABI v4 library
+zig build shared -Doptimize=ReleaseFast   # shared C ABI v5 library
 zig build evmc   -Doptimize=ReleaseFast   # EVMC ABI v12 shared library
 zig build napi   -Doptimize=ReleaseFast   # Node-API addon (guillotine.node)
 zig build static -Doptimize=ReleaseFast   # static archive
@@ -38,7 +38,7 @@ zig build static -Doptimize=ReleaseFast   # static archive
 
 | Artifact | macOS | Linux |
 | --- | --- | --- |
-| Shared (C ABI v4) | `zig-out/lib/libguillotine_ffi.dylib` | `zig-out/lib/libguillotine_ffi.so` |
+| Shared (C ABI v5) | `zig-out/lib/libguillotine_ffi.dylib` | `zig-out/lib/libguillotine_ffi.so` |
 | EVMC v12 | `zig-out/lib/libguillotine_evmc.dylib` | `zig-out/lib/libguillotine_evmc.so` |
 | Node-API | `zig-out/lib/guillotine.node` | `zig-out/lib/guillotine.node` |
 | Static | `zig-out/lib/libguillotine_ffi_static.a` | `zig-out/lib/libguillotine_ffi_static.a` |
@@ -61,9 +61,35 @@ nm -D --defined-only zig-out/lib/libguillotine_ffi.so | grep -E ' (guillotine|ev
 
 ## Exported functions
 
-This is the complete list of all 59 `export fn` declarations in
-`src/evm_c_api.zig` (C ABI v1 through v4), matching `sdks/c/include/guillotine.h`.
-No other symbols are part of `libguillotine_ffi`.
+The header `sdks/c/include/guillotine.h` declares the complete C ABI v1–v5.
+The parity gate verifies its 73 exports across the core, block, chain, and
+bytecode modules. The additive v5 functions are implemented in
+`src/evm_c_api_chains.zig`.
+
+### Multi-chain registry and execution (v5)
+
+| Function | Returns | Notes |
+| --- | --- | --- |
+| `guillotine_chain_count()` | `size_t` | Number of registered chains, including testnets. |
+| `guillotine_chain_info(id, out)` | `bool` | Copies tip metadata into caller-owned `GuillotineChainInfo`. |
+| `guillotine_chain_info_at(index, out)` | `bool` | Enumerates metadata; persist IDs rather than indices. |
+| `guillotine_chain_id_from_name(name, len, out)` | `bool` | Resolves canonical names and supported aliases. |
+| `guillotine_get_chain_id(handle, out)` | `bool` | Reads the full current uint64 chain ID, including legacy handles. |
+| `guillotine_evm_create_for_chain(block, id, options)` | `EvmHandle*` or NULL | Creates the registered chain's concrete host; unknown IDs fail. |
+| `guillotine_execute_chain_tx(handle, params, meta)` | `EvmResult*` or NULL | Executes with chain fee settlement and optional `GuillotineChainTxMeta`. Free the result normally. |
+
+On 64-bit targets, `GuillotineChainInfo` is 96 bytes and
+`GuillotineChainTxMeta` is 280 bytes. Metadata names are inline; queries allocate
+nothing and leave output unchanged on failure. Transaction metadata and envelope
+bytes are borrowed for the call. Chain handles use tip rules, fusion and cold
+Tier 0 with JIT disabled; they cannot change chain ID or use Block-STM execution.
+Handles start with empty state; load predeploy code and storage through the
+state setters (including BaseTime on Base). Creation does not apply historical
+fork transitions. OP Stack and Arbitrum user transactions require signed
+envelope bytes and L1 context. Tempo transactions require type-76 batch metadata that this ABI does
+not yet expose and return an explicit error. See the
+[multi-chain binding guide](src/pages/guides/bindings.mdx) for host-specific
+requirements and the TypeScript API.
 
 ### Lifecycle and handles (v1–v2)
 
@@ -141,7 +167,7 @@ caller buffers on entry; failing setters leave prior values intact):
 | `guillotine_set_authorization_list(h, const AuthorizationFFI*, size_t count)` | `bool` | EIP-7702 authorization tuples (`tx_type == 4`, `call`, `simulate` on Prague+). |
 | `guillotine_set_trace_limits(h, uint64_t max_steps, uint64_t max_bytes)` | `bool` | Bounds `structLogs` capture on tracing handles (`GUILLOTINE_TRACE_UNLIMITED` removes a bound; defaults 1,000,000 steps / 256 MiB). |
 
-### Execution tiers and deterministic parallel blocks (C ABI v4)
+### Execution tiers and deterministic parallel blocks (C ABI v5)
 
 | Function | Returns | Notes |
 | --- | --- | --- |
@@ -259,7 +285,7 @@ asserts the sizes of `BlockInfoFFI`, `CallParams`, `EvmResult`, and
 Bytecode structs: `CBytecodeAnalysis` is 80 bytes, `CFusionInfo` 48,
 `CAdvancedFusion` 56, `COpcodeInfo` 4 (align 2).
 
-C ABI v4 block structs (comptime-pinned in `src/evm_c_api_block.zig`):
+C ABI v5 block structs (comptime-pinned in `src/evm_c_api_block.zig`):
 `GuillotineBlockTx` is 288 bytes (`authorizations_len` at offset 280),
 `GuillotineBlockTxResult` is 80 bytes (`has_created_address` at offset 76), and
 `GuillotineBlockResult` is 56 bytes (`validations` at offset 48). Take exact

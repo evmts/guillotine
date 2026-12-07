@@ -97,7 +97,7 @@ pub fn innerCallOnFrameStack(
     return instance.runInnerWithRoots(params);
 }
 
-fn baseNativeDispatcher(cfg: *const layer2.base.native.Config) evm.StatefulPrecompileDispatcher {
+pub fn baseNativeDispatcher(cfg: *const layer2.base.native.Config) evm.StatefulPrecompileDispatcher {
     const Adapter = struct {
         fn bridgeHost(h: *const evm.StatefulHost) layer2.base.native.context.StatefulHost {
             const Inner = struct {

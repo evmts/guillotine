@@ -1,3 +1,5 @@
+import { encodeChainMeta, type ChainTxMeta } from '../chain-meta.js'
+import type { Chain } from '../chains.js'
 import { GuillotineError } from '../errors.js'
 import {
 	BLOCK_TX_SIZE,
@@ -170,6 +172,8 @@ export interface BlockExecutionOptions {
 }
 
 export interface CreateOptions extends ExecutionOptions {
+	/** Execute with the registered chain’s consensus rules and native host. */
+	chain?: Chain
 	/** Enable full per-opcode `structLogs` trace JSON on calls. */
 	tracing?: boolean
 	/** Enable structured Geth `callTracer` JSON without per-opcode `structLogs` overhead. */
@@ -490,7 +494,15 @@ export class GuillotineEvm implements Disposable {
 
 		const backend = await loadNativeBackend(options.libraryPath)
 		const configByte = tracing ? CONFIG_TRACER : callTracer ? CONFIG_CALL_TRACER : CONFIG_MAINNET
-		const handle = tiers
+		if (options.chain !== undefined && (tracing || callTracer || options.hardfork !== undefined)) {
+			throw GuillotineError.invalidValue('chain cannot be combined with tracing, callTracer or hardfork')
+		}
+		const selected = options.chain === undefined ? undefined : typeof options.chain === 'bigint'
+			? u64('chain', options.chain) : backend.chainIdFromName(new TextEncoder().encode(options.chain))
+		if (selected === null) throw GuillotineError.invalidValue(backend.getLastError())
+		const handle = selected !== undefined
+			? backend.createEvmForChain(block, selected, encodeExecutionOptions(backend.defaultExecutionOptions(), options))
+			: tiers
 			? backend.createEvmWithOptions(block, encodeExecutionOptions(backend.defaultExecutionOptions(), options))
 			: backend.createEvm(block, configByte, forkId)
 		if (handle === null) {
@@ -535,7 +547,7 @@ export class GuillotineEvm implements Disposable {
 	 * Execute a full Ethereum transaction (intrinsic gas, EIP-1559 fee validation,
 	 * EIP-7623 calldata floor, EIP-3529 refund cap, EIP-7825 gas cap, coinbase tip).
 	 */
-	async executeTx(params: TransactionParams): Promise<ExecutionResult> {
+	async executeTx(params: TransactionParams, meta?: ChainTxMeta): Promise<ExecutionResult> {
 		const handle = this.open()
 		const tx = toNativeTransaction(params)
 		let raw: RawExecutionResult | null
@@ -553,6 +565,8 @@ export class GuillotineEvm implements Disposable {
 				tx.maxPriorityFeePerGas,
 				tx.input,
 				tx.disableBalanceCheck,
+				meta ? encodeChainMeta(meta) : undefined,
+				meta?.txEnvelope ?? new Uint8Array(),
 			)
 		} catch (error) {
 			throw GuillotineError.executionFailed('Native executeTx threw', cause(error))
@@ -561,6 +575,11 @@ export class GuillotineEvm implements Disposable {
 			throw GuillotineError.executionFailed(`Transaction execution failed: ${this.backend.getLastError()}`)
 		}
 		return toExecutionResult(raw)
+	}
+
+	/** Execute a transaction with chain-specific envelope, deposit and fee metadata. */
+	async executeChainTx(params: TransactionParams, meta: ChainTxMeta = {}): Promise<ExecutionResult> {
+		return this.executeTx(params, meta)
 	}
 
 	/**
@@ -600,6 +619,13 @@ export class GuillotineEvm implements Disposable {
 			throw GuillotineError.executionFailed(`Block execution failed: ${this.backend.getLastError()}`)
 		}
 		return toBlockResult(raw)
+	}
+
+	/** Current block chain ID. Setting an ID alone does not select chain consensus rules. */
+	async getChainId(): Promise<bigint> {
+		const out = this.backend.getChainId(this.open())
+		if (out === null) throw GuillotineError.stateError(this.backend.getLastError())
+		return out
 	}
 
 	/** The execution tiers this EVM runs with, as the native library reports them. */

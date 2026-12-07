@@ -1980,6 +1980,11 @@ pub fn Evm(config: EvmConfig) type {
                     if (!known) list = list ++ [_]primitives.Address{override.address};
                 }
             }
+            for (config.stateful_precompile_addresses) |candidate| {
+                var known = false;
+                for (list) |address| known = known or address.equals(candidate);
+                if (!known) list = list ++ [_]primitives.Address{candidate};
+            }
             const final = list;
             break :blk final;
         };
@@ -1997,6 +2002,9 @@ pub fn Evm(config: EvmConfig) type {
                 inline for (config.precompile_overrides) |override| {
                     if (address.equals(override.address)) return true;
                 }
+            }
+            inline for (config.stateful_precompile_addresses) |candidate| {
+                if (address.equals(candidate)) return true;
             }
             return false;
         }

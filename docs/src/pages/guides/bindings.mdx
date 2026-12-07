@@ -13,7 +13,7 @@ opaque-handle C interface, declared in `sdks/c/include/guillotine.h`.
 | --- | --- | --- | --- |
 | Zig | `src/root.zig` | Beta | Zig package; import `dep.module("evm")` (`voltaire`, `crypto`, `precompiles`, `layer2`, `chains`) |
 | EVMC v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Beta | Standard EVMC ABI v12 (`evmc_create_guillotine`) |
-| C | `sdks/c/` | Beta | C ABI v4 directly (`guillotine.h`: external host callbacks, `execute_tx`, v3 blob/access/auth setters, v4 execution tiers & Block-STM parallel blocks) |
+| C | `sdks/c/` | Beta | C ABI v5 directly (`guillotine.h`: external host callbacks, `execute_tx`, v3 blob/access/auth setters, v4 execution tiers & Block-STM parallel blocks) |
 | TypeScript, `@tevm/guillotine` | `sdks/typescript/` | Beta; Node.js ≥ 20 & Bun ≥ 1.1; 353 Bun tests + Node.js E2E + N-API parity | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
 
 Python, Go, Rust, Swift, Kotlin/JNI, and custom Bun integrations can be built on
@@ -22,7 +22,59 @@ the C ABI; the repository does not maintain them. Start with
 and the Custom SDK Builder skill
 (`.agents/skills/guillotine-sdk-builder/SKILL.md`).
 
-## The C ABI (v1–v4)
+## The C ABI (v1–v5)
+
+Registry discovery is additive to the frozen execution structs. Use
+`guillotine_chain_count()` and `guillotine_chain_info_at(index, &info)` to enumerate
+the library's registered mainnets and testnets. `GuillotineChainInfo` contains an
+inline name, numeric EIP-155 ID, family, code limits, block gas limit, fee sink and
+collector, gas accounting model, default hardfork, and support flag. It requires
+no freeing. Failed queries preserve the output and set
+`guillotine_get_last_error()`.
+
+`guillotine_get_chain_id(handle, &id)` reads the current block's full `uint64_t`
+chain ID, including on legacy handles. TypeScript exposes this as
+`await evm.getChainId()`. Updating block information updates this value; neither
+operation changes the handle's execution rules.
+
+The TypeScript exports `listChains()` and `getChainInfo(nameOrBigintId)` use that
+same native registry on Bun FFI and Node-API. Unregistered names and IDs reject,
+including Robinhood (`4663`). `guillotine_evm_create_for_chain(block, id, options)`
+retains the registry chain's concrete execution host. `guillotine_execute_chain_tx`
+accepts decoded `TxParamsFFI` plus nullable `GuillotineChainTxMeta`. State access,
+message calls, simulation, state dumps, and destruction use the same host EVM.
+Legacy `guillotine_execute_tx` routes chain handles through their chain host.
+
+L2 user transactions require the original signed `tx_envelope` bytes. The caller
+is responsible for authenticating the envelope and supplying matching decoded
+parameters. Missing envelopes fail closed. OP hosts also require explicit L1 fee
+context (`has_l1_context`) or populated `L1Block` state; Mantle reads its native
+oracle storage. Metadata carries deposit source/mint fields, L1 base/blob fees,
+fee scalars, and operator fees. All input pointers are borrowed for the call;
+results remain owned until `guillotine_free_result`.
+
+Chain handles start with empty state. Load required predeploy code and storage
+through the state setters, including BaseTime proxy and implementation state on
+Base; handle creation does not apply historical fork transitions.
+
+The chain API selects each registry entry's tip rules and validates supplied
+headers where the underlying host requires it. Chain handles cannot change chain
+ID. Their supported execution profile is fusion plus cold Tier 0, without JIT;
+other tier requests fail explicitly. Execute chain transactions serially; the
+Ethereum Block-STM endpoint rejects chain handles. Tempo transaction execution
+requires type-0x76 batch metadata beyond this ABI and returns an explicit error;
+creation, discovery, message calls and simulation remain available.
+
+```typescript
+using polygon = await GuillotineEvm.create(
+  { number: 90_000_000n, timestamp: 1_800_000_000n },
+  { chain: 'polygon' }, // alternatively 137n
+)
+// L1/sidechain user transactions need no additional metadata.
+const result = await polygon.executeChainTx(transaction)
+// L2: pass authenticated wire bytes and real L1/operator context.
+const l2Result = await base.executeChainTx(transaction, chainMetadata)
+```
 
 Build a linkable library first:
 

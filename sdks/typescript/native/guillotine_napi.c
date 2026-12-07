@@ -517,8 +517,8 @@ static napi_value js_simulate(napi_env env, napi_callback_info info) {
 }
 
 static napi_value js_execute_tx(napi_env env, napi_callback_info info) {
-  size_t argc = 12;
-  napi_value argv[12];
+  size_t argc = 14;
+  napi_value argv[14];
   if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
   if (argc < 12) {
     throw_type_error_if_none(env, "ERR_ARGS", "executeTx requires 12 arguments");
@@ -575,7 +575,25 @@ static napi_value js_execute_tx(napi_env env, napi_callback_info info) {
   tx.input = input_len > 0 ? input : NULL;
   tx.input_len = input_len;
 
-  EvmResult* r = guillotine_execute_tx(h, &tx);
+  GuillotineChainTxMeta meta;
+  GuillotineChainTxMeta *metadata = NULL;
+  if (argc > 12) {
+    napi_valuetype type;
+    if (napi_typeof(env, argv[12], &type) != napi_ok) return NULL;
+    if (type != napi_undefined && type != napi_null) {
+      if (!get_fixed_bytes(env, argv[12], (uint8_t*)&meta, sizeof(meta))) return NULL;
+      meta.tx_envelope = NULL;
+      meta.tx_envelope_len = 0;
+      if (argc > 13) {
+        napi_valuetype envelope_type;
+        if (napi_typeof(env, argv[13], &envelope_type) != napi_ok) return NULL;
+        if (envelope_type != napi_undefined && envelope_type != napi_null &&
+            !get_bytes_or_throw(env, argv[13], &meta.tx_envelope, &meta.tx_envelope_len)) return NULL;
+      }
+      metadata = &meta;
+    }
+  }
+  EvmResult* r = metadata ? guillotine_execute_chain_tx(h, &tx, metadata) : guillotine_execute_tx(h, &tx);
   if (r == NULL) return js_null(env);
   napi_value js_res = convert_result(env, r);
   guillotine_free_result(r);
@@ -616,6 +634,29 @@ static napi_value js_create_evm_with_options(napi_env env, napi_callback_info in
   if (napi_create_bigint_uint64(env, (uint64_t)(uintptr_t)h, &out) != napi_ok) return NULL;
   return out;
 }
+
+static napi_value js_create_evm_for_chain(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value argv[3];
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc < 3) {
+    throw_type_error_if_none(env, "ERR_ARGS", "createEvmForChain requires block, chain, options");
+    return NULL;
+  }
+  BlockInfoFFI block;
+  uint64_t chain;
+  GuillotineExecutionOptions options;
+  if (!unpack_block_info(env, argv[0], &block) || !get_u64(env, argv[1], &chain) ||
+      !get_fixed_bytes(env, argv[2], (uint8_t*)&options, sizeof(options))) return NULL;
+  EvmHandle *handle = guillotine_evm_create_for_chain(&block, chain, &options);
+  if (!handle) return js_null(env);
+  napi_value out;
+  if (napi_create_bigint_uint64(env, (uint64_t)(uintptr_t)handle, &out) != napi_ok) return NULL;
+  return out;
+}
+
+_Static_assert(sizeof(GuillotineChainTxMeta) == 280, "Chain metadata ABI size mismatch");
+_Static_assert(offsetof(GuillotineChainTxMeta, operator_fee_constant) == 192, "Chain operator offset mismatch");
 
 static napi_value js_get_execution_options(napi_env env, napi_callback_info info) {
   size_t argc = 1;
@@ -761,8 +802,78 @@ static napi_value js_execute_block_parallel(napi_env env, napi_callback_info inf
   return js_res;
 }
 
+
+_Static_assert(sizeof(GuillotineChainInfo) == 96, "GuillotineChainInfo ABI size mismatch");
+
+static napi_value js_get_chain_id(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1], out;
+  EvmHandle* handle;
+  uint64_t id;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc != 1) {
+    throw_type_error_if_none(env, "ERR_ARGS", "getChainId requires a handle");
+    return NULL;
+  }
+  if (!get_handle(env, argv[0], &handle)) return NULL;
+  if (!guillotine_get_chain_id(handle, &id)) return js_null(env);
+  if (napi_create_bigint_uint64(env, id, &out) != napi_ok) return NULL;
+  return out;
+}
+
+static napi_value js_chain_count(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out;
+  if (napi_create_bigint_uint64(env, (uint64_t)guillotine_chain_count(), &out) != napi_ok) return NULL;
+  return out;
+}
+
+static napi_value chain_info_query(napi_env env, napi_callback_info info, bool indexed) {
+  size_t argc = 1;
+  napi_value argv[1];
+  uint64_t id;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc != 1) {
+    throw_type_error_if_none(env, "ERR_ARGS", "chain info requires an ID or index");
+    return NULL;
+  }
+  if (!get_u64(env, argv[0], &id)) return NULL;
+  GuillotineChainInfo out;
+  bool ok = indexed ? guillotine_chain_info_at((size_t)id, &out) : guillotine_chain_info(id, &out);
+  return ok ? make_buffer(env, (const uint8_t*)&out, sizeof(out)) : js_null(env);
+}
+
+static napi_value js_chain_info(napi_env env, napi_callback_info info) {
+  return chain_info_query(env, info, false);
+}
+
+static napi_value js_chain_info_at(napi_env env, napi_callback_info info) {
+  return chain_info_query(env, info, true);
+}
+
+static napi_value js_chain_id_from_name(napi_env env, napi_callback_info info) {
+  size_t argc = 1, len;
+  napi_value argv[1], out;
+  const uint8_t* bytes;
+  uint64_t id;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) return NULL;
+  if (argc != 1) {
+    throw_type_error_if_none(env, "ERR_ARGS", "chainIdFromName requires name bytes");
+    return NULL;
+  }
+  if (!get_bytes_or_throw(env, argv[0], &bytes, &len)) return NULL;
+  if (!guillotine_chain_id_from_name((const char*)bytes, len, &id)) return js_null(env);
+  if (napi_create_bigint_uint64(env, id, &out) != napi_ok) return NULL;
+  return out;
+}
+
 NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   static const napi_property_descriptor props[] = {
+    {"getChainId", NULL, js_get_chain_id, NULL, NULL, NULL, napi_default, NULL},
+    {"chainCount", NULL, js_chain_count, NULL, NULL, NULL, napi_default, NULL},
+    {"chainInfo", NULL, js_chain_info, NULL, NULL, NULL, napi_default, NULL},
+    {"chainInfoAt", NULL, js_chain_info_at, NULL, NULL, NULL, napi_default, NULL},
+    {"chainIdFromName", NULL, js_chain_id_from_name, NULL, NULL, NULL, napi_default, NULL},
     {"init", NULL, js_init, NULL, NULL, NULL, napi_default, NULL},
     {"getLastError", NULL, js_get_last_error, NULL, NULL, NULL, napi_default, NULL},
     {"createEvm", NULL, js_create_evm, NULL, NULL, NULL, napi_default, NULL},
@@ -781,6 +892,7 @@ NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value e
     {"executeTx", NULL, js_execute_tx, NULL, NULL, NULL, napi_default, NULL},
     {"defaultExecutionOptions", NULL, js_default_execution_options, NULL, NULL, NULL, napi_default, NULL},
     {"jitSupported", NULL, js_jit_supported, NULL, NULL, NULL, napi_default, NULL},
+    {"createEvmForChain", NULL, js_create_evm_for_chain, NULL, NULL, NULL, napi_default, NULL},
     {"createEvmWithOptions", NULL, js_create_evm_with_options, NULL, NULL, NULL, napi_default, NULL},
     {"getExecutionOptions", NULL, js_get_execution_options, NULL, NULL, NULL, napi_default, NULL},
     {"getJitStats", NULL, js_get_jit_stats, NULL, NULL, NULL, napi_default, NULL},

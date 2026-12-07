@@ -17,3 +17,7 @@ export type { LogEntry, SelfDestructRecord, StorageAccessRecord } from './evm/ex
 export { ExecutionResult } from './evm/execution-result.js'
 export { LIBRARY_ENV, NAPI_ENV, resolveLibraryPath, resolveNapiPath } from './native/library.js'
 export { Address, Bytes, Hash, U256 } from './primitives/index.js'
+export { getChainInfo, listChains } from './chains.js'
+export type { Chain, ChainInfo, ChainFamily, BaseFeeSink, GasAccountingModel } from './chains.js'
+
+export type { ChainTxMeta } from './chain-meta.js'

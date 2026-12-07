@@ -219,7 +219,7 @@ pub fn ArcHost(
             self.inner.setBlock(resolved);
         }
 
-        fn attachPrecompiles(self: *Self) void {
+        pub fn attachPrecompiles(self: *Self) void {
             self.inner.setStatefulPrecompileDispatcher(.{ .context = &self.inner, .execute = dispatch });
         }
 

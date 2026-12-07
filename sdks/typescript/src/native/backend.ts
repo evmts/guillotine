@@ -62,6 +62,12 @@ export const JIT_STATS_SIZE = 32
 export const BLOCK_TX_SIZE = 288
 
 export interface NativeBackend {
+	getChainId(handle: HandleToken): bigint | null
+	chainCount(): number
+	chainInfo(chainId: bigint): Uint8Array | null
+	chainInfoAt(index: number): Uint8Array | null
+	chainIdFromName(name: Uint8Array): bigint | null
+
 	readonly runtime: 'napi' | 'bun-ffi'
 	readonly path: string
 	getLastError(): string
@@ -109,6 +115,8 @@ export interface NativeBackend {
 		maxPriorityFeePerGas: Uint8Array,
 		input: Uint8Array,
 		disableBalanceCheck: boolean,
+		chainMeta?: Uint8Array,
+		envelope?: Uint8Array,
 	): RawExecutionResult | null
 	/** `GuillotineExecutionOptions` of `guillotine_evm_create`, as its native bytes. */
 	defaultExecutionOptions(): Uint8Array
@@ -116,6 +124,7 @@ export interface NativeBackend {
 	jitSupported(): boolean
 	/** Create an Osaka EVM from a native `GuillotineExecutionOptions` buffer. */
 	createEvmWithOptions(blockInfoBuf: Uint8Array, optionsBuf: Uint8Array): HandleToken | null
+	createEvmForChain(blockInfoBuf: Uint8Array, chain: bigint, optionsBuf: Uint8Array): HandleToken | null
 	/** The effective `GuillotineExecutionOptions` of a handle, as its native bytes. */
 	getExecutionOptions(handle: HandleToken): Uint8Array | null
 	/** `GuillotineJitStats` bytes, or null for a handle without the JIT. */

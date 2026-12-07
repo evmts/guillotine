@@ -4,6 +4,12 @@ import { GuillotineError } from '../errors.js'
 import type { HandleToken, NativeBackend, RawBlockResult, RawExecutionResult } from './backend.js'
 
 interface NapiAddon {
+	getChainId(handle: bigint): bigint | null
+	chainCount(): bigint
+	chainInfo(chainId: bigint): Uint8Array | null
+	chainInfoAt(index: number): Uint8Array | null
+	chainIdFromName(name: Uint8Array): bigint | null
+
 	init(): void
 	getLastError(): string
 	createEvm(blockInfoBuf: Uint8Array, configByte: number, hardforkId?: number): bigint | null
@@ -50,10 +56,13 @@ interface NapiAddon {
 		maxPriorityFeePerGas: Uint8Array,
 		input: Uint8Array,
 		disableBalanceCheck: boolean,
+		chainMeta?: Uint8Array,
+		envelope?: Uint8Array,
 	): RawExecutionResult | null
 	defaultExecutionOptions(): Uint8Array
 	jitSupported(): boolean
 	createEvmWithOptions(blockInfoBuf: Uint8Array, optionsBuf: Uint8Array): bigint | null
+	createEvmForChain(blockInfoBuf: Uint8Array, chain: bigint, optionsBuf: Uint8Array): bigint | null
 	getExecutionOptions(handle: bigint): Uint8Array | null
 	getJitStats(handle: bigint): Uint8Array | null
 	executeBlockParallel(
@@ -84,6 +93,11 @@ export function loadNapiBackend(path: string): NativeBackend {
 	addon.init()
 	return {
 		runtime: 'napi',
+		getChainId: (handle) => addon.getChainId(asBigInt(handle)),
+		chainCount: () => Number(addon.chainCount()),
+		chainInfo: (id) => addon.chainInfo(id),
+		chainInfoAt: (index) => addon.chainInfoAt(index),
+		chainIdFromName: (name) => addon.chainIdFromName(name),
 		path,
 		getLastError: () => addon.getLastError() || 'unknown native error',
 		createEvm: (blockInfoBuf, configByte, hardforkId) => addon.createEvm(blockInfoBuf, configByte, hardforkId),
@@ -114,6 +128,8 @@ export function loadNapiBackend(path: string): NativeBackend {
 			maxPriorityFeePerGas,
 			input,
 			disableBalanceCheck,
+			chainMeta,
+			envelope,
 		) =>
 			addon.executeTx(
 				asBigInt(handle),
@@ -128,9 +144,12 @@ export function loadNapiBackend(path: string): NativeBackend {
 				maxPriorityFeePerGas,
 				input,
 				disableBalanceCheck,
+				chainMeta,
+				envelope,
 			),
 		defaultExecutionOptions: () => new Uint8Array(addon.defaultExecutionOptions()),
 		jitSupported: () => addon.jitSupported(),
+		createEvmForChain: (block, chain, options) => addon.createEvmForChain(block, chain, options),
 		createEvmWithOptions: (blockInfoBuf, optionsBuf) => addon.createEvmWithOptions(blockInfoBuf, optionsBuf),
 		getExecutionOptions: (handle) => {
 			const out = addon.getExecutionOptions(asBigInt(handle))

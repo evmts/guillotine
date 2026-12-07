@@ -225,6 +225,9 @@ pub const EvmConfig = struct {
     /// without EIP-4844 blobs such as Polygon PoS, BSC, Avalanche, or HyperEVM).
     /// Zero overhead when empty.
     disabled_precompiles: []const Address = &.{},
+    /// Stateful chain precompiles that are warm from transaction entry (EIP-2929).
+    /// Dispatch remains the responsibility of the installed stateful host.
+    stateful_precompile_addresses: []const Address = &.{},
 
     /// Total gas of a cold account access (EIP-2929: 2600). A chain that reprices cold
     /// state access sets it (Monad pricing version 1: 10_100). The warm cost stays 100.

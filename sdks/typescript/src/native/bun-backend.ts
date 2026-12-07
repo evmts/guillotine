@@ -65,6 +65,11 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 	const { dlopen, FFIType, ptr, read, toArrayBuffer } = ffi
 
 	const symbols = {
+		guillotine_get_chain_id: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+		guillotine_chain_count: { args: [], returns: FFIType.u64 },
+		guillotine_chain_info: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+		guillotine_chain_info_at: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+		guillotine_chain_id_from_name: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.bool },
 		guillotine_init: { args: [], returns: FFIType.void },
 		guillotine_get_last_error: { args: [], returns: FFIType.ptr },
 		guillotine_evm_create_with_config: { args: [FFIType.ptr, FFIType.u8], returns: FFIType.ptr },
@@ -82,6 +87,8 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		guillotine_free_code: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
 		guillotine_call: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_simulate: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+		guillotine_execute_chain_tx: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+		guillotine_evm_create_for_chain: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_execute_tx: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_free_result: { args: [FFIType.ptr], returns: FFIType.void },
 		guillotine_execution_options_default: { args: [FFIType.ptr], returns: FFIType.void },
@@ -292,6 +299,25 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 
 	return {
 		runtime: 'bun-ffi',
+		getChainId(handle) {
+			const out = new Uint8Array(8)
+			if (!sym.guillotine_get_chain_id(asPointer(handle), out)) return null
+			return new DataView(out.buffer).getBigUint64(0, true)
+		},
+		chainCount: () => Number(sym.guillotine_chain_count()),
+		chainInfo(id) {
+			const out = new Uint8Array(96)
+			return sym.guillotine_chain_info(id, out) ? out : null
+		},
+		chainInfoAt(index) {
+			const out = new Uint8Array(96)
+			return sym.guillotine_chain_info_at(index, out) ? out : null
+		},
+		chainIdFromName(name) {
+			const out = new Uint8Array(8)
+			if (!sym.guillotine_chain_id_from_name(name.length ? name : SENTINEL, name.length, out)) return null
+			return new DataView(out.buffer).getBigUint64(0, true)
+		},
 		path,
 		getLastError(): string {
 			const message = toPointer(sym.guillotine_get_last_error())
@@ -378,6 +404,8 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 			maxPriorityFeePerGas,
 			input,
 			disableBalanceCheck,
+			chainMeta,
+			envelope,
 		): RawExecutionResult | null {
 			// LP64 layout of TxParamsFFI in sdks/c/include/guillotine.h (232 bytes):
 			// 0: tx_type (1), 1: from (20), 21: to (20), 41: has_to (1), pad(6)
@@ -411,9 +439,16 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 
 			let resultPtr: Pointer | null
 			const previousPins = activeFfiPins
-			activeFfiPins = [inputBuf, buf]
+			const meta = chainMeta?.slice()
+			const wire = envelope?.length ? envelope : SENTINEL
+			if (meta) {
+				const fields = new DataView(meta.buffer)
+				fields.setBigUint64(0, BigInt(ptr(wire)), true)
+				fields.setBigUint64(8, BigInt(envelope?.length ?? 0), true)
+			}
+			activeFfiPins = [inputBuf, buf, meta, wire]
 			try {
-				resultPtr = toPointer(sym.guillotine_execute_tx(asPointer(handle), buf))
+				resultPtr = toPointer(meta ? sym.guillotine_execute_chain_tx(asPointer(handle), buf, meta) : sym.guillotine_execute_tx(asPointer(handle), buf))
 			} finally {
 				activeFfiPins = previousPins
 			}
@@ -431,6 +466,9 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		},
 		jitSupported(): boolean {
 			return sym.guillotine_jit_supported()
+		},
+		createEvmForChain(block, chain, options) {
+			return toPointer(sym.guillotine_evm_create_for_chain(block, chain, options))
 		},
 		createEvmWithOptions(blockInfoBuf, optionsBuf): HandleToken | null {
 			return toPointer(sym.guillotine_evm_create_with_options(blockInfoBuf, optionsBuf))

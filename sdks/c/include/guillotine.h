@@ -69,6 +69,50 @@ extern "C" {
 
 typedef struct EvmHandle EvmHandle;
 typedef struct BytecodeHandle BytecodeHandle;
+
+/* Registry metadata. Names are inline UTF-8 with a NUL terminator. No freeing is
+ * required. Enumeration order may change; persist numeric chain IDs instead.
+ * Values describe each registered chain tip, not historical fork activation.
+ * Failed queries leave the output unchanged and set guillotine_get_last_error(). */
+typedef uint8_t GuillotineChainFamily;
+#define GUILLOTINE_CHAIN_ETHEREUM_L1 0
+#define GUILLOTINE_CHAIN_OP_STACK 1
+#define GUILLOTINE_CHAIN_ARBITRUM_ORBIT 2
+#define GUILLOTINE_CHAIN_CUSTOM_L1 3
+typedef uint8_t GuillotineBaseFeeSink;
+#define GUILLOTINE_BASE_FEE_BURN 0
+#define GUILLOTINE_BASE_FEE_COLLECTOR 1
+#define GUILLOTINE_BASE_FEE_SPONSORED_ZERO 2
+typedef uint8_t GuillotineGasAccountingModel;
+#define GUILLOTINE_GAS_USED 0
+#define GUILLOTINE_GAS_LIMIT_UPFRONT 1
+#define GUILLOTINE_GAS_OP_STACK_L1_DA 2
+#define GUILLOTINE_GAS_COSMOS_ETHERMINT 3
+#define GUILLOTINE_GAS_ARBITRUM_2D 4
+
+typedef struct {
+    uint64_t chain_id;
+    char name[32];
+    size_t name_len;
+    uint32_t max_bytecode_size;
+    uint32_t max_initcode_size;
+    uint64_t block_gas_limit;
+    uint8_t base_fee_collector[20];
+    GuillotineChainFamily family;
+    GuillotineBaseFeeSink base_fee_sink;
+    GuillotineGasAccountingModel gas_accounting_model;
+    uint8_t default_hardfork;
+    bool is_supported;
+} GuillotineChainInfo;
+
+size_t guillotine_chain_count(void);
+bool guillotine_chain_info(uint64_t chain_id, GuillotineChainInfo *out);
+bool guillotine_chain_info_at(size_t index, GuillotineChainInfo *out);
+/* Accepts canonical registry slugs plus optimism/op_mainnet and arbitrum. */
+bool guillotine_chain_id_from_name(const char *name, size_t name_len, uint64_t *chain_id_out);
+/* Reads the current block chain ID of any live handle, including legacy handles. */
+bool guillotine_get_chain_id(EvmHandle *handle, uint64_t *chain_id_out);
+
 /* Zig enum(u8): these are bytes, not C int-sized enums. */
 typedef uint8_t EvmConfiguration;
 #define GUILLOTINE_MAINNET 0
@@ -462,6 +506,33 @@ bool guillotine_jit_supported(void);
 /* Create an Osaka EVM with the given tiers. NULL options selects the defaults.
  * Returns NULL for a struct_size below sizeof(GuillotineExecutionOptions) and
  * for an unsupported cold_tier0_osr_gas. */
+typedef struct GuillotineChainTxMeta {
+    const uint8_t *tx_envelope;
+    size_t tx_envelope_len;
+    bool is_deposit;
+    bool is_system_transaction;
+    bool has_l1_context;
+    uint8_t source_hash[32];
+    uint8_t mint[32];
+    uint8_t l1_base_fee[32];
+    uint8_t l1_blob_base_fee[32];
+    uint8_t l1_fee_overhead[32];
+    uint32_t l1_base_fee_scalar;
+    uint32_t l1_blob_base_fee_scalar;
+    uint32_t operator_fee_scalar;
+    uint64_t operator_fee_constant;
+    uint16_t da_footprint_gas_scalar;
+    uint64_t l1_block_number;
+    uint8_t deposit_eth_mint[32]; /* Mantle dual-token deposit, big endian. */
+    uint8_t deposit_eth_value[32];
+} GuillotineChainTxMeta;
+
+/* Chain hosts use canonical registry consensus rules. Unknown chains fail closed.
+ * L2 user transactions require their actual wire envelope. Metadata and envelope
+ * bytes are borrowed only during the call. Zero metadata denotes a user tx. */
+EvmHandle *guillotine_evm_create_for_chain(const BlockInfoFFI *block_info, uint64_t chain_id, const GuillotineExecutionOptions *options);
+EvmResult *guillotine_execute_chain_tx(EvmHandle *handle, const TxParamsFFI *params, const GuillotineChainTxMeta *meta);
+
 EvmHandle * guillotine_evm_create_with_options(const BlockInfoFFI * block_info_ptr, const GuillotineExecutionOptions * options);
 /* The tiers a handle runs with. They are the effective ones: tracing and call
  * tracer handles report enable_cold_tier0 false, and a host without native

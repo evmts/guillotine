@@ -13,6 +13,7 @@ const U64_MAX = (1n << 64n) - 1n
 async function expectChainIdOpcode(chainId: bigint | number): Promise<void> {
 	using evm = await GuillotineEvm.create({ chainId })
 	expect(evm.isOpen).toBe(true)
+	expect(await evm.getChainId()).toBe(BigInt(chainId))
 	await evm.setCode(contract, Bytes.fromBytes(CHAINID_RETURNER))
 	const result = await evm.call({ caller, to: contract, value: U256.zero(), input: Bytes.empty(), gas: 100_000n })
 	expect(result.success).toBe(true)

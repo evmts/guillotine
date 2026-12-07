@@ -71,10 +71,17 @@ v4: $(BUILDDIR)/v4_test
 evmc: $(BUILDDIR)/evmc_test
 	./$(BUILDDIR)/evmc_test
 
-test: simple basic v2 v4 evmc safety
+test: simple basic v2 v4 v5 evmc safety
 
 clean:
 	rm -rf $(BUILDDIR)
 
 help:
 	@echo "From the repository root: make -f sdks/c/Makefile [test|basic|simple|safety|clean]"
+
+.PHONY: v5
+$(BUILDDIR)/v5_test: sdks/c/test_v5_chains.c sdks/c/include/guillotine.h build-core | $(BUILDDIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
+
+v5: $(BUILDDIR)/v5_test
+	./$(BUILDDIR)/v5_test

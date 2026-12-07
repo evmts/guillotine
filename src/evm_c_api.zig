@@ -69,6 +69,11 @@ pub const guillotine_embedded = true;
 const primitives = @import("voltaire");
 pub const bytecode_c = @import("bytecode/bytecode_c.zig");
 pub const block_api = @import("evm_c_api_block.zig");
+pub const chains_api = @import("evm_c_api_chains.zig");
+const chain_hosts = @import("evm_c_api_chain_hosts.zig");
+comptime {
+    _ = chains_api;
+}
 const log = std.log.scoped(.c_api);
 
 const MainnetEvm = evm.MainnetEvm;
@@ -96,7 +101,7 @@ const Address = primitives.Address;
 
 /// Every allocation returned across the ABI uses the process-wide C allocator, so a
 /// result created on one thread can be freed on another.
-const ffi_allocator = std.heap.c_allocator;
+pub const ffi_allocator = std.heap.c_allocator;
 
 // ============================================================================
 // ABI TYPES
@@ -328,7 +333,7 @@ threadlocal var last_error_z: [257]u8 = @as([257]u8, @splat(0));
 
 /// Record a message for `guillotine_get_last_error`. Messages longer than 256 bytes
 /// are truncated and end in "...".
-fn setError(comptime fmt: []const u8, args: anytype) void {
+pub fn setError(comptime fmt: []const u8, args: anytype) void {
     const body = last_error_z[0 .. last_error_z.len - 1];
     var w: std.Io.Writer = .fixed(body);
     var end: usize = undefined;
@@ -344,7 +349,7 @@ fn setError(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Return the input bytes, or null (with an error set) when `ptr` is NULL but `len` is not 0.
-fn inputSlice(ptr: ?[*]const u8, len: usize, comptime what: []const u8) ?[]const u8 {
+pub fn inputSlice(ptr: ?[*]const u8, len: usize, comptime what: []const u8) ?[]const u8 {
     if (len == 0) return &.{};
     const p = ptr orelse {
         setError(what ++ " is NULL but its length is {d}", .{len});
@@ -371,7 +376,10 @@ fn inputSlice(ptr: ?[*]const u8, len: usize, comptime what: []const u8) ?[]const
 ///
 /// Exclusion. An EVM is single-threaded. `use` serializes the entry points of one
 /// handle, so concurrent calls on the same handle queue up instead of racing.
-const HandleBox = struct {
+pub const HandleBox = struct {
+    chain_id: ?chains_api.registry.ChainId = null,
+    chain_host: ?*anyopaque = null,
+    destroy_chain: ?*const fn (*anyopaque) void = null,
     variant: Variant,
     call_tracer: ?*evm.CallTracer = null,
     ext: Extensions = .{},
@@ -380,7 +388,43 @@ const HandleBox = struct {
     retired_next: ?*HandleBox = null,
     use: std.Io.Mutex = .init,
 
-    const Variant = union(enum) {
+    pub const Variant = union(enum) {
+        chain_ethereum: *chain_hosts.Vm(chain_hosts.Host(.ethereum)),
+        chain_base: *chain_hosts.Vm(chain_hosts.Host(.base)),
+        chain_op_mainnet: *chain_hosts.Vm(chain_hosts.Host(.op_mainnet)),
+        chain_arbitrum_one: *chain_hosts.Vm(chain_hosts.Host(.arbitrum_one)),
+        chain_arbitrum_nova: *chain_hosts.Vm(chain_hosts.Host(.arbitrum_nova)),
+        chain_polygon: *chain_hosts.Vm(chain_hosts.Host(.polygon)),
+        chain_polygon_amoy: *chain_hosts.Vm(chain_hosts.Host(.polygon_amoy)),
+        chain_hyperevm: *chain_hosts.Vm(chain_hosts.Host(.hyperevm)),
+        chain_hyperevm_testnet: *chain_hosts.Vm(chain_hosts.Host(.hyperevm_testnet)),
+        chain_avalanche_fuji: *chain_hosts.Vm(chain_hosts.Host(.avalanche_fuji)),
+        chain_avalanche: *chain_hosts.Vm(chain_hosts.Host(.avalanche)),
+        chain_flare: *chain_hosts.Vm(chain_hosts.Host(.flare)),
+        chain_bsc: *chain_hosts.Vm(chain_hosts.Host(.bsc)),
+        chain_bsc_chapel: *chain_hosts.Vm(chain_hosts.Host(.bsc_chapel)),
+        chain_gnosis: *chain_hosts.Vm(chain_hosts.Host(.gnosis)),
+        chain_gnosis_chiado: *chain_hosts.Vm(chain_hosts.Host(.gnosis_chiado)),
+        chain_monad: *chain_hosts.Vm(chain_hosts.Host(.monad)),
+        chain_monad_testnet: *chain_hosts.Vm(chain_hosts.Host(.monad_testnet)),
+        chain_cronos: *chain_hosts.Vm(chain_hosts.Host(.cronos)),
+        chain_cronos_testnet: *chain_hosts.Vm(chain_hosts.Host(.cronos_testnet)),
+        chain_plasma: *chain_hosts.Vm(chain_hosts.Host(.plasma)),
+        chain_plasma_testnet: *chain_hosts.Vm(chain_hosts.Host(.plasma_testnet)),
+        chain_arc: *chain_hosts.Vm(chain_hosts.Host(.arc)),
+        chain_arc_testnet: *chain_hosts.Vm(chain_hosts.Host(.arc_testnet)),
+        chain_tempo: *chain_hosts.Vm(chain_hosts.Host(.tempo)),
+        chain_tempo_moderato: *chain_hosts.Vm(chain_hosts.Host(.tempo_moderato)),
+        chain_ink: *chain_hosts.Vm(chain_hosts.Host(.ink)),
+        chain_ink_sepolia: *chain_hosts.Vm(chain_hosts.Host(.ink_sepolia)),
+        chain_mantle: *chain_hosts.Vm(chain_hosts.Host(.mantle)),
+        chain_mantle_sepolia: *chain_hosts.Vm(chain_hosts.Host(.mantle_sepolia)),
+        chain_op_sepolia: *chain_hosts.Vm(chain_hosts.Host(.op_sepolia)),
+        chain_worldchain: *chain_hosts.Vm(chain_hosts.Host(.worldchain)),
+        chain_worldchain_sepolia: *chain_hosts.Vm(chain_hosts.Host(.worldchain_sepolia)),
+        chain_xlayer: *chain_hosts.Vm(chain_hosts.Host(.xlayer)),
+        chain_xlayer_testnet: *chain_hosts.Vm(chain_hosts.Host(.xlayer_testnet)),
+
         mainnet: *MainnetEvm,
         mainnet_with_tracer: *TracerEvm,
         test_mode: *TestEvm,
@@ -404,7 +448,7 @@ const HandleBox = struct {
 /// Owned copies of the block and transaction fields that the frozen structs
 /// (`BlockInfoFFI`, `CallParams`, `TxParamsFFI`) have no room for. The EVM borrows
 /// these slices, so they live in the handle and are freed with it or when replaced.
-const Extensions = struct {
+pub const Extensions = struct {
     /// Ancestor hashes, newest first: entry `i` is block `number - 1 - i`.
     block_hashes: [][32]u8 = &.{},
     blob_hashes: [][32]u8 = &.{},
@@ -454,7 +498,7 @@ fn unlockRegistry() void {
 /// destroy either removes the handle before the lookup (and the caller gets null)
 /// or sees the borrow and leaves the teardown to `releaseHandle`. Every successful
 /// call must be paired with `releaseHandle`.
-fn acquireHandle(handle: ?*EvmHandle) ?*HandleBox {
+pub fn acquireHandle(handle: ?*EvmHandle) ?*HandleBox {
     const h = handle orelse {
         setError("EVM handle is NULL", .{});
         return null;
@@ -478,7 +522,7 @@ fn acquireHandle(handle: ?*EvmHandle) ?*HandleBox {
 
 /// Return a handle borrowed with `acquireHandle`. Tears the box down when it was
 /// retired while borrowed and this was the last borrow.
-fn releaseHandle(box: *HandleBox) void {
+pub fn releaseHandle(box: *HandleBox) void {
     std.Io.Threaded.mutexUnlock(&box.use);
     const last = blk: {
         lockRegistry();
@@ -498,7 +542,7 @@ fn retireLocked(box: *HandleBox) bool {
     return box.borrows == 0;
 }
 
-fn toBlockInfo(info: *const BlockInfoFFI) BlockInfo {
+pub fn toBlockInfo(info: *const BlockInfoFFI) BlockInfo {
     return .{
         .number = info.number,
         .timestamp = info.timestamp,
@@ -655,7 +699,9 @@ fn destroyBox(box: *HandleBox) void {
         ct.deinit();
         ffi_allocator.destroy(ct);
     }
-    switch (box.variant) {
+    if (box.destroy_chain) |destroy| {
+        destroy(box.chain_host.?);
+    } else switch (box.variant) {
         inline else => |instance| {
             const db = instance.database;
             instance.deinit();
@@ -669,7 +715,11 @@ fn destroyBox(box: *HandleBox) void {
     if (builtin.is_test) _ = test_hooks.live_boxes.fetchSub(1, .monotonic);
 }
 
-fn registerBox(box: *HandleBox) ?*EvmHandle {
+pub fn noteChainBoxCreated() void {
+    if (builtin.is_test) _ = test_hooks.live_boxes.fetchAdd(1, .monotonic);
+}
+
+pub fn registerBox(box: *HandleBox) ?*EvmHandle {
     lockRegistry();
     defer unlockRegistry();
     if (!initialized) {
@@ -855,7 +905,7 @@ export fn guillotine_jit_supported() bool {
 
 /// Validate caller options; NULL selects the defaults. Sets an error and returns
 /// null for a struct this library cannot read or a threshold it is not built with.
-fn readOptions(options: ?*const ExecutionOptionsFFI) ?ExecutionOptionsFFI {
+pub fn readOptions(options: ?*const ExecutionOptionsFFI) ?ExecutionOptionsFFI {
     const o = options orelse return default_options;
     if (o.struct_size < @sizeOf(ExecutionOptionsFFI)) {
         setError(
@@ -1007,6 +1057,7 @@ export fn guillotine_set_block_info(handle: ?*EvmHandle, block_info: ?*const Blo
         setError("chain_id {d} exceeds the supported maximum {d}", .{ info.chain_id, std.math.maxInt(ChainId) });
         return false;
     };
+    if (box.chain_id != null) return chains_api.setBlock(box, info);
     const blk = toBlockInfo(info);
     switch (box.variant) {
         inline else => |instance| instance.setBlockInfo(blk),
@@ -1074,6 +1125,15 @@ fn publishBlockHashes(box: *HandleBox) void {
 fn currentBlockNumber(box: *HandleBox) u64 {
     return switch (box.variant) {
         inline else => |instance| instance.block_info.number,
+    };
+}
+
+/// Read the current block's chain ID while holding the handle's lifetime borrow.
+pub fn readChainId(handle: ?*EvmHandle) ?u64 {
+    const box = acquireHandle(handle) orelse return null;
+    defer releaseHandle(box);
+    return switch (box.variant) {
+        inline else => |instance| instance.block_info.chain_id,
     };
 }
 
@@ -1577,7 +1637,7 @@ fn buildCallParams(comptime E: type, p: *const CallParams, input: []const u8) ?E
     };
 }
 
-const ExecMode = enum { call, simulate };
+pub const ExecMode = enum { call, simulate };
 
 /// What a result reports about its structLogs trace.
 const TraceStatus = struct {
@@ -1587,7 +1647,7 @@ const TraceStatus = struct {
 };
 
 /// Read the completeness of the trace the call that just returned captured.
-fn traceStatus(instance: anytype, include_trace: bool) TraceStatus {
+pub fn traceStatus(instance: anytype, include_trace: bool) TraceStatus {
     if (!include_trace) return .{ .include = false };
     return .{
         .include = true,
@@ -1609,7 +1669,7 @@ fn attachCallTraceJson(out: *EvmResult, call_tracer: ?*evm.CallTracer) !void {
     out.trace_json_len = json.len;
 }
 
-fn execute(
+pub fn execute(
     instance: anytype,
     p: *const CallParams,
     input: []const u8,
@@ -1712,6 +1772,10 @@ fn run(handle: ?*EvmHandle, params: ?*const CallParams, mode: ExecMode) ?*EvmRes
         setError("Simulate only supports CALL type", .{});
         return null;
     }
+    chains_api.prepareCall(box, p);
+    if (box.chain_id) |chain| {
+        if (chain == .arbitrum_one or chain == .arbitrum_nova) return chains_api.callArbitrum(box, p, input, mode);
+    }
     return switch (box.variant) {
         .mainnet_with_tracer => |instance| execute(instance, p, input, mode, true, null, &box.ext),
         .call_tracer => |instance| execute(instance, p, input, mode, false, box.call_tracer, &box.ext),
@@ -1734,7 +1798,7 @@ export fn guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?
     return run(handle, params, .simulate);
 }
 
-fn convertTxResult(
+pub fn convertTxResult(
     instance: anytype,
     tx_res: *const evm.tx_runner.TxResult,
     call_tracer: ?*evm.CallTracer,
@@ -1935,7 +1999,10 @@ fn runTx(handle: ?*EvmHandle, params: ?*const TxParamsFFI, mode: ExecMode) ?*Evm
     return switch (box.variant) {
         .call_tracer => |instance| executeTxOnInstance(instance, p, input, mode, box.call_tracer, false, &box.ext),
         .mainnet_with_tracer => |instance| executeTxOnInstance(instance, p, input, mode, null, true, &box.ext),
-        inline else => |instance| executeTxOnInstance(instance, p, input, mode, null, false, &box.ext),
+        inline else => |instance, tag| if (comptime std.mem.startsWith(u8, @tagName(tag), "chain_"))
+            chains_api.run(box, p, null, mode == .simulate)
+        else
+            executeTxOnInstance(instance, p, input, mode, null, false, &box.ext),
     };
 }
 
@@ -2017,6 +2084,10 @@ export fn guillotine_execute_block_parallel(
 ) ?*BlockResultFFI {
     const box = acquireHandle(handle) orelse return null;
     defer releaseHandle(box);
+    if (box.chain_id != null) {
+        setError("Chain hosts require serial execute_chain_tx settlement", .{});
+        return null;
+    }
     const list: []const BlockTxFFI = if (tx_count == 0) &.{} else (txs orelse {
         setError("txs is NULL but tx_count is {d}", .{tx_count});
         return null;
@@ -2026,7 +2097,10 @@ export fn guillotine_execute_block_parallel(
         return null;
     }
     return switch (box.variant) {
-        inline else => |instance| executeBlock(instance, list, threads),
+        inline else => |instance, tag| if (comptime std.mem.startsWith(u8, @tagName(tag), "chain_"))
+            null // Rejected above before validating block inputs.
+        else
+            executeBlock(instance, list, threads),
     };
 }
 
@@ -2267,7 +2341,7 @@ fn writeTraceJson(allocator: std.mem.Allocator, trace: anytype, status: TraceSta
     return out.toOwnedSlice();
 }
 
-fn freeResult(r: *EvmResult) void {
+pub fn freeResult(r: *EvmResult) void {
     if (r.error_message != empty_cstr) {
         const message = std.mem.span(r.error_message);
         ffi_allocator.free(message.ptr[0 .. message.len + 1]);
@@ -2388,6 +2462,10 @@ fn dumpState(instance: anytype) !*StateDumpFFI {
 export fn guillotine_dump_state(handle: ?*EvmHandle) ?*StateDumpFFI {
     const box = acquireHandle(handle) orelse return null;
     defer releaseHandle(box);
+    if (box.chain_id != null) chains_api.trackState(box) catch |err| {
+        setError("Failed to track chain state: {s}", .{@errorName(err)});
+        return null;
+    };
     return switch (box.variant) {
         inline else => |instance| dumpState(instance),
     } catch |err| {
