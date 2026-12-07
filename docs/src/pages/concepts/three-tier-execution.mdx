@@ -87,6 +87,16 @@ Instead of pulling in LLVM (which costs seconds per contract to compile), Guillo
 - **Intra-block register stack, static-jump carry & 64-bit narrow-word fast paths:** Virtual stack tracking eliminates `DUP`/`SWAP`/constant memory traffic, loop headers and forward static `PUSH;JUMP` targets carry up to 3 stack items in registers, and 64-bit narrow values lower to native instructions (`adds`, `mul`, `udiv`, Hacker's Delight const signed `SDIV` magic, `cmp`) with overflow bailouts to full 256-bit arithmetic.
 - **Inline memory & calldata fast paths:** Fused `LDP` ptr+len bounds checks let `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD` (and short constant `MCOPY`, incl. SSE on x86_64) execute inline without C helper calls whenever memory does not need to grow.
 
+### Why Guillotine does not use LLVM in production
+
+Guillotine keeps an opt-in LLVM 23 backend (`src/jit/tier3/`, `-Dllvm-jit=true`) strictly for **benchmarking and research** — it is off by default, **not recommended for production**, and excluded from upstream libraries (`zevm`, `@tevm/guillotine`, `guillotine-rs`, and C ABI releases). Three empirical findings drive this policy:
+
+1. **Compile latency matters in real workloads:** LLVM spends 55–135 ms per KiB of bytecode (~1,000× slower than Tier 2) on general-purpose optimization passes that do not pay back in realistic mainnet/L2 replay (where frames average ~1.4 µs).
+2. **LLVM is blind to EVM domain invariants:** Generic IR passes cannot invent EVM-specific optimizations (inline warm storage/log fast paths, 128-bit `SDIV`, Solidity `(a * b) / a` overflow elision, width-packed stack carries, 2-lane SIMD Keccak, or scratchpad SROA). A domain-specific, formally verified zero-LLVM JIT exploits those invariants directly at 100×–300× faster compile times.
+3. **Our interpreter and direct Tier 2 JIT leave little generic headroom for LLVM:** Because Tier 0/1 (`preserve_none` tail-call dispatch + superinstruction fusions) and Tier 2 are already heavily optimized, LLVM adds only `0.97×–1.23×` on contract microbenchmarks and is neutral to 4% slower on 1,000-block mainnet replay.
+
+See [`src/jit/tier3/README.md`](https://github.com/evmts/guillotine/blob/main/src/jit/tier3/README.md) for the full measurements.
+
 ## Optional multi-core scaling: Block-STM parallel replay
 
 For full-block execution (`src/block/parallel_executor.zig`, `zig build bench-blocks -- --threads N`), Guillotine adds an opt-in **optimistic parallel executor (Block-STM)**:

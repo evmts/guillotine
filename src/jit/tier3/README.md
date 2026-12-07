@@ -1,8 +1,21 @@
 # `src/jit/tier3`
 
+> **Status: Benchmarking and research only — not recommended for production.**
+> `src/jit/tier3/` is kept in-tree to benchmark against LLVM and study compiler trade-offs. It is **off by default** (`-Dllvm-jit=false`, `tier_policy.llvm_threshold = 0`) and **must not be included or enabled in default builds or upstream libraries** (such as `zevm`, `@tevm/guillotine`, `guillotine-rs`, or C ABI releases).
+
 Tier 3: an LLVM 23 optimizing backend for the native JIT. It compiles the same analyzed bytecode as Tier 2 (`analysis.zig`) into one LLVM function per contract and runs it through an ORC LLJIT.
 
 The directory is named `tier3`, not `llvm`: Zig derives symbol names from file paths, and LLVM reserves every symbol that starts with `llvm.` for intrinsics.
+
+## Why we do not recommend LLVM for EVM JIT
+
+Empirical benchmarking on both contract microbenchmarks and 1,000 mainnet blocks (below) — as well as cross-EVM comparisons against custom zero-LLVM optimizing JITs — points to three structural reasons LLVM is the wrong production tier for Guillotine:
+
+1. **Compile latency matters in realistic workloads.** LLVM is heavy and spends 55–135 ms per KiB of bytecode (100 ms – 8.5 s per contract, ~1,000× slower than Tier 2) running general-purpose optimization passes that do not pay back on real mainnet/L2 replay, where average frames last ~1.4 µs.
+2. **LLVM is blind to EVM domain invariants.** Generic SSA passes cannot invent EVM-specific optimizations — inline warm storage/log probes, 128-bit Möller-Granlund `SDIV`, Solidity `(a * b) / a` overflow-check elision, width-packed EVM stack carries, 2-lane SIMD Keccak, or scratchpad `MSTORE→MLOAD` SROA. A domain-specific, formally verified zero-LLVM JIT can exploit those invariants directly and outperform LLVM while compiling 100×–300× faster.
+3. **Our interpreter and direct Tier 2 JIT are already close enough to LLVM that generic passes have little left to win.** With `preserve_none` tail-call dispatch, superinstruction fusions, and sub-millisecond Tier 2 native codegen already capturing the easy wins, LLVM's generic pipeline adds only `0.97×–1.23×` on contract microbenchmarks and `0%` (or a `4%` slowdown when promoted broadly) on 1,000-block mainnet replay.
+
+Future optimization work focuses on our zero-LLVM native JIT (`src/jit/`) rather than shipping LLVM. We retain `src/jit/tier3/` solely as a benchmarking and research baseline.
 
 ## Build
 
@@ -141,7 +154,7 @@ The table predates `call_scan`. In 4 interleaved pairs of the sync 2,048-run con
 
 Why: the replay runs 7.0 million native frames in 10 s, so a frame lasts 1.4 µs including its storage and call work. There is little straight-line 256-bit arithmetic for LLVM to improve. LLVM takes about 1 s per contract (88 ms per KiB of bytecode) against well under a millisecond for Tier 2, and emits 22 bytes of object code per byte of bytecode. An earlier build that put every hot contract (769) on LLVM replayed 4% slower than Tier 2.
 
-Decision: keep `tier_policy.llvm_threshold = 0`. Use Tier 3 by explicit choice for a long-running, compute-bound contract, with `mode = .background`. Revisit when both hold on this bundle: LLVM compiles under 20 ms per KiB, and the fully cached replay beats Tier 2 by 5%.
+Decision: **keep `src/jit/tier3/` strictly for benchmarking and research; do not recommend it for production, do not enable it by default (`tier_policy.llvm_threshold = 0`, `-Dllvm-jit=false`), and do not include it in upstream libraries (`zevm`, `@tevm/guillotine`, `guillotine-rs`, or C ABI releases).** All production optimization investment belongs in our zero-LLVM, formally verified native JIT (`src/jit/`).
 
 ## Limits
 

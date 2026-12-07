@@ -51,7 +51,7 @@ calls: materialize the window before context helpers and host trampolines
 ## Invariants
 
 - Everything except `evm_bridge.zig` depends only on Zig `std`, `builtin` and the `build_options` module (for the `llvm_jit` flag).
-- `tier3/` (the LLVM backend, see [tier3/README.md](tier3/README.md)) is analyzed only in builds configured with `-Dllvm-jit=true`; every other build has no LLVM symbol.
+- `tier3/` (the LLVM backend, see [tier3/README.md](tier3/README.md)) is kept **strictly for benchmarking and research** and is **not recommended for production**. It is analyzed only in builds configured with `-Dllvm-jit=true`, stays off by default, and must not be included in upstream libraries (`zevm`, `@tevm/guillotine`, `guillotine-rs`, or C ABI releases); every default build has no LLVM symbol.
 - Scope without `Options.stateful`: arithmetic, comparison, bitwise, stack, memory, calldata reads, control flow, `KECCAK256`, `RETURN`, `REVERT`. Code that uses storage, logs, calls or creates is ineligible: `compile` and `assemble` return `null`, and a run changes only its `JitContext`.
 - Scope with `Options.stateful`: every opcode. Stateful opcodes call `RuntimeHelpers.host`; unassigned opcodes halt. Native code flushes the virtual stack and stores the stack pointer and gas before a trampoline, and reloads them and checks the returned code after it. A null trampoline ends the run with `fallback`.
 - Fork: compiled code embeds its `Options`. `Options.forFork` sets the opcode set and the EXP byte gas (10 before Spurious Dragon, 50 from it, EIP-160). `JitCache` keys on the code hash and the options.
@@ -74,7 +74,7 @@ calls: materialize the window before context helpers and host trampolines
 | `cache_capacity`, `max_native_bytes` | `2048`, `0` | Compiled programs and native bytes kept per `Evm` |
 | `compile` | `.sync` | `.sync` compiles inside the call that crosses the threshold; `.{ .background = n }` compiles on `n` threads (1 to 8) while the interpreter keeps running. Eager policies and single-threaded targets compile synchronously |
 | `enable_templates` | `false` | One parameterized native template per family of `PUSH32`-immutable or CBOR-only clones |
-| `llvm_threshold`, `llvm_workers`, `llvm_standalone` | `0`, `0`, `false` | Opt-in Tier 3 (LLVM) schedule (`tier3/README.md`); read only by a `-Dllvm-jit=true` build |
+| `llvm_threshold`, `llvm_workers`, `llvm_standalone` | `0`, `0`, `false` | Benchmarking/research-only Tier 3 (LLVM) schedule (`tier3/README.md`); **not recommended for production**, off by default, excluded from upstream libraries, read only by `-Dllvm-jit=true` builds |
 
 ```zig
 const L2Evm = Evm(.{ .enable_jit = true, .tier_policy = .{ .admission = .self_gas, .gas_min = 200_000 } });

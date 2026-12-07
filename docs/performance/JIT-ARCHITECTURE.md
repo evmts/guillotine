@@ -11,6 +11,14 @@ LLVM-based EVM JITs (`evm2-jit` on LLVM 23, `revmc` on LLVM 22) deliver fast war
 
 Guillotine's `src/jit/` compiles EVM bytecode **directly to native AArch64 and x86_64 machine code with zero external compiler dependencies** in **`5.5 µs – 1.1 ms`** (`1,000×–13,000×` faster compilation than LLVM 22/23), making live on-demand JIT viable even inside block replay and RPC nodes.
 
+### Why No LLVM in Production (Tier 3 Research-Only Policy)
+
+Guillotine keeps an opt-in LLVM 23 backend in [`src/jit/tier3/`](../../src/jit/tier3/README.md) (`-Dllvm-jit=true`, off by default, `tier_policy.llvm_threshold = 0`) **strictly for benchmarking and research**. We **do not recommend using it**, and it **must not be included in default builds or upstream libraries** (`zevm`, `@tevm/guillotine`, `guillotine-rs`, or C ABI releases), for three reasons:
+
+1. **Compile latency matters in real workloads:** LLVM is heavy and spends 55–135 ms/KiB (often 100 ms – 8.5 s per contract) on general-purpose optimizations that do not pay back in realistic mainnet/L2 replay (where frames average ~1.4 µs).
+2. **LLVM is blind to EVM domain invariants:** Generic IR passes cannot exploit EVM-specific guarantees — inline warm storage/log fast paths, 128-bit `SDIV`, Solidity `(a * b) / a` overflow-check elision, width-packed stack carries, 2-lane SIMD Keccak, or scratchpad `MSTORE→MLOAD` SROA. A domain-specific, formally verified zero-LLVM JIT captures larger wins at 100×–300× faster compile times.
+3. **Our interpreter and Tier 2 JIT are already close to LLVM's generic ceiling:** `preserve_none` tail-call dispatch, superinstruction fusions, and sub-ms Tier 2 native codegen leave very little straight-line generic work for LLVM to improve (`0.97×–1.23×` on contract microbenchmarks, and neutral to 4% slower on 1,000 mainnet blocks).
+
 ### Historical Baseline Limitations (as of `50ea8e23`, now resolved on `main`)
 The four limitations below motivated this specification and have all been implemented on `main` (verified in `src/jit/evm_bridge.zig`, `src/jit/host_trampolines.zig`, `src/jit/vstack.zig`, `src/jit/fast_paths.zig`, `src/jit/x86_64_codegen.zig`, and `src/jit/x86_64_lower.zig`):
 1. Wired into `Evm` via `EvmConfig.enable_jit` and `EvmConfig.tier_policy` (as well as C ABI v4 and `@tevm/guillotine`).

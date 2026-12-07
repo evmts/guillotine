@@ -92,9 +92,16 @@ Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
 - **High-performance codegen:** Intra-block virtual register stack caching, loop/static-jump register-carry, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`/dynamic `BYTE`/`SIGNEXTEND`, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
 - **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`).
 
-### Tier 3 (optional) — LLVM 23 Optimizing Backend (`src/jit/tier3/`)
+### Tier 3 (benchmarking & research only — not recommended) — LLVM 23 Backend (`src/jit/tier3/`)
 
-Built only with `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23>`; a default build has no LLVM in it. Tier 3 compiles the same analyzed bytecode to one LLVM function with the Tier 2 entry signature, so `JitCache` upgrades a contract by storing one function pointer, on the executing thread or from background workers. It is 1.2x to 1.45x faster than Tier 2 on compute-bound contracts and neutral to slower on the 1,000-block mainnet replay, and it compiles about a thousand times slower, so it is off by default (`tier_policy.llvm_threshold = 0`). Design, measurements and the adoption decision: [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
+Built only with `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23>`; a default build has no LLVM in it, and **it must not be included in upstream libraries (`zevm`, `@tevm/guillotine`, `guillotine-rs`, or C ABI releases)**. Tier 3 compiles the same analyzed bytecode to one LLVM function with the Tier 2 entry signature, so `JitCache` can upgrade a contract by storing one function pointer.
+
+We keep `src/jit/tier3/` strictly for benchmarking and compiler research, and **do not recommend using it in production** (`tier_policy.llvm_threshold = 0`), for three reasons:
+1. **LLVM compile latency hurts real workloads:** Spending 55–135 ms per KiB (~1,000× slower than Tier 2) on heavy general-purpose passes rarely pays back on realistic mainnet/L2 replay where frames average ~1.4 µs.
+2. **LLVM is blind to EVM domain invariants:** Generic IR passes cannot exploit EVM-specific structure (inline warm storage/log fast paths, 128-bit `SDIV`, Solidity `(a * b) / a` overflow elision, width-packed stack carries, 2-lane SIMD Keccak, scratchpad SROA) — a domain-specific, formally verified zero-LLVM JIT does better at 100×–300× faster compile times.
+3. **Guillotine's interpreter and Tier 2 JIT leave little generic headroom:** With `preserve_none` tail-call dispatch, superinstruction fusions, and sub-ms Tier 2 native codegen already in place, LLVM adds only `0.97×–1.23×` on contract microbenchmarks and is neutral to 4% slower on 1,000-block mainnet replay.
+
+Design, measurements, and the policy decision: [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
 
 ---
 
