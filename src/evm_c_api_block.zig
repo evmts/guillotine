@@ -200,6 +200,8 @@ const Context = struct {
                 return error.GasOverflow;
             };
         }
+        const built = try buildResultFromRows(rows, self.extras, stats, @intCast(@min(self.threads, self.txs.len)));
+        errdefer free(built);
         if (self.touched) |sink| {
             for (rows) |*row| {
                 for (row.db.overlay.writes.items) |w| switch (w.key) {
@@ -218,7 +220,6 @@ const Context = struct {
                 }
             }
         }
-        const built = try buildResultFromRows(rows, self.extras, stats, @intCast(@min(self.threads, self.txs.len)));
         self.built = built;
     }
 
@@ -399,7 +400,7 @@ fn runTx(vm: *WorkerEvm, db: *SpeculativeDb, tx: Transaction, authorities: []con
         eips.validate_blob_gas(
             true,
             tx.blob_hashes,
-            tx.max_fee_per_blob_gas orelse 0,
+            tx.max_fee_per_blob_gas orelse vm.block_info.blob_base_fee,
             vm.block_info.blob_base_fee,
             tx.to,
         ) catch return error.InvalidBlobTransaction;

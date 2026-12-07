@@ -580,9 +580,17 @@ pub fn Handlers(FrameType: type) type {
 
             const hardfork = comptime FrameType.config.hardfork;
 
+            // Get EVM instance for access list and journaling
+            const evm = self.getEvm();
+            // EIP-214: static write violation takes precedence over gas sentry and slot warming.
+            if (evm.is_static_context()) {
+                self.afterComplete(.SSTORE);
+                return Error.WriteProtection;
+            }
+
             // EIP-2200 (Istanbul+): SSTORE must fail with OutOfGas when remaining gas <= the
-            // sentry stipend (2300). Checked after popping operands but before warming the
-            // slot or computing dynamic cost, matching execution-specs (storage.py: sstore).
+            // sentry stipend (2300). Checked after popping operands and static-mode check,
+            // before warming the slot or computing dynamic cost (execution-specs storage.py).
             // Earlier forks have no sentry. SSTORE ends its basic block and has no static
             // gas, so `gas_remaining` here is exactly the gas left before this SSTORE.
             if (comptime fork_gas.sstoreHasSentry(hardfork) and !FrameType.gas_checks_disabled) {
@@ -595,8 +603,6 @@ pub fn Handlers(FrameType: type) type {
             // Use the currently executing contract's address
             const contract_addr = self.contract_address;
 
-            // Get EVM instance for access list and journaling
-            const evm = self.getEvm();
             // Get database directly for storage operations (better cache locality)
             const database = self.getDatabase();
 
@@ -605,19 +611,19 @@ pub fn Handlers(FrameType: type) type {
             // slot state (required for nested EVMC messages and reused hosts).
             if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage")) {
                 if (database.hasHost()) {
-                    if (evm.is_static_context()) {
-                        self.afterComplete(.SSTORE);
-                        return Error.WriteProtection;
-                    }
                     const is_cold: bool = if (comptime fork_gas.hasAccessLists(hardfork))
                         database.evmc_access_storage(contract_addr.bytes, slot) orelse false
                     else
                         false;
+                    if (is_cold and !self.chargeDynamicGas(cold_sload_cost)) {
+                        self.afterComplete(.SSTORE);
+                        return Error.OutOfGas;
+                    }
                     const status = (database.evmc_set_storage(contract_addr.bytes, slot, value) catch {
                         self.afterComplete(.SSTORE);
                         return Error.AllocationError;
                     }).?;
-                    const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, is_cold) orelse {
+                    const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
                         self.afterComplete(.SSTORE);
                         return Error.AllocationError;
                     };

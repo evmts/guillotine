@@ -138,8 +138,12 @@ pub const CallbackHostDb = struct {
         self.inner.deinit();
     }
 
-    fn noteFailure(self: *CallbackHostDb, err: Error) Error {
+    fn recordFailure(self: *CallbackHostDb, err: Error) void {
         if (self.failure == null) self.failure = err;
+    }
+
+    fn noteFailure(self: *CallbackHostDb, err: Error) Error {
+        self.recordFailure(err);
         return err;
     }
 
@@ -236,7 +240,10 @@ pub const CallbackHostDb = struct {
     }
 
     pub fn account_exists(self: *CallbackHostDb, address: [20]u8) bool {
-        self.ensureAccountLoaded(address) catch return false;
+        self.ensureAccountLoaded(address) catch |err| {
+            self.recordFailure(err);
+            return false;
+        };
         return self.inner.account_exists(address);
     }
 
@@ -256,7 +263,10 @@ pub const CallbackHostDb = struct {
     }
 
     pub fn read_storage(self: *CallbackHostDb, address: [20]u8, key: u256) u256 {
-        return self.get_storage(address, key) catch 0;
+        return self.get_storage(address, key) catch |err| {
+            self.recordFailure(err);
+            return 0;
+        };
     }
 
     pub fn set_storage(self: *CallbackHostDb, address: [20]u8, key: u256, value: u256) Error!void {

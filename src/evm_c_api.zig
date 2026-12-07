@@ -952,6 +952,13 @@ export fn guillotine_get_execution_options(handle: ?*EvmHandle, options: ?*Execu
         setError("options is NULL", .{});
         return false;
     };
+    if (out.struct_size != 0 and out.struct_size < @sizeOf(ExecutionOptionsFFI)) {
+        setError(
+            "options.struct_size is {d}, expected 0 or at least {d}",
+            .{ out.struct_size, @sizeOf(ExecutionOptionsFFI) },
+        );
+        return false;
+    }
     out.* = switch (box.variant) {
         inline else => |instance| effectiveOptions(instance),
     };
@@ -1728,16 +1735,24 @@ export fn guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?
 }
 
 fn convertTxResult(
+    instance: anytype,
     tx_res: *const evm.tx_runner.TxResult,
     call_tracer: ?*evm.CallTracer,
     trace_status: TraceStatus,
 ) !*EvmResult {
+    const E = @TypeOf(instance.*);
     const out = try ffi_allocator.create(EvmResult);
     out.* = emptyResult();
     errdefer freeResult(out);
 
     out.success = tx_res.success;
     out.gas_left = tx_res.gas_left;
+    if (!tx_res.success) {
+        out.error_message = try dupeCString(
+            ffi_allocator,
+            if (tx_res.output.len > 0) "Execution reverted" else "Transaction execution failed",
+        );
+    }
     out.output = try dupeOrEmpty(ffi_allocator, u8, tx_res.output);
     out.output_len = tx_res.output.len;
 
@@ -1762,6 +1777,35 @@ fn convertTxResult(
             }
             entry.data = try dupeOrEmpty(ffi_allocator, u8, item.data);
             entry.data_len = item.data.len;
+        }
+    }
+    if (tx_res.success and instance.self_destruct.count() > 0) {
+        const records = try ffi_allocator.alloc(SelfDestructRecord, instance.self_destruct.count());
+        var it = instance.self_destruct.iterator();
+        var idx: usize = 0;
+        while (it.next()) |entry| : (idx += 1) {
+            records[idx] = .{ .contract = entry.key_ptr.bytes, .beneficiary = entry.value_ptr.bytes };
+        }
+        out.selfdestructs = records.ptr;
+        out.selfdestructs_len = records.len;
+    }
+    if (comptime E.state_dump_enabled) {
+        const addr_keys = instance.access_list.addresses.keys();
+        if (addr_keys.len > 0) {
+            const addresses = try ffi_allocator.alloc([20]u8, addr_keys.len);
+            for (addresses, addr_keys) |*dst, a| dst.* = a.bytes;
+            out.accessed_addresses = addresses.ptr;
+            out.accessed_addresses_len = addresses.len;
+        }
+        const storage_keys = instance.access_list.storage_slots.keys();
+        if (storage_keys.len > 0) {
+            const slots = try ffi_allocator.alloc(StorageAccessRecord, storage_keys.len);
+            for (slots, storage_keys) |*dst, sk| {
+                dst.address = sk.address.bytes;
+                std.mem.writeInt(u256, &dst.slot, sk.slot, .big);
+            }
+            out.accessed_storage = slots.ptr;
+            out.accessed_storage_len = slots.len;
         }
     }
     if (tx_res.created_address) |addr| {
@@ -1849,7 +1893,7 @@ fn executeTxOnInstance(
                     return null;
                 };
                 defer tx_res.deinit(ffi_allocator);
-                return convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+                return convertTxResult(instance, &tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
                     setError("Failed to copy transaction result: {s}", .{@errorName(err)});
                     return null;
                 };
@@ -1865,7 +1909,7 @@ fn executeTxOnInstance(
                 return null;
             };
             defer tx_res.deinit(ffi_allocator);
-            return convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+            return convertTxResult(instance, &tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
                 setError("Failed to copy transaction result: {s}", .{@errorName(err)});
                 return null;
             };
@@ -1882,7 +1926,7 @@ fn executeTxOnInstance(
                 return null;
             };
             defer tx_res.deinit(ffi_allocator);
-            const converted = convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+            const converted = convertTxResult(instance, &tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
                 database.revert_to_depth(depth);
                 setError("Failed to copy transaction result, transaction rolled back: {s}", .{@errorName(err)});
                 return null;
@@ -2395,34 +2439,114 @@ pub const EVM_BYTECODE_ERROR_BYTECODE_TOO_LARGE = bytecode_c.EVM_BYTECODE_ERROR_
 pub const EVM_BYTECODE_ERROR_INVALID_OPCODE = bytecode_c.EVM_BYTECODE_ERROR_INVALID_OPCODE;
 pub const EVM_BYTECODE_ERROR_OUT_OF_BOUNDS = bytecode_c.EVM_BYTECODE_ERROR_OUT_OF_BOUNDS;
 
-const BytecodeHandle = bytecode_c.CBytecodeHandle;
+const BytecodeHandle = opaque {};
 
-/// Copy and validate bytecode. Returns NULL (with `guillotine_get_last_error` set) on
-/// invalid input; nothing leaks on failure.
+const BytecodeBox = struct {
+    inner: *bytecode_c.CBytecodeHandle,
+    borrows: usize = 0,
+    retired: bool = false,
+};
+
+var bytecode_registry_mutex: std.Io.Mutex = .init;
+var bytecode_registry: std.AutoHashMapUnmanaged(usize, *BytecodeBox) = .empty;
+var next_bytecode_id: usize = 1;
+
+fn lockBytecodeRegistry() void {
+    std.Io.Threaded.mutexLockUncancelable(&bytecode_registry_mutex);
+}
+
+fn unlockBytecodeRegistry() void {
+    std.Io.Threaded.mutexUnlock(&bytecode_registry_mutex);
+}
+
+fn destroyBytecodeBox(box: *BytecodeBox) void {
+    bytecode_c.evm_bytecode_destroy(box.inner);
+    ffi_allocator.destroy(box);
+}
+
+fn acquireBytecode(handle: ?*const BytecodeHandle) ?*BytecodeBox {
+    const h = handle orelse return null;
+    lockBytecodeRegistry();
+    defer unlockBytecodeRegistry();
+    const box = bytecode_registry.get(@intFromPtr(h)) orelse return null;
+    box.borrows += 1;
+    return box;
+}
+
+fn releaseBytecode(box: *BytecodeBox) void {
+    const should_destroy = blk: {
+        lockBytecodeRegistry();
+        defer unlockBytecodeRegistry();
+        box.borrows -= 1;
+        break :blk box.retired and box.borrows == 0;
+    };
+    if (should_destroy) destroyBytecodeBox(box);
+}
+
+/// Copy and validate bytecode. Returns an opaque monotonic token handle, or NULL
+/// (with `guillotine_get_last_error` set) on invalid input; nothing leaks on failure.
 export fn evm_bytecode_create(data: ?[*]const u8, data_len: usize) ?*BytecodeHandle {
     const slice = inputSlice(data, data_len, "data") orelse return null;
-    return bytecode_c.createHandle(ffi_allocator, slice) catch |err| {
+    const inner = bytecode_c.createHandle(ffi_allocator, slice) catch |err| {
         setError("Invalid bytecode: {s}", .{@errorName(err)});
         return null;
     };
+    const box = ffi_allocator.create(BytecodeBox) catch |err| {
+        bytecode_c.evm_bytecode_destroy(inner);
+        setError("Failed to allocate bytecode handle: {s}", .{@errorName(err)});
+        return null;
+    };
+    box.* = .{ .inner = inner };
+    lockBytecodeRegistry();
+    defer unlockBytecodeRegistry();
+    const id = next_bytecode_id;
+    if (id == std.math.maxInt(usize)) {
+        destroyBytecodeBox(box);
+        setError("Bytecode handle tokens are exhausted", .{});
+        return null;
+    }
+    bytecode_registry.put(ffi_allocator, id, box) catch |err| {
+        destroyBytecodeBox(box);
+        setError("Failed to register bytecode handle: {s}", .{@errorName(err)});
+        return null;
+    };
+    next_bytecode_id = id + 1;
+    return @ptrFromInt(id);
 }
 
 export fn evm_bytecode_destroy(handle: ?*BytecodeHandle) void {
-    bytecode_c.evm_bytecode_destroy(handle);
+    const h = handle orelse return;
+    const to_destroy: ?*BytecodeBox = blk: {
+        lockBytecodeRegistry();
+        defer unlockBytecodeRegistry();
+        const entry = bytecode_registry.fetchRemove(@intFromPtr(h)) orelse {
+            setError("evm_bytecode_destroy: invalid or already destroyed handle", .{});
+            return;
+        };
+        entry.value.retired = true;
+        break :blk if (entry.value.borrows == 0) entry.value else null;
+    };
+    if (to_destroy) |box| destroyBytecodeBox(box);
 }
 
 export fn evm_bytecode_get_length(handle: ?*const BytecodeHandle) usize {
-    return bytecode_c.evm_bytecode_get_length(handle);
+    const box = acquireBytecode(handle) orelse return 0;
+    defer releaseBytecode(box);
+    return bytecode_c.evm_bytecode_get_length(box.inner);
 }
 
 export fn evm_bytecode_get_runtime_data(handle: ?*const BytecodeHandle, buffer: ?[*]u8, buffer_len: usize) usize {
     if (buffer_len == 0) return 0;
     const out = buffer orelse return 0;
-    return bytecode_c.evm_bytecode_get_runtime_data(handle, out, buffer_len);
+    const box = acquireBytecode(handle) orelse return 0;
+    defer releaseBytecode(box);
+    return bytecode_c.evm_bytecode_get_runtime_data(box.inner, out, buffer_len);
 }
 
 export fn evm_bytecode_get_opcode_at(handle: ?*const BytecodeHandle, position: usize) u8 {
-    return bytecode_c.evm_bytecode_get_opcode_at(handle, position);
+    const box = acquireBytecode(handle) orelse return 0xFF;
+    defer releaseBytecode(box);
+    return bytecode_c.evm_bytecode_get_opcode_at(box.inner, position);
 }
 
 pub const CBasicBlock = bytecode_c.CBasicBlock;
@@ -2434,7 +2558,10 @@ pub const CBytecodeAnalysis = bytecode_c.CBytecodeAnalysis;
 
 export fn evm_bytecode_analyze(handle: ?*const BytecodeHandle, analysis_out: ?*CBytecodeAnalysis) c_int {
     const out = analysis_out orelse return EVM_BYTECODE_ERROR_NULL_POINTER;
-    return bytecode_c.evm_bytecode_analyze_with_allocator(ffi_allocator, handle, out);
+    out.* = std.mem.zeroes(CBytecodeAnalysis);
+    const box = acquireBytecode(handle) orelse return EVM_BYTECODE_ERROR_NULL_POINTER;
+    defer releaseBytecode(box);
+    return bytecode_c.evm_bytecode_analyze_with_allocator(ffi_allocator, box.inner, out);
 }
 
 export fn evm_bytecode_free_analysis(analysis: ?*CBytecodeAnalysis) void {

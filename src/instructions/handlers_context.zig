@@ -480,13 +480,21 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            const code = evm.get_code(addr) catch |err| switch (err) {
-                else => {
+            const code_size: usize = if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_get_code_size")) blk: {
+                if (self.getDatabase().evmc_get_code_size(addr.bytes)) |sz| break :blk sz;
+                const code = evm.get_code(addr) catch {
                     self.afterComplete(.EXTCODESIZE);
                     return Error.AllocationError;
-                },
+                };
+                break :blk code.len;
+            } else blk: {
+                const code = evm.get_code(addr) catch {
+                    self.afterComplete(.EXTCODESIZE);
+                    return Error.AllocationError;
+                };
+                break :blk code.len;
             };
-            const code_len = @as(WordType, @truncate(@as(u256, @intCast(code.len))));
+            const code_len = @as(WordType, @truncate(@as(u256, @intCast(code_size))));
             self.stack.set_top_unsafe(code_len);
             return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODESIZE);
         }
@@ -556,6 +564,34 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
+            const arena = self.getEvm().getCallArenaAllocator();
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_copy_code")) {
+                const db = self.getDatabase();
+                if (db.hasHost()) {
+                    self.memory.ensure_capacity(arena, @intCast(new_size)) catch |err| {
+                        self.afterComplete(.EXTCODECOPY);
+                        return FrameType.memoryHalt(err);
+                    };
+                    if (comptime FrameType.Memory.is_flat) {
+                        const dest = self.memory.flat.data[dest_offset_usize..][0..length_usize];
+                        const copied = db.evmc_copy_code(addr.bytes, offset_usize, dest).?;
+                        if (copied < length_usize) @memset(dest[copied..], 0);
+                    } else {
+                        const tmp = arena.alloc(u8, length_usize) catch {
+                            self.afterComplete(.EXTCODECOPY);
+                            return Error.AllocationError;
+                        };
+                        const copied = db.evmc_copy_code(addr.bytes, offset_usize, tmp).?;
+                        if (copied < length_usize) @memset(tmp[copied..], 0);
+                        self.memory.set_data(arena, dest_offset_usize, tmp) catch |err| {
+                            self.afterComplete(.EXTCODECOPY);
+                            return FrameType.memoryHalt(err);
+                        };
+                    }
+                    return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODECOPY);
+                }
+            }
+
             const code = self.getEvm().get_code(addr) catch |err| switch (err) {
                 else => {
                     self.afterComplete(.EXTCODECOPY);
@@ -564,7 +600,6 @@ pub fn Handlers(FrameType: type) type {
             };
 
             // Grow and write in one step: the payload range is written once, never zero-filled first.
-            const arena = self.getEvm().getCallArenaAllocator();
             self.memory.copyPaddedGrowing(arena, dest_offset_usize, code, offset_usize, length_usize) catch |err| {
                 self.afterComplete(.EXTCODECOPY);
                 return FrameType.memoryHalt(err);
@@ -595,6 +630,14 @@ pub fn Handlers(FrameType: type) type {
             if (!self.chargeDynamicGas(accessSurcharge(.EXTCODEHASH, access_cost))) {
                 self.afterComplete(.EXTCODEHASH);
                 return Error.OutOfGas;
+            }
+
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_get_code_hash")) {
+                if (self.getDatabase().evmc_get_code_hash(addr.bytes)) |host_hash| {
+                    const hash_word = @as(WordType, @truncate(std.mem.readInt(u256, &host_hash, .big)));
+                    self.stack.set_top_unsafe(hash_word);
+                    return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODEHASH);
+                }
             }
 
             const account = self.getDatabase().get_account(addr.bytes) catch |err| switch (err) {

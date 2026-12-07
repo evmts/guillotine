@@ -440,6 +440,7 @@ pub fn Evm(config: EvmConfig) type {
             InvalidBytecode,
             StaticCallViolation,
             InvalidOpcode,
+            UndefinedOpcode,
             RevertExecution,
             OutOfMemory,
             AllocationError,
@@ -2715,6 +2716,9 @@ pub fn Evm(config: EvmConfig) type {
                 @branchHint(.cold);
                 return CallResult.failed(0);
             }
+            if (comptime @hasDecl(Db, "evmc_call")) {
+                if (self.database.hasHost()) return self.evmcInnerCall(params);
+            }
             if (!params.isCreate() and self.depth > config.max_call_depth) return CallResult.failed(execution_gas);
 
             const readonly = self.canSkipStaticSnapshot() and switch (params) {
@@ -3465,9 +3469,164 @@ pub fn Evm(config: EvmConfig) type {
             }
         }
 
+        /// Build an EVMC v12 `EvmcMessage` from Guillotine `CallParams`.
+        fn buildEvmcSubMessage(
+            self: *Self,
+            params: CallParams,
+            caller: primitives.Address,
+            value: u256,
+            child_gas: u64,
+        ) Db.EvmcTypes.EvmcMessage {
+            const evmc_types = Db.EvmcTypes;
+            const input: []const u8 = switch (params) {
+                .call => |p| p.input,
+                .callcode => |p| p.input,
+                .delegatecall => |p| p.input,
+                .staticcall => |p| p.input,
+                .create => |p| p.init_code,
+                .create2 => |p| p.init_code,
+            };
+            const recipient_addr: primitives.Address = switch (params) {
+                .call => |p| p.to,
+                .staticcall => |p| p.to,
+                .callcode => |p| p.caller,
+                .delegatecall => |p| p.context_address orelse p.caller,
+                .create, .create2 => primitives.ZERO_ADDRESS,
+            };
+            const code_addr: primitives.Address = switch (params) {
+                .call => |p| p.to,
+                .callcode => |p| p.to,
+                .delegatecall => |p| p.to,
+                .staticcall => |p| p.to,
+                .create, .create2 => primitives.ZERO_ADDRESS,
+            };
+            var val_be: [32]u8 = undefined;
+            std.mem.writeInt(u256, &val_be, value, .big);
+            var salt_be: [32]u8 = undefined;
+            std.mem.writeInt(u256, &salt_be, if (params == .create2) params.create2.salt else 0, .big);
+            const flags: u32 = if (params == .staticcall or self.is_static_context()) evmc_types.EVMC_STATIC else 0;
+            const kind: evmc_types.EvmcCallKind = switch (params) {
+                .call, .staticcall => .call,
+                .callcode => .callcode,
+                .delegatecall => .delegatecall,
+                .create => .create,
+                .create2 => .create2,
+            };
+            return .{
+                .kind = kind,
+                .flags = flags,
+                .depth = @intCast(self.depth),
+                .gas = @intCast(@min(child_gas, @as(u64, std.math.maxInt(i64)))),
+                .recipient = .{ .bytes = recipient_addr.bytes },
+                .sender = .{ .bytes = caller.bytes },
+                .input_data = if (input.len > 0) input.ptr else null,
+                .input_size = input.len,
+                .value = .{ .bytes = val_be },
+                .create2_salt = .{ .bytes = salt_be },
+                .code_address = .{ .bytes = code_addr.bytes },
+                .code = null,
+                .code_size = 0,
+            };
+        }
+
+        fn evmcCreateGasSplit(params: CallParams, available: u64) ?struct { kept: u64, child: u64 } {
+            const init_code = switch (params) {
+                .create => |p| p.init_code,
+                .create2 => |p| p.init_code,
+                else => return .{ .kept = 0, .child = available },
+            };
+            const words: u64 = (@as(u64, @intCast(init_code.len)) + 31) / 32;
+            var overhead: u64 = primitives.GasConstants.CreateGas;
+            if (comptime config.eips.hardfork.isAtLeast(.SHANGHAI)) {
+                overhead +|= words *| primitives.GasConstants.InitcodeWordGas;
+            }
+            if (params == .create2) overhead +|= words *| primitives.GasConstants.Keccak256WordGas;
+            if (available < overhead) return null;
+            const after_overhead = available - overhead;
+            const child = if (comptime config.eips.hardfork.isAtLeast(.TANGERINE_WHISTLE))
+                after_overhead - after_overhead / 64
+            else
+                after_overhead;
+            return .{ .kept = after_overhead - child, .child = child };
+        }
+
+        /// Delegate a nested CALL*/CREATE* directly to the attached EVMC v12 host.
+        fn evmcInnerCall(self: *Self, params: CallParams) CallResult {
+            @branchHint(.cold);
+            const is_create = params.isCreate();
+            const caller = params.getCaller();
+            const value: u256 = switch (params) {
+                .call => |p| p.value,
+                .callcode => |p| p.value,
+                .create => |p| p.value,
+                .create2 => |p| p.value,
+                .delegatecall => if (self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0,
+                .staticcall => 0,
+            };
+            const split = evmcCreateGasSplit(params, params.getGas()) orelse {
+                self.clear_return_data();
+                return CallResult.failedWithReason(0, .out_of_gas);
+            };
+            if (self.depth > config.max_call_depth) {
+                self.clear_return_data();
+                return CallResult.failed(split.kept + split.child);
+            }
+            if (value != 0 and params != .delegatecall and params != .staticcall) {
+                const bal = self.database.get_balance(caller.bytes) catch |err| {
+                    self.failHost(err);
+                    return CallResult.failedWithReason(0, .out_of_memory);
+                };
+                if (bal < value) {
+                    self.clear_return_data();
+                    return CallResult.failed(split.kept + split.child);
+                }
+            }
+            const sub_msg = self.buildEvmcSubMessage(params, caller, value, split.child);
+            const res = self.database.evmc_call(&sub_msg).?;
+            defer if (res.release) |rel| rel(&res);
+
+            if (res.status_code == .out_of_memory) {
+                self.failHost(error.OutOfMemory);
+                return CallResult.failedWithReason(0, .out_of_memory);
+            }
+            if (res.status_code == .internal_error or res.status_code == .rejected) {
+                self.failHost(error.DatabaseCorrupted);
+                return CallResult.failedWithReason(0, .failure);
+            }
+            const total_gas_left = split.kept +| (if (res.gas_left > 0) @as(u64, @intCast(res.gas_left)) else 0);
+            const raw_out: []const u8 = if (res.output_data) |p| p[0..res.output_size] else &.{};
+            const arena_out: []const u8 = if (raw_out.len > 0)
+                (self.getCallArenaAllocator().dupe(u8, raw_out) catch |err| {
+                    self.failHost(err);
+                    return CallResult.failedWithReason(0, .out_of_memory);
+                })
+            else
+                &.{};
+
+            const succeeded = res.status_code == .success;
+            const reverted = res.status_code == .revert;
+            const rdata: []const u8 = if ((succeeded and !is_create) or reverted) arena_out else &.{};
+            self.set_return_data(rdata) catch |err| {
+                self.failHost(err);
+                self.clear_return_data();
+                return CallResult.failedWithReason(0, .out_of_memory);
+            };
+            if (succeeded) {
+                self.database.evmc_add_refund(res.gas_refund);
+                var out = CallResult.success_adopting(total_gas_left, arena_out);
+                if (is_create) out.created_address = .{ .bytes = res.create_address.bytes };
+                return out;
+            }
+            if (reverted) return CallResult.revert_adopting(total_gas_left, arena_out);
+            return CallResult.failed(total_gas_left);
+        }
+
         /// Returns true when a static/read-only call can safely omit creating a
         /// database snapshot (no tracing, inspector, or custom/stateful precompiles).
         pub fn canSkipStaticSnapshot(self: *const Self) bool {
+            if (comptime @hasDecl(Db, "evmc_call")) {
+                if (self.database.hasHost()) return false;
+            }
             return !tracing_enabled and
                 eip161_active and
                 config.InspectorType == void and
@@ -4768,8 +4927,21 @@ pub fn Evm(config: EvmConfig) type {
 
         fn handleFrameHalt(self: *Self, err: anyerror, code_len: usize, gas: u64) !CallResult {
             @branchHint(.cold);
+            const reason: call_result_module.HaltReason = switch (err) {
+                error.OutOfGas => .out_of_gas,
+                error.InvalidOpcode => .invalid_instruction,
+                error.UndefinedOpcode => .undefined_instruction,
+                error.InvalidJump => .bad_jump_destination,
+                error.StackUnderflow => .stack_underflow,
+                error.StackOverflow => .stack_overflow,
+                error.WriteProtection => .static_mode_violation,
+                error.OutOfBounds, error.ReturnDataNotAvailable => .invalid_memory_access,
+                error.AllocationError => .out_of_memory,
+                else => .failure,
+            };
             switch (err) {
                 error.InvalidOpcode,
+                error.UndefinedOpcode,
                 error.InvalidJump,
                 error.OutOfGas,
                 error.OutOfBounds,
@@ -4793,7 +4965,7 @@ pub fn Evm(config: EvmConfig) type {
                     }
                 },
             }
-            var failure = CallResult.failed(0);
+            var failure = CallResult.failedWithReason(0, reason);
             failure.trace = try self.topLevelTrace();
             return failure;
         }
@@ -6365,6 +6537,9 @@ pub fn Evm(config: EvmConfig) type {
             topics: []const u256,
             data: []const u8,
         ) error{OutOfMemory}!void {
+            if (comptime @hasDecl(Db, "evmc_emit_log")) {
+                if (self.database.evmc_emit_log(contract_address.bytes, topics, data)) return;
+            }
             const topics_start = std.math.cast(u32, self.log_topics.items.len) orelse return error.OutOfMemory;
             const topics_len = std.math.cast(u8, topics.len) orelse return error.OutOfMemory;
             const data_start = std.math.cast(u32, self.log_data.items.len) orelse return error.OutOfMemory;
@@ -6550,6 +6725,12 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Access an address already proven not to be a standard precompile or override.
         pub inline fn accessNonPrecompileAddress(self: *Self, address: primitives.Address) !u64 {
+            if (comptime @hasDecl(Db, "evmc_access_account")) {
+                if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
+                if (self.database.evmc_access_account(address.bytes)) |is_cold| {
+                    return if (is_cold) AccessList.COLD_ACCOUNT_ACCESS_COST else AccessList.WARM_ACCOUNT_ACCESS_COST;
+                }
+            }
             if (comptime fast_access_list) {
                 if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
                 return self.noting(self.access_list.access_address(address));
@@ -6563,6 +6744,12 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn accessAddressUnnoted(self: *Self, address: primitives.Address) !u64 {
+            if (comptime @hasDecl(Db, "evmc_access_account")) {
+                if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
+                if (self.database.evmc_access_account(address.bytes)) |is_cold| {
+                    return if (is_cold) AccessList.COLD_ACCOUNT_ACCESS_COST else AccessList.WARM_ACCOUNT_ACCESS_COST;
+                }
+            }
             if (comptime fast_access_list) {
                 if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
                 if (isWarmPrecompile(address)) return AccessList.WARM_ACCOUNT_ACCESS_COST;

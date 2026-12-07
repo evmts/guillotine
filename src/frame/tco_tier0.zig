@@ -143,6 +143,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         const exitUnderflow = makeExit(.stack_underflow, false);
         const exitOverflow = makeExit(.stack_overflow, false);
         const exitInvalidOp = makeExit(.invalid_opcode, true);
+        const exitUndefinedOp = makeExit(.undefined_opcode, true);
 
         /// Dispatch to the next opcode. Every bytecode buffer entering Tier 0 is
         /// followed by `code_pad.len` zero bytes, so neither a sequential `+1`
@@ -2501,7 +2502,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             for (&t, 0..) |*slot, byte| {
                 const op: u8 = @intCast(byte);
                 if (op_table[op].invalid) {
-                    slot.* = exitInvalidOp;
+                    slot.* = if (op == 0xFE) exitInvalidOp else exitUndefinedOp;
                     continue;
                 }
                 slot.* = switch (op) {

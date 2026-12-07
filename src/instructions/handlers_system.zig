@@ -70,7 +70,11 @@ pub fn Handlers(FrameType: type) type {
 
         /// True when `addr` does not exist or is empty (EIP-161 "dead").
         fn isDeadAccount(self: *FrameType, addr: Address) Error!bool {
-            const account = self.getEvm().database.get_account(addr.bytes) catch return Error.AllocationError;
+            const db = self.getEvm().database;
+            if (comptime @hasDecl(@TypeOf(db.*), "evmc_account_exists")) {
+                if (db.evmc_account_exists(addr.bytes)) |exists| return !exists;
+            }
+            const account = db.get_account(addr.bytes) catch return Error.AllocationError;
             if (account) |existing| return existing.is_empty();
             return true;
         }
@@ -92,6 +96,19 @@ pub fn Handlers(FrameType: type) type {
         /// whether `addr` is provably an empty non-precompile account.
         fn resolveTarget(self: *FrameType, addr: Address) Error!struct { delegate: ?Address, empty: bool } {
             const db = self.getEvm().database;
+            if (comptime @hasDecl(@TypeOf(db.*), "evmc_get_code_size")) {
+                if (db.evmc_get_code_size(addr.bytes)) |code_len| {
+                    if (code_len == 23) {
+                        var buf: [23]u8 = undefined;
+                        if (db.evmc_copy_code(addr.bytes, 0, &buf).? == 23 and
+                            buf[0] == 0xef and buf[1] == 0x01 and buf[2] == 0x00)
+                        {
+                            return .{ .delegate = .{ .bytes = buf[3..23].* }, .empty = false };
+                        }
+                    }
+                    return .{ .delegate = null, .empty = false };
+                }
+            }
             // Base-layer cached code only stores non-delegated deployed contracts and is
             // invalidated on any account mutation, so a hit proves there is no delegation.
             if (comptime @hasDecl(@TypeOf(db.*), "cachedCode")) {
@@ -1070,6 +1087,10 @@ pub fn Handlers(FrameType: type) type {
             const recipient_u256 = self.stack.pop_unsafe();
             const recipient = address_utils.fromWord(WordType, recipient_u256);
             const evm = self.getEvm();
+            if (evm.is_static_context()) {
+                self.afterComplete(.SELFDESTRUCT);
+                return Error.WriteProtection;
+            }
 
             // The flat price (0 before Tangerine Whistle, 5000 after) is static gas. The
             // dynamic part follows execution-specs `selfdestruct`.
@@ -1109,6 +1130,13 @@ pub fn Handlers(FrameType: type) type {
 
             // Refund (removed by EIP-3529 in London): once per destroyed contract.
             const refund = comptime fork_gas.selfdestructRefund(hardfork);
+            if (comptime @hasDecl(@TypeOf(evm.database.*), "evmc_selfdestruct")) {
+                if (evm.database.evmc_selfdestruct(self.contract_address.bytes, recipient.bytes)) |first_reg| {
+                    if (refund > 0 and first_reg) evm.database.evmc_add_refund(@intCast(refund));
+                    self.afterComplete(.SELFDESTRUCT);
+                    return Error.SelfDestruct;
+                }
+            }
             const first_destruction = !evm.self_destruct.is_marked_for_destruction(self.contract_address);
 
             evm.mark_for_destruction(self.contract_address, recipient) catch |err| switch (err) {

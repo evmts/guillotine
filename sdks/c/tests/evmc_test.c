@@ -563,8 +563,13 @@ static void test_recursive_calls_revert_and_selfdestruct(void) {
     evmc_bytes32 rv = host_get_storage(&ctx, &rev_child, &k0);
     assert(b32_to_u64(&gv) == 77);
     assert(b32_to_u64(&rv) == 0); /* reverted write rolled back */
-    /* On EVMC_OSAKA (EIP-6780), a pre-existing contract calling SELFDESTRUCT does NOT destroy itself. */
-    assert(ctx.selfdestruct_calls == 0);
+    /* Every nested CALL / STATICCALL must delegate through host->call. */
+    assert(ctx.nested_calls == 4);
+    /* Under EVMC v12 + EIP-6780, SELFDESTRUCT always invokes host->selfdestruct so
+     * the host transfers balance to the beneficiary (and decides deletion). */
+    assert(ctx.selfdestruct_calls == 1);
+    evmc_uint256be osaka_bbal = host_get_balance(&ctx, &benef);
+    assert(b32_to_u64(&osaka_bbal) == 555);
 
     /* On EVMC_SHANGHAI (pre-EIP-6780), SELFDESTRUCT destroys the pre-existing contract and notifies host.selfdestruct. */
     struct evmc_host_context sh_ctx;

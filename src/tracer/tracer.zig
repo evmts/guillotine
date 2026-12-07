@@ -709,9 +709,13 @@ pub const Tracer = struct {
                 });
 
                 if (comptime opcode_value <= 0xff) {
-                    const expected_handler = @TypeOf(frame.*).opcode_handlers[opcode_value];
+                    const FrameT = @TypeOf(frame.*);
+                    const frame_handlers = @import("../frame/frame_handlers.zig");
+                    const expected_handler = FrameT.opcode_handlers[opcode_value];
                     const actual_handler = cursor[0].opcode_handler;
-                    if (actual_handler != expected_handler) {
+                    const matches = actual_handler == expected_handler or
+                        (opcode_value == 0xfe and actual_handler == frame_handlers.undefinedHandler(FrameT));
+                    if (!matches) {
                         self.failKind(
                             .handler_mismatch,
                             "[HANDLER] Handler mismatch for {s}: expected={*}, actual={*}",

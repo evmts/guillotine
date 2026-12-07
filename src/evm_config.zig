@@ -610,12 +610,14 @@ test "EvmConfig - empty opcode overrides" {
     for (handlers, TestFrame.opcode_handlers) |handler, default| {
         try testing.expect(handler == default);
     }
-    // Undefined bytes go to the invalid handler; defined opcodes do not.
+    // Designated 0xFE goes to invalidHandler; undefined bytes go to undefinedHandler; defined opcodes to neither.
     const invalid = frame_handlers.invalidHandler(TestFrame);
-    try testing.expect(handlers[0x0C] == invalid);
-    try testing.expect(handlers[0xEF] == invalid);
-    try testing.expect(handlers[@backingInt(Opcode.ADD)] != invalid);
-    try testing.expect(handlers[@backingInt(Opcode.STOP)] != invalid);
+    const undef = frame_handlers.undefinedHandler(TestFrame);
+    try testing.expect(handlers[0xFE] == invalid);
+    try testing.expect(handlers[0x0C] == undef);
+    try testing.expect(handlers[0xEF] == undef);
+    try testing.expect(handlers[@backingInt(Opcode.ADD)] != invalid and handlers[@backingInt(Opcode.ADD)] != undef);
+    try testing.expect(handlers[@backingInt(Opcode.STOP)] != invalid and handlers[@backingInt(Opcode.STOP)] != undef);
 }
 
 test "EvmConfig - multiple opcode overrides" {

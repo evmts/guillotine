@@ -184,8 +184,10 @@ test "W3-10: the withdrawn AUTH and AUTHCALL carry INVALID's table entry and han
 
     const FrameType = evm.Evm(.{}).Frame;
     const invalid = evm.frame_handlers.invalidHandler(FrameType);
-    for ([_]u8{ 0x0C, 0xEF, 0xF6, 0xF7, 0xFE }) |opcode| {
-        try std.testing.expectEqual(invalid, FrameType.opcode_handlers[opcode]);
+    const undef = evm.frame_handlers.undefinedHandler(FrameType);
+    try std.testing.expectEqual(invalid, FrameType.opcode_handlers[0xFE]);
+    for ([_]u8{ 0x0C, 0xEF, 0xF6, 0xF7 }) |opcode| {
+        try std.testing.expectEqual(undef, FrameType.opcode_handlers[opcode]);
     }
 }
 

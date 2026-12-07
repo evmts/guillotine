@@ -117,5 +117,6 @@ extern napi_status napi_create_buffer_copy(napi_env env, size_t length, const vo
 extern napi_status napi_define_properties(napi_env env, napi_value object, size_t property_count, const napi_property_descriptor* properties);
 extern napi_status napi_throw_error(napi_env env, const char* code, const char* msg);
 extern napi_status napi_throw_type_error(napi_env env, const char* code, const char* msg);
+extern napi_status napi_is_exception_pending(napi_env env, bool* result);
 
 #endif

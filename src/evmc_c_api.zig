@@ -115,7 +115,8 @@ fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg:
         block.coinbase = .{ .bytes = tc.block_coinbase.bytes };
         block.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
         block.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
-        block.gas_limit = if (tc.block_gas_limit > 0) @intCast(tc.block_gas_limit) else 30_000_000;
+        block.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+        block.difficulty = bytes32ToU256(tc.block_prev_randao);
         block.prev_randao = tc.block_prev_randao.bytes;
         block.chain_id = @truncate(bytes32ToU256(tc.chain_id));
         block.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
@@ -138,47 +139,53 @@ fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg:
     return .{ .block = block, .tx = tx, .gas_price = gas_price, .origin = origin };
 }
 
-fn buildEvmcCreateParams(
-    comptime EvmType: type,
-    msg: *const EvmcMessage,
-    code_slice: []const u8,
-) ?EvmType.CallParams {
-    const gas_u64: u64 = @intCast(msg.gas);
-    const val = bytes32ToU256(msg.value);
-    const caller = primitives.Address{ .bytes = msg.sender.bytes };
-    return switch (msg.kind) {
-        .create => .{ .create = .{ .caller = caller, .value = val, .init_code = code_slice, .gas = gas_u64 } },
-        .create2 => .{ .create2 = .{
-            .caller = caller,
-            .value = val,
-            .init_code = code_slice,
-            .salt = bytes32ToU256(msg.create2_salt),
-            .gas = gas_u64,
-        } },
-        else => null,
+fn statusFromCallResult(call_res: anytype) EvmcStatusCode {
+    if (call_res.success) return .success;
+    if (call_res.reverted) return .revert;
+    return switch (call_res.halt_reason) {
+        .out_of_gas => .out_of_gas,
+        .invalid_instruction => .invalid_instruction,
+        .undefined_instruction => .undefined_instruction,
+        .bad_jump_destination => .bad_jump_destination,
+        .stack_underflow => .stack_underflow,
+        .stack_overflow => .stack_overflow,
+        .static_mode_violation => .static_mode_violation,
+        .invalid_memory_access => .invalid_memory_access,
+        .out_of_memory => .out_of_memory,
+        .none, .failure => .failure,
     };
 }
 
-fn packEvmcResult(call_res: anytype, gas_refund: u64) EvmcResult {
-    var out_ptr: ?[*]const u8 = null;
-    if (call_res.output.len > 0) {
-        const dup = c_alloc.dupe(u8, call_res.output) catch return emptyResult(.out_of_memory, 0);
-        out_ptr = dup.ptr;
+fn finalizeCreateCode(comptime hardfork: evm.Hardfork, call_res: anytype) ?EvmcStatusCode {
+    const out = call_res.output;
+    if (comptime hardfork.isAtLeast(.LONDON)) {
+        if (out.len > 0 and out[0] == 0xEF) return .contract_validation_failure;
     }
-    evm.invariant.assert(out_ptr != null or call_res.output.len == 0, "packEvmcResult: non-empty output with null ptr");
+    if (comptime hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
+        const eip170_max_code_size: usize = 24_576;
+        if (out.len > eip170_max_code_size) return .out_of_gas;
+    }
+    const deposit_gas: u64 = @as(u64, out.len) *| primitives.GasConstants.CreateDataGas;
+    if (deposit_gas > call_res.gas_left) {
+        if (comptime hardfork.isAtLeast(.HOMESTEAD)) return .out_of_gas;
+        call_res.output = &.{};
+        return null;
+    }
+    call_res.gas_left -= deposit_gas;
+    return null;
+}
+
+fn packEvmcResult(call_res: anytype, gas_refund: i64, status_override: ?EvmcStatusCode, out_dup: ?[]const u8) EvmcResult {
     evm.invariant.assert(call_res.gas_left <= @as(u64, std.math.maxInt(i64)), "packEvmcResult: gas_left overflows i64");
-    const status: EvmcStatusCode = if (call_res.success)
-        .success
-    else if (call_res.reverted)
-        .revert
-    else
-        .failure;
+    const status = status_override orelse statusFromCallResult(call_res);
+    const out_ptr: ?[*]const u8 = if (out_dup) |buf| buf.ptr else null;
+    const out_len: usize = if (out_dup) |buf| buf.len else 0;
     return EvmcResult{
         .status_code = status,
         .gas_left = @intCast(call_res.gas_left),
-        .gas_refund = if (call_res.success) @intCast(gas_refund) else 0,
+        .gas_refund = if (status == .success) gas_refund else 0,
         .output_data = out_ptr,
-        .output_size = call_res.output.len,
+        .output_size = out_len,
         .release = if (out_ptr != null) releaseOutput else null,
         .create_address = if (call_res.created_address) |ca| .{ .bytes = ca.bytes } else .{ .bytes = @splat(0) },
     };
@@ -208,7 +215,9 @@ fn executeForFork(
 ) EvmcResult {
     if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
     if (msg.depth < 0) return emptyResult(.rejected, msg.gas);
-    if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, msg.gas);
+    if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, 0);
+    if (code_ptr == null and code_size > 0) return emptyResult(.rejected, msg.gas);
+    if (msg.input_data == null and msg.input_size > 0) return emptyResult(.rejected, msg.gas);
     switch (msg.kind) {
         .call, .delegatecall, .callcode, .create, .create2 => {},
         else => return emptyResult(.rejected, msg.gas),
@@ -221,16 +230,21 @@ fn executeForFork(
 
     const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
-    const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
+    const is_create = msg.kind == .create or msg.kind == .create2;
+    const is_static = (msg.flags & EVMC_STATIC) != 0;
+    if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
 
     var code_hash: ?[32]u8 = null;
-    if (code_slice.len > 0 and msg.kind != .create and msg.kind != .create2) {
+    if (code_slice.len > 0 and !is_create) {
         const hash = db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
-        const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
-        var acc = existing orelse evm.Account.zero();
         code_hash = hash;
-        acc.code_hash = hash;
-        db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+        if (host == null) {
+            const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
+            const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
+            var acc = existing orelse evm.Account.zero();
+            acc.code_hash = hash;
+            db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+        }
     }
 
     const env = buildBlockAndTx(host, ctx, msg);
@@ -244,67 +258,45 @@ fn executeForFork(
     defer if (locked) inst.lock.unlock();
     if (locked) vm.borrowed_dispatch = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
 
-    const is_static = (msg.flags & EVMC_STATIC) != 0;
-    const call_res = switch (msg.kind) {
-        .call, .delegatecall, .callcode => vm.executePreFundedCode(
-            .{ .bytes = code_slice, .hash = code_hash },
-            input_slice,
-            @intCast(msg.gas),
-            primitives.Address{ .bytes = msg.recipient.bytes },
-            primitives.Address{ .bytes = msg.sender.bytes },
-            bytes32ToU256(msg.value),
-            is_static,
-            @intCast(msg.depth),
-        ),
-        .create, .create2 => blk: {
-            if (is_static) return emptyResult(.static_mode_violation, 0);
-            const params = buildEvmcCreateParams(EvmType, msg, code_slice) orelse {
-                return emptyResult(.rejected, msg.gas);
-            };
-            vm.depth = @intCast(msg.depth);
-            vm.skip_balance_checks = true;
-            break :blk vm.inner_call(params);
-        },
-        else => return emptyResult(.rejected, msg.gas),
-    };
-    if (vm.host_failure != null) {
+    var call_res = vm.executePreFundedCode(
+        .{ .bytes = code_slice, .hash = code_hash },
+        if (is_create) &.{} else input_slice,
+        @intCast(msg.gas),
+        primitives.Address{ .bytes = msg.recipient.bytes },
+        primitives.Address{ .bytes = msg.sender.bytes },
+        bytes32ToU256(msg.value),
+        is_static,
+        @intCast(msg.depth),
+    );
+    if (vm.host_failure != null or db.failure != null) {
         db.rollbackAllHostWrites();
-        return emptyResult(.internal_error, 0);
+        const vm_oom = if (vm.host_failure) |err| err == error.OutOfMemory else false;
+        const db_oom = if (db.failure) |err| err == error.OutOfMemory else false;
+        return emptyResult(if (vm_oom or db_oom) .out_of_memory else .internal_error, 0);
     }
+
+    if (is_create and call_res.success) {
+        if (finalizeCreateCode(hardfork, &call_res)) |create_err| {
+            db.rollbackAllHostWrites();
+            return emptyResult(create_err, 0);
+        }
+    }
+
+    const out_dup: ?[]const u8 = if (call_res.output.len > 0)
+        (c_alloc.dupe(u8, call_res.output) catch {
+            db.rollbackAllHostWrites();
+            return emptyResult(.out_of_memory, 0);
+        })
+    else
+        null;
 
     if (call_res.success) {
         db.flushToHost();
-        forwardHostSideEffects(host, ctx, vm, &vm.self_destruct);
     } else {
         db.rollbackAllHostWrites();
     }
-    const total_refund: i64 = @max(@as(i64, 0), db.host_refund + @as(i64, @intCast(vm.gas_refund_counter)));
-    return packEvmcResult(call_res, @intCast(total_refund));
-}
-
-fn forwardHostSideEffects(
-    host: ?*const EvmcHostInterface,
-    ctx: ?*EvmcHostContext,
-    vm: anytype,
-    self_destruct: *evm.SelfDestruct,
-) void {
-    const h = host orelse return;
-    for (0..vm.logs.items.len) |log_idx| {
-        const entry = vm.logAt(log_idx);
-        const c_addr = EvmcAddress{ .bytes = entry.address.bytes };
-        var topics_buf: [4]EvmcBytes32 = undefined;
-        const n = @min(entry.topics.len, 4);
-        for (entry.topics[0..n], 0..) |t, i| topics_buf[i] = u256ToBytes32(t);
-        const data_ptr: ?[*]const u8 = if (entry.data.len > 0) entry.data.ptr else null;
-        const topics_ptr: ?[*]const EvmcBytes32 = if (n > 0) &topics_buf else null;
-        h.emit_log(ctx, &c_addr, data_ptr, entry.data.len, topics_ptr, n);
-    }
-    var it = self_destruct.iterator();
-    while (it.next()) |sd| {
-        const contract = EvmcAddress{ .bytes = sd.key_ptr.bytes };
-        const beneficiary = EvmcAddress{ .bytes = sd.value_ptr.bytes };
-        _ = h.selfdestruct(ctx, &contract, &beneficiary);
-    }
+    const total_refund: i64 = db.host_refund +| @as(i64, @intCast(vm.gas_refund_counter));
+    return packEvmcResult(call_res, total_refund, null, out_dup);
 }
 
 fn dispatchRevision(
@@ -339,7 +331,12 @@ fn dispatchRevision(
 
 fn evmcDestroy(vm_ptr: *EvmcVm) callconv(.c) void {
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
-    if (inst.cache) |cache| cache.destroy(cache.data);
+    while (!inst.lock.tryLock()) std.atomic.spinLoopHint();
+    if (inst.cache) |cache| {
+        cache.destroy(cache.data);
+        inst.cache = null;
+    }
+    inst.lock.unlock();
     c_alloc.destroy(inst);
 }
 
@@ -402,7 +399,7 @@ pub export fn evmc_create_guillotine() callconv(.c) ?*EvmcVm {
         .vm = .{
             .abi_version = EVMC_ABI_VERSION,
             .name = "guillotine",
-            .version = "0.1.0",
+            .version = "0.1.1",
             .destroy = evmcDestroy,
             .execute = evmcExecute,
             .get_capabilities = evmcGetCapabilities,

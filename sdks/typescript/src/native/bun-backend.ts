@@ -16,12 +16,31 @@ import {
 } from './backend.js'
 
 const CALL_PARAMS_SIZE = 136
-const TX_PARAMS_SIZE = 224
+const TX_PARAMS_SIZE = 232
 const LOG_ENTRY_SIZE = 56
 const BLOCK_TX_RESULT_SIZE = 80
 const SELFDESTRUCT_SIZE = 40
 const STORAGE_ACCESS_SIZE = 52
 const SENTINEL = new Uint8Array(1)
+
+// Retained across synchronous FFI calls so Bun's GC cannot collect JS buffers
+// while C code reads raw pointers derived via `ptr(...)`.
+let activeFfiPins: readonly unknown[] | null = null
+
+function readSafeU64(view: DataView, offset: number, what: string): number {
+	const value = view.getBigUint64(offset, true)
+	if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw GuillotineError.memoryError(`${what} (${value}) exceeds Number.MAX_SAFE_INTEGER`)
+	}
+	return Number(value)
+}
+
+function checkedByteLength(count: number, stride: number, what: string): number {
+	if (count > Math.floor(Number.MAX_SAFE_INTEGER / stride)) {
+		throw GuillotineError.memoryError(`${what} byte length overflows Number.MAX_SAFE_INTEGER`)
+	}
+	return count * stride
+}
 
 function toPointer(value: bigint | Pointer | null): Pointer | null {
 	if (value === null || value === 0 || value === 0n) return null
@@ -116,10 +135,10 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		for (let i = 0; i < logsLen; i++) {
 			const entry = copyNative(logsPtr, i * LOG_ENTRY_SIZE, LOG_ENTRY_SIZE)
 			const fields = new DataView(entry.buffer)
-			const topicsPtr = Number(fields.getBigUint64(24, true)) as Pointer
-			const topicsLen = Number(fields.getBigUint64(32, true))
-			const dataPtr = Number(fields.getBigUint64(40, true)) as Pointer
-			const dataLen = Number(fields.getBigUint64(48, true))
+			const topicsPtr = readSafeU64(fields, 24, 'LogEntry.topics pointer') as Pointer
+			const topicsLen = readSafeU64(fields, 32, 'LogEntry.topics_len')
+			const dataPtr = readSafeU64(fields, 40, 'LogEntry.data pointer') as Pointer
+			const dataLen = readSafeU64(fields, 48, 'LogEntry.data_len')
 			const topics: Uint8Array[] = []
 			for (let t = 0; t < topicsLen; t++) {
 				topics.push(copyNative(topicsPtr, t * 32, 32))
@@ -143,14 +162,16 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 			// 40: logs, 48: logs_len, 56: created_address (20), 76: has_created_address.
 			const base = i * BLOCK_TX_RESULT_SIZE
 			const fields = new DataView(copyNative(resultsPtr, base, BLOCK_TX_RESULT_SIZE).buffer)
-			const outputLen = Number(fields.getBigUint64(32, true))
-			const logsLen = Number(fields.getBigUint64(48, true))
+			const outputPtr = readSafeU64(fields, 24, 'GuillotineBlockTxResult.output pointer') as Pointer
+			const outputLen = readSafeU64(fields, 32, 'GuillotineBlockTxResult.output_len')
+			const logsPtr = readSafeU64(fields, 40, 'GuillotineBlockTxResult.logs pointer') as Pointer
+			const logsLen = readSafeU64(fields, 48, 'GuillotineBlockTxResult.logs_len')
 			results.push({
 				success: fields.getUint8(0) !== 0,
 				gasUsed: fields.getBigUint64(8, true),
 				gasLeft: fields.getBigUint64(16, true),
-				output: copyNative(Number(fields.getBigUint64(24, true)) as Pointer, 0, outputLen),
-				logs: readLogs(Number(fields.getBigUint64(40, true)) as Pointer, logsLen),
+				output: copyNative(outputPtr, 0, outputLen),
+				logs: readLogs(logsPtr, logsLen),
 				createdAddress: fields.getUint8(76) !== 0 ? copyNative(resultsPtr, base + 56, 20) : null,
 			})
 		}
@@ -175,7 +196,11 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		const logs = readLogs(read.ptr(result, 40) as Pointer, readSize(result, 48))
 
 		const selfdestructs: RawSelfDestructRecord[] = []
-		const sdBytes = copyNative(read.ptr(result, 56) as Pointer, 0, readSize(result, 64) * SELFDESTRUCT_SIZE)
+		const sdBytes = copyNative(
+			read.ptr(result, 56) as Pointer,
+			0,
+			checkedByteLength(readSize(result, 64), SELFDESTRUCT_SIZE, 'EvmResult.selfdestructs'),
+		)
 		for (let offset = 0; offset < sdBytes.length; offset += SELFDESTRUCT_SIZE) {
 			selfdestructs.push({
 				contract: sdBytes.subarray(offset, offset + 20).slice(),
@@ -184,13 +209,21 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		}
 
 		const accessedAddresses: Uint8Array[] = []
-		const addrBytes = copyNative(read.ptr(result, 72) as Pointer, 0, readSize(result, 80) * 20)
+		const addrBytes = copyNative(
+			read.ptr(result, 72) as Pointer,
+			0,
+			checkedByteLength(readSize(result, 80), 20, 'EvmResult.accessed_addresses'),
+		)
 		for (let offset = 0; offset < addrBytes.length; offset += 20) {
 			accessedAddresses.push(addrBytes.subarray(offset, offset + 20).slice())
 		}
 
 		const accessedStorage: RawStorageAccessRecord[] = []
-		const storageBytes = copyNative(read.ptr(result, 88) as Pointer, 0, readSize(result, 96) * STORAGE_ACCESS_SIZE)
+		const storageBytes = copyNative(
+			read.ptr(result, 88) as Pointer,
+			0,
+			checkedByteLength(readSize(result, 96), STORAGE_ACCESS_SIZE, 'EvmResult.accessed_storage'),
+		)
 		for (let offset = 0; offset < storageBytes.length; offset += STORAGE_ACCESS_SIZE) {
 			accessedStorage.push({
 				address: storageBytes.subarray(offset, offset + 20).slice(),
@@ -241,8 +274,13 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		block.set(salt, 97)
 
 		const h = asPointer(handle)
-		const resultPtr = toPointer(isSimulate ? sym.guillotine_simulate(h, block) : sym.guillotine_call(h, block))
-		void inputBuf
+		let resultPtr: Pointer | null
+		activeFfiPins = [inputBuf, block]
+		try {
+			resultPtr = toPointer(isSimulate ? sym.guillotine_simulate(h, block) : sym.guillotine_call(h, block))
+		} finally {
+			activeFfiPins = null
+		}
 		if (resultPtr === null) return null
 		try {
 			return readResult(resultPtr)
@@ -340,14 +378,12 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 			input,
 			disableBalanceCheck,
 		): RawExecutionResult | null {
-			// LP64 layout of TxParamsFFI in sdks/c/include/guillotine.h:
+			// LP64 layout of TxParamsFFI in sdks/c/include/guillotine.h (232 bytes):
 			// 0: tx_type (1), 1: from (20), 21: to (20), 41: has_to (1), pad(6)
 			// 48: nonce (8), 56: has_nonce (1), pad(7)
 			// 64: gas_limit (8), 72: value (32), 104: gas_price (32), 136: max_fee (32), 168: has_max_fee (1),
-			// 169: max_priority (32), pad(7), 208: input_ptr (8), 216: input_len (8) -> wait: check offsets!
-			// Let's keep exact C natural alignment:
-			// 169 + 32 = 201 -> align 8 => 208 (input_ptr: 8), 216 (input_len: 8), 224 (disable_balance_check: 1), total padded = 232!
-			const buf = new Uint8Array(TX_PARAMS_SIZE + 8)
+			// 169: max_priority (32), pad(7), 208: input_ptr (8), 216: input_len (8), 224: disable_balance_check (1), pad(7)
+			const buf = new Uint8Array(TX_PARAMS_SIZE)
 			const view = new DataView(buf.buffer)
 			const inputBuf = input.length === 0 ? SENTINEL : input
 			buf[0] = txType
@@ -372,8 +408,13 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 			view.setBigUint64(216, BigInt(input.length), true)
 			buf[224] = disableBalanceCheck ? 1 : 0
 
-			const resultPtr = toPointer(sym.guillotine_execute_tx(asPointer(handle), buf))
-			void inputBuf
+			let resultPtr: Pointer | null
+			activeFfiPins = [inputBuf, buf]
+			try {
+				resultPtr = toPointer(sym.guillotine_execute_tx(asPointer(handle), buf))
+			} finally {
+				activeFfiPins = null
+			}
 			if (resultPtr === null) return null
 			try {
 				return readResult(resultPtr)
@@ -394,6 +435,7 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		},
 		getExecutionOptions(handle): Uint8Array | null {
 			const out = new Uint8Array(EXECUTION_OPTIONS_SIZE)
+			new DataView(out.buffer).setUint32(0, EXECUTION_OPTIONS_SIZE, true)
 			return sym.guillotine_get_execution_options(asPointer(handle), out) ? out : null
 		},
 		getJitStats(handle): Uint8Array | null {
@@ -407,23 +449,31 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 				)
 			}
 			// Each record gets the address of its input: TxParamsFFI.input at 208 and
-			// input_len at 216. `inputs` keeps the buffers alive across the call.
+			// input_len at 216. All trailing native pointer/length fields [232, 288)
+			// (access_list, blob_hashes, max_fee_per_blob_gas, authorizations) are
+			// zeroed so caller-supplied garbage bytes can never be dereferenced.
 			const txs = records.slice()
 			const view = new DataView(txs.buffer)
 			inputs.forEach((input, index) => {
 				const base = index * BLOCK_TX_SIZE
 				view.setBigUint64(base + 208, input.length === 0 ? 0n : BigInt(ptr(input)), true)
 				view.setBigUint64(base + 216, BigInt(input.length), true)
+				txs.fill(0, base + TX_PARAMS_SIZE, base + BLOCK_TX_SIZE)
 			})
-			const resultPtr = toPointer(
-				sym.guillotine_execute_block_parallel(
-					asPointer(handle),
-					inputs.length === 0 ? null : txs,
-					inputs.length,
-					threads,
-				),
-			)
-			void inputs
+			let resultPtr: Pointer | null
+			activeFfiPins = [txs, inputs]
+			try {
+				resultPtr = toPointer(
+					sym.guillotine_execute_block_parallel(
+						asPointer(handle),
+						inputs.length === 0 ? null : txs,
+						inputs.length,
+						threads,
+					),
+				)
+			} finally {
+				activeFfiPins = null
+			}
 			if (resultPtr === null) return null
 			try {
 				return readBlockResult(resultPtr)

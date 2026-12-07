@@ -54,6 +54,7 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             AllocationError,
             InvalidJump,
             InvalidOpcode,
+            UndefinedOpcode,
             OutOfBounds,
             OutOfGas,
             GasOverflow,

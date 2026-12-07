@@ -23,6 +23,8 @@ pub fn CallResult(config: anytype) type {
         /// never executed. Gas left does not tell the two apart: `REVERT(0, 0)` can
         /// end with no gas left, and a refused call can hand all of its gas back.
         reverted: bool = false,
+        /// Specific exceptional halt reason when `success == false and !reverted`.
+        halt_reason: HaltReason = .none,
 
         pub fn success_with_output(allocator: std.mem.Allocator, gas_left: u64, output: []const u8) !Self {
             return Self{
@@ -52,6 +54,11 @@ pub fn CallResult(config: anytype) type {
         /// Failed result with no output. Allocates nothing, so it cannot fail.
         pub fn failed(gas_left: u64) Self {
             return Self{ .success = false, .gas_left = gas_left, .output = &.{} };
+        }
+
+        /// Failed result with a specific halt reason and no output. Allocates nothing.
+        pub fn failedWithReason(gas_left: u64, reason: HaltReason) Self {
+            return Self{ .success = false, .gas_left = gas_left, .output = &.{}, .halt_reason = reason };
         }
 
         /// Successful result with no output. Allocates nothing, so it cannot fail.
@@ -207,10 +214,28 @@ pub fn CallResult(config: anytype) type {
                 .error_info = error_info_copy,
                 .created_address = self.created_address,
                 .reverted = self.reverted,
+                .halt_reason = self.halt_reason,
             };
         }
     };
 }
+
+/// Specific exceptional halt classification carried on failed `CallResult`s for
+/// EVMC v12 status-code reporting (`EVMC_OUT_OF_GAS`, `EVMC_INVALID_INSTRUCTION`,
+/// `EVMC_UNDEFINED_INSTRUCTION`, etc.).
+pub const HaltReason = enum(u8) {
+    none,
+    out_of_gas,
+    invalid_instruction,
+    undefined_instruction,
+    bad_jump_destination,
+    stack_underflow,
+    stack_overflow,
+    static_mode_violation,
+    invalid_memory_access,
+    out_of_memory,
+    failure,
+};
 
 const std = @import("std");
 const invariant = @import("../internal/invariant.zig");

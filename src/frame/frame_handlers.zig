@@ -34,15 +34,22 @@ pub fn HandlerOverride(FrameType: type) type {
     };
 }
 
-/// The handler of every byte that is not an instruction on the configured fork.
+/// The handler of the designated `INVALID` (0xFE) instruction.
 /// Written against the register ABI: it does no host work. An invalid opcode
 /// consumes all remaining gas, so the frame's gas is written back as zero.
 /// Every call with the same `FrameType` returns the same pointer.
 pub fn invalidHandler(comptime FrameType: type) FrameType.OpcodeHandler {
-    return &InvalidHandler(FrameType).handler;
+    return &InvalidHandler(FrameType, .invalid_opcode).handler;
 }
 
-fn InvalidHandler(comptime FrameType: type) type {
+/// The handler of every byte that is not a defined instruction on the configured fork.
+/// Halts identically to `invalidHandler` (consuming all remaining gas) while distinguishing
+/// `EVMC_UNDEFINED_INSTRUCTION` from `0xFE` (`EVMC_INVALID_INSTRUCTION`).
+pub fn undefinedHandler(comptime FrameType: type) FrameType.OpcodeHandler {
+    return &InvalidHandler(FrameType, .undefined_opcode).handler;
+}
+
+fn InvalidHandler(comptime FrameType: type, comptime exit_code: handler_abi.ExitCode) type {
     return struct {
         fn handler(
             frame: *FrameType,
@@ -59,7 +66,7 @@ fn InvalidHandler(comptime FrameType: type) type {
             // are seen to halt on it. Compiled out when the frame is not traced.
             N.before(frame, .INVALID, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
             N.flush(frame, N.StackView.init(sp, t0, t1, t2, t3), 0);
-            return .invalid_opcode;
+            return exit_code;
         }
     };
 }
@@ -84,10 +91,11 @@ pub fn getOpcodeHandlers(
     const FrameTxHandlers = stack_frame_frame.Handlers(FrameType);
 
     const invalid = invalidHandler(FrameType);
+    const undef = undefinedHandler(FrameType);
 
     var h: [256]FrameType.OpcodeHandler = undefined;
     @setEvalBranchQuota(10000);
-    for (&h) |*handler| handler.* = invalid;
+    for (&h) |*handler| handler.* = undef;
 
     h[@backingInt(Opcode.STOP)] = &SystemHandlers.stop;
     h[@backingInt(Opcode.ADD)] = &ArithmeticHandlers.add;
@@ -203,15 +211,17 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.SELFDESTRUCT)] = handler_abi.wrap(FrameType, SystemHandlers.selfdestruct);
     // 0xF6 and 0xF7 (AUTH/AUTHCALL) belonged to EIP-3074, which was withdrawn and never
     // activated: EIP-7702 replaced it in Prague. Both are undefined on every mainnet fork.
-    h[@backingInt(Opcode.AUTH)] = invalid;
-    h[@backingInt(Opcode.AUTHCALL)] = invalid;
+    h[@backingInt(Opcode.AUTH)] = undef;
+    h[@backingInt(Opcode.AUTHCALL)] = undef;
     // Note: Synthetic opcodes (0xa5-0xef) are NOT mapped here because they should only be used
     // internally by the dispatch system during optimization. Raw bytecode containing these values
-    // should be treated as invalid opcodes and use the default invalid handler.
+    // should be treated as undefined opcodes and use the default undefined handler.
 
     // Opcodes a later fork introduces are undefined on this one.
     for (&h, 0..) |*handler, opcode| {
-        if (!fork_gas.isOpcodeDefined(FrameType.config.hardfork, @intCast(opcode))) handler.* = invalid;
+        if (!fork_gas.isOpcodeDefined(FrameType.config.hardfork, @intCast(opcode))) {
+            handler.* = if (opcode == @backingInt(Opcode.INVALID)) invalid else undef;
+        }
     }
 
     // Apply custom overrides

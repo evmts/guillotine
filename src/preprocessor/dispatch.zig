@@ -162,14 +162,15 @@ pub fn Preprocessor(FrameType: type) type {
             }.call;
 
             // Validate handler pointer matches expected opcode handler
+            const frame_handlers = @import("../frame/frame_handlers.zig");
             const expected_handler = if (opcode.isRegular())
                 FrameType.opcode_handlers[@backingInt(opcode.toOpcode())]
-            else blk: {
-                const frame_handlers = @import("../frame/frame_handlers.zig");
-                break :blk frame_handlers.getSyntheticHandler(FrameType, opcode.toSynthetic());
-            };
+            else
+                frame_handlers.getSyntheticHandler(FrameType, opcode.toSynthetic());
 
-            tracerAssert(frame, self.cursor[0].opcode_handler == expected_handler, "Opcode handler mismatch");
+            const handler_matches = self.cursor[0].opcode_handler == expected_handler or
+                (opcode == .INVALID and self.cursor[0].opcode_handler == frame_handlers.undefinedHandler(FrameType));
+            tracerAssert(frame, handler_matches, "Opcode handler mismatch");
 
             // Validate metadata type and stack requirements based on opcode
             switch (opcode) {
@@ -910,9 +911,10 @@ pub fn Preprocessor(FrameType: type) type {
                         );
                     },
                     .invalid => {
+                        const raw_op = iter.bytecode.get_unsafe(@intCast(instr_pc));
                         try schedule_items.append(
                             allocator,
-                            .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.INVALID)] },
+                            .{ .opcode_handler = opcode_handlers.*[raw_op] },
                         );
                     },
                     else => try Self.emitFused(
