@@ -1,0 +1,87 @@
+# Failed Experiments: Moonshots and Discarded Optimizations
+
+Post-mortems from the Secret Moonshot Judge (Claude Fable) on ground-up Zig EVM redesigns that reached a dead end trying to beat Guillotine (`10.07s` Cold / `3,007 MGas/s` 1-core on 1,000 mainnet blocks, `2.74×` vs `revm` on 45-suite).
+
+Entries 1 to 3 are the moonshot post-mortems. Later entries record every optimization that a measured A/B discarded. Read this file before proposing a performance change: search it for the mechanism you plan to try.
+
+**Adding an entry.** `python3 scripts/ab-perf-gate.py decide` appends one when its verdict is `DISCARD`. Every entry has the heading `## N. Title (Who — Status, YYYY-MM-DD)` and the bullets **Location**, **Hypothesis**, **Measured Result**, **Root Cause** and **Lesson Learned**. `python3 scripts/ab-perf-gate.py check-log` enforces that shape.
+
+---
+
+## 1. Cross-Contract Shape-Compiled Basic Blocks (Team Astra — Killed Round 1, 2026-12-05)
+
+- **Location:** `/tmp/moonshot-evms/astra/` (AArch64 prototype, 1,931 lines)
+- **Hypothesis:** AOT-compiling the 1,024 most common basic-block opcode sequences ("shapes") into the binary at build time and sharing them across contracts — paired with call-threaded AArch64 loop traces — would beat per-contract JIT by removing compile cost and code footprint.
+- **Measured Result:** 13/13 exact gas & output parity, but:
+  - Shapes tier ran within **~3%** of Astra's own decoded interpreter.
+  - Full tiered mode (shapes + call-threaded AArch64 loop traces) reached **0.598× of Guillotine's *interpreter*** by geomean (4/13 wins; `loop_arithmetic` **17× slower**, `snailtracer` **3.4× slower**).
+  - Static frozen-shape coverage was **41.4%** (393/950 sites), and hot compute loops (`fibonacci`, `factorial`, `loop_*`) matched **0 shapes**.
+- **Root Cause:**
+  1. A shared cross-contract shape cannot specialize on anything contract-specific, so it keeps the stack, `sp`, `gas`, and `pc` in memory and pays a stack check and gas charge per opcode. Block-level sharing removes dispatch only, and dispatch was never the bottleneck.
+  2. The trace tier emitted C-ABI `blr helper` call-threading per opcode/shape instead of register-allocated native code with operand elision — strictly weaker than Guillotine's existing Tier 2 JIT.
+  3. Ignored Amdahl's Law on mainnet (omitted `CALL`, `CREATE`, precompiles, world state, and x86-64 backend, where >50% of 1,000-block replay time sits).
+- **Lesson Learned:** EVM speed comes from eliminating stack traffic and per-opcode checks *inside* a contract (operand elision, block-level gas/stack checks, register allocation) plus state, Keccak, and precompile cost. Cross-contract code sharing is a compile-latency optimization worth at most the cold-compile slice (`~0.2%` on Guillotine Tier 2), so it should only ever be evaluated as a cache for a real JIT's output, never as an execution tier.
+
+---
+
+## 2. SERA: Stack-Erased Register EVM (Team Fable — Killed Round 3, 2026-12-06)
+
+- **Location:** `/tmp/moonshot-evms/fable/` (~7,000 lines of Zig) and `nyc-02:/tmp/moonshot-evms/fable/`; judge evidence in `nyc-02:/tmp/judge-r3/`.
+- **Hypothesis:** 62% of executed mainnet opcodes are `PUSH`/`DUP`/`SWAP`/`POP`/`JUMPDEST`, so translating each basic block to a register IR with a symbolic stack, block-level gas/stack checks, and `preserve_none` tail-call handlers would beat Guillotine's tiers with no machine code.
+- **Measured Result:** Correct (`298,346/298,346` across 31 replays + two out-of-sample 500-block ranges; `45/45` suite rows exact on gas + output hash) and **1.21–1.25× faster on 1,000-block Cold** (`9,526 ms` vs `11,883 ms` on core 18; `8,371 ms` vs `10,142 ms` on core 9, interleaved A/B), **killed on the 45-suite compute trigger**. No single build cleared both halves of Trigger 3:
+  - 08:20 build: `snailtracer` `1.88–1.98×` T0 (below `2×` line), suite geomean `2.25–2.30×` revm (vs Guillotine JIT `2.93×`).
+  - 08:46 "final" build: `snailtracer` `2.20–2.27×` T0, but suite geomean dropped to `1.63×` revm (below `2.19×` line) due to a journal-allocation regression adding `3.0–3.5 µs` per fresh state.
+- **Root Cause & Portable Attribution:** Stack erasure removed ~30% of dispatches, not 62%, leaving SERA an interpreter-class executor (`0.70×` of Guillotine JIT on `snailtracer`, `0.46–0.78×` of Guillotine's *interpreter* on hot loops). The 1.21–1.25× mainnet replay lead came from **three mechanisms outside the headline thesis** (~1.4–1.75 s of the ~2.1 s cached gap), all cleanly portable into Guillotine without a rewrite:
+  1. **Unified epoch-stamped 128-byte slot entry (`~0.75 s`):** `warm_epoch`, `orig_epoch`, and `original` inline in one slot entry; `AccessList.clear` becomes an O(1) epoch increment.
+  2. **No JIT-to-host boundary (`~0.65 s`):** Inline in-bounds `MSTORE`/warm `SLOAD` + memoized compiled entry on the code object.
+  3. **Return-address shadow for dynamic `JUMP` (`~0.35 s`):** 98% prediction rate across 28.1M dynamic jumps by carrying the resolved target alongside the stack slot at `PUSH`.
+- **Lesson Learned:** A new engine that wins on mainnet blocks while losing on compute is winning on state layout and call overhead, and those port surgically into the incumbent. Always require a same-session profile diff against the incumbent and attribute a lead to mechanisms before crediting the headline thesis, and rerun the entire gate on every build.
+
+---
+
+## 3. Mechanism 1 port: epoch-stamped `SlotStore` entry (Fable — Discarded, 2026-12-06)
+
+- **Location:** `fable-slotstore-epoch-discarded.patch` (15 files, +1,699 / -695, against `main` `77d14db9`), `fable-slotstore-epoch-report.md`, `fable-slotstore-epoch-raw.tgz`.
+- **Hypothesis:** Putting `warm`, `orig` and `original` in one 128-byte `SlotStore` entry and turning `AccessList.clear` into an epoch increment recovers about 0.75 s of SERA's Cold lead (Round 3, mechanism 1).
+- **Measured Result:** Exact (`298,346/298,346` in 37 of 37 replays, 45/45 suite rows gas-exact) and faster, but under the gate. Cold on nyc-02 core 9, interleaved: `10,926 → 10,697 ms` (`-229 ms`, `-2.1%`) with `--jit --jit-threshold 256 --keccak-cache`; `11,763 → 11,555 ms` (`-208 ms`; `-365 ms` in an earlier session) without the JIT. Gate: `≥ 350 ms` and zero suite regression. `usdc_proxy`, `airdrop` and `fiat_token` got 30 to 50 ns slower per fresh-state transaction.
+- **Root Cause:** Guillotine already answered a warm SLOAD in one probe (`warm_slots`), and a cold SLOAD costs one memory round trip in both layouts. The port saves only the instructions around that round trip. The 1.19 s Round 3 attributed to state also covers account lookups, snapshots and the undo log, which a slot-entry change does not touch.
+- **Sub-results:** SERA's layout as written (entries probed directly, a ghost entry per read of an empty slot) gained `33 ms`: a 3× larger table and table rebuilds. A tag byte per entry plus a side table for ghosts gained the `229 ms`. SERA's slot prefetch at KECCAK256 was null with the JIT and `140 ms` worse without it.
+- **Lesson Learned:** An attribution taken from two profiles in different sessions overstated a mechanism by 3×. Split a state-cost bucket into slots, accounts and snapshots in one profile before porting any part of it.
+
+---
+
+## 4. Wave 1 scout shortlist: nine micro-optimizations (Judges A–D — Discarded, 2026-12-05)
+
+- **Location:** `wave1-judge-a.md`, `wave1-judge-b.md`, `wave1-judge-c.md`, `wave1-judge-d.md` and their `.patch` / raw files in the campaign scratch folder. Base `main` `1126ad95`.
+- **Hypothesis:** Nine scout-ranked changes each speed up the 1,000-block replay: resident-schedule recovery on a nested address-hint miss (A), a faster selector load and covered `CALLDATACOPY`/`RETURNDATACOPY` (B), a JIT spill-slot index, env field mask and precomputed segment gas (C), and `addBalance`, zero-`SSTORE` and last-slot fast paths (D).
+- **Measured Result:** Seven of nine won their microbenchmark (`-10%` to `-51%`), and zero of nine moved the replay above noise in Cold or Realistic Warm, with or without JIT, at `298,346/298,346` parity:
+  - A: nested-call micro `-38%` to `-51%`; replay within noise.
+  - B: selector load `-17%` (1.6 ns), covered copies `-10%` to `-27%`; replay `+0.05%` to `+0.96%` inside a 7% to 75% run-to-run spread. Computed ceiling: 2.48 M selector loads and 1.42 M copies per pass are about 10 ms of 11,100 ms (`0.09%`).
+  - C: ceilings of `0.2%` to `1%` of one phase against a `±3%` noise floor; `bench-jit` runs only the AArch64 backend, so it could not see the x86-64 change at all.
+  - D: `addBalance` `-22%`, zero-`SSTORE` `-30%`; computed replay ceiling `0.13%` of a 13.3 s pass. The last-slot cache was `-32% / +22% / +18%` across three access patterns.
+- **Root Cause:** The scouts ranked by per-operation speedup and never multiplied by how often the operation runs in a replay pass. Every ceiling was under `1%`, below what the hosts could resolve that day: nyc-02 undid `taskset` within a minute, so runs over 55 s floated across five shared cores.
+- **Lesson Learned:** Before building, compute `saving per operation × executions per pass ÷ pass time` from a counter, and drop any candidate whose ceiling is under the measured A/A noise floor. A microbenchmark win is a necessary gate, never a sufficient one.
+
+---
+
+## 5. Tier 1 store-to-load forwarding, stack alignment and 2-way warm slots (Fable — Discarded, 2026-12-06)
+
+- **Location:** `fable-t1-stlf-report.md`, `fable-t1-stlf-A-limb-loads.patch`, `fable-t1-stlf-B1-stack-align.patch`, `fable-t1-stlf-C-warm-slots-2way.patch`. Base `main` `c23a2689`, host nyc-01.
+- **Hypothesis:** Panel #4 priced three Tier 1 microarchitecture defects: a store-to-load forwarding stall on spilled stack slots worth `10.9%` of No-JIT, a stack-depth load removable with a 64 KiB-aligned stack, and conflict misses in the direct-mapped warm-slot table.
+- **Measured Result:** None wins; nothing was committed. All 32 replay runs kept `298,346/298,346`.
+  - Limb loads: the stall does not exist in the handlers named (`POP`, binary ops, `MSTORE`, fused compare-jumps already use four scalar loads). Where a vector load exists (`SHR`, `SAR`, `SHL`, `BYTE`) the upper bound is `0.5%` of a pass, and the fix made warm `SSTORE` `5%` to `7%` slower.
+  - 64 KiB stack alignment: the load is removed and the instruction count is unchanged; timing is indistinguishable from base. Pooled stack chunks grow from 525 KiB to 1 MiB.
+  - 2-way warm slots: misses fall from 7.41 M to 7.21 M per pass (`1.06%` of lookups); the miss rate stays at `38%` while 1.56 M hits and 7.2 M misses pay a second probe.
+  - A packed `u64` epoch tag was rejected unbuilt: a database swap at the same address can cancel the journal's advance and produce a false hit into freed memory.
+- **Root Cause:** The panel inferred the stall from source code, and the compiler had already emitted scalar loads. The warm-slot misses are version misses (`journal.clear` bumps the version at every transaction boundary), which associativity cannot fix.
+- **Lesson Learned:** Disassemble the handler and count the event with a deterministic counter before pricing a microarchitecture defect. A claimed percentage with no counter behind it is a hypothesis about the compiler, and the compiler usually got there first.
+
+---
+
+## 6. Tier 0 Cold 2-way back-edge table (Fable — Discarded, 2026-12-06)
+
+- **Location:** `fable-specdb-pad33-report.md` (change C), `fable-specdb-pad33-expC-discarded.patch`. Baseline `03687745`, host nyc-01. Source claim: `panel-t0cold-fable.md` rank 5.
+- **Hypothesis:** Two loop back-edges that share one of the eight direct-mapped promotion slots reset each other's count, and that thrash "decides 45-suite Cold". Eight sets of two ways fix it.
+- **Measured Result:** Exact DynamoRIO instruction counts at `298,346/298,346`: serial replay pass `-0.16%` to `-0.17%`, 45-suite Cold geomean `+0.18%`. No loop fixture changed by more than `0.02%`, and 28 workloads got slower. The three sibling changes from the same panel (SpeculativeDb parity `-1.9%` to `-2.1%` per Block-STM pass, `seen_cold` 8,192 `-0.03%`, 33-byte code pad `-0.57%` on 45-suite Cold) landed as `52052df5987e`.
+- **Root Cause:** The collision mechanism is real, and no fixture in the suite exercises it: every loop already promotes. Each back-jump miss now checks two ways, which costs more than the thrash it removes.
+- **Lesson Learned:** Confirm that the target suite shows the defect (a counter of the bad event per fixture) before fixing it. When wall-clock noise is 30% between identical runs, exact instruction counts decide; a change that gains `0.17%` on one target and loses `0.18%` on the other is a discard.

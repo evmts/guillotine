@@ -2,6 +2,12 @@
 
 Run this disciplined, evidence-driven loop for every performance optimization wave on `evmts/guillotine`. Never guess; reject complex changes without statistically confirmed wins.
 
+## Before you start
+
+- Read `docs/research/failed-experiments.md` and search it for your mechanism. Do not rebuild a logged dead end.
+- Admit the work: `bash scripts/factory-host-guard.sh admit --kind build --json`. Exit 10 names the remote host to build on (`bash scripts/factory-host-guard.sh offload -- <cmd>`); exit 20 means wait. Never start a Zig or Rust build on a Mac the guard refused.
+- Mainnet-replay timings come only from `bash scripts/bench-pinned.sh` on `nyc-01` / `nyc-02`, and the keep/discard verdict only from `python3 scripts/ab-perf-gate.py decide` (see `.smithers/flows/ab-perf-gate/flow.mdx`).
+
 ## Protocol
 
 1. **Isolate your lane & bootstrap exact toolchain**
@@ -39,3 +45,10 @@ Run this disciplined, evidence-driven loop for every performance optimization wa
    python3 scripts/arch-profile.py static --binary ./zig-out/bin/guillotine-microarch-bench --baseline /tmp/base_static.json
    ```
 7. **Keep only statistically confirmed wins** (`IMPROVED`, `p < 0.05`, zero cache-knee/branch-penalty/I-cache/spill regressions). Rebase onto `main` and push via `jj`.
+8. **Gate the 1,000-block replay and log every discard**
+   ```bash
+   bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$BASE" --out-dir /tmp/ab/aa --rounds 4 -- --bundle "$BUNDLE" --warmup 0 --iterations 1 --jit --jit-threshold 256
+   bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$CAND" --out-dir /tmp/ab/ab --rounds 6 -- --bundle "$BUNDLE" --warmup 0 --iterations 1 --jit --jit-threshold 256
+   python3 scripts/ab-perf-gate.py decide --ab /tmp/ab/ab/ab.json --aa /tmp/ab/aa/ab.json --title "<mechanism>" --who "<agent>" --hypothesis "<predicted gain>" --root-cause "<why it lost>" --lesson "<what to check first>"
+   ```
+   `DISCARD` appends the entry to `docs/research/failed-experiments.md`; land that entry on `main` even though the code is reverted.

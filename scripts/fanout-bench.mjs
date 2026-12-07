@@ -69,6 +69,21 @@ function runAsync(cmd, args, options = {}) {
 }
 
 function pickBestRemoteHost() {
+  // Primary: the in-repo admission guard. It ranks hosts by idle threads inside the cpuset a build
+  // really gets (the cpu-slices.sh cron confines /dev/shm and /tmp work on nyc-02 to five threads).
+  const guard = spawnSync("bash", [path.join(ROOT, "scripts", "factory-host-guard.sh"), "status", "--kind", "bench"], {
+    encoding: "utf8",
+    timeout: 30000,
+    env: { ...process.env, FACTORY_DISK_FLOOR_GB: "999999" },
+  });
+  try {
+    const verdict = JSON.parse(guard.stdout || "{}");
+    if (typeof verdict.target === "string" && verdict.target.startsWith("nyc-")) return verdict.target;
+    // An explicit deny is terminal: no remote host has capacity, so do not start one anyway.
+    if (verdict.verdict === "deny") return { denied: verdict.reasons || "every remote host is saturated" };
+  } catch {
+    // Unparseable guard output: fall through to the machine-local helper.
+  }
   const bestHostBin = path.join(os.homedir(), ".vibe-orch", "bin", "best-host");
   if (fs.existsSync(bestHostBin)) {
     const res = spawnSync(bestHostBin, [], { encoding: "utf8", timeout: 5000 });
@@ -81,6 +96,9 @@ function pickBestRemoteHost() {
 
 async function runHost(host, opts, tmpDir) {
   const resolvedHost = host === "best-remote" ? pickBestRemoteHost() : host;
+  if (typeof resolvedHost !== "string") {
+    return { host: "best-remote", ok: false, error: `factory-host-guard denied the run: ${resolvedHost.denied}` };
+  }
   const outFile = path.join(tmpDir, `${resolvedHost}.json`);
   const benchArgs = [`--iterations=${opts.iterations}`, `--warmup=${opts.warmup}`];
   if (opts.filter) benchArgs.push(`--filter=${opts.filter}`);

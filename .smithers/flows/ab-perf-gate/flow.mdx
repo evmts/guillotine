@@ -1,0 +1,27 @@
+---
+description: Interleaved A/B perf gate with exact parity, noise rejection, a fixed keep/discard rule, and an automatic failed-experiment log entry for every discard.
+capabilities: ["fs:read:**", "fs:write:src/**", "fs:write:bench/**", "fs:write:docs/research/**", "proc:spawn:jj --no-pager *", "proc:spawn:bash scripts/factory-host-guard.sh *", "proc:spawn:bash scripts/bench-pinned.sh *", "proc:spawn:bash scripts/agent-env.sh *", "proc:spawn:python3 *", "proc:spawn:node *"]
+model: sol
+budget:
+  tokens: 100000
+  milliseconds: 5400000
+---
+
+Work from repository root using `jj --no-pager`. One hypothesis per run. The verdict comes from `scripts/ab-perf-gate.py`, never from your reading of the numbers.
+
+1. **Search the dead ends first.** Read `docs/research/failed-experiments.md`. If the mechanism is already there, stop and report the entry number unless you can name what is different this time.
+2. **Price the ceiling before building.** Compute `saving per operation × executions per pass ÷ pass time` from a counter or a profile. If the ceiling is under the gate (`1%` of Cold by default), stop and log it.
+3. **Admit the work.** `bash scripts/factory-host-guard.sh admit --kind build --json`. Exit 0: build here. Exit 10: build on the named host with `bash scripts/factory-host-guard.sh offload -- zig build bench-blocks-build`. Exit 20: every host is saturated; wait, do not start anyway.
+4. **Build base and candidate once each**, in separate copies of the tree, before any timing. Never build while a benchmark runs on the same host.
+5. **Measure on bare metal (nyc-01 or nyc-02), never on the Mac.** Run an A/A control and the A/B in the same session:
+   ```bash
+   bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$BASE" --out-dir /tmp/ab/aa --rounds 4 -- --bundle "$BUNDLE" --warmup 0 --iterations 1 --jit --jit-threshold 256
+   bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$CAND" --out-dir /tmp/ab/ab --rounds 6 -- --bundle "$BUNDLE" --warmup 0 --iterations 1 --jit --jit-threshold 256
+   ```
+   The runner picks idle cores with idle SMT siblings, re-pins every 0.2 s, rejects noisy pairs, and exits 2 on any parity failure (`298,346/298,346` on bundle `26498000-26498999`). Exit 3 means the host is too busy: wait and rerun; do not lower the thresholds.
+6. **Decide.**
+   ```bash
+   python3 scripts/ab-perf-gate.py decide --ab /tmp/ab/ab/ab.json --aa /tmp/ab/aa/ab.json --title "<mechanism>" --who "<agent>" --hypothesis "<one sentence with the predicted gain>" --root-cause "<why it lost>" --lesson "<what to check first next time>"
+   ```
+   `KEEP` (exit 0): run `python3 scripts/opt-gate.py --tier standard`, then land on `main`. `DISCARD` (exit 1): the entry is already appended to `docs/research/failed-experiments.md`; save the patch beside your report, revert the code, and land the log entry on `main`. `INCONCLUSIVE` (exit 3): measure again; it is not a verdict.
+7. **Report** the verdict line, the A/A drift, the pair standard deviation and the entry number. Never report a single unpaired timing.

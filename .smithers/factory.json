@@ -358,6 +358,52 @@
       "flows": []
     },
     {
+      "id": "ab-perf-gate",
+      "description": "A/B perf gate for evmts/guillotine: verifies the host admission guard, pinned benchmark runner, exact-parity rule, keep/discard rule and failed-experiment log, then replays a recorded A/A control that must be discarded.",
+      "summary": "Interleaved A/B perf gate: host admission, pinned noise-rejecting replay, exact parity, keep/discard rule, and failed-experiment log.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/ab-perf-gate.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "self-improve",
       "description": "Self-improving factory loop: audits eval baselines, review gates, Uphill opportunities, target graph health, and jj commit history to emit ranked factory upgrades.",
       "summary": "Self-improving VibeLang factory loop auditing eval baselines, review gates, Uphill scores, target caching, and jj history.",
@@ -1143,6 +1189,20 @@
         "on": "manual",
         "flow": "opt-loop",
         "title": "Run bounded optimization hill-climb & microarch regression gate"
+      },
+      {
+        "on": "manual",
+        "flow": "ab-perf-gate",
+        "title": "Run A/B perf gate checks, failed-experiment log hygiene & A/A replay"
+      },
+      {
+        "on": "cron",
+        "flow": "ab-perf-gate",
+        "title": "Daily A/B perf gate checks and failed-experiment log hygiene",
+        "cron": "55 5 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
       },
       {
         "on": "cron",

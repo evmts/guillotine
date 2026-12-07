@@ -70,6 +70,12 @@ export const optLoop = S.Flow({
   summary: "Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-arch fan-out."
 })
 
+export const abPerfGate = S.Flow({
+  flow: "ab-perf-gate",
+  featured: true,
+  summary: "Interleaved A/B perf gate: host admission, pinned noise-rejecting replay, exact parity, keep/discard rule, and failed-experiment log."
+})
+
 export const selfImprove = S.Flow({
   flow: "self-improve",
   featured: true,
@@ -113,6 +119,7 @@ export const factory = S.Factory({
     playground,
     microarchAudit,
     optLoop,
+    abPerfGate,
     selfImprove,
     perfAblation,
     memoryAndFuzz,
@@ -249,6 +256,18 @@ export const factory = S.Factory({
       flow: "opt-loop",
       title: "Run bounded optimization hill-climb & microarch regression gate",
       on: { _tag: "Manual" }
+    },
+    "ab-perf-gate-manual": {
+      _tag: "TriggerBinding",
+      flow: "ab-perf-gate",
+      title: "Run A/B perf gate checks, failed-experiment log hygiene & A/A replay",
+      on: { _tag: "Manual" }
+    },
+    "ab-perf-gate-daily": {
+      _tag: "TriggerBinding",
+      flow: "ab-perf-gate",
+      title: "Daily A/B perf gate checks and failed-experiment log hygiene",
+      on: { _tag: "Cron", cron: "55 5 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
     },
     "self-improve-daily": {
       _tag: "TriggerBinding",

@@ -569,7 +569,20 @@ Tools designed specifically so AI coding agents can isolate CPU cache pressure, 
   ```bash
   node scripts/fanout-bench.mjs --hosts local,best-remote --iterations 15 --out /tmp/cross-arch.json
   ```
+- **Host admission before any heavy command** (Zig/Rust build, test suite, benchmark). Exit 0 = run here, 10 = offload to the named host, 20 = every host is saturated, wait:
+  ```bash
+  bash scripts/factory-host-guard.sh admit --kind build --json
+  bash scripts/factory-host-guard.sh run --kind build --wait 600 -- zig build test-unit
+  bash scripts/factory-host-guard.sh offload --kind build -- zig build bench-blocks-build
+  ```
+- **Pinned 1,000-block replay timings** (Linux bare metal only; re-pins every 0.2 s against the `cpu-slices.sh` cron, rejects `cpu/wall < 0.99` or an SMT sibling over 10% busy, fails on anything but `298,346/298,346`):
+  ```bash
+  bash scripts/bench-pinned.sh run --measure-slice --out /tmp/r.json -- ./zig-out/bin/guillotine-bench-blocks --bundle "$BUNDLE" --jit
+  bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$CAND" --out-dir /tmp/ab -- --bundle "$BUNDLE" --jit
+  ```
+- **Keep/discard verdict and dead-end log**: read `docs/research/failed-experiments.md` before proposing an optimization; `python3 scripts/ab-perf-gate.py decide --ab /tmp/ab/ab.json ...` returns `KEEP`, `DISCARD` (appends the log entry) or `INCONCLUSIVE`. Procedure: `.smithers/flows/ab-perf-gate/flow.mdx`.
+- **Static-site deploys go through the gate** (never call `wrangler deploy` / `vercel deploy` directly): `bash scripts/deploy-site.sh <site-root> --dry-run`, then without `--dry-run`. The gate alone: `node scripts/check-site-deploy.mjs <site-dir>`
 - **Observability Linter, Deterministic Agent Evals & Reusable Smithers Factory Flows**:
   - `python3 scripts/check-observability.py --stats` (and `scripts/smthrs test //.smithers:check-observability`)
   - `node evals/validate-suite.mjs && node evals/runner.mjs --self-check` (and `scripts/smthrs test //evals:self-check`)
-  - Reusable factory flows in `.smithers/FACTORY.ts`: `microarch-audit` (daily + manual) and `opt-loop` (manual, with `.smithers/prompts/opt-loop.md`).
+  - Reusable factory flows in `.smithers/FACTORY.ts`: `microarch-audit` (daily + manual), `opt-loop` (manual, with `.smithers/prompts/opt-loop.md`) and `ab-perf-gate` (daily + manual).

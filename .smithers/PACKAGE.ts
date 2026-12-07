@@ -302,6 +302,22 @@ const reviewGatesSources = S.Filegroup({
   ]
 })
 
+// Factory guard, pinned benchmark runner, A/B perf gate, site deploy gate, and the experiment log.
+const factoryToolSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//scripts/factory-host-guard.sh"),
+    S.file("//scripts/bench-pinned.sh"),
+    S.file("//scripts/bench-pinned.py"),
+    S.file("//scripts/test_bench_pinned.py"),
+    S.file("//scripts/ab-perf-gate.py"),
+    S.file("//scripts/test_ab_perf_gate.py"),
+    S.file("//scripts/check-site-deploy.mjs"),
+    S.file("//scripts/deploy-site.sh"),
+    S.file("//docs/research/failed-experiments.md")
+  ]
+})
+
 // VibeLang workflow, self-improve engine, and compiled artifact drift closure.
 const vibelangSources = S.Filegroup({
   srcs: [
@@ -593,13 +609,16 @@ const testFactoryFast = S.Shell.Test({
     ".smithers/tests/arbitrum-docs.test.mjs",
     ".smithers/tests/audit-report.test.mjs",
     ".smithers/tests/factory-projection.test.mjs",
+    ".smithers/tests/factory-tools.test.mjs",
     ".smithers/tests/playground.test.mjs",
+    ".smithers/tests/site-deploy-gate.test.mjs",
     ".smithers/tests/smithers-auth.test.mjs",
     ".smithers/tests/wiki-feed.test.mjs"
   ],
+  tools: [S.Host.bin("python3")],
   sandbox: "none",
-  timeout: "2m",
-  data: [factorySources, wikiSources, docsSources]
+  timeout: "4m",
+  data: [factorySources, wikiSources, docsSources, factoryToolSources]
 })
 
 const testOpcodesCore = opcodeShard("core")
@@ -636,6 +655,7 @@ export const Package = S.Package({
     "uphill-sources": uphillSources,
     "factory-sources": factorySources,
     "review-gates-sources": reviewGatesSources,
+    "factory-tool-sources": factoryToolSources,
     "vibelang-sources": vibelangSources,
     "mcp-sources": mcpSources,
 

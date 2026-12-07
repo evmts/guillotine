@@ -1,0 +1,134 @@
+{
+ "parity": true,
+ "expected_transactions": 29560,
+ "base": "/home/lane/guillotine/zig-out/bin/guillotine-bench-blocks",
+ "cand": "/home/lane/guillotine/zig-out/bin/guillotine-bench-blocks",
+ "args": [
+  "--bundle",
+  "/home/lane/guillotine/.cache/mainnet-blocks/26498000-26498099.json",
+  "--warmup",
+  "0",
+  "--iterations",
+  "1"
+ ],
+ "host": "msb-lat-nyc-01",
+ "rounds_wanted": 4,
+ "rounds_run": 4,
+ "rejected_pairs": 0,
+ "pairs": [
+  {
+   "round": 0,
+   "cores": {
+    "base": 1,
+    "cand": 4
+   },
+   "base": {
+    "cold_ms": 1123.88,
+    "realistic_warm_ms": 530.65
+   },
+   "cand": {
+    "cold_ms": 1124.02,
+    "realistic_warm_ms": 531.29
+   },
+   "noise": {
+    "base": [],
+    "cand": []
+   }
+  },
+  {
+   "round": 1,
+   "cores": {
+    "base": 2,
+    "cand": 0
+   },
+   "base": {
+    "cold_ms": 1124.54,
+    "realistic_warm_ms": 531.79
+   },
+   "cand": {
+    "cold_ms": 1123.92,
+    "realistic_warm_ms": 529.4
+   },
+   "noise": {
+    "base": [],
+    "cand": []
+   }
+  },
+  {
+   "round": 2,
+   "cores": {
+    "base": 0,
+    "cand": 3
+   },
+   "base": {
+    "cold_ms": 1124.86,
+    "realistic_warm_ms": 529.72
+   },
+   "cand": {
+    "cold_ms": 1124.75,
+    "realistic_warm_ms": 531.87
+   },
+   "noise": {
+    "base": [],
+    "cand": []
+   }
+  },
+  {
+   "round": 3,
+   "cores": {
+    "base": 3,
+    "cand": 2
+   },
+   "base": {
+    "cold_ms": 1125.02,
+    "realistic_warm_ms": 531.77
+   },
+   "cand": {
+    "cold_ms": 1124.61,
+    "realistic_warm_ms": 531.71
+   },
+   "noise": {
+    "base": [],
+    "cand": []
+   }
+  }
+ ],
+ "rejected": [],
+ "clean_pairs": 4,
+ "metrics": {
+  "cold_ms": {
+   "median_delta_pct": -0.023,
+   "mean_delta_pct": -0.022,
+   "pair_sd_pct": 0.03,
+   "stderr_pct": 0.015,
+   "cand_wins": 3,
+   "base_min_ms": 1123.88,
+   "cand_min_ms": 1123.92,
+   "min_delta_ms": 0.04,
+   "min_delta_pct": 0.004,
+   "pair_deltas_pct": [
+    0.012,
+    -0.055,
+    -0.01,
+    -0.036
+   ]
+  },
+  "realistic_warm_ms": {
+   "median_delta_pct": 0.055,
+   "mean_delta_pct": 0.016,
+   "pair_sd_pct": 0.356,
+   "stderr_pct": 0.178,
+   "cand_wins": 2,
+   "base_min_ms": 529.72,
+   "cand_min_ms": 529.4,
+   "min_delta_ms": -0.32,
+   "min_delta_pct": -0.06,
+   "pair_deltas_pct": [
+    0.121,
+    -0.449,
+    0.406,
+    -0.011
+   ]
+  }
+ }
+}

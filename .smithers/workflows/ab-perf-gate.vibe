@@ -1,0 +1,62 @@
+// Reusable A/B perf-gate workflow in VibeLang: the deterministic half of every
+// keep/discard decision on evmts/guillotine. Proves the factory tools that make
+// a perf verdict trustworthy (host admission guard, pinned noise-rejecting
+// benchmark runner, parity rule, keep/discard rule, failed-experiment log), then
+// replays a recorded A/A control through the gate: identical binaries must
+// never be kept. The pinned measurement itself runs on bare metal through
+// `.smithers/flows/ab-perf-gate/flow.mdx`.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const toolsAndLog = CiJob.make("ab-perf-gate-tools-and-log", {
+  steps: [
+    { name: "verify-flow-and-prompt", run: "test -s .smithers/flows/ab-perf-gate/flow.mdx && test -s .smithers/prompts/opt-loop.md" },
+    { name: "host-admission-guard-self-test", run: "bash -n scripts/factory-host-guard.sh && bash scripts/factory-host-guard.sh --self-test", timeoutSeconds: 60 },
+    { name: "pinned-runner-and-gate-unit-tests", run: "bash -n scripts/bench-pinned.sh && python3 -m unittest scripts/test_bench_pinned.py scripts/test_ab_perf_gate.py", timeoutSeconds: 120 },
+    { name: "failed-experiments-log-hygiene", run: "python3 scripts/ab-perf-gate.py check-log", timeoutSeconds: 60 },
+    { name: "site-deploy-gate-tests", run: "node --check scripts/check-site-deploy.mjs && node --test .smithers/tests/site-deploy-gate.test.mjs", timeoutSeconds: 120 }
+  ]
+})
+
+const decisionReplay = CiJob.make("ab-perf-gate-decision-replay", {
+  needs: ["ab-perf-gate-tools-and-log"],
+  steps: [
+    {
+      name: "aa-control-is-never-kept",
+      run: [
+        "set +e",
+        "python3 scripts/ab-perf-gate.py decide --ab .smithers/tests/fixtures/ab-aa-nyc-01.json --min-pairs 4 --no-log --json --title 'A/A control replay' --hypothesis 'identical binaries' > /tmp/ab-perf-gate-aa.json",
+        "rc=$?",
+        "set -e",
+        "cat /tmp/ab-perf-gate-aa.json",
+        "test \"$rc\" -eq 1"
+      ].join("\n"),
+      timeoutSeconds: 60
+    },
+    { name: "record-host-admission-state", run: "bash scripts/factory-host-guard.sh status --kind bench", timeoutSeconds: 60 }
+  ]
+})
+
+export default Flow.make("ab-perf-gate", {
+  description: "A/B perf gate for evmts/guillotine: verifies the host admission guard, pinned benchmark runner, exact-parity rule, keep/discard rule and failed-experiment log, then replays a recorded A/A control that must be discarded.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    toolsAndLog: CiJob.Result,
+    decisionReplay: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      toolsAndLog: toolsAndLog.call(run),
+      decisionReplay: decisionReplay.call(run)
+    })
+})
