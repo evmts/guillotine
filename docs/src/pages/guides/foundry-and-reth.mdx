@@ -1,0 +1,476 @@
+---
+title: Foundry, Reth, and guillotine-rs
+description: Run Foundry fuzz and invariant tests on Guillotine with one command, and embed Guillotine in Rust hosts such as Reth through guillotine-rs or the C ABI.
+---
+
+# Foundry, Reth, and `guillotine-rs`
+
+This guide covers three ways to put Guillotine under Rust and Solidity tooling,
+and states which parts ship today.
+
+| Component | What it is | Status |
+| --- | --- | --- |
+| Foundry fuzz and invariant accelerator | `scripts/guillotine-foundry.mjs` and `zig build foundry-accel`: runs a Foundry project's `test*` and `invariant*` functions on Guillotine's interpreter tiers and Tier 2 JIT | Ships in this repository |
+| [`evmts/guillotine-rs`](https://github.com/evmts/guillotine-rs), default build | Rust crate `guillotine-rs`. `GuillotineMiniEvm<CTX>` executes calls on the compact [`guillotine-mini`](https://github.com/evmts/guillotine-mini) engine with `revm` 30 context, database, transaction, and result types | Ships in crates.io 0.1.4; call execution only |
+| `guillotine-rs`, feature `full-guillotine` | `GuillotineEvm<DB>` runs full transactions on this repository's engine through C ABI v4 (`libguillotine_ffi`) over a `revm` 30 `Database`. `full_ffi::Evm` adds tier selection, Tier 2 JIT, and Block-STM blocks on in-memory handles | On `guillotine-rs` `main` (commit `a24ff238`), after the 0.1.4 release. Experimental |
+| C ABI v4 | `libguillotine_ffi`, 66 symbols: Tier 2 JIT, Block-STM parallel blocks, external host callbacks | Ships |
+| EVMC v12 plugin | `libguillotine_evmc`, entry symbol `evmc_create_guillotine` | Ships |
+| Reth `EvmFactory` / `EthEvmConfig` adapter | A drop-in executor for a Reth node | Not shipped. `full_evm::EvmFactory` is a local constructor, not `alloy_evm::EvmFactory` |
+| `forge test` running on Guillotine | Guillotine as the EVM inside `forge` | Not possible without a patched Foundry: `forge` links `revm` statically and has no VM plugin interface |
+
+```
+                    Solidity project                      Rust host (Reth, tools)
+                          |                                        |
+                    forge build                          +---------+----------+
+                          |                              |                    |
+                    out/**/*.json                 guillotine-rs        EVMC v12 host
+                          |                     |          |                  |
+              guillotine-foundry (this repo)    |    GuillotineEvm<DB>        |
+                          |          GuillotineMiniEvm     |          libguillotine_evmc
+                          |          (guillotine-mini)  libguillotine_ffi     |
+                          |                              (C ABI v4)           |
+        Guillotine EVM: Tier 0/1 interpreter + Tier 2 JIT  <-------+----------+
+```
+
+## Foundry fuzz and invariant accelerator
+
+### Run it
+
+From a checkout of this repository, with Zig 0.17.1, Node.js 20 or later, and
+[Foundry](https://getfoundry.sh) installed:
+
+```bash
+node scripts/guillotine-foundry.mjs --project ~/my-foundry-project --runs 10000 --threads 8
+```
+
+The command does three things:
+
+1. Runs `forge build --root <project>`. Pass `--no-build` to use the artifacts
+   already in `out/`.
+2. Builds `zig-out/bin/guillotine-foundry` with `-Doptimize=ReleaseFast` when the
+   binary is missing. Pass `--rebuild` after you update the checkout.
+3. Runs the binary and exits with its status.
+
+To skip the wrapper, build and run the binary yourself:
+
+```bash
+zig build foundry-accel-build -Doptimize=ReleaseFast
+zig-out/bin/guillotine-foundry --project ~/my-foundry-project --runs 10000 --jit --threads 8
+
+# Or build and run in one step:
+zig build foundry-accel -Doptimize=ReleaseFast -- --project ~/my-foundry-project --runs 10000
+```
+
+Without `-Doptimize=ReleaseFast` the EVM is a Debug build and runs about two
+orders of magnitude slower.
+
+### Output
+
+This is the report for the sample project in `tools/foundry-accel/fixture`,
+which contains one contract whose properties hold and one whose properties are
+false:
+
+```text
+guillotine-foundry: 10 tests, jit=on, threads=4, seed=42
+
+BuggyVault.t.sol:BuggyVaultTest
+[FAIL] invariant_AccountingMatchesDeposits() (runs: 0, calls: 32, reverts: 16)
+       reason: assertion failed: 1 != 0
+       counterexample: 2 calls, shrunk from 5
+         sender=0x00000000000000000000000000000000a11ce003 BuggyVault(0x...).deposit(1)
+         sender=0x00000000000000000000000000000000a11ce003 BuggyVault(0x...).withdrawAll()
+[FAIL] testFuzz_FeeStaysBelowCap(uint256) (runs: 3, rejects: 0, gas mean: 27391, min: 27391, max: 27391)
+       reason: assertion failed
+       counterexample: calldata=0x25983a59...000f4240 args=[1000000]
+[FAIL] test_DepositIsFree() (gas: 0)
+       reason: deposit changed totalDeposits
+
+BuggyVault.t.sol:PrankTest
+[SKIP] test_UsesPrank() (gas: 0)
+       reason: unsupported cheatcode 0xca669fa7
+
+Counter.t.sol:CounterTest
+[PASS] invariant_NumberBoundedByCalls() (runs: 64, calls: 1536, reverts: 0)
+[PASS] testFuzz_AddIsBounded(uint8,uint8) (runs: 512, rejects: 0, gas mean: 76415, min: 56532, max: 76456)
+[PASS] testFuzz_AssumeFiltersInputs(uint256) (runs: 512, rejects: 479, gas mean: 24637, min: 24445, max: 24829)
+[PASS] test_IncrementFromZero() (gas: 74509)
+
+Result: 6 passed, 3 failed, 1 unsupported | <execs> execs in <seconds>s = <rate> execs/s | native frames: <n>
+```
+
+`execs` counts every top-level EVM execution: fuzz runs, invariant calls,
+invariant checks, and shrinking replays. `native frames` counts frames that ran
+as Tier 2 native code.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Every test passed |
+| `1` | A test failed, or a test is unsupported and `--allow-unsupported` is not set |
+| `2` | Usage or I/O error, for example no artifacts in `out/` |
+
+### Options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--project <dir>` | `.` | Foundry project root |
+| `--out <dir>` | `out` from `foundry.toml` | Artifact directory, relative to the project |
+| `--runs <n>`, `--fuzz-runs <n>` | `[fuzz] runs`, else 256 | Runs of each fuzz test |
+| `--invariant-runs <n>` | `[invariant] runs`, else 256 | Call sequences per invariant |
+| `--depth <n>` | `[invariant] depth`, else 500 | Calls per sequence |
+| `--threads <n>` | Logical CPU count | Worker threads |
+| `--seed <n>` | `[fuzz] seed`, else 0 | PRNG seed |
+| `--jit`, `--no-jit` | `--jit` | Tier 2 native JIT |
+| `--senders <n>` | 4 | Accounts that send invariant calls (1 to 16) |
+| `--shrink-limit <n>` | 4096 | Executions one counterexample shrink may spend |
+| `--match-test <text>` | none | Only tests whose name contains the text |
+| `--match-contract <text>` | none | Only contracts whose name contains the text |
+| `--json <path>` | none | Also write a JSON report |
+| `--allow-unsupported` | off | Exit 0 when the only non-passing tests are unsupported |
+
+The same seed and thread count reproduce the same report. Changing the thread
+count changes which inputs each worker draws.
+
+### How it works
+
+```
+main thread:  load foundry.toml + out/**/*.json -> plan (contract, test)
+                 |
+   +-------------+-------------+
+ worker 0      worker 1  ...  worker N-1      one EVM + in-memory state per contract
+   |             |              |
+ deploy test contract (CREATE from Foundry's default sender)
+ call setUp()
+   |
+   +- test*()              run once, on worker 0
+   +- test*(args)          runs/N random inputs; each run discards its state
+   +- invariant*()         runs/N sequences of `depth` calls into the contracts
+                           setUp deployed; the invariant is checked after every call
+   |
+ first failure: shrink, record the counterexample
+                 |
+main thread:  merge tallies in worker order -> report
+```
+
+- **Discovery.** A contract is a test suite when its ABI has a function whose
+  name starts with `test`, `invariant`, or `statefulFuzz` and it has creation
+  bytecode. Selectors are computed from the ABI signatures.
+- **Fuzz inputs.** Each scalar is drawn from a mix of boundary values, small
+  values, values of a random bit length, and uniform values. One address in
+  four is an account the test already knows.
+- **Invariant targets.** The runner walks `CREATE` addresses by creator nonce,
+  starting at the test contract, and matches each deployed runtime code against
+  the artifacts (ignoring immutable values). It calls every function of those
+  contracts that is not `view` or `pure`.
+- **Shrinking.** A fuzz counterexample is bisected toward zero, one argument at a
+  time; byte strings and arrays are shortened first. An invariant counterexample
+  first loses every call the failure does not need, then has its arguments
+  shrunk the same way.
+- **Engine.** Each worker runs `Evm(.{ .enable_jit = true })` with the default
+  tier policy. Dispatch schedules and contract code live in the EVM's
+  `SlabPool`; each worker also keeps its results in its own `SlabPool`.
+
+### Cheatcodes
+
+Cheatcodes are served natively at Foundry's cheatcode address
+(`0x7109709ECfa91a80626fF3989D68f67F5b1DD12D`).
+
+| Cheatcode | Supported overloads |
+| --- | --- |
+| `assume(bool)` | Rejects the input; counted under `rejects` |
+| `assertTrue`, `assertFalse` | `(bool)`, `(bool,string)` |
+| `assertEq`, `assertNotEq` | `uint256`, `int256`, `address`, `bool`, `bytes32`, each with and without a `string` message |
+| `assertLt`, `assertLe`, `assertGt`, `assertGe` | `uint256`, `int256`, each with and without a `string` message |
+| `load(address,bytes32)`, `store(address,bytes32,bytes32)` | Yes |
+
+A test that calls any other cheatcode, such as `prank`, `deal`, `warp`, or
+`expectRevert`, is reported as `[SKIP]` with the cheatcode's selector. It is
+never reported as a pass. Run those tests with `forge test`.
+
+### Differences from `forge test`
+
+| Topic | `guillotine-foundry` | `forge test` |
+| --- | --- | --- |
+| Reported gas | Transaction gas, including the 21,000 intrinsic cost and calldata cost | Call gas, without intrinsic cost |
+| Gas per call | 16,777,216 (the EIP-7825 cap; the EVM runs Osaka rules) | `gas_limit`, default 2^30 |
+| Invariant senders | A pool of `--senders` accounts | Random senders |
+| Target selection | Every contract `setUp` deployed | Honors `targetContract`, `targetSelector`, and exclusions |
+| Parameter types | Elementary types, `bytes`, `string`, and one-dimensional arrays of elementary types; other signatures are `[SKIP]` | All ABI types |
+| Libraries | Unlinked bytecode is `[SKIP]` | Links libraries |
+| Not implemented | Forking, `ffi`, traces, coverage, gas snapshots, `expectRevert`, `prank` | Implemented |
+
+The sample project shows why the sender pool matters: the bug in `BuggyVault`
+needs the same account to call `deposit` and then `withdrawAll`. With 64 runs of
+depth 24, `forge test` 1.5.1 passes `invariant_AccountingMatchesDeposits`;
+`guillotine-foundry` refutes it in the first sequence.
+
+### Test the accelerator
+
+```bash
+zig build test-foundry-accel                      # 32 unit and fixture tests
+node --test scripts/guillotine-foundry.test.mjs   # wrapper and end-to-end tests
+```
+
+The fixture tests run the sample project on the interpreter and on the JIT. They
+check that true properties pass with the configured run counts, that the fuzz
+counterexample shrinks to `args=[1000000]`, that the invariant counterexample
+shrinks to `deposit(1)` followed by `withdrawAll()`, and that an unimplemented
+cheatcode is reported as unsupported.
+
+To regenerate the fixture artifacts after editing its Solidity sources:
+
+```bash
+forge build --root tools/foundry-accel/fixture
+```
+
+## `guillotine-rs` and Foundry
+
+`forge` compiles `revm` into its binary. It has no EVMC loader and no other VM
+plugin interface, so neither `guillotine-rs` nor `libguillotine_evmc` can replace
+the EVM of a stock `forge test`. Three paths work today:
+
+1. **Run the tests on Guillotine** with `guillotine-foundry`, described above.
+2. **Use `guillotine-rs` in a Rust test harness** that already builds `revm`
+   databases and `TxEnv` values. `GuillotineEvm<DB>` (feature `full-guillotine`)
+   executes a full transaction on this repository's engine; `transact` leaves
+   the database untouched and `transact_commit` applies the state diff:
+
+   ```rust
+   use guillotine_rs::{full_ffi::BlockInfo, GuillotineEvm};
+   use revm::{context::TxEnv, database::InMemoryDB};
+
+   let mut evm = GuillotineEvm::new(InMemoryDB::default(), BlockInfo::default());
+   let tx = TxEnv::default();
+   let speculative = evm.transact(tx.clone()).unwrap();
+   assert!(speculative.result.success());
+   let committed = evm.transact_commit(tx).unwrap();
+   assert!(committed.success());
+   ```
+
+   The harness cannot run a `forge` test suite. The `full_evm::Inspector`
+   trait reports transaction boundaries only. C ABI v4 has no opcode-step or
+   call-interception callback, so cheatcodes need the accelerator above or a
+   new native ABI.
+
+3. **Load the EVMC plugin from an EVMC host** such as `evmc run` or
+   `evmone-statetest`:
+
+   ```bash
+   node scripts/guillotine-foundry.mjs --evmc
+   ```
+
+   The command runs `zig build evmc -Doptimize=ReleaseFast` and prints the path
+   of `libguillotine_evmc` and its entry symbol. EVMC creates one EVM per
+   message, so the plugin runs Tier 0 and Tier 1 only; see
+   [Language bindings](/guides/bindings).
+
+## `guillotine-rs` and Reth
+
+### What `guillotine-rs` provides
+
+| | `GuillotineMiniEvm<CTX>` (default) | `GuillotineEvm<DB>` (feature `full-guillotine`) |
+| --- | --- | --- |
+| Engine | Vendored `guillotine-mini`, linked statically | This repository's engine, `libguillotine_ffi` C ABI v4 at `53dcb8f5` |
+| Input | `revm` 30 context, `TxEnv` | `revm` 30 `Database` (`Send`), `TxEnv`, `full_ffi::BlockInfo` |
+| Entry points | `new(ctx)`, `try_new(ctx)`, `transact(tx)` | `new(db, block)`, `transact(tx)`, `transact_commit(tx)`, `transact_inspected(tx, &mut inspector)` |
+| Scope | Call execution | Full transactions: fees, nonces, creation, access lists, blobs, signed EIP-7702 tuples; Osaka rules |
+| Result | `revm` `ResultAndState` | `full_evm::ResultAndState`: native `Outcome` (success, gas left, output, logs) and a `revm` state diff |
+| Tiers | Interpreter | Host-backed handle: default tiers. `full_ffi::Evm` in-memory handle: Tier 0, Tier 1, or Tier 2 JIT, and Block-STM |
+| Zig toolchain | 0.15.2 (`ZIG` or `PATH`) | 0.15.2 for the mini archive and 0.17.1 for `libguillotine_ffi` |
+| Release | crates.io 0.1.4 | `main` only; use a git dependency |
+
+### Link `libguillotine_ffi`
+
+Build the shared library from this repository with Zig 0.17.1, then point the
+crate at it with `GUILLOTINE_LIB_DIR`:
+
+```bash
+# In a guillotine checkout
+zig build shared -Doptimize=ReleaseFast -Dstrip=true --prefix /tmp/guillotine-ffi
+
+# In the Rust project
+export ZIG="$HOME/.local/share/mise/installs/zig/0.15.2/zig"   # mini archive
+export GUILLOTINE_LIB_DIR=/tmp/guillotine-ffi/lib               # libguillotine_ffi.{so,dylib}
+cargo test --features full-guillotine
+```
+
+```toml
+[dependencies]
+guillotine-rs = { git = "https://github.com/evmts/guillotine-rs", features = ["full-guillotine"] }
+revm = "30"
+```
+
+| Variable | Read by | Meaning |
+| --- | --- | --- |
+| `GUILLOTINE_LIB_DIR` | `guillotine-rs` `build.rs` | Directory that holds `libguillotine_ffi`. Takes precedence |
+| `GUILLOTINE_SRC_DIR` | `guillotine-rs` `build.rs` | Guillotine checkout to build when `GUILLOTINE_LIB_DIR` is unset |
+| `GUILLOTINE_ZIG` | `guillotine-rs` `build.rs` | Zig 0.17.1 executable for `GUILLOTINE_SRC_DIR` builds (default `zig`) |
+| `ZIG` | `guillotine-rs` `build.rs` | Zig 0.15.2 executable for the vendored `guillotine-mini` |
+| `GUILLOTINE_FFI_LIB` | `bench/cli-suite/runners/guillotine-rs` | Full path of the library that benchmark runner loads with `dlopen` |
+
+Local builds embed an rpath. Ship the shared library with a distributed binary
+and set the loader path (`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`) or an rpath.
+
+### Reth: `EvmFactory` and `EthEvmConfig`
+
+No Reth adapter ships. A Reth node selects its executor through
+`EthEvmConfig`, which is generic over an implementation of
+`alloy_evm::EvmFactory`. `guillotine-rs` does not depend on `alloy-evm` or
+`reth`, and `full_evm::EvmFactory` only constructs a `GuillotineEvm<DB>`:
+
+```rust
+use guillotine_rs::full_evm::EvmFactory;
+
+let mut evm = EvmFactory::default().create(reth_state_as_revm_database);
+let outcome = evm.transact_commit(tx)?;
+```
+
+An `alloy_evm::EvmFactory` implementation over `GuillotineEvm<DB>` needs three
+things that C ABI v4 does not export:
+
+| `alloy_evm` / Reth requirement | C ABI v4 today |
+| --- | --- |
+| `ExecutionResult` with a precise `HaltReason` | Success flag and an error string |
+| Refund counter in the result | Gas left only |
+| Opcode-level `Inspector` (tracing, `debug_*` RPC) | Transaction-boundary hooks only |
+
+Use `GuillotineEvm<DB>` today inside a Reth-based tool for differential replay
+against `revm` over the same state provider. Do not use it as a node's
+consensus executor: the crate's tests are bounded differential tests, not full
+state parity.
+
+The mapping from executor responsibility to the ABI is:
+
+| Executor responsibility | Rust (`full-guillotine`) | C ABI v4 |
+| --- | --- | --- |
+| Create an EVM over the host's state | `GuillotineEvm::new(db, block)` | `guillotine_evm_create_with_host(block, vtable, user_ctx)` |
+| Set block and transaction environment | `full_ffi::BlockInfo`, `TxEnv` | `BlockInfoFFI`, `TxParamsFFI`, and the v3 access-list, blob, and authorization setters |
+| Execute a transaction | `transact`, `transact_commit` | `guillotine_execute_tx`, `guillotine_free_result` |
+| Read errors | `full_evm::Error<DB::Error>` | `guillotine_get_last_error` |
+
+Each host transaction runs on a fresh native handle, so an uncommitted
+transaction cannot leak state into the next one. Database errors and panics in
+callbacks propagate as `Error`.
+
+### JIT tuning
+
+Tiers change speed, never results. Select them when you create the handle. From
+Rust, `full_ffi::Evm` owns an in-memory Osaka handle:
+
+```rust
+use guillotine_rs::full_ffi::{BlockInfo, Evm, Options, TierMode};
+
+let options = Options { tier: TierMode::Jit, hot_threshold: 1, fusion: true };
+let mut evm = Evm::new(&BlockInfo::default(), options)?;
+evm.set_code(address, &runtime_code)?;
+let outcome = evm.execute_tx(&tx)?;
+let stats = evm.jit_stats()?;          // native_frames, interpreted_frames, compile_failures
+assert!(Evm::jit_supported());
+```
+
+`TierMode::Jit` requests native code; it does not guarantee it. Check
+`jit_stats`. C ABI v4 cannot combine host callbacks with custom options, so
+`GuillotineEvm<DB>` always runs the default tiers. The same options in C:
+
+```c
+GuillotineExecutionOptions options;
+guillotine_execution_options_default(&options);
+options.enable_jit = guillotine_jit_supported();
+options.jit_hot_threshold = 2;   /* calls of one code hash before it compiles */
+EvmHandle *evm = guillotine_evm_create_with_options(&block, &options);
+```
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `enable_cold_tier0` | on | Baseline interpreter for code that misses the dispatch cache |
+| `enable_fusion` | on | Tier 1 opcode fusion |
+| `enable_jit` | off | Tier 2 native code on AArch64 and x86_64 |
+| `jit_hot_threshold` | 2 (`GUILLOTINE_JIT_HOT_THRESHOLD_DEFAULT`) | 0 and 1 compile on first use |
+| `cold_tier0_osr_gas` | 50,000 (`GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT`) | Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1. A build constant: any other value fails creation |
+
+Set `struct_size` through `guillotine_execution_options_default`; creation returns
+`NULL` for a smaller struct. Read the JIT counters with `guillotine_get_jit_stats`. For policy
+details, see [Benchmarks and native JIT](/guides/benchmarks-and-jit).
+
+### Block-STM
+
+`guillotine_execute_block_parallel(handle, txs, tx_count, threads)` executes a
+block on 1 to 256 threads and commits the post-state. The result equals serial
+execution with `guillotine_execute_tx` for every thread count. Two constraints
+matter for a Reth host:
+
+- The handle must be an Osaka handle with **in-memory** state. A handle from
+  `guillotine_evm_create_with_host` returns `NULL`, so a host that wants
+  parallel execution loads the block's pre-state into the handle first.
+- Workers run the default tiers, whatever options the handle has.
+
+From Rust, `full_ffi::Evm::execute_block_parallel(&txs, threads)` runs legacy
+transactions and `execute_block(&envelopes, threads)` runs typed
+`BlockTransaction` envelopes with access, blob, and authorization lists. Both
+return a `BlockOutcome` with `gas_used()`, `results()`, and
+`scheduling_stats()`.
+
+See [Parallel block execution](/guides/parallel-execution).
+
+### Benchmark numbers
+
+These numbers are measured by the in-repository block replay
+(`zig build bench-blocks`), which replays mainnet blocks `26,498,000` to
+`26,498,099` (Osaka, 29,560 transactions, 2.973 billion gas) from memory with
+exact receipt parity across engines. They are not Reth node measurements.
+
+| Host, mode | Guillotine | `evm2` | `revm` |
+| --- | --- | --- | --- |
+| Apple M3 Max, 1 thread, warm | 1,061.43 ms | 1,331.29 ms | 1,652.22 ms |
+| Linux EPYC 7443P, 1 thread, warm | 1,107.71 ms | 1,287.52 ms (`nightly-tco`) | 1,809.51 ms |
+| Apple M3 Max, 1 thread, `--jit`, warm | 784.15 ms | | |
+| Apple M3 Max, 8 threads Block-STM, warm | 557.49 ms | | |
+| Linux EPYC 7443P, 1 thread, `--jit`, warm | 1,004.03 ms | | |
+| Linux EPYC 7443P, 8 threads Block-STM, warm | 707.91 ms | | |
+
+The [project status](/status) page also lists figures from a Reth 100-block
+replay (Guillotine 1,461.3 ms cold on one core, `evm2` 1,607 ms, `revm`
+2,208 ms) and a Foundry suite comparison (1.52× total wall for the JIT
+configuration). The harnesses for those two integrations are not in this
+repository, and `bench/site/METHODOLOGY.md` records open caveats for both:
+engines measured in different host-load windows, and an unexplained `evm2`
+warm-run anomaly. Treat them as unreproduced until the harnesses are published.
+
+`guillotine-rs` adds a Criterion benchmark of the full backend
+(`cargo bench --features full-guillotine --bench full_vs_revm`): 1,024
+calldata-dependent `ADD`s and a 32-byte return on a Mac15,8, 20 samples, while
+other builds ran on the host.
+
+| Timed operation | Estimate |
+| --- | --- |
+| `full_ffi::Evm`, JIT policy, warm native call | 2.08 µs |
+| `full_ffi::Evm`, Tier 1 policy, warm native call | 2.23 µs |
+| `revm` `transact` | 12.31 µs |
+| `GuillotineEvm<DB>` `transact`, including handle creation and state diff | 125.41 µs |
+| `GuillotineMiniEvm` `transact` | 137.86 µs |
+
+The first two rows omit transaction validation and state conversion, so they
+are not a transaction speedup over `revm`. The fourth row is the cost a
+`revm`-database host pays today: a fresh host handle per transaction makes
+`GuillotineEvm<DB>` about 10× slower than `revm` on this small call.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `guillotine-foundry: ArtifactsNotFound` | The project has no `out/` directory | Run `forge build`, or pass `--out <dir>` |
+| `Foundry's forge was not found` although `forge` is on `PATH` | Another tool installed a binary named `forge`; the wrapper accepts only binaries whose `--version` output is Foundry's | Pass `--forge ~/.foundry/bin/forge` or set `FOUNDRY_FORGE` |
+| `[SKIP] ... unsupported cheatcode 0x...` | The test calls a cheatcode outside the supported table | Look the selector up with `cast 4byte 0x...`; run that test with `forge test` |
+| `[SKIP] ... unsupported parameter type tuple` | The test takes a struct or nested array | Run that test with `forge test` |
+| `[SKIP] ... no deployed contract with state-changing functions to call` | `setUp` deployed nothing the artifacts describe | Deploy the targets with `new` in `setUp` |
+| `[SKIP] ... bytecode needs library linking` | The artifact has `__$...$__` placeholders | Inline the library or run with `forge test` |
+| Low `execs/s` | Debug build | Build with `-Doptimize=ReleaseFast`; the wrapper does |
+| `native frames: 0` with `--jit` | The host is not AArch64 or x86_64, or no contract crossed the promotion threshold | Raise `--runs`; check `guillotine_jit_supported()` on the host |
+| Rust: `dlopen libguillotine_ffi failed` | `GUILLOTINE_FFI_LIB` does not name the built library | Run `zig build shared` and set `GUILLOTINE_FFI_LIB=$PWD/zig-out/lib/libguillotine_ffi.dylib` (`.so` on Linux) |
+| Rust: linker cannot find `guillotine_ffi` | The linker search path lacks `zig-out/lib` | Emit `cargo:rustc-link-search=native=<repo>/zig-out/lib` and `cargo:rustc-link-lib=dylib=guillotine_ffi` from your `build.rs`; set `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH` at run time |
+| `full-guillotine requires GUILLOTINE_LIB_DIR or GUILLOTINE_SRC_DIR` | The feature is on and neither variable is set | Run `zig build shared --prefix <dir>` and set `GUILLOTINE_LIB_DIR=<dir>/lib` |
+| `invalid GUILLOTINE_LIB_DIR` | The directory does not exist | Point it at the directory that holds `libguillotine_ffi.{so,dylib}`, not at the file |
+| `GUILLOTINE_LIB_DIR` has no effect | The `full-guillotine` feature is off, or the crate is the crates.io 0.1.4 release | Enable the feature on a git dependency |
+| Binary starts with `Library not loaded: libguillotine_ffi` | The loader cannot find the shared library outside the build tree | Set `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH`, or add an rpath |
+| `expected Zig 0.15.2, found ...` | `guillotine-rs` builds `guillotine-mini` with Zig 0.15.2 in every configuration | Install 0.15.2 and set `ZIG=/path/to/zig-0.15.2`; set `GUILLOTINE_ZIG` to 0.17.1 for source builds |
+| `GuillotineEvm` rejects an EIP-7702 transaction | The authorization is recovered-only (no signature) or its chain ID exceeds `u64` | Pass signed tuples |
+| EVMC host reports the JIT option as invalid | The EVMC plugin disables Tier 2: `set_option("jit", "1")` returns `EVMC_SET_OPTION_INVALID_VALUE` | Use the C ABI for JIT execution |

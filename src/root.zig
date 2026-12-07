@@ -28,6 +28,9 @@ pub const MemoryError = @import("memory/memory.zig").MemoryError;
 
 // EVM main module and configuration
 pub const Evm = @import("evm.zig").Evm;
+/// Release the frame stack chunks cached for the calling thread. Call it before a
+/// thread that ran an `Evm` exits.
+pub const deinitThreadStackCache = @import("evm.zig").deinitThreadStackCache;
 pub const EvmConfig = @import("evm_config.zig").EvmConfig;
 pub const TierPolicy = @import("evm_config.zig").TierPolicy;
 pub const PrecompileOverride = @import("evm_config.zig").PrecompileOverride;

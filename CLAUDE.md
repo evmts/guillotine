@@ -235,6 +235,7 @@ zig build test-unit -Dtest-filter='stack'
 - `zig build test-fuzz` / `test-fuzz-fast` - All 23 Zig fuzz modules (`144` test blocks; `test-fuzz-fast` runs `ReleaseFast` untraced paths; add `--fuzz` on Linux)
 - `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=N --threads=M` - Multi-threaded havoc fuzz campaign (`120` targets); failing inputs land in `.fuzz-crashes/`
 - `zig build test-jit` - Native JIT tests (`src/jit`, `test/jit`)
+- `zig build test-foundry-accel` - Foundry fuzz & invariant accelerator tests (`tools/foundry-accel/`); `zig build foundry-accel -Doptimize=ReleaseFast -- --project <dir>` or `node scripts/guillotine-foundry.mjs --project <dir>` runs a Foundry project's `test*`/`invariant*` functions on Guillotine
 - `zig build state-tests` - Official EEST state fixtures (`scripts/fetch-eest-fixtures.sh` first)
 - `zig build verify-zean` / `verify-ethlib` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs ([`GuillotineZean.lean`](verify/lean/GuillotineZean.lean), 24 functions / 55 `#audit_proof` theorems + [`GuillotineEthLib/MainTheorem.lean`](verify/lean/GuillotineEthLib/MainTheorem.lean), 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
 - `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs ([`GuillotineVerify`](verify/lean/GuillotineVerify/), 20 modules / 315 public / 365 total theorems) & executable spec ([`GuillotineSpec`](verify/lean/GuillotineSpec/), 9 modules)

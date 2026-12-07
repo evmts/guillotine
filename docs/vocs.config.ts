@@ -95,6 +95,7 @@ export default defineConfig({
         { text: 'Benchmarks and native JIT', link: '/guides/benchmarks-and-jit' },
         { text: 'evm2 stable and nightly on Linux', link: '/guides/evm2-stable-nightly' },
         { text: 'Language bindings', link: '/guides/bindings' },
+        { text: 'Foundry, Reth, and guillotine-rs', link: '/guides/foundry-and-reth' },
         { text: 'Smithers Cloud factory', link: '/guides/smithers-factory' },
         { text: 'Publishing and releases', link: '/guides/publishing' },
       ],

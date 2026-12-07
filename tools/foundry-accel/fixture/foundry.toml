@@ -1,0 +1,23 @@
+# Sample project for the Guillotine Foundry accelerator tests.
+# Regenerate `out/` with `forge build --root tools/foundry-accel/fixture`.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = []
+solc = "0.8.30"
+evm_version = "prague"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+cbor_metadata = false
+build_info = false
+extra_output = []
+
+[fuzz]
+runs = 512
+seed = "0x2a"
+
+[invariant]
+runs = 64
+depth = 24

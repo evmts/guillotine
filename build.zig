@@ -3,6 +3,7 @@ const Modules = @import("src/modules.build.zig");
 const GuillotineExe = @import("src/build.zig");
 const lib_build = @import("lib/build.zig");
 const bench_step = @import("bench/bench_step.zig");
+const foundry_accel_step = @import("tools/foundry-accel/build_step.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -1664,6 +1665,14 @@ pub fn build(b: *std.Build) void {
         const check_step = b.step("check", "Run fast (<5s) static checks: ast-check, fmt, TigerStyle, inventories, C ABI parity, Lean hygiene, SMT pins");
         check_step.dependOn(&run_check.step);
     }
+
+    foundry_accel_step.addSteps(b, .{
+        .target = target,
+        .optimize = optimize,
+        .evm = modules.evm_mod,
+        .bn254 = bn254_lib,
+        .test_filters = test_filters,
+    });
 
     // `test` aggregates the self-contained suites. Each name is a step defined above.
     for ([_][]const u8{
