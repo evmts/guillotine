@@ -81,6 +81,7 @@ export default defineConfig({
       text: 'Guides',
       items: [
         { text: 'Embedding Guillotine', link: '/guides/embedding' },
+        { text: 'CLI and MCP', link: '/guides/cli-and-mcp' },
         { text: 'Configuring the EVM', link: '/guides/configuration' },
         { text: 'State and journaling', link: '/guides/state' },
         { text: 'Transactions, blocks, and state roots', link: '/guides/transactions-and-state-root' },

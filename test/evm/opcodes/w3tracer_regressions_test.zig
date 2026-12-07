@@ -142,6 +142,7 @@ test "W3-1: Tracer.assert and Tracer.fail record a structured failure without pa
     tracer.failure_log_level = .warn;
     try std.testing.expectEqual(@as(u64, 0), tracer.failed_checks);
     try std.testing.expectEqual(evm.tracer.FailureKind.none, tracer.last_failure.kind);
+    try std.testing.expectEqual(evm.tracer.FailureKind.none, tracer.first_failure.kind);
 
     tracer.assert(true, "holds");
     try std.testing.expectEqual(@as(u64, 0), tracer.failed_checks);
@@ -155,6 +156,10 @@ test "W3-1: Tracer.assert and Tracer.fail record a structured failure without pa
     try std.testing.expectEqual(@as(u64, 2), tracer.failed_checks);
     try std.testing.expectEqual(evm.tracer.FailureKind.stack_divergence, tracer.last_failure.kind);
     try std.testing.expectEqualStrings("stack differs at 7", tracer.last_failure.message());
+    // The first failure stays on record after later ones replace `last_failure`.
+    try std.testing.expectEqual(evm.tracer.FailureKind.assertion, tracer.first_failure.kind);
+    try std.testing.expectEqualStrings("ASSERTION FAILED: stack invariant broken", tracer.first_failure.message());
+    try std.testing.expectEqual(@as(usize, 0), tracer.first_failure.captured_steps);
 
     // A message longer than the record is cut, not overflowed.
     const long: [400]u8 = @splat('x');

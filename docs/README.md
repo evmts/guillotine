@@ -72,6 +72,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 
 | I want to... | Go to |
 |--------------|-------|
+| Use the native CLI, TOON output, agent skills and stdio MCP | [CLI and MCP](./src/pages/guides/cli-and-mcp.mdx) |
 | Browse the full docs site | [guillotine.tevm.sh](https://guillotine.tevm.sh) (`docs/src/pages/`) |
 | Read testing, fuzzing, E2E & formal verification docs | [src/pages/guides/testing-and-verification.mdx](./src/pages/guides/testing-and-verification.mdx) |
 | Read full memory safety audit & CI-enforced allocation registry | [MEMORY.md](../MEMORY.md) · [src/pages/guides/memory-safety.mdx](./src/pages/guides/memory-safety.mdx) |

@@ -111,7 +111,15 @@ pub fn build(b: *std.Build) void {
         modexp_tests_step.dependOn(&b.addRunArtifact(modexp_test).step);
     }
 
-    // Executables
+    // Executables. The `guillotine` CLI (src/cli) imports the EVM by name and takes
+    // its version from build.zig.zon, so `guillotine --version` cannot drift from it.
+    const cli_options = b.addOptions();
+    cli_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const cli_options_mod = cli_options.createModule();
+    modules.exe_mod.addImport("evm", modules.evm_mod);
+    modules.exe_mod.addImport("cli_options", cli_options_mod);
+    modules.exe_mod.link_libc = true;
+    if (target.result.os.tag == .linux) modules.exe_mod.linkSystemLibrary("unwind", .{});
     const guillotine_exe = GuillotineExe.createExecutable(b, modules.exe_mod);
     _ = GuillotineExe.createRunStep(b, guillotine_exe);
 
@@ -367,6 +375,30 @@ pub fn build(b: *std.Build) void {
     });
     if (test_filters.len > 0) c_abi_unit_tests.filters = test_filters;
     unit_test_step.dependOn(&b.addRunArtifact(c_abi_unit_tests).step);
+
+    // Inline tests of the `guillotine` CLI (src/cli), which imports `evm` by name.
+    const cli_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip_debug,
+    });
+    cli_test_mod.addImport("evm", modules.evm_mod);
+    cli_test_mod.addImport("cli_options", cli_options_mod);
+    cli_test_mod.link_libc = true;
+    if (bn254_lib) |bn254| cli_test_mod.linkLibrary(bn254);
+    if (target.result.os.tag == .linux) cli_test_mod.linkSystemLibrary("unwind", .{});
+    const cli_unit_tests = b.addTest(.{
+        .name = "cli-unit-tests",
+        .root_module = cli_test_mod,
+        // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
+        .use_llvm = true,
+    });
+    if (test_filters.len > 0) cli_unit_tests.filters = test_filters;
+    const run_cli_unit_tests = b.addRunArtifact(cli_unit_tests);
+    unit_test_step.dependOn(&run_cli_unit_tests.step);
+    const cli_test_step = b.step("test-cli", "Run the guillotine CLI and MCP server tests (src/cli)");
+    cli_test_step.dependOn(&run_cli_unit_tests.step);
 
     // Inline tests of the EVMC sources (evmc_c_api.zig, evmc_host_db.zig, evmc_types.zig).
     // They run with the EVMC integration tests because compiling the EVMC module is slow.

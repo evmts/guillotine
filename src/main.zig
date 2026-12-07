@@ -1,28 +1,13 @@
-//! Default executable entry point for Guillotine EVM.
-//! Guillotine is primarily consumed as a Zig module (`evm`), C ABI library
-//! (`libguillotine_ffi`), EVMC v12 module, or TypeScript SDK (`@tevm/guillotine`).
+//! `guillotine` executable entry point: the agent-native command line in `src/cli/`.
+//!
+//! Guillotine is also consumed as a Zig module (`evm`), a C ABI library
+//! (`libguillotine_ffi`), an EVMC v12 module and a TypeScript SDK (`@tevm/guillotine`).
 const std = @import("std");
-const evm = @import("Guillotine_lib");
+const cli = @import("cli/root.zig");
 
-const banner =
-    \\Guillotine EVM
-    \\
-    \\Usage:
-    \\  zig build check         Run fast static hygiene, formatting, and audit checks
-    \\  zig build test          Run the core test suites
-    \\  zig build test-opcodes  Run per-opcode differential tests
-    \\  zig build bench         Run the in-repo ReleaseFast benchmark suite
-    \\  zig build shared        Build the C FFI shared library (libguillotine_ffi)
-    \\  zig build -l            List all available build steps
-    \\
-;
+/// EVM warnings go to stderr; stdout carries only command output and MCP messages.
+pub const std_options: std.Options = .{ .log_level = .warn };
 
 pub fn main(init: std.process.Init) !void {
-    _ = evm;
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(init.io, &stdout_buffer);
-    const stdout = &stdout_writer.interface;
-
-    try stdout.writeAll(banner);
-    try stdout.flush();
+    try cli.run(init);
 }

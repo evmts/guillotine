@@ -315,6 +315,9 @@ pub const Tracer = struct {
     failed_checks: u64 = 0,
     /// The most recent failed check. `kind` is `.none` while `failed_checks` is zero.
     last_failure: FailureRecord = .{},
+    /// The first failed check: where the run started to diverge. `kind` is `.none`
+    /// while `failed_checks` is zero.
+    first_failure: FailureRecord = .{},
     /// Severity of the log line a failed check writes. `err` by default, so a test
     /// run or a host that watches its error log notices every divergence. A caller
     /// that provokes failures on purpose and reads `failed_checks` itself sets
@@ -383,6 +386,9 @@ pub const Tracer = struct {
         kind: FailureKind = .none,
         /// `Tracer.instruction_count` when the check failed.
         instruction: u64 = 0,
+        /// Length of `Tracer.steps` when the check failed. With step capture on, the
+        /// instruction in flight is the step before this index.
+        captured_steps: usize = 0,
         buffer: [capacity]u8 = @splat(0),
         len: usize = 0,
 
@@ -1629,6 +1635,7 @@ pub const Tracer = struct {
         self.failed_checks +|= 1;
         self.last_failure.kind = kind;
         self.last_failure.instruction = self.instruction_count;
+        self.last_failure.captured_steps = self.steps.items.len;
         const buffer = &self.last_failure.buffer;
         @memset(buffer, 0);
         self.last_failure.len = if (std.fmt.bufPrint(buffer, format, args)) |text|
@@ -1637,6 +1644,7 @@ pub const Tracer = struct {
             // The message is cut to what fit; the log line below carries all of it.
             error.NoSpaceLeft => std.mem.indexOfScalar(u8, buffer, 0) orelse buffer.len,
         };
+        if (self.failed_checks == 1) self.first_failure = self.last_failure;
         switch (self.failure_log_level) {
             .err => log.err(format, args),
             .warn => log.warn(format, args),

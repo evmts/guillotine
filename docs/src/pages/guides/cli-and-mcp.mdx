@@ -1,0 +1,185 @@
+---
+title: CLI and MCP
+description: Run bytecode, inspect execution, and connect agents to the native Zig CLI.
+---
+
+# CLI and MCP
+
+`guillotine` is a native Zig executable with an incur-style command registry.
+The same command definitions generate help, schemas, agent skills, completions,
+and MCP tools. Build from the repository root with Zig 0.17.1:
+
+```sh
+zig build
+./zig-out/bin/guillotine --help
+```
+
+On a development host where local builds are prohibited, run builds and CLI
+smoke tests on the factory host from the repository root:
+
+```sh
+bash scripts/factory-host-guard.sh offload --kind build --host nyc-02 -- \
+  bash -c 'zig build && ./zig-out/bin/guillotine sim --code 0x602a60005260206000f3'
+```
+
+The guard syncs the checkout and runs the command remotely; the executable stays
+on the remote host.
+
+The examples below assume `zig-out/bin` is on your `PATH`. Each invocation uses
+fresh in-memory state; it does not connect to an RPC endpoint or submit transactions.
+
+## Execute and inspect bytecode
+
+```sh
+guillotine sim --code 0x602a60005260206000f3
+guillotine trace --code 0x602a60005260206000f3 --tracer struct
+guillotine diff --code 0x602a60005260206000f3
+guillotine chains
+guillotine chains base
+guillotine disasm --code 0x600456fe5b00
+guillotine bench --code 0x602a60005260206000f3 --iters 100 --warmup 10
+```
+
+| Command | Result |
+| --- | --- |
+| `sim` | Success, gas, return data, logs and execution tier |
+| `trace` | Call tree (default), or instruction records with `--tracer struct` |
+| `diff` | Result parity and the first failed MinimalEvm lockstep check |
+| `chains [chain]` | Registry listing or details by name or numeric chain ID |
+| `disasm` | Instructions, jump destinations and basic blocks |
+| `bench` | In-process timing statistics and gas throughput |
+
+Execution commands accept `--calldata`, `--caller`, `--to`, `--value`, `--gas`,
+`--chain`, `--hardfork`, and repeatable `--storage key=value` options. `sim` and
+`trace` accept `--create` for init code; `sim` and `bench` accept `--jit`.
+Use `guillotine <command> --help` for the complete command-specific options.
+
+The compiled hardforks are Shanghai, Cancun, Prague and Osaka. `--chain` selects
+chain ID, block gas limit and default hardfork, but execution uses Ethereum L1
+rules: chain-specific precompiles and fee rules are not applied. Unsupported
+hardforks return an error. Registry metadata alone does not imply full chain
+execution support.
+
+`trace --tracer struct --max-steps 256 --stack-items 8` limits returned records
+and stack words. Gas bounds execution; the output limit does not stop execution.
+Benchmark state carries between iterations. Build with `zig build --release=fast`
+before interpreting timings; Debug smoke-test timings are not performance claims.
+
+## Output for people and agents
+
+TOON (Token-Oriented Object Notation) is the default. Objects use `key: value`
+lines; uniform object arrays share a header instead of repeating every field name.
+For example:
+
+```sh
+guillotine sim --code 0x602a60005260206000f3 --filter-output success,gas_used
+```
+
+```text
+success: true
+gas_used: 21018
+```
+
+Choose `--format toon`, `json`, `yaml`, `md`, or `jsonl`. `--json` is shorthand for
+`--format json`. JSONL writes one compact document for an object, or one line per
+element of a top-level array.
+
+```sh
+guillotine chains base --format json
+guillotine sim --code 0x602a60005260206000f3 --filter-output success,gas_used --token-count
+guillotine sim --code 0x602a60005260206000f3 --full-output --json
+guillotine --llms
+guillotine sim --schema
+```
+
+`--filter-output` accepts comma-separated dotted paths, including paths through
+arrays, such as `logs.address`. Missing paths are omitted. `--full-output` returns
+an envelope with `ok`, `data` or `error`, command metadata and suggested next
+commands; filtering applies only to ordinary result output. `--token-count`
+returns an estimate of the rendered output size (bytes divided by four, rounded
+up), not a model tokenizer count.
+
+`--llms` emits a Markdown command manifest; `--llms --format json` emits the
+registry schema. `--schema` defaults to JSON and can describe the full registry or
+one command. Exit codes are 0 for a completed command, 1 for a command error,
+and 2 for invalid CLI usage. Inspect `success`, `reverted`, or `parity` to determine
+the EVM outcome; a completed simulation can report a revert.
+
+## Install an agent skill
+
+```sh
+guillotine skills add
+guillotine skills add --global
+guillotine skills add --dir /tmp/test-guillotine-skill
+```
+
+These write `guillotine/SKILL.md` beneath `.agents/skills`, `$HOME/.agents/skills`,
+or the supplied directory, respectively. The generated skill contains the real
+command manifest and examples. Running the command again replaces that skill file.
+
+## Register an MCP client
+
+Preview the JSON configuration without writing a file:
+
+```sh
+guillotine mcp add --dry-run
+guillotine mcp add --client claude --dry-run --command /absolute/path/to/guillotine
+```
+
+To register a client, select it explicitly:
+
+```sh
+guillotine mcp add --client claude --command /absolute/path/to/guillotine
+guillotine mcp add --client cursor --command /absolute/path/to/guillotine
+guillotine mcp add --client codex --command /absolute/path/to/guillotine
+```
+
+Claude uses `.mcp.json`; Cursor uses `.cursor/mcp.json`. Existing unrelated JSON
+keys are preserved. Codex uses `$HOME/.codex/config.toml` and appends a server table
+unless that table is already present. `--dir` overrides the root for these paths
+(including the root containing `.codex`). The default `--client json` only prints
+configuration. `--command` defaults to `guillotine`, which must then be discoverable
+on the client's `PATH`.
+
+The JSON server entry is:
+
+```json
+{"mcpServers":{"guillotine":{"command":"/absolute/path/to/guillotine","args":["--mcp"]}}}
+```
+
+## Native stdio MCP server
+
+`guillotine --mcp` reads newline-delimited JSON-RPC messages from stdin and flushes
+one JSON response per request to stdout. Notifications receive no response. The
+server runs tools in-process and releases its request arena after each reply.
+The six tools are `sim`, `trace`, `diff`, `chains`, `bench`, and `disasm`; installation
+commands are not exposed as tools.
+
+A complete piped session:
+
+```sh
+cat <<'JSONRPC' | guillotine --mcp
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sim","arguments":{"code":"0x602a60005260206000f3"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"chains","arguments":{"chain":"base"}}}
+JSONRPC
+```
+
+Tool results include TOON text in `content`, the corresponding JSON object in
+`structuredContent`, and `isError`. Command failures set `isError: true`; malformed
+requests and unknown tools return JSON-RPC errors. `tools/list` supplies input
+schemas generated from the command registry.
+
+## Shell completions and tests
+
+```sh
+guillotine completions zsh > /tmp/_guillotine
+zig build test-cli
+zig build test-unit
+```
+
+Bash and Fish are also supported. Load the generated completion script using your
+shell's completion setup. `test-cli` runs the focused CLI/MCP tests; `test-unit`
+includes them alongside the EVM unit suites.
