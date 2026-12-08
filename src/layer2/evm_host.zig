@@ -3689,6 +3689,8 @@ test "Base Denim: B20Factory creates Asset token, mints, transfers, and rejects 
 
 /// Arbitrum host over the same EVM (`Host`, `Transaction`, `Result`); see arbitrum/host.zig.
 pub const arbitrum_host = @import("arbitrum/host.zig");
+/// Real-EVM frame bridge of the Arbitrum host (`evmConfig`, `Bridge`), for hosts that own their `Evm`.
+pub const arbitrum_host_frame = @import("arbitrum/host_frame.zig");
 
 comptime {
     _ = arbitrum_host;

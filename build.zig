@@ -139,6 +139,10 @@ pub fn build(b: *std.Build) void {
     shared_lib_mod.addImport("crypto", modules.crypto_mod);
     shared_lib_mod.addImport("precompiles", modules.precompiles_mod);
     shared_lib_mod.addImport("build_options", options_mod);
+    // The C ABI reaches the chain and Layer 2 hosts through their package modules. Importing those
+    // files by path put them in two modules of every binary that also imports `chains` or `layer2`.
+    shared_lib_mod.addImport("chains", modules.chains_mod);
+    shared_lib_mod.addImport("layer2", modules.layer2_mod);
     if (llvm_link) |link| link.apply(shared_lib_mod);
 
     const shared_lib = b.addLibrary(.{
@@ -260,6 +264,8 @@ pub fn build(b: *std.Build) void {
     napi_mod.addImport("voltaire", modules.primitives_mod);
     napi_mod.addImport("crypto", modules.crypto_mod);
     napi_mod.addImport("build_options", options_mod);
+    napi_mod.addImport("chains", modules.chains_mod);
+    napi_mod.addImport("layer2", modules.layer2_mod);
     if (llvm_link) |link| link.apply(napi_mod);
     napi_mod.addIncludePath(b.path("sdks/c/include"));
     napi_mod.addIncludePath(b.path("sdks/typescript/native"));
@@ -366,6 +372,8 @@ pub fn build(b: *std.Build) void {
     c_abi_test_mod.addImport("crypto", modules.crypto_mod);
     c_abi_test_mod.addImport("precompiles", modules.precompiles_mod);
     c_abi_test_mod.addImport("build_options", options_mod);
+    c_abi_test_mod.addImport("chains", modules.chains_mod);
+    c_abi_test_mod.addImport("layer2", modules.layer2_mod);
     if (llvm_link) |link| link.apply(c_abi_test_mod);
     c_abi_test_mod.link_libc = true;
     if (bn254_lib) |bn254| c_abi_test_mod.linkLibrary(bn254);
@@ -609,6 +617,9 @@ pub fn build(b: *std.Build) void {
     // `zig build bench-jit -- --code-hex <file> --seconds 5` times one real contract.
     jit_bench_run.addPassthruArgs();
     jit_bench_step.dependOn(&jit_bench_run.step);
+    // Installs `zig-out/bin/guillotine-jit-bench` for `scripts/jit-ab.py compile`.
+    const jit_bench_build = b.step("bench-jit-build", "Build the JIT compile-side benchmark without running it");
+    jit_bench_build.dependOn(&b.addInstallArtifact(jit_bench, .{}).step);
     const jit_bench_tests = b.addTest(.{
         .name = "jit-bench-tests",
         .root_module = b.createModule(.{

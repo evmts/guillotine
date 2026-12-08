@@ -2,7 +2,7 @@
 //! database and EVM for state access, message calls and transaction settlement.
 const std = @import("std");
 const evm = @import("evm");
-const hosts = @import("chains/host_root.zig");
+const hosts = @import("chains").hosts;
 pub const registry = evm.chains.registry;
 
 pub fn Host(comptime chain: registry.ChainId) type {

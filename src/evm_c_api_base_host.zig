@@ -2,9 +2,10 @@
 //! real-EVM frame implementation. Native Base precompiles run in every frame.
 const std = @import("std");
 const evm = @import("evm");
-const common = @import("chains/host_common.zig");
-const profiles = @import("chains/evm_profiles.zig");
-const frame = @import("chains/worldchain/host_support.zig");
+const chains = @import("chains");
+const common = chains.host_common;
+const profiles = chains.evm_profiles;
+const frame = chains.hosts.worldchain_support;
 const op = evm.layer2;
 const executor = op.executor;
 const Address = common.Address;
@@ -40,7 +41,7 @@ pub const Host = struct {
             .chain_id = block.chain_id,
             .allow_gas_price_below_base_fee = true,
         }, 0, Address.ZERO_ADDRESS);
-        vm.setStatefulPrecompileDispatcher(@import("layer2/evm_host.zig").baseNativeDispatcher(&native));
+        vm.setStatefulPrecompileDispatcher(@import("layer2").evm_host.baseNativeDispatcher(&native));
         // C ABI handles start with empty state. Callers load predeploy code and
         // storage after creation; fork transitions require an existing prestate.
         return .{ .allocator = allocator, .database = database, .block = block, .vm = vm };

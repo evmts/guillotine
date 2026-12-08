@@ -1,10 +1,11 @@
 //! Persistent ArbOS execution state for C ABI Arbitrum handles.
 const std = @import("std");
 const evm = @import("evm");
-const common = @import("chains/host_common.zig");
+const chains = @import("chains");
+const common = chains.host_common;
 const arb = evm.layer2.arbitrum;
-const native = @import("layer2/arbitrum/host.zig");
-const frames = @import("layer2/arbitrum/host_frame.zig");
+const native = @import("layer2").evm_host.arbitrum_host;
+const frames = @import("layer2").evm_host.arbitrum_host_frame;
 
 pub fn Host(comptime chain: evm.chains.registry.ChainId) type {
     return struct {
@@ -69,7 +70,7 @@ pub fn Host(comptime chain: evm.chains.registry.ChainId) type {
             self.state.timestamp = block.timestamp;
             self.state.l2_base_fee = block.base_fee;
             self.state.network_fee_account = block.coinbase;
-            self.vm.setBlockInfo(@import("chains/worldchain/host_support.zig").makeBlockInfo(block));
+            self.vm.setBlockInfo(chains.hosts.worldchain_support.makeBlockInfo(block));
         }
 
         pub fn deinit(self: *Self) void {

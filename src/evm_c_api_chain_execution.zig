@@ -3,7 +3,7 @@ const std = @import("std");
 const evm = @import("evm");
 const api = @import("evm_c_api.zig");
 const chains = @import("evm_c_api_chain_hosts.zig");
-const common = @import("chains/host_common.zig");
+const common = @import("chains").host_common;
 const registry = chains.registry;
 const alloc = api.ffi_allocator;
 
