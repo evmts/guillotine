@@ -106,6 +106,31 @@ pub const save_base = 80;
 /// Where the prologue keeps x26-x28.
 const preserved_base = 192;
 
+/// Capacity hints for the buffers a compile fills. A hint below the final
+/// size costs a reallocation and a copy of the whole buffer in the middle of
+/// code generation; a hint above it costs untouched address space.
+///
+/// Fitted to five mainnet contracts (WETH, SnailTracer, Uniswap V3 pool,
+/// BurntPix, Seaport): 2.3 to 4.8 instruction words per bytecode byte, one
+/// fixup per 5.1 to 6.1 words, 5.6 to 7.5 labels per block.
+pub const Reserve = struct {
+    words: usize,
+    fixups: usize,
+    labels: usize,
+
+    pub fn of(code_len: usize, blocks: usize, live_non_push: usize, live_heavy_ops: usize) Reserve {
+        // Live instruction counts bound the code of contracts that are mostly
+        // dead or constant-folded, so those avoid the per-byte reserve.
+        const live = live_non_push * 3 + live_heavy_ops * 20 + blocks * 10;
+        const words = @min(code_len * 5 + 256, live * 5 / 2 + 128);
+        return .{
+            .words = words,
+            .fixups = words / 5 + 32,
+            .labels = Codegen.fixed_labels + blocks * 8 + 64,
+        };
+    }
+};
+
 pub const Codegen = struct {
     allocator: std.mem.Allocator,
     e: Emitter,
@@ -1086,17 +1111,10 @@ pub const Codegen = struct {
         const blocks = self.an.blocks.items;
         // Size temporary buffers from live instruction counts instead of raw
         // bytecode length so dead/constant-folded contracts avoid huge reserves.
-        const est_words = @min(
-            self.code.len * 5 + 256,
-            @as(usize, self.an.live_non_push) * 3 + @as(usize, self.an.live_heavy_ops) * 20 + blocks.len * 10 + 128,
-        );
-        const est_fixups = blocks.len * 3 + @as(usize, self.an.live_heavy_ops) * 3 + 32;
-        try self.e.words.ensureTotalCapacity(self.allocator, est_words);
-        try self.labels.ensureTotalCapacity(
-            self.allocator,
-            fixed_labels + blocks.len * 3 + self.an.live_slow_ops * 2 + 32,
-        );
-        try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
+        const reserve = Reserve.of(self.code.len, blocks.len, self.an.live_non_push, self.an.live_heavy_ops);
+        try self.e.words.ensureTotalCapacity(self.allocator, reserve.words);
+        try self.labels.ensureTotalCapacity(self.allocator, reserve.labels);
+        try self.fixups.ensureTotalCapacity(self.allocator, reserve.fixups);
         if (self.an.live_slow_ops > 0) {
             try self.slows.ensureTotalCapacity(self.allocator, self.an.live_slow_ops);
         }
@@ -1182,6 +1200,33 @@ pub const Codegen = struct {
         }
     }
 };
+
+test "Reserve covers the measured buffers of five mainnet contracts and stays small for dead code" {
+    // Measured with the AArch64 backend under the `Evm` options (stateful
+    // Osaka, no instruction budget, inline RETURN).
+    const Case = struct { code: usize, blocks: usize, non_push: usize, heavy: usize, words: usize, fixups: usize, labels: usize };
+    const cases = [_]Case{
+        .{ .code = 3124, .blocks = 102, .non_push = 559, .heavy = 201, .words = 7172, .fixups = 1184, .labels = 594 }, // WETH
+        .{ .code = 10960, .blocks = 587, .non_push = 1901, .heavy = 638, .words = 52031, .fixups = 10004, .labels = 4383 }, // SnailTracer
+        .{ .code = 22142, .blocks = 1033, .non_push = 5323, .heavy = 2039, .words = 78265, .fixups = 13915, .labels = 6658 }, // Uniswap V3 pool
+        .{ .code = 23476, .blocks = 1424, .non_push = 5328, .heavy = 1938, .words = 87405, .fixups = 16610, .labels = 7984 }, // BurntPix
+        .{ .code = 24367, .blocks = 1333, .non_push = 4664, .heavy = 1592, .words = 113602, .fixups = 20625, .labels = 9656 }, // Seaport
+    };
+    for (cases) |case| {
+        const reserve = Reserve.of(case.code, case.blocks, case.non_push, case.heavy);
+        try std.testing.expect(reserve.words >= case.words);
+        try std.testing.expect(reserve.fixups >= case.fixups);
+        try std.testing.expect(reserve.labels >= case.labels);
+        // No more than twice the need, except the small-contract floor.
+        try std.testing.expect(reserve.words <= 2 * case.words + 2048);
+    }
+    // 24 KiB of bytecode with ten live instructions in one block.
+    const dead = Reserve.of(24576, 1, 10, 0);
+    try std.testing.expect(dead.words < 512);
+    // The label list always holds the three labels each block owns.
+    const many = Reserve.of(100, 40, 0, 0);
+    try std.testing.expect(many.labels >= Codegen.fixed_labels + 3 * 40);
+}
 
 test "a short conditional edge keeps its window and a larger one shares writeback" {
     const allocator = std.testing.allocator;

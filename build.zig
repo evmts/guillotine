@@ -605,7 +605,10 @@ pub fn build(b: *std.Build) void {
     });
     jit_bench.root_module.addImport("jit", jit_bench_mod);
     const jit_bench_step = b.step("bench-jit", "Run the JIT compile-side benchmark (ReleaseFast by default)");
-    jit_bench_step.dependOn(&b.addRunArtifact(jit_bench).step);
+    const jit_bench_run = b.addRunArtifact(jit_bench);
+    // `zig build bench-jit -- --code-hex <file> --seconds 5` times one real contract.
+    jit_bench_run.addPassthruArgs();
+    jit_bench_step.dependOn(&jit_bench_run.step);
     const jit_bench_tests = b.addTest(.{
         .name = "jit-bench-tests",
         .root_module = b.createModule(.{

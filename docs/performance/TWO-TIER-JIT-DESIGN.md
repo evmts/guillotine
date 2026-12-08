@@ -104,7 +104,34 @@ Two consequences:
 
 The pass is expensive because its abstract stack is 17 optional 256-bit words (816 bytes) that every `PUSH`, `POP` and block edge copies. A cheaper x86-64 pass is an open item: measure its x86-64 run-time gain first, on an x86-64 host.
 
-### 5.2 Opt tier
+### 5.2 Where Fast compile time goes
+
+`zig build bench-jit -- --code-hex <file> --seconds 5 --arena` compiles one contract in a loop on the scratch-arena path `JitCache` uses. Attach `sample`, or read retired instructions from `/usr/bin/time -l` when the host is loaded.
+
+Seaport (24,367 bytes, 1.08 ms per compile), AArch64, after F0:
+
+```
+analysis.analyzeWithParams  █████████████████████████  25%
+codegen.emitInstr           ███████████████            15%
+codegen.generate            █████████                   9%
+codegen.fixup               ████████                    8%
+vstack.alloc                ████                        4%
+vstack.emitEdge             ████                        4%
+everything else             ███████████████████████████████████  35%
+```
+
+Buffer hints (`codegen.Reserve`): the code generator reserved 47% to 95% of the instruction words and 37% to 79% of the fixups a compile needed, so large compiles reallocated and copied both buffers. Hints fitted to five mainnet contracts cut retired instructions per compile to 0.974 (Seaport), 0.987 (SnailTracer), 0.997 (Uniswap V3 pool, BurntPix) and 1.000 (WETH) on the arena path.
+
+Next compile-time targets, by self time per source line in the same profile:
+
+| Share | Where | What it is |
+|---:|---|---|
+| 10% | `analysis.zig` `resolveJumps` (`scanJumpTargets`, `buildValidJumpdests`) | Static jump-target scan before block splitting |
+| 7% | `codegen.zig` `fixup` | One 12-byte append per emitted branch, 20,625 per Seaport compile |
+| 5% | `codegen.zig` slow-stub loop (`fast_paths.emitSlow`) | 1,033 out-of-line stubs |
+| 1.4% | `codegen.zig` patch loop | Resolving the fixups |
+
+### 5.3 Opt tier
 
 ```
 bytecode
@@ -128,7 +155,7 @@ Rules that hold for every Opt pass:
 - Duplicated code draws from a ledger capped at 25% of live ops.
 - Gas segments merge across an unconditional edge only, never across `JUMPI`.
 
-### 5.3 Tiering
+### 5.4 Tiering
 
 - `TierPolicy` gains `opt_gas_min` (0 turns Opt off), `opt_gas_per_byte`, `opt_sync_budget_ppm`, `fast_reserved_workers` and `shared_cache`.
 - `.background` uses one pool with two priority classes. One worker never takes an Opt job, so a 5 ms Opt compile cannot delay a Fast compile.

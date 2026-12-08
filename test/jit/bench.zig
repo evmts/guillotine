@@ -236,9 +236,84 @@ pub fn report(comptime Impl: type, io: std.Io, allocator: std.mem.Allocator, wri
     try writer.flush();
 }
 
+/// The options `evm_bridge.zig` compiles with, minus inline storage: stateful
+/// Osaka code with no instruction budget and inline RETURN.
+fn contractOptions() jit.Options {
+    var options = jit.Options.forFork(.osaka);
+    options.stateful = true;
+    options.instruction_budget = false;
+    options.inline_return = true;
+    return options;
+}
+
+/// `--code-hex <file> [--seconds N] [--arena]`: compiles the contract in
+/// `file` (hex, optional `0x`) with the AArch64 backend for about `N` seconds
+/// and prints the median compile time. The loop is long enough to attach a
+/// sampling profiler or to read retired instructions from `/usr/bin/time -l`,
+/// which is how compile time is attributed to passes on a loaded machine.
+/// `--arena` gives each compile the scratch arena `JitCache` gives it: reset
+/// after every compile with up to 2 MiB kept.
+fn reportContract(io: std.Io, child: std.mem.Allocator, writer: *std.Io.Writer, path: []const u8, seconds: u64, arena_mode: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(child);
+    defer arena.deinit();
+    const allocator = if (arena_mode) arena.allocator() else child;
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, child, .limited(1 << 20));
+    defer child.free(text);
+    var hex = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.startsWith(u8, hex, "0x")) hex = hex[2..];
+    const code = try child.alloc(u8, hex.len / 2);
+    defer child.free(code);
+    _ = try std.fmt.hexToBytes(code, hex);
+    const options = contractOptions();
+
+    var first = (try jit.assemble(allocator, code, options)) orelse return error.Ineligible;
+    const native_len = first.native_len;
+    first.deinit(allocator);
+    if (arena_mode) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+
+    var samples: std.ArrayList(u64) = .empty;
+    defer samples.deinit(child);
+    const begin = now(io);
+    while (since(io, begin) < seconds * std.time.ns_per_s) {
+        const start = now(io);
+        var assembly = (try jit.assemble(allocator, code, options)) orelse return error.Ineligible;
+        const elapsed = since(io, start);
+        assembly.deinit(allocator);
+        if (arena_mode) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        try samples.append(child, elapsed);
+    }
+    std.mem.sort(u64, samples.items, {}, std.sort.asc(u64));
+    const median = samples.items[samples.items.len / 2];
+    try writer.print(
+        "[jit-a64] {s}{s}: code {d} B, native {d} B, compiles {d}, median {d} ns, min {d} ns, {d} ns/KiB\n",
+        .{ path, if (arena_mode) " (arena)" else "", code.len, native_len, samples.items.len, median, samples.items[0], median * 1024 / code.len },
+    );
+    try writer.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var index: usize = 1;
+    var code_hex: ?[]const u8 = null;
+    var seconds: u64 = 2;
+    var arena_mode = false;
+    while (index < args.len) : (index += 1) {
+        const has_value = index + 1 < args.len;
+        if (std.mem.eql(u8, args[index], "--code-hex") and has_value) {
+            index += 1;
+            code_hex = args[index];
+        } else if (std.mem.eql(u8, args[index], "--seconds") and has_value) {
+            index += 1;
+            seconds = try std.fmt.parseInt(u64, args[index], 10);
+        } else if (std.mem.eql(u8, args[index], "--arena")) {
+            arena_mode = true;
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+    if (code_hex) |path| return reportContract(init.io, std.heap.smp_allocator, &stdout.interface, path, seconds, arena_mode);
     try report(Current, init.io, std.heap.smp_allocator, &stdout.interface);
     try reportCompileOnly(X86_64, init.io, std.heap.smp_allocator, &stdout.interface);
 }
