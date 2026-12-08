@@ -31,6 +31,15 @@ Every line of code must be correct. Zero error tolerance.
 
 Follow TDD
 
+For every code change, add or extend all four kinds of evidence for the behavior being changed.
+
+- State the correctness property and verify it formally. Record which production functions or generated instructions implement the model, how the proof is tied to them, and any assumptions.
+- Fuzz the changed path against an independent oracle or invariant. Record the seeds so that a failing case can be replayed.
+- Add focused unit tests for the changed behavior, including its boundaries and failure cases.
+- Exercise the normal entry point end to end. For transaction execution, compare status, gas, returned bytes and externally visible state, including rollback when the change can affect it.
+
+Run these checks on the revision proposed for landing. Record the revision, commands, results, skips and any uncovered behavior. Rerun affected checks after a change to the implementation or its proof assumptions.
+
 ### Commit & Push to `main`
 
 - Always commit and push verified work directly to `main` early and often (using `jj`).
