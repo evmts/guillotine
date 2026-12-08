@@ -857,19 +857,19 @@ fn scanJumpTargets(
     allocator: std.mem.Allocator,
     code: []const u8,
     kinds: *const KindTable,
+    valid_jd: *const jump_scan.Bits,
     static_targets: *[(max_code_size + 7) / 8]u8,
     resolved: *std.AutoHashMapUnmanaged(u16, u16),
     param_pushes: ?*const template.ParamMask,
 ) error{OutOfMemory}!bool {
     if (code.len == 0) return false;
-    const valid_jd = buildValidJumpdests(code);
     var states: ScanStates = .{ .lazy_left = 4 * code.len };
     defer states.deinit(allocator);
     try states.enqueue(allocator, 0, .{});
 
     // Every JUMPDEST may be queued once, plus a fixed allowance for the
     // re-walks after a join; the instruction budget bounds the whole scan.
-    const max_worklist_pops = 4096 + countBits(&valid_jd);
+    const max_worklist_pops = 4096 + countBits(valid_jd);
     var instr_budget: usize = 32 * code.len + 4096;
     var pops: usize = 0;
     while (states.worklist.pop()) |start_pc| {
@@ -908,7 +908,7 @@ fn scanJumpTargets(
                 if (instr.kind == .jump) break;
                 continue;
             }
-            stack.step(code, &valid_jd, instr, param_pushes);
+            stack.step(code, valid_jd, instr, param_pushes);
             if (instr.kind.terminates()) break;
         }
     }
@@ -939,8 +939,10 @@ fn resolveJumps(
 ) error{OutOfMemory}!bool {
     if (code.len == 0) return false;
     const resolved = &out.resolved_jumps;
-    if (!try scanJumpTargets(allocator, code, kinds, static_targets, resolved, param_pushes)) return false;
+    // One walk of the code serves the joining scan, the per-site scan and
+    // `dynamic_dests`. The walk is serial over every instruction.
     const valid_jd = buildValidJumpdests(code);
+    if (!try scanJumpTargets(allocator, code, kinds, &valid_jd, static_targets, resolved, param_pushes)) return false;
     @memset(static_targets, 0);
     out.has_dynamic_jump = true;
     if (!out.call_scan) {
