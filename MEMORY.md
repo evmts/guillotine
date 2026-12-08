@@ -4,6 +4,8 @@
 
 This document is the authoritative, CI-enforced memory safety audit for the entire Guillotine EVM codebase. Every allocation, reallocation, container growth, OS virtual-memory mapping (`mmap`/`VirtualAlloc`), thread spawn, allocator construction, FFI heap transfer, and free/deinit/unmap across production Zig (`src/`, `lib/voltaire/src/precompiles/`, `lib/foundry-compilers/compiler.zig`) and Rust FFI crates (`lib/foundry-compilers/`, `lib/ark/`, `lib/voltaire/src/crypto/`) is inventoried, proved under our **4-tier proof hierarchy**, and continuously verified by [`scripts/check-memory-audit.py`](scripts/check-memory-audit.py).
 
+The [TinyGo benchmark runner](bench/compare/runners/tinygo/README.md) uses Go-managed memory. Its decoded program owns the instruction slice and jump index and borrows immutable code. One frame owns its 1,024-word stack, reusable linear memory, transient slots and hash state. Return data borrows frame memory until the next call. The timing harness copies its preflight result before reusing the frame. Expansion charges gas before allocating and clears exposed bytes on reuse.
+
 ## Executive Summary
 
 | Metric | Audited & Enforced Count |
