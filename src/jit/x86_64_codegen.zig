@@ -157,6 +157,40 @@ const HeaderCheckStub = struct {
     carry: u8,
 };
 
+/// Buffer capacities `generate` reserves before it emits code. A hint below
+/// the final size costs a reallocation and a copy of the whole buffer in the
+/// middle of code generation; a hint above it costs untouched address space.
+///
+/// Fitted to five mainnet contracts (WETH, SnailTracer, Uniswap V3 pool,
+/// BurntPix, Seaport): 15.3 to 26.8 native bytes per bytecode byte, one fixup
+/// per 29.8 to 36.8 bytes, 5.0 to 7.0 labels per block, at most one memory
+/// slow stub per heavy instruction, and at most one header stub and one saved
+/// edge slot per block.
+pub const Reserve = struct {
+    bytes: usize,
+    fixups: usize,
+    labels: usize,
+    mem_stubs: usize,
+    /// `header_stubs` and `saved_slots`.
+    per_block: usize,
+
+    /// Takes the live counts the analysis recorded: instructions other than
+    /// stack shuffles, heavy instructions and slow-stub instructions.
+    pub fn of(code_len: usize, blocks: usize, non_push: usize, heavy: usize, slow: usize) Reserve {
+        // Live instruction counts bound the code of contracts that are mostly
+        // dead or constant-folded, so those avoid the per-byte reserve.
+        const live = non_push * 3 + heavy * 20 + blocks * 10;
+        const bytes = @min(code_len * 28 + 512, live * 13 + 512);
+        return .{
+            .bytes = bytes,
+            .fixups = @max(bytes / 29, (blocks + heavy) * 3) + 32,
+            .labels = Codegen.fixed_labels + @max(blocks * 7, (blocks + slow) * 2) + 64,
+            .mem_stubs = heavy,
+            .per_block = blocks,
+        };
+    }
+};
+
 fn helperOffset(comptime name: []const u8) u16 {
     return @offsetOf(root.RuntimeHelpers, name);
 }
@@ -1707,17 +1741,14 @@ pub const Codegen = struct {
         self.st.setBudgetMode(self.count_budget);
         self.initJumpTableSpec();
         const blocks = self.an.blocks.items;
-        const est_bytes = @min(
-            self.code.len * 24 + 256,
-            @as(usize, self.an.live_non_push) * 14 + @as(usize, self.an.live_heavy_ops) * 80 + blocks.len * 40 + 256,
-        );
-        const est_fixups = blocks.len * 3 + @as(usize, self.an.live_heavy_ops) * 3 + 32;
-        try self.e.buf.ensureTotalCapacity(self.allocator, est_bytes);
-        try self.labels.ensureTotalCapacity(
-            self.allocator,
-            fixed_labels + blocks.len * 2 + self.an.live_slow_ops * 2 + 32,
-        );
-        try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
+        const an = self.an;
+        const reserve = Reserve.of(self.code.len, blocks.len, an.live_non_push, an.live_heavy_ops, an.live_slow_ops);
+        try self.e.buf.ensureTotalCapacity(self.allocator, reserve.bytes);
+        try self.labels.ensureTotalCapacity(self.allocator, reserve.labels);
+        try self.fixups.ensureTotalCapacity(self.allocator, reserve.fixups);
+        try self.mem_stubs.ensureTotalCapacity(self.allocator, reserve.mem_stubs);
+        try self.header_stubs.ensureTotalCapacity(self.allocator, reserve.per_block);
+        try self.saved_slots.ensureTotalCapacity(self.allocator, reserve.per_block);
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
         try self.prologue();
         if (blocks.len > 0 and self.hasHeaderStub(0)) {
@@ -1824,6 +1855,38 @@ fn generateFor(code: []const u8, options: root.Options, out: *std.ArrayList(u8))
     const native_len = try cg.generate();
     try out.appendSlice(allocator, cg.e.bytes());
     return native_len;
+}
+
+test "Reserve covers the measured buffers of five mainnet contracts and stays small for dead code" {
+    // Measured with the x86-64 backend under the `Evm` options (stateful
+    // Osaka, inline storage, no instruction budget). `bytes` includes the
+    // jump table, which shares the code buffer.
+    // code, blocks, non_push, heavy, slow, bytes, fixups, labels, mem_stubs, header_stubs, saved_slots
+    const cases = [_][11]usize{
+        .{ 3124, 102, 559, 201, 124, 47816, 1299, 576, 72, 54, 52 }, // WETH
+        .{ 10960, 587, 1901, 638, 505, 293312, 9831, 4097, 572, 497, 232 }, // SnailTracer
+        .{ 22142, 1033, 5323, 2039, 1676, 480424, 14247, 6316, 787, 519, 594 }, // Uniswap V3 pool
+        .{ 23476, 1424, 5328, 1938, 1410, 535152, 16360, 7072, 785, 789, 336 }, // BurntPix
+        .{ 24367, 1333, 4664, 1592, 1385, 572520, 17647, 8264, 1040, 1042, 1248 }, // Seaport
+    };
+    for (cases) |case| {
+        const reserve = Reserve.of(case[0], case[1], case[2], case[3], case[4]);
+        try std.testing.expect(reserve.bytes >= case[5]);
+        try std.testing.expect(reserve.fixups >= case[6]);
+        try std.testing.expect(reserve.labels >= case[7]);
+        try std.testing.expect(reserve.mem_stubs >= case[8]);
+        try std.testing.expect(reserve.per_block >= case[9]);
+        try std.testing.expect(reserve.per_block >= case[10]);
+        // No more than twice the need.
+        try std.testing.expect(reserve.bytes <= 2 * case[5]);
+    }
+    // 24 KiB of bytecode with ten live instructions in one block.
+    const dead = Reserve.of(24576, 1, 10, 0, 0);
+    try std.testing.expect(dead.bytes < 2048);
+    try std.testing.expect(dead.fixups < 128);
+    // Straight-line code with many slow instructions still gets two labels each.
+    const straight = Reserve.of(4096, 1, 1500, 1000, 1000);
+    try std.testing.expect(straight.labels >= 2000);
 }
 
 test "prologue saves the callee-saved registers and aligns the stack" {
