@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Storage-address plans for embedder storage prefetch
+
+- **`storage_plan` and `storage_plan_extract` (new, optional, off the execution path):** `storage_plan_extract.extract(code, workspace, plan)` walks runtime bytecode symbolically and records the storage slots each external function is likely to read or write (`Access.read`, `.write` or `.read_write` per slot, merged when both `SLOAD` and `SSTORE` reach it) as expressions over calldata words, `CALLER`, `ADDRESS`, constants, `keccak256` of tracked memory words (Solidity mappings, nested mappings and dynamic-array bases) and the runtime value of an earlier read. `Plan.resolve` turns a read into a slot number for one call. A dependent read resolves once the embedder supplies the earlier value, so one stored index can unlock several independent reads (`a[i]` and `b[i]` after `i = cursor`). A `delegate` read names a `DELEGATECALL` target and says whether the whole calldata is forwarded, which lets an embedder apply the callee's plan in the proxy's storage context.
+- **No I/O, no allocation, no effect on execution:** the extractor uses a caller-owned `209,968`-byte `Workspace`, the plan is a `7,696`-byte pointer-free value, and the interpreter never reads either. Gas, warm/cold access, receipts and state roots cannot change.
+- **Bounded:** `Limits` caps instructions per contract (`400,000`), per function (`4,096`), explored branches per function (`16`) and reads per function (`16`). Code that is empty, larger than `24,576` bytes or starts with `0xEF` is `unsupported`.
+- **Measured (Intel Xeon Platinum 8481C, one pinned core, `ReleaseFast`, Zig 0.15.2 staging of the same sources, mean of 2,000 runs):** extracting the 1,140-byte Solidity 0.8.30 test contract takes `40 µs` (10 selectors, 22 reads); resolving every read of one `transfer(address,uint256)` call takes `0.74 µs`.
+- **Tests:** `src/bytecode/storage_plan.zig`, `src/bytecode/storage_plan_workspace.zig`, `src/bytecode/storage_plan_extract.zig` and the `storage_plan_extract` fuzz target (`test/fuzz/storage_plan_fuzz.zig`: bounded, well-formed, deterministic for arbitrary bytecode and limits).
+
 ### Dynamic `JUMP` return-address prefetch (Tier 1 and x86-64 Tier 2)
 
 Measured on the 1,000-block mainnet replay (`26,498,000`–`26,498,999`, `298,346 / 298,346` receipts exact in every run), `AMD EPYC 7443P`, base `6b2d6502`, base and candidate run concurrently on two idle cores swapped every round, best-pass process CPU time:

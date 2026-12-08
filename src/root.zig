@@ -180,6 +180,12 @@ pub const BytecodeStats = @import("bytecode/bytecode_stats.zig").BytecodeStats;
 pub const bytecode = @import("bytecode/bytecode.zig");
 /// Standalone single-pass analyzer behind the C API's `evm_bytecode_analyze`.
 pub const bytecode_analyze = @import("bytecode/bytecode_analyze.zig");
+/// Optional storage-address plans an embedder resolves to prefetch storage; the interpreter never reads them.
+pub const storage_plan = @import("bytecode/storage_plan.zig");
+/// Bounded symbolic extractor that builds a `storage_plan.Plan` from runtime bytecode.
+pub const storage_plan_extract = @import("bytecode/storage_plan_extract.zig");
+/// Solidity runtime bytecode with known storage layouts, for embedder tests of plan consumers.
+pub const storage_plan_fixtures = @import("bytecode/storage_plan_fixtures.zig");
 
 // Dispatch module
 pub const dispatch = @import("preprocessor/dispatch.zig");
@@ -300,6 +306,9 @@ test {
     _ = @import("frame/block_schedule.zig");
     _ = @import("bytecode/bytecode_config.zig");
     _ = @import("bytecode/bytecode_analyze.zig");
+    _ = @import("bytecode/storage_plan.zig");
+    _ = @import("bytecode/storage_plan_workspace.zig");
+    _ = @import("bytecode/storage_plan_extract.zig");
     _ = @import("frame/block_info_config.zig");
     _ = @import("opcodes/opcode.zig");
     _ = @import("opcodes/opcode_data.zig");

@@ -24,6 +24,10 @@ EOF (EIP-3540/3670/4750/5450) is not supported yet.
 - `bytecode_config.zig` — Configuration system with compile-time validation and PC type selection
 - `bytecode_analyze.zig` — Standalone analyzer for tooling and external use
 - `bytecode_stats.zig` — Comprehensive opcode statistics and pattern analysis
+- `storage_plan.zig` — Storage-address plan: a pointer-free value listing the slots a call is likely to read as expressions over calldata, caller, address and earlier read values, with `Plan.resolve`
+- `storage_plan_extract.zig` — Bounded symbolic walk that builds a plan from runtime bytecode with no allocation
+- `storage_plan_workspace.zig` — Caller-owned scratch state of the extractor: symbolic path state, node interning, pending paths
+- `storage_plan_fixtures.zig` — Solidity runtime bytecode used by the storage-plan tests
 
 ### APIs and Integration
 - `bytecode_c.zig` — C FFI interface for external language integration

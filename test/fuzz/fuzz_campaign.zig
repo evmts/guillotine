@@ -37,6 +37,7 @@ const TargetSpec = struct {
 
 const core_targets = blk: {
     const bytecode_fuzz = @import("bytecode_fuzz.zig");
+    const storage_plan_fuzz = @import("storage_plan_fuzz.zig");
     const stack_fuzz = @import("stack_fuzz.zig");
     const memory_fuzz = @import("memory_fuzz.zig");
     const storage_journal_fuzz = @import("storage_journal_fuzz.zig");
@@ -61,6 +62,7 @@ const core_targets = blk: {
         .{ .name = "bytecode_analyze_jumps", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBytecodeAnalyzeStaticJumps },
         .{ .name = "bytecode_dispatch_schedule", .weight = 6, .max_len = 256, .func = bytecode_fuzz.fuzzDispatchScheduleBuild },
         .{ .name = "bytecode_oom_resilience", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBytecodeOomResilience },
+        .{ .name = "storage_plan_extract", .weight = 4, .max_len = 512, .func = storage_plan_fuzz.fuzzStoragePlanExtract },
         .{ .name = "memory_gas_charge", .weight = 4, .max_len = 32, .func = memory_fuzz.fuzzHugeExpansionAndGasCharge },
         .{ .name = "memory_gas_formula", .weight = 4, .max_len = 64, .func = memory_fuzz.fuzzMemoryGasFormula },
         .{ .name = "memory_word_endian", .weight = 1, .max_len = 32, .func = memory_fuzz.fuzzWordBigEndianRoundtrip },

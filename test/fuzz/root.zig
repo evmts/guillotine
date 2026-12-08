@@ -24,6 +24,7 @@ pub const std_options: std.Options = .{
 };
 
 pub const bytecode_fuzz = @import("bytecode_fuzz.zig");
+pub const storage_plan_fuzz = @import("storage_plan_fuzz.zig");
 pub const stack_fuzz = @import("stack_fuzz.zig");
 pub const memory_fuzz = @import("memory_fuzz.zig");
 pub const storage_journal_fuzz = @import("storage_journal_fuzz.zig");
@@ -52,6 +53,7 @@ pub const perf_kernels_fuzz = @import("perf_kernels_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
+    _ = storage_plan_fuzz;
     _ = stack_fuzz;
     _ = memory_fuzz;
     _ = storage_journal_fuzz;
