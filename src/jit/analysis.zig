@@ -1093,20 +1093,44 @@ pub fn analyzeWithParams(
     return true;
 }
 
+/// The top `const_depth` stack slots as known constants, stored as a ring.
+/// Stack slot `depth` (0 is the top) lives at `vals[(top + depth) % const_depth]`,
+/// so PUSH and POP write one slot. Shifting the array instead moved 816 bytes
+/// for every PUSH and POP the pass walked.
 const ConstAbsStack = struct {
     vals: EntryConsts = @splat(null),
+    /// Index in `vals` of the top stack slot.
+    top: u8 = 0,
 
-    fn push(self: *ConstAbsStack, v: ?u256) void {
-        var i: usize = const_depth - 1;
-        while (i > 0) : (i -= 1) self.vals[i] = self.vals[i - 1];
-        self.vals[0] = v;
+    fn index(self: *const ConstAbsStack, depth: usize) usize {
+        invariant.assert(self.top < const_depth and depth < const_depth, "ConstAbsStack index: out of the window");
+        const at = self.top + depth;
+        return if (at >= const_depth) at - const_depth else at;
     }
 
+    fn get(self: *const ConstAbsStack, depth: usize) ?u256 {
+        return self.vals[self.index(depth)];
+    }
+
+    /// The deepest slot becomes the top slot: its old value leaves the window.
+    fn push(self: *ConstAbsStack, v: ?u256) void {
+        self.top = if (self.top == 0) const_depth - 1 else self.top - 1;
+        self.vals[self.top] = v;
+    }
+
+    /// The top slot becomes the deepest slot, whose value is unknown.
     fn pop(self: *ConstAbsStack) ?u256 {
-        const top = self.vals[0];
-        for (0..const_depth - 1) |i| self.vals[i] = self.vals[i + 1];
-        self.vals[const_depth - 1] = null;
-        return top;
+        const value = self.vals[self.top];
+        self.vals[self.top] = null;
+        self.top = if (self.top + 1 == const_depth) 0 else self.top + 1;
+        return value;
+    }
+
+    /// The window in stack order: element 0 is the top.
+    fn entryConsts(self: *const ConstAbsStack) EntryConsts {
+        var out: EntryConsts = undefined;
+        for (&out, 0..) |*slot, depth| slot.* = self.get(depth);
+        return out;
     }
 
     fn foldPureBinary(op: u8, a: u256, b: u256) ?u256 {
@@ -1153,11 +1177,11 @@ const ConstAbsStack = struct {
             return;
         }
         if (instr.op >= 0x80 and instr.op <= 0x8F) {
-            self.push(self.vals[instr.op - 0x80]);
+            self.push(self.get(instr.op - 0x80));
             return;
         }
         if (instr.op >= 0x90 and instr.op <= 0x9F) {
-            std.mem.swap(?u256, &self.vals[0], &self.vals[instr.op - 0x8F]);
+            std.mem.swap(?u256, &self.vals[self.top], &self.vals[self.index(instr.op - 0x8F)]);
             return;
         }
         if (instr.kind == .jumpdest) return;
@@ -1179,10 +1203,13 @@ const ConstAbsStack = struct {
         for (0..shape.pushes) |_| self.push(null);
     }
 
-    fn joinInto(dst: *ConstAbsStack, src: ConstAbsStack) bool {
+    /// Pairwise meet into `dst`, slot by stack depth. Returns true if `dst`
+    /// changed (a slot widened to `null`).
+    fn joinInto(dst: *ConstAbsStack, src: *const ConstAbsStack) bool {
         var changed = false;
-        for (&dst.vals, src.vals) |*d, s| {
-            if (d.* != null and d.* != s) {
+        for (0..const_depth) |depth| {
+            const d = &dst.vals[dst.index(depth)];
+            if (d.* != null and d.* != src.get(depth)) {
                 d.* = null;
                 changed = true;
             }
@@ -1191,9 +1218,8 @@ const ConstAbsStack = struct {
     }
 
     fn hasAnyIn(self: *const ConstAbsStack, limit: usize) bool {
-        const n = @min(limit, const_depth);
-        for (self.vals[0..n]) |v| {
-            if (v != null) return true;
+        for (0..@min(limit, const_depth)) |depth| {
+            if (self.get(depth) != null) return true;
         }
         return false;
     }
@@ -1204,12 +1230,12 @@ fn enqueueConstBlock(
     states: []?ConstAbsStack,
     worklist: *std.ArrayList(u32),
     idx: u32,
-    incoming: ConstAbsStack,
+    incoming: *const ConstAbsStack,
 ) error{OutOfMemory}!void {
     if (states[idx]) |*cur| {
         if (cur.joinInto(incoming)) try worklist.append(allocator, idx);
     } else {
-        states[idx] = incoming;
+        states[idx] = incoming.*;
         try worklist.append(allocator, idx);
     }
 }
@@ -1232,10 +1258,11 @@ fn propagateBlockConstants(
     var worklist: std.ArrayList(u32) = .empty;
     defer worklist.deinit(allocator);
 
-    try enqueueConstBlock(allocator, states, &worklist, 0, .{});
+    const unknown: ConstAbsStack = .{};
+    try enqueueConstBlock(allocator, states, &worklist, 0, &unknown);
     if (out.has_dynamic_jump) {
         for (blocks, 0..) |blk, i| {
-            if (out.dynamicDest(blk)) try enqueueConstBlock(allocator, states, &worklist, @intCast(i), .{});
+            if (out.dynamicDest(blk)) try enqueueConstBlock(allocator, states, &worklist, @intCast(i), &unknown);
         }
     }
 
@@ -1258,11 +1285,11 @@ fn propagateBlockConstants(
                 const target_opt = popped orelse out.resolvedTarget(@intCast(instr.pc));
                 if (target_opt) |target| {
                     if (out.destBlock(target)) |dst_idx| {
-                        try enqueueConstBlock(allocator, states, &worklist, dst_idx, stack);
+                        try enqueueConstBlock(allocator, states, &worklist, dst_idx, &stack);
                     }
                 }
                 if (instr.kind == .jumpi and blk.falls_through and idx + 1 < blocks.len) {
-                    try enqueueConstBlock(allocator, states, &worklist, idx + 1, stack);
+                    try enqueueConstBlock(allocator, states, &worklist, idx + 1, &stack);
                 }
                 jumped = true;
                 break;
@@ -1270,15 +1297,15 @@ fn propagateBlockConstants(
             stack.step(code, instr, param_pushes);
         }
         if (!jumped and blk.falls_through and idx + 1 < blocks.len) {
-            try enqueueConstBlock(allocator, states, &worklist, idx + 1, stack);
+            try enqueueConstBlock(allocator, states, &worklist, idx + 1, &stack);
         }
     }
 
-    for (blocks, 0..) |blk, i| {
+    for (blocks, states, 0..) |blk, *state, i| {
         if (blk.min_stack == 0) continue;
-        const st = states[i] orelse continue;
+        const st = if (state.*) |*known| known else continue;
         if (st.hasAnyIn(blk.min_stack)) {
-            try out.block_consts.put(allocator, @intCast(i), st.vals);
+            try out.block_consts.put(allocator, @intCast(i), st.entryConsts());
         }
     }
 }
@@ -1670,6 +1697,72 @@ test "propagateBlockConstants preserves hoisted masks/shifts across loops and wi
     const dconsts = an_d.blockEntryConsts(merge_blk).?;
     try std.testing.expectEqual(@as(?u256, null), dconsts[0]);
     try std.testing.expectEqual(@as(?u256, 0xAA), dconsts[1]);
+}
+
+test "ConstAbsStack ring matches a shifting 17-slot window over PUSH, POP, DUP, SWAP and joins" {
+    // The model is the array the ring replaced: slot 0 is the top and every push or pop shifts.
+    const Model = struct {
+        vals: EntryConsts = @splat(null),
+
+        fn push(self: *@This(), v: ?u256) void {
+            var i: usize = const_depth - 1;
+            while (i > 0) : (i -= 1) self.vals[i] = self.vals[i - 1];
+            self.vals[0] = v;
+        }
+
+        fn pop(self: *@This()) ?u256 {
+            const top = self.vals[0];
+            for (0..const_depth - 1) |i| self.vals[i] = self.vals[i + 1];
+            self.vals[const_depth - 1] = null;
+            return top;
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0de);
+    const random = prng.random();
+    var ring: ConstAbsStack = .{};
+    var model: Model = .{};
+    var other: ConstAbsStack = .{};
+    var other_model: Model = .{};
+    for (0..20_000) |step_index| {
+        switch (random.uintLessThan(u8, 6)) {
+            0, 1 => {
+                const value: ?u256 = if (random.boolean()) random.int(u8) else null;
+                ring.push(value);
+                model.push(value);
+            },
+            2 => try std.testing.expectEqual(model.pop(), ring.pop()),
+            3 => {
+                const depth = random.uintLessThan(u8, 16);
+                ring.push(ring.get(depth));
+                model.push(model.vals[depth]);
+            },
+            4 => {
+                const depth = 1 + random.uintLessThan(u8, 16);
+                std.mem.swap(?u256, &ring.vals[ring.top], &ring.vals[ring.index(depth)]);
+                std.mem.swap(?u256, &model.vals[0], &model.vals[depth]);
+            },
+            else => {
+                // Join a second stack that took a different path to the same block.
+                const value: ?u256 = random.int(u8);
+                other.push(value);
+                other_model.push(value);
+                var changed = false;
+                for (&other_model.vals, model.vals) |*d, s| {
+                    if (d.* != null and d.* != s) {
+                        d.* = null;
+                        changed = true;
+                    }
+                }
+                try std.testing.expectEqual(changed, other.joinInto(&ring));
+                try std.testing.expectEqual(other_model.vals, other.entryConsts());
+            },
+        }
+        try std.testing.expectEqual(model.vals, ring.entryConsts());
+        const limit = step_index % (const_depth + 2);
+        var any = false;
+        for (model.vals[0..@min(limit, const_depth)]) |v| any = any or v != null;
+        try std.testing.expectEqual(any, ring.hasAnyIn(limit));
+    }
 }
 
 test "analyzeWithParams without entry constants yields the same blocks and an empty constant table" {
