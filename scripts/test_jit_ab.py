@@ -45,7 +45,10 @@ if step.get("kind") == "blocks":
 elif step.get("kind") == "compile":
     print(json.dumps(dict(step["result"], isa=arg("--isa"), arena="--arena" in argv, compiles=int(arg("--compiles")))))
 else:
-    print(json.dumps({"engine": arg("--engine"), "workload": arg("--workload"), "mode": arg("--mode"),
+    workload = pathlib.Path(arg("--workload"))
+    if not workload.is_file():
+        sys.exit("FileNotFound")
+    print(json.dumps({"engine": arg("--engine"), "workload": workload.stem, "mode": arg("--mode"),
         "status": step.get("status", "ok"), "success": step.get("status", "ok") == "ok", "gas_used": step.get("gas", 21000),
         "output_hex": step.get("output", "0x00"), "jit_compiled": step.get("native", True), "jit_interpreted_frames": 0,
         "compile_ns": step.get("compile_ns", 1000), "compile_cold_ns": 5000, "sample_count": 15,
@@ -164,6 +167,18 @@ class Harness(unittest.TestCase):
         self.assertEqual([REV, REV], [b["receipt"]["source_rev"] for b in report["binaries"]])
         self.assertEqual(2, len(report["pairs"]["alpha"]))
         self.assertEqual(4, len(list((self.dir / "out" / "raw").glob("*.alpha.*.json"))))
+
+    def test_suite_runs_workloads_from_a_directory_outside_the_repository_layout(self) -> None:
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "gamma.json").write_text("{}")
+        base, cand = self.fake("base", [{"run_ns": 2000.0}]), self.fake("cand", [{"run_ns": 1000.0}])
+        out = self.dir / "out"
+        argv = ["suite", "--out-dir", str(out), "--base", base, "--cand", cand, "--workloads-dir", str(elsewhere), "--rounds", "2"]
+        self.assertEqual(0, jit_ab.main(argv))
+        report = json.loads((out / "ab.json").read_text())
+        self.assertEqual(["gamma"], sorted(report["pairs"]))
+        self.assertEqual({"run_ns": 0.5, "compile_ns": 1.0}, report["geomean"])
 
     def test_failed_process_fails_the_report_and_yields_no_number(self) -> None:
         # Four invocations per round (2 workloads x ABBA). The candidate dies once, in round 1.

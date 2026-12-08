@@ -492,7 +492,8 @@ def cmd_suite(args) -> int:
         for workload in workloads:
             runs = {}
             for name in ordered(names, rnd):
-                cmd = [paths[name], "--workload", workload, "--engine", args.engine, "--mode", args.mode, "--target-ms", str(args.target_ms)]
+                spec = str(workloads_dir / f"{workload}.json")
+                cmd = [paths[name], "--workload", spec, "--engine", args.engine, "--mode", args.mode, "--target-ms", str(args.target_ms)]
                 want = {"engine": args.engine, "workload": workload, "mode": args.mode}
                 record = execute(cmd, args.timeout, workloads_dir.parent.parent.parent)
                 runs[name] = finish(record, out / "raw" / f"r{rnd:02d}.{workload}.{name}.json", lambda s: parse_suite(s, want, not args.allow_interpreted))
