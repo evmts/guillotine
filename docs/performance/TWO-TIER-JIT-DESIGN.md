@@ -236,6 +236,8 @@ No binary runs without a build receipt: source revision, tree digest, binary SHA
 
 x86-64 compile work is therefore reported as retired instructions of the x86-64 backend running on the M3 Max, and x86-64 compile latency as wall time on the EPYC. ARM64 run time and ARM64 replay were not measured in this session: the builds need the Rust crypto archive, the MacBook had 6 GiB of free disk, and the Mac mini was unreachable.
 
+Revisions: the measured trees predate a rebase onto `46f55bf5`, which added a TinyGo benchmark runner and touched no Zig source. The base `8f835ad3` of sections 8.3 to 8.6 is `7edee291` on `main`; C1, C2 and C3 are `750be48b`, `7659932e` and `5dd2cb5d`. The receipts carry the measured ids and tree digests.
+
 ### 8.3 Noise floor
 
 x86-64, `nyc-01`, `measure.slice`, 38 JIT workloads, 6 alternating rounds, one binary against itself (`d65aaa9c`): 0 failed processes, 0 mismatches.
