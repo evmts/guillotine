@@ -190,6 +190,8 @@ Every phase passes `zig build check && zig build && zig build test-opcodes`, `te
 Protocol:
 
 - Compute a ceiling before building an item: saving per operation × operations per pass ÷ pass time. Drop the item if the ceiling is under the A/A noise floor.
+- Every A/B number comes from `scripts/jit-ab.py` (`suite`, `blocks`, `compile`). It runs only binaries that carry a build receipt (source revision, tree digest, binary SHA-256), writes into an empty directory, fails the report when any process fails, and compares gas and the full output in every paired round. The first session's `ab.py` and `blocks_ab.py` did none of this, so the F0 and F1 tables above are unverified until section 8 re-measures them.
+- Compile cost has two measures. Latency is the wall time of one compile (`median_ns`, `min_ns`). Work is retired instructions per compile, read around a fixed-count loop (`bench-jit --compiles N`). Latency moves with host load and frequency; retired instructions do not. `nyc-01` and `nyc-02` deny `perf_event_open` (`perf_event_paranoid = 4`, no `perf` binary), so x86-64 reports latency only.
 - `bench/compare` runs on an idle Apple Silicon host for cleverEVM ratios. Report the geomean of per-workload ratios.
 - `bench/blocks` uses `scripts/bench-pinned.sh ab --measure-slice` and `scripts/ab-perf-gate.py decide` on Linux bare metal. The replay hosts are EPYC 7443P without AVX-512 or FEAT_SHA3, so a replay gate for ARM64-only work runs on ARM64.
 - A discarded item appends to `docs/research/failed-experiments.md`.

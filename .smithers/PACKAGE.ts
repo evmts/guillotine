@@ -312,6 +312,8 @@ const factoryToolSources = S.Filegroup({
     S.file("//scripts/test_bench_pinned.py"),
     S.file("//scripts/ab-perf-gate.py"),
     S.file("//scripts/test_ab_perf_gate.py"),
+    S.file("//scripts/jit-ab.py"),
+    S.file("//scripts/test_jit_ab.py"),
     S.file("//scripts/check-site-deploy.mjs"),
     S.file("//scripts/deploy-site.sh"),
     S.file("//docs/research/failed-experiments.md")

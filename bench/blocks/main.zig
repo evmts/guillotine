@@ -1727,6 +1727,20 @@ const StateDigest = struct {
             self.transient == other.transient and
             self.sum == other.sum;
     }
+
+    /// `blake3-multiset:<sum as 64 hex digits>/<accounts>/<storage>/<code>/<delegations>/<transient>`.
+    /// Two replays that report the same text ended in the same post-state, so an
+    /// A/B run can compare the answer of both binaries and not only their gas.
+    fn write(self: StateDigest, buffer: *[192]u8) ![]const u8 {
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, self.sum, .big);
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        return std.fmt.bufPrint(
+            buffer,
+            "blake3-multiset:{s}/{d}/{d}/{d}/{d}/{d}",
+            .{ &hex, self.accounts, self.storage, self.code, self.delegations, self.transient },
+        );
+    }
 };
 
 fn mixEntryHash(sum: *u256, digest: [32]u8) void {
@@ -2493,6 +2507,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     var times_ns = try allocator.alloc(u64, opts.iterations);
     defer allocator.free(times_ns);
     var last_stats: ReplayStats = undefined;
+    var final_digest: ?StateDigest = null;
     var cpu_ns = try allocator.alloc(u64, opts.iterations);
     defer allocator.free(cpu_ns);
 
@@ -2524,6 +2539,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         }
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (expected_digest) |digest| try verifyStateDigest(io, allocator, bundle, &true_pre, digest, &db, opts.verbose_mismatches);
+        if (iter + 1 == opts.iterations) final_digest = computeStateDigest(&db);
         times_ns[iter] = st.elapsed_ns;
         cpu_ns[iter] = st.cpu_ns;
         last_stats = st;
@@ -2614,9 +2630,10 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     try out.flush();
 
     if (opts.json_out) |path| {
+        var digest_text: [192]u8 = undefined;
         const json_data = try std.fmt.allocPrint(
             allocator,
-            "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
+            "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1},\"state_digest\":\"{s}\"}}\n",
             .{
                 opts.threads,
                 opts.jit,
@@ -2640,6 +2657,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                 ms_per_block,
                 mgas_per_sec,
                 txs_per_sec,
+                try (final_digest orelse return error.NoTimedReplay).write(&digest_text),
             },
         );
         defer allocator.free(json_data);
@@ -3210,6 +3228,22 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     try std.testing.expectEqual(serial_stats.actual_gas_total, par_stats.actual_gas_total);
     try std.testing.expectEqual(serial_stats.status_matches, par_stats.status_matches);
     try verifyState(io, &serial_db, &par_db);
+}
+
+test "StateDigest.write names the sum and every count" {
+    var buffer: [192]u8 = undefined;
+    const digest: StateDigest = .{ .accounts = 1, .storage = 2, .code = 3, .delegations = 4, .transient = 5, .sum = 0xab };
+    const text = try digest.write(&buffer);
+    try std.testing.expectEqualStrings("blake3-multiset:00000000000000000000000000000000000000000000000000000000000000ab/1/2/3/4/5", text);
+    const largest: StateDigest = .{
+        .accounts = std.math.maxInt(usize),
+        .storage = std.math.maxInt(usize),
+        .code = std.math.maxInt(usize),
+        .delegations = std.math.maxInt(usize),
+        .transient = std.math.maxInt(usize),
+        .sum = std.math.maxInt(u256),
+    };
+    try std.testing.expect((try largest.write(&buffer)).len <= buffer.len);
 }
 
 test "computeStateDigest is order-independent and detects single-bit mutations in every layer" {

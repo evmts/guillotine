@@ -23,6 +23,11 @@ test("bench-pinned and ab-perf-gate unit tests pass", () => {
   assert.equal(res.status, 0, res.stdout + res.stderr);
 });
 
+test("jit-ab receipt runner unit tests pass", () => {
+  const res = run("python3", ["-m", "unittest", "scripts/test_jit_ab.py"]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+});
+
 test("docs/research/failed-experiments.md keeps the required entry shape", () => {
   const res = run("python3", ["scripts/ab-perf-gate.py", "check-log"]);
   assert.equal(res.status, 0, res.stdout + res.stderr);

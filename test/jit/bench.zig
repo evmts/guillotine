@@ -236,84 +236,147 @@ pub fn report(comptime Impl: type, io: std.Io, allocator: std.mem.Allocator, wri
     try writer.flush();
 }
 
-/// The options `evm_bridge.zig` compiles with, minus inline storage: stateful
-/// Osaka code with no instruction budget and inline RETURN.
-fn contractOptions() jit.Options {
+pub const Isa = enum { a64, x64 };
+
+/// The options `evm_bridge.zig` compiles with: stateful Osaka code with no
+/// instruction budget and inline RETURN. Inline storage is on for x86-64 only,
+/// the one backend that ships it.
+fn contractOptions(isa: Isa) jit.Options {
     var options = jit.Options.forFork(.osaka);
     options.stateful = true;
     options.instruction_budget = false;
     options.inline_return = true;
+    options.inline_storage = isa == .x64;
     return options;
 }
 
-/// `--code-hex <file> [--seconds N] [--arena]`: compiles the contract in
-/// `file` (hex, optional `0x`) with the AArch64 backend for about `N` seconds
-/// and prints the median compile time. The loop is long enough to attach a
-/// sampling profiler or to read retired instructions from `/usr/bin/time -l`,
-/// which is how compile time is attributed to passes on a loaded machine.
-/// `--arena` gives each compile the scratch arena `JitCache` gives it: reset
-/// after every compile with up to 2 MiB kept.
-fn reportContract(io: std.Io, child: std.mem.Allocator, writer: *std.Io.Writer, path: []const u8, seconds: u64, arena_mode: bool) !void {
-    var arena = std.heap.ArenaAllocator.init(child);
-    defer arena.deinit();
-    const allocator = if (arena_mode) arena.allocator() else child;
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, child, .limited(1 << 20));
-    defer child.free(text);
+/// One `--code-hex` run. `compiles` fixes the loop length so two binaries do
+/// the same work and their retired instruction counts compare; without it the
+/// loop runs for about `seconds`.
+pub const ContractRun = struct {
+    path: []const u8,
+    isa: Isa = .a64,
+    seconds: u64 = 2,
+    compiles: ?u64 = null,
+    arena: bool = false,
+    json: bool = false,
+};
+
+/// Compiles `code` once with the backend of `isa`. Returns the native byte
+/// count, or null for ineligible code. `digest` receives the SHA-256 of every
+/// emitted byte (code and jump table): two compilers that agree on it emit the
+/// same program.
+fn compileOnce(comptime isa: Isa, allocator: std.mem.Allocator, code: []const u8, options: jit.Options, digest: ?*[32]u8) !?usize {
+    var assembly = (try switch (isa) {
+        .a64 => jit.assemble(allocator, code, options),
+        .x64 => jit.assembleX86_64(allocator, code, options),
+    }) orelse return null;
+    defer assembly.deinit(allocator);
+    if (digest) |out| std.crypto.hash.sha2.Sha256.hash(assembly.bytes(), out, .{});
+    return assembly.native_len;
+}
+
+fn readHexFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20));
+    defer allocator.free(text);
     var hex = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.startsWith(u8, hex, "0x")) hex = hex[2..];
-    const code = try child.alloc(u8, hex.len / 2);
-    defer child.free(code);
+    const code = try allocator.alloc(u8, hex.len / 2);
+    errdefer allocator.free(code);
     _ = try std.fmt.hexToBytes(code, hex);
-    const options = contractOptions();
+    return code;
+}
 
-    var first = (try jit.assemble(allocator, code, options)) orelse return error.Ineligible;
-    const native_len = first.native_len;
-    first.deinit(allocator);
-    if (arena_mode) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+/// `--code-hex <file> [--isa a64|x64] [--seconds N | --compiles N] [--arena] [--json]`:
+/// compiles the contract in `file` (hex, optional `0x`) in a loop and prints
+/// the median and minimum compile time. The loop is long enough to attach a
+/// sampling profiler or to count retired instructions around the process
+/// (`/usr/bin/time -l`, `perf stat`), which is how compile time is attributed
+/// to passes on a loaded machine. `--arena` gives each compile the scratch
+/// arena `JitCache` gives it: reset after every compile with up to 2 MiB kept.
+fn reportContract(comptime isa: Isa, io: std.Io, child: std.mem.Allocator, writer: *std.Io.Writer, run: ContractRun) !void {
+    var arena = std.heap.ArenaAllocator.init(child);
+    defer arena.deinit();
+    const allocator = if (run.arena) arena.allocator() else child;
+    const code = try readHexFile(io, child, run.path);
+    defer child.free(code);
+    const options = contractOptions(isa);
+
+    var digest: [32]u8 = undefined;
+    const native_len = (try compileOnce(isa, allocator, code, options, &digest)) orelse return error.Ineligible;
+    if (run.arena) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
 
     var samples: std.ArrayList(u64) = .empty;
     defer samples.deinit(child);
+    if (run.compiles) |count| try samples.ensureTotalCapacity(child, count);
     const begin = now(io);
-    while (since(io, begin) < seconds * std.time.ns_per_s) {
+    while (if (run.compiles) |count| samples.items.len < count else since(io, begin) < run.seconds * std.time.ns_per_s) {
         const start = now(io);
-        var assembly = (try jit.assemble(allocator, code, options)) orelse return error.Ineligible;
+        _ = (try compileOnce(isa, allocator, code, options, null)) orelse return error.Ineligible;
         const elapsed = since(io, start);
-        assembly.deinit(allocator);
-        if (arena_mode) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        if (run.arena) _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         try samples.append(child, elapsed);
     }
+    if (samples.items.len == 0) return error.NoSamples;
     std.mem.sort(u64, samples.items, {}, std.sort.asc(u64));
     const median = samples.items[samples.items.len / 2];
-    try writer.print(
-        "[jit-a64] {s}{s}: code {d} B, native {d} B, compiles {d}, median {d} ns, min {d} ns, {d} ns/KiB\n",
-        .{ path, if (arena_mode) " (arena)" else "", code.len, native_len, samples.items.len, median, samples.items[0], median * 1024 / code.len },
-    );
+    if (run.json) {
+        try writer.print(
+            "{{\"isa\":\"{s}\",\"arena\":{},\"code_bytes\":{d},\"native_bytes\":{d},\"native_sha256\":\"{x}\",\"compiles\":{d},\"median_ns\":{d},\"min_ns\":{d}}}\n",
+            .{ @tagName(isa), run.arena, code.len, native_len, @as([]const u8, &digest), samples.items.len, median, samples.items[0] },
+        );
+    } else {
+        try writer.print(
+            "[jit-{s}] {s}{s}: code {d} B, native {d} B, compiles {d}, median {d} ns, min {d} ns, {d} ns/KiB\n",
+            .{ @tagName(isa), run.path, if (run.arena) " (arena)" else "", code.len, native_len, samples.items.len, median, samples.items[0], median * 1024 / code.len },
+        );
+    }
     try writer.flush();
+}
+
+/// Parses the `--code-hex` flags. Returns null when no contract was named.
+fn parseContractRun(args: []const []const u8) !?ContractRun {
+    var run: ContractRun = .{ .path = "" };
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const flag = args[index];
+        if (std.mem.eql(u8, flag, "--arena")) {
+            run.arena = true;
+            continue;
+        }
+        if (std.mem.eql(u8, flag, "--json")) {
+            run.json = true;
+            continue;
+        }
+        if (index + 1 >= args.len) return error.UnknownArgument;
+        index += 1;
+        const value = args[index];
+        if (std.mem.eql(u8, flag, "--code-hex")) {
+            run.path = value;
+        } else if (std.mem.eql(u8, flag, "--seconds")) {
+            run.seconds = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.mem.eql(u8, flag, "--compiles")) {
+            run.compiles = try std.fmt.parseInt(u64, value, 10);
+            if (run.compiles.? == 0) return error.InvalidArgument;
+        } else if (std.mem.eql(u8, flag, "--isa")) {
+            run.isa = std.meta.stringToEnum(Isa, value) orelse return error.InvalidArgument;
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+    return if (run.path.len == 0) null else run;
 }
 
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var index: usize = 1;
-    var code_hex: ?[]const u8 = null;
-    var seconds: u64 = 2;
-    var arena_mode = false;
-    while (index < args.len) : (index += 1) {
-        const has_value = index + 1 < args.len;
-        if (std.mem.eql(u8, args[index], "--code-hex") and has_value) {
-            index += 1;
-            code_hex = args[index];
-        } else if (std.mem.eql(u8, args[index], "--seconds") and has_value) {
-            index += 1;
-            seconds = try std.fmt.parseInt(u64, args[index], 10);
-        } else if (std.mem.eql(u8, args[index], "--arena")) {
-            arena_mode = true;
-        } else {
-            return error.UnknownArgument;
-        }
+    if (try parseContractRun(args)) |run| {
+        return switch (run.isa) {
+            inline else => |isa| reportContract(isa, init.io, std.heap.smp_allocator, &stdout.interface, run),
+        };
     }
-    if (code_hex) |path| return reportContract(init.io, std.heap.smp_allocator, &stdout.interface, path, seconds, arena_mode);
+    if (args.len > 1) return error.UnknownArgument;
     try report(Current, init.io, std.heap.smp_allocator, &stdout.interface);
     try reportCompileOnly(X86_64, init.io, std.heap.smp_allocator, &stdout.interface);
 }
@@ -381,4 +444,31 @@ test "measureCompile enforces zero leaks and bounded alloc/code-size budgets on 
             try std.testing.expect(row.min_ns <= row.median_ns);
         }
     }
+}
+
+test "parseContractRun reads every flag and rejects unknown ones" {
+    const run = (try parseContractRun(&.{ "bench", "--code-hex", "weth.hex", "--isa", "x64", "--compiles", "7", "--arena", "--json" })).?;
+    try std.testing.expectEqualStrings("weth.hex", run.path);
+    try std.testing.expectEqual(Isa.x64, run.isa);
+    try std.testing.expectEqual(@as(?u64, 7), run.compiles);
+    try std.testing.expect(run.arena and run.json);
+    try std.testing.expectEqual(@as(?ContractRun, null), try parseContractRun(&.{"bench"}));
+    try std.testing.expectError(error.UnknownArgument, parseContractRun(&.{ "bench", "--bogus", "1" }));
+    try std.testing.expectError(error.UnknownArgument, parseContractRun(&.{ "bench", "--code-hex" }));
+    try std.testing.expectError(error.InvalidArgument, parseContractRun(&.{ "bench", "--code-hex", "a", "--isa", "riscv" }));
+    try std.testing.expectError(error.InvalidArgument, parseContractRun(&.{ "bench", "--code-hex", "a", "--compiles", "0" }));
+}
+
+test "compileOnce digest is stable per backend and differs between backends" {
+    const allocator = std.testing.allocator;
+    const code = try buildProgram(allocator, std.enums.values(Shape)[0], sizes[0]);
+    defer allocator.free(code);
+    var first: [32]u8 = undefined;
+    var again: [32]u8 = undefined;
+    var other: [32]u8 = undefined;
+    const a64_len = (try compileOnce(.a64, allocator, code, contractOptions(.a64), &first)).?;
+    try std.testing.expectEqual(a64_len, (try compileOnce(.a64, allocator, code, contractOptions(.a64), &again)).?);
+    try std.testing.expectEqualSlices(u8, &first, &again);
+    try std.testing.expect((try compileOnce(.x64, allocator, code, contractOptions(.x64), &other)).? > 0);
+    try std.testing.expect(!std.mem.eql(u8, &first, &other));
 }

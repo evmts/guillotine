@@ -582,6 +582,13 @@ Tools designed specifically so AI coding agents can isolate CPU cache pressure, 
   bash scripts/bench-pinned.sh run --measure-slice --out /tmp/r.json -- ./zig-out/bin/guillotine-bench-blocks --bundle "$BUNDLE" --jit
   bash scripts/bench-pinned.sh ab --measure-slice --base "$BASE" --cand "$CAND" --out-dir /tmp/ab -- --bundle "$BUNDLE" --jit
   ```
+- **Receipt-checked JIT A/B** (macOS and Linux; `python3 -m unittest scripts/test_jit_ab.py`). Every binary needs a build receipt tied to a source revision, the output directory must be empty, a failed process fails the report, and every paired round compares gas and the full output (`suite`), the post-state digest (`blocks`) or the emitted machine code (`compile --same-code`):
+  ```bash
+  python3 scripts/jit-ab.py stamp --bin zig-out/bin/guillotine-compare --rev "$(jj --no-pager log --no-graph -r @- -T commit_id)" --optimize ReleaseFast
+  python3 scripts/jit-ab.py suite --out-dir /tmp/ab-suite --base base="$BASE" --cand cand="$CAND" --rounds 4
+  python3 scripts/jit-ab.py blocks --out-dir /tmp/ab-blocks --base base="$BASE" --cand cand="$CAND" --bundle "$BUNDLE" --expect-txs 29560 --require-digest --pinned -- --jit
+  python3 scripts/jit-ab.py compile --out-dir /tmp/ab-compile --base base="$BASE" --cand cand="$CAND" --code-hex seaport.hex --isa x64 --arena
+  ```
 - **Keep/discard verdict and dead-end log**: read `docs/research/failed-experiments.md` before proposing an optimization; `python3 scripts/ab-perf-gate.py decide --ab /tmp/ab/ab.json ...` returns `KEEP`, `DISCARD` (appends the log entry) or `INCONCLUSIVE`. Procedure: `.smithers/flows/ab-perf-gate/flow.mdx`.
 - **Static-site deploys go through the gate** (never call `wrangler deploy` / `vercel deploy` directly): `bash scripts/deploy-site.sh <site-root> --dry-run`, then without `--dry-run`. The gate alone: `node scripts/check-site-deploy.mjs <site-dir>`
 - **Observability Linter, Deterministic Agent Evals & Reusable Smithers Factory Flows**:
