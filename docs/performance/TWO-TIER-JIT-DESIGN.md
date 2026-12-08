@@ -122,7 +122,7 @@ everything else             █████████████████�
 
 Buffer hints (`codegen.Reserve`): the code generator reserved 47% to 95% of the instruction words and 37% to 79% of the fixups a compile needed, so large compiles reallocated and copied both buffers. Hints fitted to five mainnet contracts cut retired instructions per compile to 0.974 (Seaport), 0.987 (SnailTracer), 0.997 (Uniswap V3 pool, BurntPix) and 1.000 (WETH) on the arena path.
 
-Next compile-time targets, by self time per source line in the same profile:
+Next compile-time targets, by self time per source line in the same profile (section 8.5 has the measured follow-ups: the `resolveJumps` row gave C3, the `fixup` row gave the discarded C4):
 
 | Share | Where | What it is |
 |---:|---|---|
@@ -211,3 +211,131 @@ Protocol:
 Keccak permutation correctness rests on known-answer tests and differential fuzzing, not SMT.
 
 Cross-tier fuzzing compares Fast, Opt and MinimalEvm on bytecode biased toward counters, internal calls, aliased constant-offset stores and Keccak pairs. A green run with zero Opt entries does not count: every Opt test asserts its Opt entry counter.
+
+## 8. Measurement audit and re-measured results (2026-12-07)
+
+### 8.1 What the audit found
+
+The first session's wrappers (`ab.py`, `blocks_ab.py`, never committed) had four defects. `scripts/jit-ab.py` closes each one.
+
+| Defect | Consequence | `jit-ab.py` rule |
+|---|---|---|
+| Kept the gas and output of the last run only | A run that diverged in the middle of a series went unseen | Every paired round compares gas and output; a binary that differs from itself across rounds is also a mismatch |
+| Cut `output_hex` to 32 bytes before comparing | A difference after byte 32 went unseen | Compares the SHA-256 of the full output (`suite`), the post-state digest (`blocks`) or the emitted machine code (`compile --same-code`) |
+| Ignored the exit code | A crashed run still produced a number | A failed process fails the whole report and yields no ratio |
+| Read the result file without checking who wrote it | A failed replay could report the previous replay's JSON | The output directory must be empty; exit 0 without a result file is a failure |
+
+No binary runs without a build receipt: source revision, tree digest, binary SHA-256, optimize mode, target, compiler version and build command. A receipt needs proof of the revision, which is a clean `jj` checkout or a tree digest computed where the revision is checked out. The tree digest skips native archives, because `zig build` rewrites the vendored `libblst.a` inside the source tree.
+
+### 8.2 Hosts
+
+| Host | Use | Retired instructions |
+|---|---|---|
+| Apple M3 Max (macOS) | Compile cost of both backends, from benchmarks cross-compiled on `nyc-01` (`zig build bench-jit-build -Dtarget=aarch64-macos`). The x86-64 backend emits the same bytes on any host. | `/usr/bin/time -l` |
+| `nyc-01`, EPYC 7443P (Linux) | x86-64 run time, x86-64 compile latency, pinned replay | None: no `perf` binary and `perf_event_paranoid = 4` |
+
+x86-64 compile work is therefore reported as retired instructions of the x86-64 backend running on the M3 Max, and x86-64 compile latency as wall time on the EPYC. ARM64 run time and ARM64 replay were not measured in this session: the builds need the Rust crypto archive, the MacBook had 6 GiB of free disk, and the Mac mini was unreachable.
+
+### 8.3 Noise floor
+
+x86-64, `nyc-01`, `measure.slice`, 38 JIT workloads, 6 alternating rounds, one binary against itself (`d65aaa9c`): 0 failed processes, 0 mismatches.
+
+| Metric | Geomean of ratios | Worst workload median |
+|---|---:|---:|
+| Run time | 1.0011 | +2.9% (`fibonacci`) |
+| Compile time (one compile per process) | 0.9969 | −6.8% (`loop_keccak_unique`, a 6 µs compile) |
+
+The Phase 0 gate (A/A drift under 0.5% at the geomean) holds. A claim about one workload needs more than 3% run time, or the fixed-count compile loop, whose medians repeat within 1%.
+
+Replay, `nyc-01`, 100 blocks (26,498,000 to 26,498,099), one thread, `--jit`, pinned, one binary against itself (`8f835ad3`), 6 rounds, `29,560/29,560` and an identical post-state digest in all 12 runs:
+
+| Pairing | Cold | Realistic Warm | Warm median |
+|---|---:|---:|---:|
+| bench-pinned picks a core per process | 0.910 | 0.898 | 0.928 |
+| Both runs of a pair on one core of cores 0 to 5 | 0.997 | 0.989 | 1.001 |
+
+The first row is a defect the A/A exposed. The quiet set on `nyc-01` is cores 0 to 7, but cores 6 and 7 share their L3 with lane cores 8 to 11: the same binary took 1,330 ms there and 1,205 ms on cores 3 and 5. `jit-ab.py blocks --pinned` now takes `--pin-cores 0-5`, pins both runs of a pair to one core and fails a pair that ran on two. A replay claim needs more than 1.5% at 6 rounds.
+
+`cold_large_contract` (20,425 bytes, 11 live instructions) is excluded from latency claims. Its 25 µs compile takes 24.7 µs or 30.6 µs depending on the binary, at equal retired instructions.
+
+### 8.4 Earlier claims, re-measured
+
+| Claim | Earlier number | Re-measured | Protocol |
+|---|---:|---:|---|
+| F0: ARM64 skips the entry-constant pass, compile time | 0.714 | 0.717 latency, 0.825 instructions | M3 Max, 38 contracts × 4 rounds × 500 compiles, identical machine code on all 38 |
+| `codegen.Reserve`, instructions per compile: Seaport, SnailTracer, Uniswap V3, BurntPix, WETH | 0.974, 0.987, 0.997, 0.997, 1.000 | 0.974, 0.988, 0.997, 0.997, 1.000 | Same; geomean over 38: 0.997 instructions, 0.994 latency |
+| F0 and `Reserve` leave x86-64 alone | not measured | run 0.998, compile 0.997 | `nyc-01` suite, `d65aaa9c` against `68bbe1dd`, 6 rounds, 0 mismatches |
+| F0 run time 0.999 (ARM64) | 0.999 | not re-measured | Needs an ARM64 host with disk for the full build |
+| F1 table (ARM64 inline storage) | discarded | not re-measured | The F1 code never landed |
+
+The F0 benchmarks are `bench-jit` backported onto `d65aaa9c` and `b2c524e7`; the two-file patch changes no compiler source.
+
+### 8.5 Compile-time experiments
+
+Gate for each: `jit-ab.py compile --same-code` passes on all 38 contracts for both backends (the emitted machine code is byte-identical), and no contract's compile gets slower outside the noise floor. Each row is measured against the row above it, M3 Max, 4 rounds × 500 compiles.
+
+| # | Change | x86-64 backend latency | x86-64 backend instructions | ARM64 backend latency | ARM64 backend instructions | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| C1 | `ConstAbsStack` is a ring: PUSH and POP write one slot instead of shifting 816 bytes | 0.848 | 0.946 | 0.992 | 1.001 | Keep |
+| C2 | `x86_64_codegen.Reserve`: the x86-64 buffers were reserved at 35% to 59% of need | 0.987 (Seaport 0.935) | 0.987 (Seaport 0.958) | 0.999 | 1.000 | Keep |
+| C3 | `resolveJumps` builds the JUMPDEST bitmap once, not twice | 0.982 | 0.994 | 0.978 | 0.989 | Keep |
+| C4 | Frame-free appends for the fixup, label and stack-model lists | 0.998 | 0.972 | 0.986 | 0.950 | Discard: `factorial` 1.036 on x86-64, `snailtracer` minimum 1.029 on ARM64, every round. Entry 9 of `docs/research/failed-experiments.md` |
+
+C4 removed 5% of the retired instructions of an ARM64 compile and 1.4% of its latency: the instructions were register saves that a wide core runs beside the real work. Latency decides; instruction counts cross-check it.
+
+Native x86-64 confirmation (`nyc-01`, `measure.slice`, 38 contracts, 6 rounds, identical machine code on all 38):
+
+| Measure | A/A (`8f835ad3` twice) | C1 against `8f835ad3` | C1 to C3 against `8f835ad3` |
+|---|---:|---:|---:|
+| Fixed-count compile loop, 300 compiles, median latency | 0.999 | 0.877 | 0.847 |
+| One compile per process (`guillotine-compare`, `compile_ns`) | 0.997 | 0.897 | 0.866 |
+| Suite run time | 1.001 | 1.000 | 0.999 |
+
+Where an x86-64 Seaport compile goes after C1 and C2 (inner passes kept out of line for the profile):
+
+```
+x86-64 code generation        ████████████████████████████████████  61%
+analysis main pass            ██████                                11%
+JUMPDEST bitmap (twice)       ████                                   7%   C3 halves this
+entry-constant pass           ████                                   7%   E1 tried turning it off (8.6)
+PUSH immediates               ██                                     3%
+other analysis                ██████                                11%
+```
+
+Open compile-time items, by measured share: the JUMPDEST bitmap walk is a serial dependency chain over every instruction (3.5% after C3); the entry-constant pass still copies a 32-byte value per PUSH.
+
+### 8.6 x86-64 run-time experiments
+
+Both open x86-64 questions of section 5.1 now have a measurement. Host `nyc-01`, base `8f835ad3`. Suite: 38 workloads, 6 alternating rounds, `measure.slice`. Replay: 100 blocks, 12 rounds, both runs of a pair pinned to one core of cores 0 to 5, `29,560/29,560` and one post-state digest across all 24 runs.
+
+**E1: x86-64 without the block-entry constant pass** (`compiler.zig` passes `entry_consts = false`, as ARM64 has since F0). Discarded.
+
+| Measure | Ratio (without / with) |
+|---|---:|
+| Suite run time, geomean of 38 workloads | 1.001 |
+| Suite compile time, geomean | 0.734 |
+| Compile latency on top of C1 to C3 (M3 Max, x86-64 backend) | 0.874 |
+| Replay Cold | 0.987 (10 of 12 rounds faster) |
+| Replay Realistic Warm | 0.982 (10 of 12 rounds faster) |
+| Replay warm median | 0.991 |
+| `loop_stack_consts` run time (not in the suite) | **2.262** |
+
+The pass changes the emitted code of 4 of the 38 contracts and 0.10% of the emitted bytes. Run time of those four without it: `balancer_vault` 1.012, `bswap64` 1.010, `bswap64_opt` 0.985, `counter` 1.000. The gate was suite geomean at most 1.005, no workload with different code more than 3% slower, replay no slower. The suite and the replay pass it; the replay ratios sit at the edge of the A/A floor (0.989 to 0.997 for one binary), so they show no harm, not a gain.
+
+The suite has no loop that keeps constants on the stack across its header. `loop_stack_consts` is one: 65,535 rounds of `acc = ((acc >> shift) & mask) + 3` with `mask = 2^64 - 1` and `shift = 16` pushed before the loop. With the pass the x86-64 backend emits 706 bytes for the two-round form of this loop (the `edge_and_opt_test.zig` case) and 1,063 bytes without it. Run time over 8 rounds, identical gas (3,297,967) and output in all 16 runs: 129.1 µs with the pass, 291.2 µs without. E1 fails its gate on that workload and did not land. C1 therefore keeps its value on x86-64.
+
+Two consequences. F0 measured "ARM64 consumes the table: no gain" on the same 38 workloads, so that result does not cover this loop shape; it is unmeasured on ARM64. And the pass now costs 12.6% of an x86-64 backend compile (M3 Max, after C1 to C3) to protect a code shape the suite never times. The next candidates are a suite workload for the shape and a cheaper pass, not removal.
+
+**E2: x86-64 without inline warm storage** (`evm_bridge.zig` reports `inline_storage_supported = false`).
+
+| Measure | Ratio (without / with) |
+|---|---:|
+| Suite run time, geomean | 1.045 |
+| `loop_storage` | 2.18 |
+| `loop_transient_storage` | 3.74 |
+| `uniswap_v3_pool` | 0.936 |
+| Replay Cold | 0.993 (10 of 12 rounds faster) |
+| Replay Realistic Warm | 0.992 (10 of 12 rounds faster) |
+| Replay warm median | 0.990 |
+
+Section 5.1 said to remove the x86-64 inline storage path if it loses the replay. It does not lose by a measurable margin: the replay runs 0.7% to 1.0% faster without it, inside the A/A floor, and the suite runs 4.5% slower without it. The path stays. The direction agrees with the ARM64 F1 result: on mainnet blocks an inline probe in front of the host trampoline buys nothing, and the suite gain comes from two storage loops.

@@ -508,7 +508,7 @@ Key Steps:
   bench-chains / bench-chain-polygon / bench-chain-polygon-bridge  Multi-chain 7-profile sweeps & C-ABI comparison bridges
   bench-compare-build / bench-evm2-bridge  Build cross-EVM compare runner / alloy-rs/evm2 Criterion C-ABI bridge
   bench-rust-bridge / bench-cli-zig / bench-l2-bridge / bench-l2-arbitrum  Rust, CLI, and L2 benchmark bridges
-  bench-jit                    Run the JIT compile-side benchmark
+  bench-jit / bench-jit-build  Run / build the JIT compile-side benchmark (pure Zig; cross-compiles with -Dtarget=)
   test-bench                   Check benchmark statistics, CLI, and workload construction
   shared / static / evmc / napi  Build C FFI shared/static, EVMC v12, and Node-API libraries
   verify / verify-smt / verify-ir / verify-lean / verify-zean / verify-ethlib  Formal verification suite (55 Zean + 164 EthLib audited theorems, 19 GuillotineVerify modules / 286 public theorems, 176 SMT proofs / 286 pins, 44 LLVM 20 IR pairs)
