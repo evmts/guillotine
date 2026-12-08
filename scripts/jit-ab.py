@@ -28,7 +28,7 @@ Usage:
   scripts/jit-ab.py suite --out-dir DIR --base NAME=BIN --cand NAME=BIN [--rounds 4] [--only a,b]
                           [--target-ms 400] [--allow-interpreted]
   scripts/jit-ab.py blocks --out-dir DIR --base NAME=BIN --cand NAME=BIN --bundle B --expect-txs N
-                          [--rounds 6] [--pinned] [--require-digest] [-- extra benchmark args]
+                          [--rounds 6] [--pinned --pin-cores 0-5] [--require-digest] [-- extra benchmark args]
   Every mode takes --measure-slice (nyc-01: run inside the systemd slice on the quiet cores).
   scripts/jit-ab.py compile --out-dir DIR --base NAME=BIN --cand NAME=BIN [--code-hex F] [--workload a,b]
                           [--isa a64|x64] [--compiles 2000] [--arena] [--same-code] [--rounds 3]
@@ -519,6 +519,33 @@ def parse_blocks(path: Path, expect_txs: int, require_digest: bool) -> dict:
     return {key: data.get(key) for key in keep}
 
 
+def parse_core_list(spec: str) -> list[int]:
+    """`0-5` or `0,2,4-5` -> [0, 1, ...]."""
+    cores: list[int] = []
+    for part in spec.split(","):
+        low, _, high = part.partition("-")
+        if not low.isdigit() or (high and not high.isdigit()):
+            raise Refusal(EXIT_USAGE, f"--pin-cores: cannot read {spec!r}")
+        cores.extend(range(int(low), int(high or low) + 1))
+    if not cores:
+        raise Refusal(EXIT_USAGE, "--pin-cores names no core")
+    return cores
+
+
+def core_conflict(runs: dict[str, dict]) -> str | None:
+    """Why the pinned runs of one pair cannot be compared: they ran on different cores.
+
+    Measured on nyc-01 (2026-12-07): one binary replayed 100 blocks in 1,330 ms on cores 6 and 7 and in
+    1,205 ms on cores 3 and 5. Cores 6-7 share their L3 with lane cores 8-11.
+    """
+    cores = {name: run["pinned"].get("cores") for name, run in runs.items() if run["ok"] and "pinned" in run}
+    if len(cores) == 2:
+        (first, a), (second, b) = cores.items()
+        if a != b:
+            return f"pair ran on different cores: {first} {a}, {second} {b}"
+    return None
+
+
 def cmd_blocks(args) -> int:
     binaries = [load_binary(args.base), load_binary(args.cand)]
     names = [b["name"] for b in binaries]
@@ -528,6 +555,9 @@ def cmd_blocks(args) -> int:
         raise Refusal(EXIT_USAGE, f"no bundle at {bundle}")
     if args.pinned and platform.system() != "Linux":
         raise Refusal(EXIT_USAGE, "--pinned needs Linux (scripts/bench-pinned.py)")
+    if bool(args.pinned) != bool(args.pin_cores):
+        raise Refusal(EXIT_USAGE, "--pinned and --pin-cores go together: both runs of a pair must share one core")
+    pin_cores = parse_core_list(args.pin_cores) if args.pin_cores else []
     out = fresh_out_dir(args.out_dir)
     keys = (*BLOCK_COUNTS, *BLOCK_CONFIG, "actual_gas_total", "state_digest")
     rows = []
@@ -538,6 +568,7 @@ def cmd_blocks(args) -> int:
             bench = [paths[name], "--bundle", str(bundle), *args.extra]
             if args.pinned:
                 cmd = [sys.executable, str(ROOT / "scripts" / "bench-pinned.py"), "run"]
+                cmd += ["--cores", str(pin_cores[rnd % len(pin_cores)])]
                 cmd += ["--out", str(result), "--expect-txs", str(args.expect_txs), "--", *bench]
             else:
                 cmd = [*bench, "--json", str(result)]
@@ -549,9 +580,14 @@ def cmd_blocks(args) -> int:
             if runs[name]["ok"] and meta.is_file():
                 runs[name]["pinned"] = json.loads(meta.read_text())
         runs = {name: runs[name] for name in names}
+        conflict = core_conflict(runs)
+        if conflict:
+            for run in runs.values():
+                run["ok"], run["error"] = False, conflict
         rows.append({"round": rnd, "runs": runs, "differs": compare_runs(runs, keys)})
         say(f"round {rnd + 1}/{args.rounds} done")
     config = {"bundle": str(bundle), "bundle_sha256": sha256_file(bundle), "extra": args.extra, "pinned": args.pinned}
+    config["pin_cores"] = pin_cores
     config.update({k: getattr(args, k) for k in ("rounds", "expect_txs", "require_digest", "timeout")})
     return write_report(out, "blocks", args, binaries, {bundle.name: rows}, names, BLOCK_METRICS, keys, config)
 
@@ -665,6 +701,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--bundle", required=True)
             p.add_argument("--expect-txs", type=int, required=True)
             p.add_argument("--pinned", action="store_true", help="run each process through scripts/bench-pinned.py (Linux)")
+            p.add_argument("--pin-cores", help="with --pinned: cores of one quiet L3 domain, e.g. 0-5; round N pins both runs to core N mod count")
             p.add_argument("--require-digest", action="store_true", help="fail a run whose result has no state_digest")
             p.add_argument("extra", nargs=argparse.REMAINDER, help="-- extra benchmark arguments, e.g. -- --jit")
         else:

@@ -586,7 +586,7 @@ Tools designed specifically so AI coding agents can isolate CPU cache pressure, 
   ```bash
   python3 scripts/jit-ab.py stamp --bin zig-out/bin/guillotine-compare --rev "$(jj --no-pager log --no-graph -r @- -T commit_id)" --optimize ReleaseFast
   python3 scripts/jit-ab.py suite --out-dir /tmp/ab-suite --base base="$BASE" --cand cand="$CAND" --rounds 4
-  python3 scripts/jit-ab.py blocks --out-dir /tmp/ab-blocks --base base="$BASE" --cand cand="$CAND" --bundle "$BUNDLE" --expect-txs 29560 --require-digest --pinned -- --jit
+  python3 scripts/jit-ab.py blocks --out-dir /tmp/ab-blocks --base base="$BASE" --cand cand="$CAND" --bundle "$BUNDLE" --expect-txs 29560 --require-digest --pinned --pin-cores 0-5 --measure-slice -- --jit
   python3 scripts/jit-ab.py compile --out-dir /tmp/ab-compile --base base="$BASE" --cand cand="$CAND" --code-hex seaport.hex --isa x64 --arena
   ```
 - **Keep/discard verdict and dead-end log**: read `docs/research/failed-experiments.md` before proposing an optimization; `python3 scripts/ab-perf-gate.py decide --ab /tmp/ab/ab.json ...` returns `KEEP`, `DISCARD` (appends the log entry) or `INCONCLUSIVE`. Procedure: `.smithers/flows/ab-perf-gate/flow.mdx`.

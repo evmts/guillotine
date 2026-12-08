@@ -40,6 +40,8 @@ arg = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None
 if step.get("kind") == "blocks":
     if step.get("write", True):
         pathlib.Path(arg("--json")).write_text(json.dumps(step["result"]))
+    if "meta" in step:
+        pathlib.Path(arg("--json") + ".meta").write_text(json.dumps(step["meta"]))
 elif step.get("kind") == "compile":
     print(json.dumps(dict(step["result"], isa=arg("--isa"), arena="--arena" in argv, compiles=int(arg("--compiles")))))
 else:
@@ -237,6 +239,28 @@ class Harness(unittest.TestCase):
         code, report = self.blocks(self.fake("a", [good]), self.fake("b", [good, other]), "--rounds", "2")
         self.assertEqual(jit_ab.EXIT_MISMATCH, code)
         self.assertTrue(any("round 1" in line and "state_digest" in line for line in report["mismatches"]))
+
+    def test_blocks_pair_on_different_cores_is_a_failed_run(self) -> None:
+        on = lambda core: {"kind": "blocks", "result": blocks_result(), "meta": {"cores": [core], "clean": True}}
+        code, report = self.blocks(self.fake("a", [on(6)]), self.fake("b", [on(6), on(5)]), "--rounds", "2")
+        self.assertEqual(jit_ab.EXIT_FAILED, code)
+        self.assertEqual({}, report["summary"])
+        self.assertTrue(all("round 1" in line and "different cores: a [6], b [5]" in line for line in report["failures"]))
+
+    def test_blocks_pair_on_one_core_is_valid_and_records_it(self) -> None:
+        step = {"kind": "blocks", "result": blocks_result(), "meta": {"cores": [3], "clean": True}}
+        code, report = self.blocks(self.fake("a", [step]), self.fake("b", [step]), "--rounds", "1")
+        self.assertEqual(0, code)
+        pair = report["pairs"]["bundle.json"][0]["runs"]
+        self.assertEqual([[3], [3]], [pair[name]["pinned"]["cores"] for name in ("a", "b")])
+
+    def test_blocks_pinned_needs_pin_cores_and_reads_core_lists(self) -> None:
+        step = {"kind": "blocks", "result": blocks_result()}
+        code, report = self.blocks(self.fake("a", [step]), self.fake("b", [step]), "--pin-cores", "0-5")
+        self.assertEqual((jit_ab.EXIT_USAGE, None), (code, report))
+        self.assertEqual([0, 2, 4, 5], jit_ab.parse_core_list("0,2,4-5"))
+        with self.assertRaises(jit_ab.Refusal):
+            jit_ab.parse_core_list("a-b")
 
     def test_blocks_require_digest_rejects_a_result_without_one(self) -> None:
         bare = {"kind": "blocks", "result": blocks_result(state_digest=None)}

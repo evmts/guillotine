@@ -57,10 +57,12 @@ KEEPER_PERIOD_S = 0.2
 AB_METRICS = ("cold_ms", "realistic_warm_ms")
 CONFIG_KEYS = ("start_block", "end_block", "blocks", "transactions", "threads", "jit", "realistic_warm_gas")
 
-# Physical cores each host leaves for measurement. nyc-01: the cron's QUIET set (enter it through
-# `systemd-run --slice=measure.slice`, which --measure-slice does). nyc-02: one whole L3 domain that
-# stayed clean with the keeper (22 of 22 pairs on 2026-12-06).
-HOST_PRESETS = {"nyc-01": "0-7", "nyc1": "0-7", "nyc-02": "12-17", "nyc2": "12-17"}
+# Physical cores each host leaves for measurement. nyc-01: the one L3 domain (0-5) that lies wholly
+# inside the cron's QUIET set 0-7 (enter it through `systemd-run --slice=measure.slice`, which
+# --measure-slice does). Cores 6-7 are quiet too, but share their L3 with lane cores 8-11: on
+# 2026-12-07 one binary replayed 100 blocks in 1,330 ms on cores 6 and 7 and in 1,205 ms on cores
+# 3 and 5. nyc-02: one whole L3 domain that stayed clean with the keeper (22 of 22 pairs on 2026-12-06).
+HOST_PRESETS = {"nyc-01": "0-5", "nyc1": "0-5", "nyc-02": "12-17", "nyc2": "12-17"}
 
 EXIT_OK, EXIT_FAILED, EXIT_PARITY, EXIT_NOISY, EXIT_UNSUPPORTED = 0, 1, 2, 3, 4
 
