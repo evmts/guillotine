@@ -213,7 +213,9 @@ test "perf budget: warm storage counter and Fibonacci loop hit zero heap allocat
     defer vm.deinit();
 
     // Warm up both contracts past Tier 0 promotion & settle call arena / storage bucket.
-    const warmup_calls: usize = 4;
+    // A cached code runs two uncached calls and `tier0_admit_calls` pure Tier 0
+    // calls before a call visits and publishes its blocks, which allocates.
+    const warmup_calls: usize = 2 + @as(usize, FastEvm.Baseline.Blocks.tier0_admit_calls) + 4;
     for (0..warmup_calls) |_| {
         var r1 = vm.call(.{ .call = .{ .caller = caller, .to = counter_addr, .value = 0, .input = &.{}, .gas = 500_000 } });
         defer r1.deinit(alloc);
@@ -290,7 +292,10 @@ test "perf budget: warm nested STATICCALL makes zero heap allocations and zero d
     var vm = try FastEvm.init(alloc, &db, defaultBlock(), defaultTxCtx(1_000_000), 0, caller);
     defer vm.deinit();
 
-    for (0..4) |_| {
+    // Parent and child both publish their blocks before counting starts; see
+    // the warm-up of the storage counter test.
+    const warmup_calls: usize = 2 + @as(usize, FastEvm.Baseline.Blocks.tier0_admit_calls) + 4;
+    for (0..warmup_calls) |_| {
         var r = vm.call(.{ .call = .{ .caller = caller, .to = parent, .value = 0, .input = &.{}, .gas = 500_000 } });
         defer r.deinit(alloc);
         try std.testing.expect(r.success);
