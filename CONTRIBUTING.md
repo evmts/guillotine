@@ -10,7 +10,7 @@ This document explains the workflow, safety rules, and verification gates for co
 
 1. **Disclose AI usage** at the top of your PR description
 2. **Include all prompts** used to generate the changes
-3. **Provide a human-written description** explaining:
+3. **Provide a description** explaining:
    - Why the change is desired
    - What problem it solves
    - Link to any related issues
@@ -28,7 +28,7 @@ This PR contains AI-generated code using Claude.
 - "Add error handling for invalid bytecode in the EVM parser"
 - "Write tests for the new error cases"
 
-### Human Description:
+### Change description:
 This change adds proper error handling for malformed bytecode that was causing panics in production. Fixes #123.
 
 ### Testing:

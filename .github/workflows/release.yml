@@ -99,6 +99,12 @@ jobs:
             fi
           fi
 
+          if [[ "$publish_release" == true && -f .github/release-hold ]]; then
+            echo "::notice::Package publication is on hold. The release build and smoke tests will run."
+            cat .github/release-hold
+            publish_release="false"
+          fi
+
           {
             echo "version=$zon"
             echo "tag=$tag"
@@ -365,6 +371,7 @@ jobs:
           bun install --frozen-lockfile
           bun run build
           bun run typecheck
+          node --test scripts/publish-tarballs.node.mjs
           GUILLOTINE_LIB_PATH="$PWD/npm/linux-x64-gnu/libguillotine_ffi.so" bun test
           GUILLOTINE_NAPI_PATH="$PWD/npm/linux-x64-gnu/guillotine.node" npm run test:node
           bun run lint:package
@@ -495,6 +502,9 @@ jobs:
     name: Publish tested tarball
     needs: [plan, smoke]
     if: ${{ needs.plan.outputs.publish_release == 'true' }}
+    concurrency:
+      group: guillotine-npm-${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -518,10 +528,12 @@ jobs:
         run: |
           set -euo pipefail
           unset NODE_AUTH_TOKEN NPM_TOKEN
-          for platform in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
-            npm publish "$RUNNER_TEMP"/packed/tevm-guillotine-$platform-*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
-          done
-          npm publish "$RUNNER_TEMP"/packed/tevm-guillotine-[0-9]*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
+          node sdks/typescript/scripts/publish-tarballs.mjs \
+            "$RUNNER_TEMP"/packed/tevm-guillotine-darwin-arm64-*.tgz \
+            "$RUNNER_TEMP"/packed/tevm-guillotine-darwin-x64-*.tgz \
+            "$RUNNER_TEMP"/packed/tevm-guillotine-linux-x64-gnu-*.tgz \
+            "$RUNNER_TEMP"/packed/tevm-guillotine-linux-arm64-gnu-*.tgz \
+            "$RUNNER_TEMP"/packed/tevm-guillotine-[0-9]*.tgz
 
   docs-publish:
     name: Build & Publish Docs, Audit & Wiki

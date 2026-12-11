@@ -66,6 +66,10 @@ Node-API, Bun Node-API, Bun FFI and native JIT without a local build fallback.
 The independent release gate runs static checks, the memory audit, core suites,
 and the pinned EEST corpus.
 
+A tracked `.github/release-hold` file suspends npm and GitHub Release
+publication while the release build and tarball smoke tests continue. Remove
+the file in a reviewed change once its stated gates pass.
+
 The publish job uses Node 24 and npm OIDC Trusted Publishing with
 id-token: write. It publishes the four tested platform tarballs first and
 only then publishes the parent tarball. There is no token fallback.
@@ -75,9 +79,13 @@ publishing. New package names require registry setup before the first release;
 this repository does not configure npm account permissions.
 See [npm's trusted publisher setup](https://docs.npmjs.com/trusted-publishers/).
 
-A partially published version must be reconciled before rerunning publication:
-npm versions are immutable. Do not replace an existing tarball or bypass smoke
-verification.
+If npm accepts some packages and the publish job fails, wait for npm to show
+the uploaded versions. Choose **Re-run failed jobs** on the original Actions
+run while its `npm-tarball` artifact is available. The job checks the SHA-512
+integrity of each existing version against its tested tarball and resumes
+with the missing packages. A different digest stops the job. If the original
+artifact expires or the registry contains different bytes, prepare a new
+version and run the full release matrix.
 
 The docs job builds Vocs and the wiki/audit feeds, deploying through the
 configured Vercel and Smithers integrations.

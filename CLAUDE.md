@@ -463,8 +463,8 @@ Detailed documentation is available in `docs/` and repo root:
 
 ## Collaboration
 
-- Present proposals, wait for approval
-- Plan fails: STOP, explain, wait for guidance
+- Agents with maintainer authorization may review and merge verified changes as soon as independent review and the required automated checks pass.
+- Investigate failed checks and resolve in-scope issues. Escalate unresolved failures or changes that need separate release authority.
 
 ## GitHub Issue Management
 
