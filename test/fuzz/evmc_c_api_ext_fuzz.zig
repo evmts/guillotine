@@ -846,7 +846,7 @@ const FuzzCallbackHost = struct {
         @memcpy(buf.?[0..n], code[0..n]);
         return switch (self.adversarial_code_mode) {
             1 => if (n > 1) n - 1 else n, // shorter than queried
-            2 => n + 64, // larger than buf_len (CallbackHostDb must clamp with @min!)
+            2 => n + 64, // larger than the requested copy, also a host failure
             else => n,
         };
     }
@@ -865,9 +865,8 @@ pub fn fuzzCallbackHostDbModel(_: void, input: []const u8) anyerror!void {
     // Base code snippets for accounts
     const sample_code = [_]u8{ 0x60, 0x2a, 0x5f, 0x55, 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
 
-    var host = FuzzCallbackHost{
-        .adversarial_code_mode = input[0] % 3,
-    };
+    const copy_mode = input[0] % 3;
+    var host = FuzzCallbackHost{};
     for (0..CB_NUM_ADDRS) |a| {
         if (((input[1] >> @truncate(a)) & 1) != 0) {
             host.accounts[a] = .{
@@ -940,14 +939,9 @@ pub fn fuzzCallbackHostDbModel(_: void, input: []const u8) anyerror!void {
             2 => { // delete_account
                 try db.delete_account(addr);
                 ref.accounts[a] = .{ .exists = false, .balance = 0, .nonce = 0 };
-                // Note: CallbackHostDb.delete_account clears inner storage; any unloaded host slots
-                // would still be read from host if queried unless marked loaded, so sync ref for loaded slots.
-                // Mark all slots of this account as 0 in db via set_storage(0) or re-check account absence.
+                // Deletion shadows even slots the host hasn't supplied yet.
                 try std.testing.expect((try db.get_account(addr)) == null);
-                for (0..CB_NUM_SLOTS) |ss| {
-                    try db.set_storage(addr, ss, 0);
-                    ref.storage[a][ss] = 0;
-                }
+                ref.storage[a] = @splat(0);
             },
             3 => { // get_storage
                 try std.testing.expectEqual(ref.storage[a][s], try db.get_storage(addr, s));
@@ -1015,11 +1009,28 @@ pub fn fuzzCallbackHostDbModel(_: void, input: []const u8) anyerror!void {
         try std.testing.expectError(error.DatabaseCorrupted, fail_db.get_storage(evmcAddr(0), 0));
     }
 
+    // A length mismatch fails the whole load. A retry on the same database
+    // must fetch and install all bytes, even after a balance-only read.
+    if (copy_mode != 0) {
+        var bad_copy = FuzzCallbackHost{ .adversarial_code_mode = copy_mode };
+        bad_copy.accounts[0] = .{ .exists = true, .balance = 123, .code = &sample_code };
+        var retry_db = evm.CallbackHostDb.init(allocator, FuzzCallbackHost.vtable, &bad_copy);
+        defer retry_db.deinit();
+        const addr = evmcAddr(0);
+        if (input[1] & 1 != 0) try std.testing.expectEqual(@as(u256, 123), try retry_db.get_balance(addr));
+        try std.testing.expectError(error.DatabaseCorrupted, retry_db.get_account(addr));
+        try std.testing.expectEqual(@as(?evm.Database.Error, error.DatabaseCorrupted), retry_db.failure);
+        bad_copy.adversarial_code_mode = 0;
+        retry_db.failure = null;
+        const account = (try retry_db.get_account(addr)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &sample_code, try retry_db.get_code(account.code_hash));
+    }
+
     // Part C: C ABI `guillotine_evm_create_with_host` + `guillotine_simulate` isolation + host failure.
     {
         guillotine_init();
         const block = makeBlockInfo(input[0]);
-        var c_host = FuzzCallbackHost{ .adversarial_code_mode = input[0] % 3 };
+        var c_host = FuzzCallbackHost{ .adversarial_code_mode = copy_mode };
         c_host.accounts[0] = .{ .exists = true, .balance = 10_000_000, .nonce = 1, .code = &sample_code };
         c_host.accounts[1] = .{ .exists = true, .balance = 10_000_000, .nonce = 1, .code = &.{} };
 
@@ -1223,6 +1234,8 @@ const block_corpus: []const []const u8 = &.{
 };
 
 const callback_corpus: []const []const u8 = &.{
+    &.{ 0x46, 0xab, 0, 0, 0, 0 }, // short copy, minimized from seed 1797200837559466433
+    &.{ 2, 0, 1, 2, 0, 0, 3, 0, 0 }, // oversized copy and deletion of an unseen slot
     &.{ 0, 0x0f, 0x05, 0, 0x00, 0, 1, 0x01, 42, 5, 0, 0, 4, 0x10, 77, 8, 0x00, 0, 6, 0, 0 },
     &.{ 2, 0x05, 0xaa, 3, 0x00, 0, 2, 0x00, 0, 5, 0, 0, 1, 0x00, 99, 7, 0, 0 },
 };
