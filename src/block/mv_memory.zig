@@ -44,6 +44,8 @@ pub const WriteSet = struct {
         key: Key,
         value: Value,
         previous: ?usize,
+        /// Only first writes to distinct slots are linked for enumeration.
+        previous_slot: ?usize = null,
         /// `hashKey(key)`, computed once by the writer.
         hash: u64,
         /// A later write to the same key replaced this one.
@@ -52,12 +54,15 @@ pub const WriteSet = struct {
         /// but never published, so it cannot invalidate a reader.
         quiet: bool = false,
     };
+    const Slots = struct { head: ?usize = null, count: usize = 0 };
+    slots: std.AutoHashMapUnmanaged([20]u8, Slots) = .empty,
     latest: KeyMap(usize) = .empty,
     writes: std.ArrayList(Write) = .empty,
     /// Live `.cleared` writes. Zero lets slot reads skip the wipe lookup.
     wipes: usize = 0,
 
     pub fn deinit(self: *WriteSet, allocator: std.mem.Allocator) void {
+        self.slots.deinit(allocator);
         self.latest.deinit(allocator);
         self.writes.deinit(allocator);
     }
@@ -66,16 +71,28 @@ pub const WriteSet = struct {
         try self.writes.ensureUnusedCapacity(allocator, 1);
         const entry = try self.latest.getOrPutAdapted(allocator, key, Hashed{ .hash_value = hash });
         var previous: ?usize = null;
+        var previous_slot: ?usize = null;
         if (entry.found_existing) {
             previous = entry.value_ptr.*;
             self.writes.items[entry.value_ptr.*].stale = true;
-        } else entry.key_ptr.* = key;
+        } else {
+            entry.key_ptr.* = key;
+            errdefer _ = self.latest.removeAdapted(key, Hashed{ .hash_value = hash });
+            if (key == .storage) {
+                const group = try self.slots.getOrPut(allocator, key.storage.addr);
+                if (!group.found_existing) group.value_ptr.* = .{};
+                previous_slot = group.value_ptr.head;
+                group.value_ptr.head = self.writes.items.len;
+                group.value_ptr.count += 1;
+            }
+        }
         entry.value_ptr.* = self.writes.items.len;
         if (key == .cleared) self.wipes += 1;
-        self.writes.appendAssumeCapacity(.{ .key = key, .value = value, .previous = previous, .hash = hash });
+        self.writes.appendAssumeCapacity(.{ .key = key, .value = value, .previous = previous, .previous_slot = previous_slot, .hash = hash });
     }
 
     pub fn clear(self: *WriteSet) void {
+        self.slots.clearRetainingCapacity();
         self.latest.clearRetainingCapacity();
         self.writes.clearRetainingCapacity();
         self.wipes = 0;
@@ -123,31 +140,43 @@ pub const WriteSet = struct {
                 self.writes.items[i].stale = false;
                 self.latest.getPtrAdapted(w.key, context).?.* = i;
             } else {
+                if (w.key == .storage) {
+                    const group = self.slots.getPtr(w.key.storage.addr).?;
+                    group.head = w.previous_slot;
+                    group.count -= 1;
+                    if (group.count == 0) _ = self.slots.remove(w.key.storage.addr);
+                }
                 _ = self.latest.removeAdapted(w.key, context);
             }
         }
         invariant.assert(self.writes.items.len == len, "WriteSet.revert: writes.len != target");
     }
 
-    /// Publish, per account, the slots this transaction wrote. `arena` holds
-    /// the lists until the incarnation ends.
-    pub fn indexSlots(self: *WriteSet, allocator: std.mem.Allocator, arena: std.mem.Allocator, tx_idx: u32) !void {
-        const Group = struct { addr: [20]u8, slots: std.ArrayList(u256) };
-        var groups: std.ArrayList(Group) = .empty;
-        for (self.writes.items) |w| {
-            if (w.stale or w.key != .storage) continue;
-            const addr = w.key.storage.addr;
-            const group = for (groups.items) |*known| {
-                if (std.mem.eql(u8, &known.addr, &addr)) break known;
-            } else group: {
-                try groups.append(arena, .{ .addr = addr, .slots = .empty });
-                break :group &groups.items[groups.items.len - 1];
-            };
-            try group.slots.append(arena, w.key.storage.slot);
+    pub const SlotIterator = struct {
+        set: *const WriteSet,
+        position: ?usize,
+
+        pub fn next(it: *SlotIterator) ?u256 {
+            const w = &it.set.writes.items[it.position orelse return null];
+            it.position = w.previous_slot;
+            return w.key.storage.slot;
         }
-        for (groups.items) |group| {
-            const key: Key = .{ .storage_keys = .{ .addr = group.addr, .tx_idx = tx_idx } };
-            try self.write(allocator, key, hashKey(key), .{ .storage_keys = group.slots.items });
+    };
+
+    pub fn slotIterator(self: *const WriteSet, addr: [20]u8) SlotIterator {
+        return .{ .set = self, .position = if (self.slots.get(addr)) |group| group.head else null };
+    }
+
+    /// Reuse the local index to publish one list per written address.
+    pub fn indexSlots(self: *WriteSet, allocator: std.mem.Allocator, arena: std.mem.Allocator, tx_idx: u32) !void {
+        var groups = self.slots.iterator();
+        while (groups.next()) |group| {
+            const addr = group.key_ptr.*;
+            const keys = try arena.alloc(u256, group.value_ptr.count);
+            var it = self.slotIterator(addr);
+            for (keys) |*slot| slot.* = it.next().?;
+            const key: Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = tx_idx } };
+            try self.write(allocator, key, hashKey(key), .{ .storage_keys = keys });
         }
     }
 
@@ -194,8 +223,17 @@ pub const Hashed = struct {
 pub const account_scan: u64 = 0x5ca9_acc0_0975_a11e;
 /// Reader-index hash of a transaction that scanned coinbase reward writers.
 pub const reward_scan: u64 = 0x5ca9_0e0a_0d00_0001;
-/// Reader-index hash of a transaction that scanned per-tx storage_keys writers.
-pub const storage_keys_scan: u64 = 0x5ca9_5700_a6e5_0002;
+/// A range reader joins this address's column before sampling its writer list.
+pub fn storageScanHash(addr: [20]u8) u64 {
+    return std.hash.Wyhash.hash(0x5ca9_5700_a6e5_0002, &addr);
+}
+
+/// One immutable node per (address, transaction) history, retained through
+/// withdrawals. Incarnations and estimates live in the history itself.
+pub const StorageWriter = struct {
+    tx_idx: u32,
+    previous: ?*const StorageWriter,
+};
 
 /// Hash of `key` in every table keyed by `Key`. A storage key hashes to the
 /// `slot_hash` of its slot, so SLOAD and SSTORE hash `(address, slot)` once for
@@ -226,6 +264,7 @@ const History = std.ArrayList(Entry);
 const Shard = struct {
     mutex: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
     histories: KeyMap(History) = .empty,
+    writers: std.AutoHashMapUnmanaged([20]u8, *const StorageWriter) = .empty,
     // Histories, bytecode and slot enumerations live until the block ends, so a
     // reader still executing code from an invalidated version keeps a stable address.
     arena: std.heap.ArenaAllocator,
@@ -261,8 +300,6 @@ pub const MVMemory = struct {
     readers: []std.atomic.Value(u64) = &.{},
     /// Per-block bitset of transactions that published a `.reward` key (`len >= stride`).
     reward_writers: []std.atomic.Value(u64) = &.{},
-    /// Per-block bitset of transactions that published any `.storage_keys` key (`len >= stride`).
-    storage_key_writers: []std.atomic.Value(u64) = &.{},
     /// Words per column. Zero disables the index.
     stride: usize = 0,
 
@@ -274,12 +311,12 @@ pub const MVMemory = struct {
     /// Join all readers and writers before deinitialization.
     pub fn deinit(self: *MVMemory) void {
         for (&self.shards) |*part| {
+            part.writers.deinit(self.allocator);
             part.histories.deinit(self.allocator);
             part.arena.deinit();
         }
         self.allocator.free(self.readers);
         self.allocator.free(self.reward_writers);
-        self.allocator.free(self.storage_key_writers);
     }
 
     /// Forget every history and keep the tables and arenas for the next block
@@ -298,16 +335,11 @@ pub const MVMemory = struct {
             self.allocator.free(self.reward_writers);
             self.reward_writers = grown;
         }
-        if (self.storage_key_writers.len < stride) {
-            const grown = try self.allocator.alloc(std.atomic.Value(u64), stride);
-            self.allocator.free(self.storage_key_writers);
-            self.storage_key_writers = grown;
-        }
         self.stride = stride;
         @memset(self.readers[0..needed], .init(0));
         @memset(self.reward_writers[0..stride], .init(0));
-        @memset(self.storage_key_writers[0..stride], .init(0));
         for (&self.shards) |*part| {
+            if (part.writers.count() != 0) part.writers.clearRetainingCapacity();
             if (part.histories.count() != 0) part.histories.clearRetainingCapacity();
             if (part.arena.state.used_list != null) _ = part.arena.reset(.retain_capacity);
         }
@@ -328,7 +360,7 @@ pub const MVMemory = struct {
         switch (key) {
             .account => self.readersOf(account_scan, mask),
             .reward => self.readersOf(reward_scan, mask),
-            .storage_keys => self.readersOf(storage_keys_scan, mask),
+            .storage_keys => |range| self.readersOf(storageScanHash(range.addr), mask),
             else => {},
         }
     }
@@ -343,6 +375,18 @@ pub const MVMemory = struct {
         return &self.shards[(hash >> 40) % shard_count];
     }
 
+    // All range histories for an address share the lock protecting its head.
+    fn historyShard(self: *MVMemory, key: Key, hash: u64) *Shard {
+        return self.shard(if (key == .storage_keys) storageScanHash(key.storage_keys.addr) else hash);
+    }
+
+    pub fn storageWriters(self: *MVMemory, addr: [20]u8) ?*const StorageWriter {
+        const part = self.shard(storageScanHash(addr));
+        part.lock();
+        defer part.mutex.unlock();
+        return part.writers.get(addr);
+    }
+
     fn published(self: *const MVMemory, hash: u64) bool {
         const bit = (hash >> 20) % filter_bits;
         return self.filter[bit / 64].load(.seq_cst) & (@as(u64, 1) << @intCast(bit % 64)) != 0;
@@ -354,7 +398,7 @@ pub const MVMemory = struct {
 
     pub fn readHashed(self: *MVMemory, key: Key, hash: u64, reader: u32) Read {
         if (!self.published(hash)) return .base;
-        const part = self.shard(hash);
+        const part = self.historyShard(key, hash);
         part.lock();
         defer part.mutex.unlock();
         const history = part.histories.getAdapted(key, Hashed{ .hash_value = hash }) orelse return .base;
@@ -410,7 +454,7 @@ pub const MVMemory = struct {
 
     pub fn putHashed(self: *MVMemory, key: Key, hash: u64, version: Version, value: Value) !void {
         if (std.meta.activeTag(key) != std.meta.activeTag(value)) return error.InvalidVersionValue;
-        const part = self.shard(hash);
+        const part = self.historyShard(key, hash);
         part.lock();
         defer part.mutex.unlock();
         const result = try part.histories.getOrPutAdapted(self.allocator, key, Hashed{ .hash_value = hash });
@@ -433,6 +477,12 @@ pub const MVMemory = struct {
         }
         if (!replace) try history.ensureUnusedCapacity(part.arena.allocator(), 1);
         const entry = Entry{ .version = version, .value = try part.persist(value) };
+        if (!result.found_existing and key == .storage_keys) {
+            const node = try part.arena.allocator().create(StorageWriter);
+            const head = try part.writers.getOrPut(self.allocator, key.storage_keys.addr);
+            node.* = .{ .tx_idx = key.storage_keys.tx_idx, .previous = if (head.found_existing) head.value_ptr.* else null };
+            head.value_ptr.* = node;
+        }
         if (replace) history.items[pos] = entry else history.insertAssumeCapacity(pos, entry);
         invariant.assert(pos == 0 or history.items[pos - 1].version.tx_idx < version.tx_idx, "MVMemory.put: unsorted");
         // Readers that miss this bit read the state before this publication. The
@@ -445,11 +495,6 @@ pub const MVMemory = struct {
             .reward => |tx_idx| if (tx_idx / 64 < self.stride) {
                 const word = &self.reward_writers[tx_idx / 64];
                 const b = @as(u64, 1) << @intCast(tx_idx % 64);
-                if (word.load(.acquire) & b == 0) _ = word.fetchOr(b, .seq_cst);
-            },
-            .storage_keys => |range| if (range.tx_idx / 64 < self.stride) {
-                const word = &self.storage_key_writers[range.tx_idx / 64];
-                const b = @as(u64, 1) << @intCast(range.tx_idx % 64);
                 if (word.load(.acquire) & b == 0) _ = word.fetchOr(b, .seq_cst);
             },
             else => {},
@@ -466,7 +511,7 @@ pub const MVMemory = struct {
 
     /// Turn a published value into an estimate, or withdraw it when `discard`.
     pub fn invalidate(self: *MVMemory, key: Key, hash: u64, version: Version, discard: bool) void {
-        const part = self.shard(hash);
+        const part = self.historyShard(key, hash);
         part.lock();
         defer part.mutex.unlock();
         const history = part.histories.getPtrAdapted(key, Hashed{ .hash_value = hash }) orelse return;
@@ -547,6 +592,37 @@ test "Block-STM publication survives allocation failure at every allocation poin
                 return err;
             };
             try std.testing.expect(memory.matches(key, 3, second));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "Block-STM storage index remains consistent after allocation failure" {
+    const Scenario = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var memory = MVMemory.init(allocator);
+            defer memory.deinit();
+            var set: WriteSet = .{};
+            defer set.deinit(allocator);
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const addr: [20]u8 = @splat(0x68);
+            const slot: Key = .{ .storage = .{ .addr = addr, .slot = 7 } };
+            set.write(allocator, slot, hashKey(slot), .{ .storage = 3 }) catch |err| {
+                try std.testing.expectEqual(0, set.writes.items.len);
+                try std.testing.expectEqual(0, set.latest.count());
+                try std.testing.expectEqual(0, set.slots.count());
+                return err;
+            };
+            try set.indexSlots(allocator, arena.allocator(), 1);
+            const range: Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = 1 } };
+            set.publish(&memory, .{ .tx_idx = 1, .incarnation = 0 }, &.{}) catch |err| {
+                try std.testing.expect(memory.storageWriters(addr) == null);
+                try std.testing.expectEqual(Read.base, memory.read(range, 2));
+                return err;
+            };
+            try std.testing.expectEqual(1, memory.storageWriters(addr).?.tx_idx);
+            try std.testing.expectEqualSlices(u256, &.{7}, memory.read(range, 2).value.value.storage_keys);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});

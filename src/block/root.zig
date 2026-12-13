@@ -222,6 +222,7 @@ test "Block-STM reexecution withdraws a stale conditional write" {
     const Database = @import("../storage/database.zig").Database;
     const Context = struct {
         read: std.Io.Event = .unset,
+        scan: bool,
         const Worker = struct {
             pub fn deinit(_: *@This()) void {}
         };
@@ -242,7 +243,9 @@ test "Block-STM reexecution withdraws a stale conditional write" {
                     try db.set_storage(addr, 0, 1);
                 },
                 1 => {
-                    const slot = try db.get_storage(addr, 0);
+                    // A fresh CREATE destination has no concrete slot to read.
+                    // Its range subscription alone must trigger the retry.
+                    const slot: u256 = if (self.scan) @intFromBool(try db.has_storage(addr)) else try db.get_storage(addr, 0);
                     self.read.set(std.testing.io);
                     try db.set_storage(addr, 1 + slot, 42);
                     return ParallelExecutor.Receipt.withLogs(std.testing.allocator, true, 0, &.{.{
@@ -261,28 +264,30 @@ test "Block-STM reexecution withdraws a stale conditional write" {
         }
     };
 
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    var ctx = Context{};
-    var receipts: [3]ParallelExecutor.Receipt = undefined;
-    const stats = try ParallelExecutor.run(
-        std.testing.allocator,
-        std.testing.io,
-        2,
-        &db,
-        @splat(0xc0),
-        &receipts,
-        &ctx,
-    );
-    defer for (&receipts) |*result| result.deinit(std.testing.allocator);
-    try std.testing.expect(stats.reexecutions > 0);
-    try std.testing.expectEqual(@as(usize, 1), receipts[1].logs.len);
-    try std.testing.expectEqualSlices(u256, &.{1}, receipts[1].logs[0].topics);
-    try std.testing.expectEqualStrings("canonical", receipts[1].logs[0].data);
-    try std.testing.expect(receipts[2].success);
-    try std.testing.expectEqual(@as(u64, 42), receipts[2].gas_used);
-    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(@splat(0xa1), 1));
-    try std.testing.expectEqual(@as(u256, 42), try db.get_storage(@splat(0xa1), 2));
+    for ([_]bool{ false, true }) |scan| {
+        var db = Database.init(std.testing.allocator);
+        defer db.deinit();
+        var ctx = Context{ .scan = scan };
+        var receipts: [3]ParallelExecutor.Receipt = undefined;
+        const stats = try ParallelExecutor.run(
+            std.testing.allocator,
+            std.testing.io,
+            2,
+            &db,
+            @splat(0xc0),
+            &receipts,
+            &ctx,
+        );
+        defer for (&receipts) |*result| result.deinit(std.testing.allocator);
+        try std.testing.expect(stats.reexecutions > 0);
+        try std.testing.expectEqual(@as(usize, 1), receipts[1].logs.len);
+        try std.testing.expectEqualSlices(u256, &.{1}, receipts[1].logs[0].topics);
+        try std.testing.expectEqualStrings("canonical", receipts[1].logs[0].data);
+        try std.testing.expect(receipts[2].success);
+        try std.testing.expectEqual(@as(u64, 42), receipts[2].gas_used);
+        try std.testing.expectEqual(@as(u256, 0), try db.get_storage(@splat(0xa1), 1));
+        try std.testing.expectEqual(@as(u256, 42), try db.get_storage(@splat(0xa1), 2));
+    }
 }
 
 test "Block-STM snapshot rollback restores slot, code, transient and beneficiary state" {

@@ -126,18 +126,21 @@ The standalone C header is [`sdks/c/include/evmc_guillotine.h`](https://github.c
 
 ## 3. C ABI v4: External State, Execution Tiers, and Parallel Blocks
 
-Embed Guillotine in C, Go, Rust, Python, or Swift against external state (RPC forks, LevelDB, MDBX) using `GuillotineHostVTable` and `guillotine_evm_create_with_host`:
+Embed Guillotine in C, Go, Rust, Python, or Swift against external state (RPC forks, LevelDB, MDBX) with the versioned host constructor.
 
 ```c
 #include "guillotine.h"
 
-GuillotineHostVTable vt = {
-    .get_account = my_get_account,
-    .get_storage = my_get_storage,
-    .get_code    = my_get_code,
+GuillotineHostVTableV2 vt = {
+    .base = {
+        .get_account = my_get_account,
+        .get_storage = my_get_storage,
+        .get_code    = my_get_code,
+    },
+    .has_storage = my_has_storage,
 };
 
-EvmHandle *evm = guillotine_evm_create_with_host(&block_info, &vt, my_ctx);
+EvmHandle *evm = guillotine_evm_create_with_host_v2(&block_info, &vt, my_ctx);
 EvmResult *res = guillotine_execute_tx(evm, &tx_params);
 /* Inspect committed deltas with guillotine_dump_state(evm) or guillotine_get_storage(...) */
 guillotine_free_result(res);
@@ -145,6 +148,23 @@ guillotine_evm_destroy(evm);
 ```
 
 `CallbackHostDb` caches lazily fetched accounts, bytecode, and storage slots in an internal overlay so nested call reverts and `guillotine_simulate` never leak reverted writes back to the host.
+
+Keep the host state stable for the handle's lifetime. Set `exists` for every existing
+account, including an account with only storage. A balance read can cache metadata
+without loading code. The first full account read queries the bytecode length and
+requires the copy to return exactly that length. A mismatch fails the read and
+allows a retry on the same handle.
+
+For CREATE and CREATE2, `has_storage` must set `*out` to indicate whether any
+nonzero host slot remains after excluding the supplied big-endian keys. These
+keys have local zero values. The array is borrowed only during the call and is
+NULL for zero keys. Return false on a read failure. Account clears suppress the
+host query until rollback.
+
+The original `guillotine_evm_create_with_host` keeps its three-pointer table.
+With a storage callback, it can certify an empty destination when `get_account`
+reports absence. If the account exists and available data cannot settle a
+collision, the legacy handle reports a host failure. Use V2 for that case.
 
 C ABI v3 and v4 add backwards-compatible setters for EIP-4844 blobs, ancestor `BLOCKHASH`es, EIP-2930 access lists, EIP-7702 authorization lists, bounded `structLogs` trace limits (`guillotine_set_trace_limits`), execution-tier control (`guillotine_evm_create_with_options`, `guillotine_get_jit_stats`), and deterministic Block-STM parallel blocks (`guillotine_execute_block_parallel`). See [Language bindings](/guides/bindings) for the complete inventory.
 

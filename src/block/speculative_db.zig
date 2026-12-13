@@ -58,8 +58,8 @@ pub const SpeculativeDb = struct {
     wipe_addr: Addr = @splat(0),
     wipe_seen: ?Observed = null,
     root_accounts: std.AutoHashMapUnmanaged(Addr, void) = .empty,
-    /// Accounts whose per-tx `storage_keys` were scanned via `storage_key_writers`.
-    scanned_storage_addrs: std.AutoHashMapUnmanaged(Addr, void) = .empty,
+    /// Freeze the first range observed per address until this incarnation ends.
+    scanned_storage_addrs: std.AutoHashMapUnmanaged(Addr, ?*const mv.StorageWriter) = .empty,
 
     pub fn start(allocator: Allocator, memory: *mv.MVMemory, base: *const Database, tx_idx: u32, coinbase: Addr) Self {
         return .{

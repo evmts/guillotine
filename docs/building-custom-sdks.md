@@ -105,6 +105,7 @@ requirements and the TypeScript API.
 | `guillotine_evm_create_test(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 2. |
 | `guillotine_evm_create_with_fork(const BlockInfoFFI*, uint8_t hardfork_id)` | `EvmHandle*` or NULL | v2. `hardfork_id` is `GUILLOTINE_FORK_SHANGHAI` (15), `CANCUN` (16), `PRAGUE` (17), or `OSAKA` (18). |
 | `guillotine_evm_create_with_host(const BlockInfoFFI*, const GuillotineHostVTable*, void* user_ctx)` | `EvmHandle*` or NULL | v2. Backs the EVM with external host state callbacks (`CallbackHostDb`) and an internal revert-safe overlay. |
+| `guillotine_evm_create_with_host_v2(const BlockInfoFFI*, const GuillotineHostVTableV2*, void* user_ctx)` | `EvmHandle*` or NULL | Extends the original host table with a required storage presence query for CREATE and CREATE2. [Host contract](src/pages/guides/embedding.mdx) |
 | `guillotine_set_block_info(h, const BlockInfoFFI*)` | `bool` | v2. Replaces block context in place without losing warm caches; resets v3 block extensions (`blob_base_fee`, ancestor `block_hashes`). |
 | `guillotine_evm_destroy(EvmHandle*)` | `void` | NULL is a no-op. A destroyed or unknown handle records an error and is ignored. |
 | `guillotine_evm_destroy_tracing(EvmHandle*)` | `void` | Alias of `guillotine_evm_destroy`. |

@@ -1898,8 +1898,9 @@ pub fn Evm(config: EvmConfig) type {
 
         /// EIP-3607: true when `account` cannot originate a transaction because it
         /// has code. A delegated EOA (EIP-7702) can from Prague on; before Prague the
-        /// 23-byte designator is ordinary code.
-        fn senderHasCode(account: Account) bool {
+        /// 23-byte designator is ordinary code. Shared with `tx_runner` so both
+        /// transaction entry points apply the same rule.
+        pub fn senderHasCode(account: Account) bool {
             if (Account.is_code_hash_present(account.code_hash)) return true;
             if (account.delegated_address == null) return false;
             return comptime !config.eips.is_eip_active(7702);
@@ -6653,6 +6654,12 @@ pub fn Evm(config: EvmConfig) type {
         /// Get account balance
         pub fn get_balance(self: *Self, address: primitives.Address) u256 {
             if (config.disable_balance_checks) return 0;
+            if (comptime @hasDecl(Db, "defer_code_on_balance") and Db.defer_code_on_balance) {
+                return self.database.get_balance(address.bytes) catch |err| {
+                    self.failHost(err);
+                    return 0;
+                };
+            }
             const account = if (comptime @hasDecl(Db, "find_account"))
                 self.database.find_account(address.bytes) orelse return 0
             else

@@ -94,6 +94,7 @@ const default_config: evm.EvmConfig = .{};
 const Database = evm.Database;
 const CallbackHostDb = evm.CallbackHostDb;
 const GuillotineHostVTable = evm.GuillotineHostVTable;
+const GuillotineHostVTableV2 = evm.GuillotineHostVTableV2;
 const BlockInfo = evm.BlockInfo;
 const TransactionContext = evm.TransactionContext;
 const Account = evm.Account;
@@ -281,6 +282,8 @@ comptime {
         const pins = .{
             .{ BlockInfoFFI, 104, "prev_randao", 72 },
             .{ CallParams, 136, "salt", 97 },
+            .{ GuillotineHostVTable, 24, "get_code", 16 },
+            .{ GuillotineHostVTableV2, 32, "has_storage", 24 },
             .{ TxParamsFFI, 232, "disable_balance_check", 224 },
             .{ EvmResult, 144, "trace_json_len", 136 },
             .{ AccessListEntryFFI, 40, "storage_keys_len", 32 },
@@ -618,12 +621,12 @@ fn createBox(comptime tag: HandleBox.VariantTag, info: *const BlockInfoFFI) !*Ha
     return box;
 }
 
-fn createHostBox(info: *const BlockInfoFFI, vtable: GuillotineHostVTable, user_ctx: ?*anyopaque) !*HandleBox {
+fn createHostBox(info: *const BlockInfoFFI, vtable: GuillotineHostVTableV2, user_ctx: ?*anyopaque) !*HandleBox {
     const chain_id = std.math.cast(ChainId, info.chain_id) orelse return error.ChainIdOutOfRange;
 
     const db = try ffi_allocator.create(CallbackHostDb);
     errdefer ffi_allocator.destroy(db);
-    db.* = CallbackHostDb.init(ffi_allocator, vtable, user_ctx);
+    db.* = CallbackHostDb.initV2(ffi_allocator, vtable, user_ctx);
     errdefer db.deinit();
 
     const instance = try ffi_allocator.create(HostCallbackEvm);
@@ -673,7 +676,7 @@ fn createBoxOnLargeStack(comptime tag: HandleBox.VariantTag, info: *const BlockI
 
 fn createHostBoxOnLargeStack(
     info: *const BlockInfoFFI,
-    vtable: GuillotineHostVTable,
+    vtable: GuillotineHostVTableV2,
     user_ctx: ?*anyopaque,
 ) !*HandleBox {
     if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm()) {
@@ -681,7 +684,7 @@ fn createHostBoxOnLargeStack(
     }
     const Job = struct {
         info: *const BlockInfoFFI,
-        vtable: GuillotineHostVTable,
+        vtable: GuillotineHostVTableV2,
         user_ctx: ?*anyopaque,
         result: anyerror!*HandleBox = error.CreateDidNotRun,
         fn run(job: *@This()) void {
@@ -875,6 +878,29 @@ export fn guillotine_evm_create_with_host(
         setError("vtable is NULL", .{});
         return null;
     };
+    const options = GuillotineHostVTableV2{ .base = vt.*, .has_storage = null };
+    const box = createHostBoxOnLargeStack(info, options, user_ctx) catch |err| return reportCreateError(info, err);
+    return registerBox(box);
+}
+
+/// External state with an authoritative EIP-7610 storage-presence query.
+export fn guillotine_evm_create_with_host_v2(
+    block_info: ?*const BlockInfoFFI,
+    vtable: ?*const GuillotineHostVTableV2,
+    user_ctx: ?*anyopaque,
+) ?*EvmHandle {
+    const info = block_info orelse {
+        setError("block_info is NULL", .{});
+        return null;
+    };
+    const vt = vtable orelse {
+        setError("vtable is NULL", .{});
+        return null;
+    };
+    if (vt.has_storage == null) {
+        setError("host v2 requires has_storage", .{});
+        return null;
+    }
     const box = createHostBoxOnLargeStack(info, vt.*, user_ctx) catch |err| return reportCreateError(info, err);
     return registerBox(box);
 }

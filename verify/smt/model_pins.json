@@ -16,7 +16,7 @@
   "lib/voltaire/src/precompiles/root.zig::isPrecompile": "ed2bc8007fa93ca8",
   "lib/voltaire/src/precompiles/root.zig::lastContiguousPrecompile": "94e69e0cbd67a996",
   "src/block/mv_memory.zig::note": "3e354077a92bbedb",
-  "src/block/mv_memory.zig::reset": "6d9bc28678d27342",
+  "src/block/mv_memory.zig::reset": "14de20d8a8c458bf",
   "src/block/scheduler.zig::markDirty": "9190ae237a710069",
   "src/block/speculative_db.zig::begin_ephemeral_view": "d7e61452498bf983",
   "src/block/speculative_db.zig::clear_transient_storage": "7fdfc31331557b58",

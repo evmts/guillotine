@@ -224,8 +224,12 @@ static void test_host_vtable(void) {
 
     uint8_t target[20] = {0};
     target[19] = 0x55;
+    uint8_t balance[32] = {0};
+    for (unsigned i = 0; i < 32; ++i) assert(guillotine_get_balance(evm, target, balance));
+    assert(u256_tail_u64(balance) == 5000 && host.code_calls == 0 && host.account_calls == 1);
     uint64_t nonce = 0;
     assert(guillotine_get_nonce(evm, target, &nonce));
+    assert(host.code_calls == 2 && host.account_calls == 1);
     assert(nonce == 3);
 
     CallParams p;
@@ -246,6 +250,108 @@ static void test_host_vtable(void) {
 
     guillotine_evm_destroy(evm);
     puts("ok: guillotine_evm_create_with_host lazily loads and caches external state");
+}
+
+/* CREATE from the zero address at nonce zero. */
+static const uint8_t destination[20] = {
+    0xbd, 0x77, 0x04, 0x16, 0xa3, 0x34, 0x5f, 0x91, 0xe4, 0xb3,
+    0x45, 0x76, 0xcb, 0x80, 0x4a, 0x57, 0x6f, 0xa4, 0x8e, 0xb1,
+};
+
+static bool collision_account(void *ctx, const uint8_t address[20], GuillotineHostAccount *out) {
+    (void)ctx;
+    memset(out, 0, sizeof *out);
+    out->exists = memcmp(address, destination, 20) == 0;
+    return true;
+}
+
+static bool collision_slot(void *ctx, const uint8_t address[20], const uint8_t key[32], uint8_t out[32]) {
+    (void)ctx;
+    u256_from_u64(out, !memcmp(address, destination, 20) && u256_tail_u64(key) == 42 ? 7 : 0);
+    return true;
+}
+
+static bool collision_presence(void *ctx, const uint8_t address[20], const uint8_t (*keys)[32],
+                               size_t count, bool *out) {
+    if (*(bool *)ctx) return false;
+    *out = !memcmp(address, destination, 20);
+    for (size_t i = 0; i < count; ++i) {
+        if (u256_tail_u64(keys[i]) == 42) *out = false;
+    }
+    return true;
+}
+
+static void test_host_create_collision(void) {
+    BlockInfoFFI block = make_block(10, 0);
+    GuillotineHostVTableV2 vt = {
+        .base = { .get_account = collision_account, .get_storage = collision_slot },
+    };
+    bool fail = true;
+    assert(!guillotine_evm_create_with_host_v2(&block, &vt, &fail));
+    vt.has_storage = collision_presence;
+    TxParamsFFI tx = { .has_nonce = true, .gas_limit = 100000 };
+    uint8_t key[32] = {0}, value[32] = {0};
+    key[31] = 42;
+    for (int warm = 0; warm < 2; ++warm) {
+        EvmHandle *evm = guillotine_evm_create_with_host_v2(&block, &vt, &fail);
+        assert(evm);
+        uint64_t nonce = 0;
+        if (warm) {
+            assert(guillotine_get_storage(evm, destination, key, value));
+            assert(u256_tail_u64(value) == 7);
+        } else {
+            assert(!guillotine_execute_tx(evm, &tx));
+            assert(guillotine_get_nonce(evm, tx.from, &nonce) && nonce == 0);
+            fail = false;
+        }
+        EvmResult *sim = guillotine_simulate_tx(evm, &tx);
+        assert(sim && !sim->success && sim->gas_left == 0 && sim->output_len == 0);
+        guillotine_free_result(sim);
+        assert(guillotine_get_nonce(evm, tx.from, &nonce) && nonce == 0);
+        EvmResult *res = guillotine_execute_tx(evm, &tx);
+        assert(res && !res->success && res->gas_left == 0 && res->output_len == 0);
+        guillotine_free_result(res);
+        assert(guillotine_get_nonce(evm, tx.from, &nonce) && nonce == 1);
+        assert(guillotine_get_nonce(evm, destination, &nonce) && nonce == 0);
+        assert(guillotine_get_storage(evm, destination, key, value) && u256_tail_u64(value) == 7);
+        guillotine_evm_destroy(evm);
+    }
+    puts("ok: callback CREATE checks unseen storage, preserves state, and propagates host failure");
+}
+
+static void test_host_balance_then_extcodehash(void) {
+    BlockInfoFFI block = make_block(10, 0);
+    MockHost host = {0};
+    GuillotineHostVTable vt = { .get_account = mock_get_account, .get_code = mock_get_code };
+    EvmHandle *evm = guillotine_evm_create_with_host(&block, &vt, &host);
+    EvmHandle *local = guillotine_evm_create(&block);
+    assert(evm && local);
+    uint8_t target[20] = {0}, balance[32];
+    target[19] = 0x55;
+    u256_from_u64(balance, 5000);
+    assert(guillotine_set_balance(local, target, balance));
+    assert(guillotine_set_code(local, target, HOST_INC_CODE, sizeof HOST_INC_CODE));
+    CallParams p = { .gas = 100000 };
+    p.caller[19] = 0x30;
+    p.to[19] = 0x60;
+    /* BALANCE or EXTCODEHASH of 0x55, returned as a word. */
+    uint8_t code[] = {0x60, 0x55, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+    for (int hash = 0; hash < 2; ++hash) {
+        if (hash) code[2] = 0x3f;
+        assert(guillotine_set_code(evm, p.to, code, sizeof code));
+        assert(guillotine_set_code(local, p.to, code, sizeof code));
+        EvmResult *actual = guillotine_call(evm, &p);
+        EvmResult *expected = guillotine_call(local, &p);
+        assert(actual && actual->success && expected && expected->success);
+        assert(actual->gas_left == expected->gas_left && actual->output_len == 32 && expected->output_len == 32);
+        assert(!memcmp(actual->output, expected->output, 32));
+        assert(host.code_calls == (hash ? 2 : 0));
+        guillotine_free_result(actual);
+        guillotine_free_result(expected);
+    }
+    guillotine_evm_destroy(local);
+    guillotine_evm_destroy(evm);
+    puts("ok: callback BALANCE defers bytecode and EXTCODEHASH matches the local database");
 }
 
 static void test_execute_tx(void) {
@@ -428,6 +534,8 @@ int main(void) {
     test_hardfork_selection();
     test_call_tracer();
     test_host_vtable();
+    test_host_create_collision();
+    test_host_balance_then_extcodehash();
     test_execute_tx();
     test_v3_setters_and_host_error();
     guillotine_cleanup();

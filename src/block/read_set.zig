@@ -47,29 +47,21 @@ pub fn validate(db: *SpeculativeDb) !Verdict {
                 }
             }
         }
-        if (db.scanned_storage_addrs.count() > 0 and db.tx_idx > 0) {
-            const end_word: usize = (db.tx_idx - 1) / 64;
-            var addr_it = db.scanned_storage_addrs.keyIterator();
-            while (addr_it.next()) |addr_ptr| {
-                var word_idx: usize = 0;
-                while (word_idx <= end_word) : (word_idx += 1) {
-                    var bits = db.memory.storage_key_writers[word_idx].load(.seq_cst);
-                    if (word_idx == end_word and (db.tx_idx % 64) != 0) {
-                        bits &= (@as(u64, 1) << @intCast(db.tx_idx % 64)) - 1;
-                    }
-                    while (bits != 0) {
-                        const bit: u6 = @intCast(@ctz(bits));
-                        bits &= bits - 1;
-                        const i: u32 = @intCast(word_idx * 64 + bit);
-                        const key: mv.Key = .{ .storage_keys = .{ .addr = addr_ptr.*, .tx_idx = i } };
-                        if (db.reads.contains(key)) continue;
-                        switch (db.memory.read(key, db.tx_idx)) {
-                            .base => {},
-                            .estimate => |version| verdict = .{ .pending = version.tx_idx },
-                            .value => return .invalid,
-                        }
-                    }
-                }
+    }
+    // Existing ranges (including withdrawn histories) validate through their
+    // individual observations above. Only new list entries can be phantoms.
+    var scans = db.scanned_storage_addrs.iterator();
+    while (scans.next()) |scan| {
+        const addr = scan.key_ptr.*;
+        var head = db.memory.storageWriters(addr);
+        while (head) |writer| : (head = writer.previous) {
+            if (writer == scan.value_ptr.*) break;
+            if (writer.tx_idx >= db.tx_idx) continue;
+            const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = writer.tx_idx } };
+            switch (db.memory.read(key, db.tx_idx)) {
+                .base => {},
+                .estimate => |version| verdict = .{ .pending = version.tx_idx },
+                .value => return .invalid,
             }
         }
     }

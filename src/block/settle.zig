@@ -83,51 +83,42 @@ pub fn apply(self: *const SpeculativeDb, base: *Database) !void {
     }
 }
 
-fn collectSlots(db: *SpeculativeDb, allocator: Allocator, addr: Addr, slots: *std.ArrayList(u256)) Error!void {
-    return collectSlotsInner(db, allocator, addr, slots) catch |err| {
-        db.note(err);
-        return err;
-    };
+/// Root materialization needs every key. A collision check can stop at the
+/// first nonzero witness because get_storage records its version and wipe.
+fn visitSlot(db: *SpeculativeDb, addr: Addr, slot: u256, collect: ?*std.ArrayList(u256)) Error!bool {
+    if (collect) |slots| {
+        try slots.append(db.allocator, slot);
+        return false;
+    }
+    return try db.get_storage(addr, slot) != 0;
 }
 
-fn collectSlotsInner(db: *SpeculativeDb, allocator: Allocator, addr: Addr, slots: *std.ArrayList(u256)) Error!void {
-    var base_it = db.base.storage.accountIterator(addr);
-    while (base_it.next()) |slot| try slots.append(allocator, slot.key);
+fn scanSlots(db: *SpeculativeDb, addr: Addr, collect: ?*std.ArrayList(u256)) Error!bool {
+    var local = db.overlay.slotIterator(addr);
+    while (local.next()) |slot| if (try visitSlot(db, addr, slot, collect)) return true;
+    if (collect == null and db.overlay.wipe(addr) != null) return false;
+
+    var base = db.base.storage.accountIterator(addr);
+    while (base.next()) |slot| if (try visitSlot(db, addr, slot.key, collect)) return true;
     if (db.base.overlay_active) {
-        var ov_it = db.base.overlay_storage.accountIterator(addr);
-        while (ov_it.next()) |slot| try slots.append(allocator, slot.key);
+        var overlay = db.base.overlay_storage.accountIterator(addr);
+        while (overlay.next()) |slot| if (try visitSlot(db, addr, slot.key, collect)) return true;
     }
-    if (db.tx_idx > 0) {
-        if (db.tx_idx / 64 < db.memory.stride) {
-            try db.scanned_storage_addrs.put(db.allocator, addr, {});
-            db.memory.note(mv.storage_keys_scan, db.tx_idx);
-            var word_idx: usize = 0;
-            const end_word: usize = (db.tx_idx - 1) / 64;
-            while (word_idx <= end_word) : (word_idx += 1) {
-                var bits = db.memory.storage_key_writers[word_idx].load(.seq_cst);
-                if (word_idx == end_word and (db.tx_idx % 64) != 0) {
-                    bits &= (@as(u64, 1) << @intCast(db.tx_idx % 64)) - 1;
-                }
-                while (bits != 0) {
-                    const bit: u6 = @intCast(@ctz(bits));
-                    bits &= bits - 1;
-                    const i: u32 = @intCast(word_idx * 64 + bit);
-                    const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };
-                    if ((try db.observe(key)).value) |v| try slots.appendSlice(allocator, v.storage_keys);
-                }
-            }
-        } else {
-            var i: u32 = 0;
-            while (i < db.tx_idx) : (i += 1) {
-                const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = i } };
-                if ((try db.observe(key)).value) |v| try slots.appendSlice(allocator, v.storage_keys);
-            }
-        }
+    if (db.tx_idx == 0) return false;
+    const range = try db.scanned_storage_addrs.getOrPut(db.allocator, addr);
+    if (!range.found_existing) {
+        // Subscribe before sampling, even when no writer exists yet.
+        db.memory.note(mv.storageScanHash(addr), db.tx_idx);
+        range.value_ptr.* = db.memory.storageWriters(addr);
     }
-    for (db.overlay.writes.items) |w| {
-        if (w.key == .storage and std.mem.eql(u8, &w.key.storage.addr, &addr))
-            try slots.append(allocator, w.key.storage.slot);
+    var head = range.value_ptr.*;
+    while (head) |writer| : (head = writer.previous) {
+        if (writer.tx_idx >= db.tx_idx) continue;
+        const key: mv.Key = .{ .storage_keys = .{ .addr = addr, .tx_idx = writer.tx_idx } };
+        const value = (try db.observe(key)).value orelse continue;
+        for (value.storage_keys) |slot| if (try visitSlot(db, addr, slot, collect)) return true;
     }
+    return false;
 }
 
 pub fn hasStorage(db: *SpeculativeDb, addr: Addr) Error!bool {
@@ -135,11 +126,10 @@ pub fn hasStorage(db: *SpeculativeDb, addr: Addr) Error!bool {
         if (!std.mem.eql(u8, &account.storage_root, &@as(Hash, @splat(0))) and
             !std.mem.eql(u8, &account.storage_root, &@import("voltaire").EMPTY_TRIE_ROOT)) return true;
     }
-    var slots: std.ArrayList(u256) = .empty;
-    defer slots.deinit(db.allocator);
-    try collectSlots(db, db.allocator, addr, &slots);
-    for (slots.items) |slot| if (try db.get_storage(addr, slot) != 0) return true;
-    return false;
+    return scanSlots(db, addr, null) catch |err| {
+        db.note(err);
+        return err;
+    };
 }
 
 /// Materialize the visible view only for hosts explicitly requesting a trie root.
@@ -183,7 +173,7 @@ fn stateRootInner(db: *SpeculativeDb) Error!Hash {
         const account = (try db.get_account(addr)) orelse continue;
         try state.set_account(addr, account);
         slots.clearRetainingCapacity();
-        try collectSlots(db, db.allocator, addr, &slots);
+        _ = try scanSlots(db, addr, &slots);
         for (slots.items) |slot| try state.set_storage(addr, slot, try db.get_storage(addr, slot));
     }
     db.scanned_accounts = true;
@@ -252,7 +242,7 @@ test "Block-STM stateRoot catches phantom lower publication of locally written a
     try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
 }
 
-test "Block-STM sparse storage_key_writers invalidates higher hasStorage reader on late slot write" {
+test "Block-STM address range invalidates higher hasStorage reader on late slot write" {
     const a = std.testing.allocator;
     const addr: Addr = @splat(0x74);
     var base = Database.init(a);
@@ -273,4 +263,112 @@ test "Block-STM sparse storage_key_writers invalidates higher hasStorage reader 
     try writer.publish(66, 0, null, &affected);
     try std.testing.expect((affected[72 / 64] & (@as(u64, 1) << @intCast(72 % 64))) != 0);
     try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+}
+
+test "Block-STM fresh CREATE observes no unrelated writer ranges, even after a retry" {
+    const a = std.testing.allocator;
+    const addr: Addr = @splat(0xfa);
+    var base = Database.init(a);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(a);
+    defer memory.deinit();
+    try memory.reset(128);
+
+    var writer = SpeculativeDb.start(a, &memory, &base, 0, @splat(0));
+    defer writer.deinit();
+    var affected: [2]u64 = @splat(0);
+    for (0..64) |i| {
+        writer.reset(&memory, &base, @intCast(i), @splat(0));
+        try writer.set_storage(@splat(0xaa), i, 7);
+        try writer.publish(@intCast(i), 0, null, &affected);
+    }
+    var reader = SpeculativeDb.start(a, &memory, &base, 72, @splat(0));
+    defer reader.deinit();
+    try std.testing.expect(!try reader.has_storage(addr));
+    try std.testing.expectEqual(1, reader.reads.count()); // Only the destination account.
+    try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+
+    // A new writer for a previously absent destination cannot hide behind
+    // a second scan in the same incarnation.
+    writer.reset(&memory, &base, 65, @splat(0));
+    try writer.set_storage(addr, 9, 11);
+    try writer.publish(65, 0, null, &affected);
+    _ = try reader.has_storage(addr);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+    reader.reset(&memory, &base, 72, @splat(0));
+    try std.testing.expect(try reader.has_storage(addr));
+    writer.markEstimate();
+    try std.testing.expectEqual(@as(u32, 65), (try reader.validate()).pending);
+    var retry = SpeculativeDb.start(a, &memory, &base, 65, @splat(0));
+    defer retry.deinit();
+    try retry.publish(65, 1, &writer, &affected);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+    reader.reset(&memory, &base, 72, @splat(0));
+    try std.testing.expect(!try reader.has_storage(addr));
+
+    // A withdrawn history can be republished under a new incarnation.
+    writer.reset(&memory, &base, 65, @splat(0));
+    try writer.set_storage(addr, 10, 12);
+    try writer.publish(65, 2, &retry, &affected);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+    reader.reset(&memory, &base, 72, @splat(0));
+    try std.testing.expect(try reader.has_storage(addr));
+    retry.reset(&memory, &base, 66, @splat(0));
+    try retry.clear_account_storage(addr);
+    try retry.publish(66, 0, null, &affected);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+    reader.reset(&memory, &base, 72, @splat(0));
+    try std.testing.expect(!try reader.has_storage(addr));
+
+    try memory.reset(128);
+    reader.reset(&memory, &base, 72, @splat(0));
+    try std.testing.expect(!try reader.has_storage(addr));
+    try std.testing.expectEqual(1, reader.reads.count());
+}
+
+test "Block-STM storage presence matches serial after randomized writes, wipes and rollback" {
+    const a = std.testing.allocator;
+    var base = Database.init(a);
+    defer base.deinit();
+    var serial = Database.init(a);
+    defer serial.deinit();
+    var memory = mv.MVMemory.init(a);
+    defer memory.deinit();
+    try memory.reset(64);
+    var random = std.Random.DefaultPrng.init(0x52a4_2026);
+    const rnd = random.random();
+    for (0..48) |i| {
+        var tx = SpeculativeDb.start(a, &memory, &base, @intCast(i), @splat(0));
+        defer tx.deinit();
+        const mark = try tx.create_snapshot();
+        const depth = serial.snapshot_depth();
+        _ = try serial.create_snapshot();
+        for (0..8) |_| {
+            const addr: Addr = @splat(rnd.int(u2) + @as(u8, 1));
+            const slot = rnd.int(u2);
+            const value = rnd.int(u2);
+            if (rnd.int(u2) == 0) {
+                try tx.clear_account_storage(addr);
+                try serial.clear_account_storage(addr);
+            } else {
+                try tx.set_storage(addr, slot, value);
+                try serial.set_storage(addr, slot, value);
+            }
+            try std.testing.expectEqual(try serial.has_storage(addr), try tx.has_storage(addr));
+        }
+        if (rnd.boolean()) {
+            try tx.revert_to_snapshot(mark);
+            serial.revert_to_depth(depth);
+        } else {
+            try tx.commit_snapshot(mark);
+            serial.commit_to_depth(depth);
+        }
+        for (1..5) |n| {
+            const addr: Addr = @splat(@intCast(n));
+            try std.testing.expectEqual(try serial.has_storage(addr), try tx.has_storage(addr));
+        }
+        try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try tx.validate());
+        var affected = [_]u64{0};
+        try tx.publish(@intCast(i), 0, null, &affected);
+    }
 }

@@ -120,6 +120,16 @@ pub const BLOB_BASE_COST: u64 = 8192;
 pub const GAS_PER_BLOB: u64 = 131072;
 
 // ============================================================================
+// EIP-7594 (Osaka): PeerDAS per-transaction blob cap
+// Source: https://eips.ethereum.org/EIPS/eip-7594 (execution-specs Osaka `BLOB_COUNT_LIMIT`)
+// ============================================================================
+
+/// Maximum blobs in one transaction while EIP-7594 is active. This cap is
+/// independent of the block blob schedule: a BPO fork that raises the block
+/// maximum does not raise it.
+pub const MAX_BLOBS_PER_TX: usize = 6;
+
+// ============================================================================
 // EIP-7892 (Osaka): blob parameter only (BPO) forks and the blob schedule
 // ============================================================================
 
@@ -805,6 +815,9 @@ pub const Eips = struct {
 
         const max_blobs = self.max_blob_gas() / primitives.Blob.BLOB_GAS_PER_BLOB;
         if (blob_versioned_hashes.len > max_blobs) return BlobValidationError.TooManyBlobs;
+        if (self.is_eip_active(7594) and blob_versioned_hashes.len > MAX_BLOBS_PER_TX) {
+            return BlobValidationError.TooManyBlobs;
+        }
         if (max_fee_per_blob_gas < current_blob_base_fee) return BlobValidationError.MaxFeePerBlobGasTooLow;
 
         for (blob_versioned_hashes) |hash| {
@@ -2155,6 +2168,58 @@ test "EIP-7934 RLP block size limit" {
     try validateRlpBlockSize(.OSAKA, MAX_RLP_BLOCK_SIZE);
     try std.testing.expectError(error.RlpBlockSizeExceedsLimit, validateRlpBlockSize(.OSAKA, MAX_RLP_BLOCK_SIZE + 1));
     try validateRlpBlockSize(.PRAGUE, MAX_RLP_BLOCK_SIZE + 1);
+}
+
+test "EIP-7594 caps blobs per transaction at 6 from Osaka independently of the blob schedule" {
+    const to = primitives.Address.fromU256(0x2222);
+    const hash = [_]u8{primitives.Blob.BLOB_COMMITMENT_VERSION_KZG} ++ @as([31]u8, @splat(0x44));
+    const hashes: [22][32]u8 = @splat(hash);
+    try std.testing.expectEqual(@as(usize, 6), MAX_BLOBS_PER_TX);
+
+    // Prague (before the boundary): only the 9-blob block maximum applies.
+    const prague = Eips{ .hardfork = .PRAGUE };
+    try prague.validate_blob_gas(true, hashes[0..9], 1, 1, to);
+    try std.testing.expectError(error.TooManyBlobs, prague.validate_blob_gas(true, hashes[0..10], 1, 1, to));
+    // Cancun keeps its 6-blob block maximum.
+    const cancun = Eips{ .hardfork = .CANCUN };
+    try cancun.validate_blob_gas(true, hashes[0..6], 1, 1, to);
+    try std.testing.expectError(error.TooManyBlobs, cancun.validate_blob_gas(true, hashes[0..7], 1, 1, to));
+
+    // Osaka and later: 6 is valid, 7 is not, although the block maximum is 9.
+    for ([_]Hardfork{ .OSAKA, .AMSTERDAM, .BOGOTA }) |fork| {
+        const eips = Eips{ .hardfork = fork };
+        try std.testing.expect(eips.max_blob_gas() / GAS_PER_BLOB > MAX_BLOBS_PER_TX);
+        try eips.validate_blob_gas(true, hashes[0..6], 1, 1, to);
+        try std.testing.expectError(error.TooManyBlobs, eips.validate_blob_gas(true, hashes[0..7], 1, 1, to));
+    }
+
+    // BPO1 (15) and BPO2 (21) raise the block maximum but not the per-transaction cap.
+    for ([_]BlobScheduleParams{ BlobScheduleParams.BPO1, BlobScheduleParams.BPO2 }) |schedule| {
+        const bpo = Eips{ .hardfork = .OSAKA, .blob_schedule_override = schedule };
+        try bpo.validate_blob_gas(true, hashes[0..6], 1, 1, to);
+        try std.testing.expectError(error.TooManyBlobs, bpo.validate_blob_gas(true, hashes[0..7], 1, 1, to));
+        const block_max: usize = @intCast(schedule.max);
+        try std.testing.expectError(error.TooManyBlobs, bpo.validate_blob_gas(true, hashes[0..block_max], 1, 1, to));
+    }
+    // The block schedule is still enforced when it is below the per-transaction cap.
+    const small = BlobScheduleParams{ .target = 1, .max = 2, .base_fee_update_fraction = 3338477 };
+    const osaka_small = Eips{ .hardfork = .OSAKA, .blob_schedule_override = small };
+    try osaka_small.validate_blob_gas(true, hashes[0..2], 1, 1, to);
+    try std.testing.expectError(error.TooManyBlobs, osaka_small.validate_blob_gas(true, hashes[0..3], 1, 1, to));
+
+    // EIP overrides: disabling 7594 on Osaka restores the schedule-only rule (9 blobs),
+    // enabling it on Prague applies the cap early.
+    const osaka_off = Eips{ .hardfork = .OSAKA, .overrides = &.{.{ .eip = 7594, .enabled = false }} };
+    try osaka_off.validate_blob_gas(true, hashes[0..9], 1, 1, to);
+    try std.testing.expectError(error.TooManyBlobs, osaka_off.validate_blob_gas(true, hashes[0..10], 1, 1, to));
+    const prague_on = Eips{ .hardfork = .PRAGUE, .overrides = &.{.{ .eip = 7594, .enabled = true }} };
+    try prague_on.validate_blob_gas(true, hashes[0..6], 1, 1, to);
+    try std.testing.expectError(error.TooManyBlobs, prague_on.validate_blob_gas(true, hashes[0..7], 1, 1, to));
+
+    // Count checks precede fee and hash checks, and non-blob transactions are untouched.
+    const osaka = Eips{ .hardfork = .OSAKA };
+    try std.testing.expectError(error.TooManyBlobs, osaka.validate_blob_gas(true, hashes[0..7], 1, 2, to));
+    try osaka.validate_blob_gas(false, hashes[0..7], 0, 1, null);
 }
 
 test "EIP-7892 blob schedule values and lookups" {

@@ -203,6 +203,7 @@ typedef struct StateDumpFFI {
 typedef struct GuillotineHostAccount {
     uint8_t balance[32];
     uint64_t nonce;
+    /* True for every existing account, even with only storage. */
     bool exists;
 } GuillotineHostAccount;
 
@@ -211,6 +212,18 @@ typedef struct GuillotineHostVTable {
     bool (*get_storage)(void *ctx, const uint8_t address[20], const uint8_t key[32], uint8_t value_out[32]);
     size_t (*get_code)(void *ctx, const uint8_t address[20], uint8_t *buf, size_t buf_len);
 } GuillotineHostVTable;
+
+/* get_code must return exactly the queried size when copying. The legacy
+ * constructor cannot prove storage empty for an existing account when
+ * get_storage is supplied. Use V2 for complete CREATE/CREATE2 checks. */
+typedef struct GuillotineHostVTableV2 {
+    GuillotineHostVTable base;
+    /* Required. Set *out when any nonzero host slot remains after excluding
+     * count big-endian keys shadowed by local zeros. excluded is NULL when
+     * count == 0 and borrowed for this call only. Return false on I/O error. */
+    bool (*has_storage)(void *ctx, const uint8_t address[20], const uint8_t (*excluded)[32],
+                        size_t count, bool *out);
+} GuillotineHostVTableV2;
 
 typedef struct TxParamsFFI {
     uint8_t tx_type;
@@ -349,6 +362,7 @@ StateDumpFFI * guillotine_dump_state_test(EvmHandle * handle);
 EvmHandle * guillotine_evm_create_call_tracer(const BlockInfoFFI * block_info_ptr);
 EvmHandle * guillotine_evm_create_with_fork(const BlockInfoFFI * block_info_ptr, uint8_t hardfork_id);
 EvmHandle * guillotine_evm_create_with_host(const BlockInfoFFI * block_info_ptr, const GuillotineHostVTable * vtable, void * user_ctx);
+EvmHandle * guillotine_evm_create_with_host_v2(const BlockInfoFFI * block_info_ptr, const GuillotineHostVTableV2 * vtable, void * user_ctx);
 /* Replace the block context. Also resets the v3 block extensions: the blob
  * base fee becomes 0 and the ancestor block hashes are cleared. Set them again
  * for the new block. Transaction extensions (blob hashes, blob fee cap, access

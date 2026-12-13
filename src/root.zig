@@ -56,6 +56,7 @@ pub const callback_host_db = @import("callback_host_db.zig");
 pub const CallbackHostDb = callback_host_db.CallbackHostDb;
 pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
 pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
+pub const GuillotineHostVTableV2 = callback_host_db.GuillotineHostVTableV2;
 pub const layer2 = @import("layer2/mod.zig");
 pub const chains = @import("chains/mod.zig");
 pub const verified_evm = @import("core/verified_evm.zig");

@@ -308,10 +308,9 @@ fn executeTxInternal(
     vm.resetForTx();
     const db = vm.database;
     var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
-    // EIP-3607: reject transactions from accounts with deployed non-delegated code.
-    if (Account.is_code_hash_present(sender.code_hash) and sender.delegated_address == null) {
-        return error.SenderHasCode;
-    }
+    // EIP-3607: reject transactions from accounts with code. A delegated EOA
+    // may send only while EIP-7702 is active (same rule as `Evm.call`).
+    if (EvmType.senderHasCode(sender)) return error.SenderHasCode;
     if (tx.nonce) |expected| {
         if (sender.nonce != expected) return error.NonceMismatch;
     }
@@ -1751,4 +1750,190 @@ test "tx_runner fails closed on system calls, enforces envelope rules, and block
         .gas_limit = 25_000,
         .gas_price = 10,
     }, 2));
+}
+
+test "tx_runner EIP-3607 matches Evm.senderHasCode for normalized EIP-7702 senders across the Prague boundary" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+
+    const alice = Address.fromU256(0x1111);
+    const bob = Address.fromU256(0x2222);
+    const contract = Address.fromU256(0x3333);
+    const delegate = Address.fromU256(0xde1e);
+    const no_7702 = [_]eips_mod.EipOverride{.{ .eip = 7702, .enabled = false }};
+    // (EVM type, whether a delegated EOA may send)
+    const cases = .{
+        .{ Evm(.{ .eips = .{ .hardfork = .CANCUN } }), false },
+        .{ Evm(.{ .eips = .{ .hardfork = .PRAGUE } }), true },
+        .{ Evm(.{ .eips = .{ .hardfork = .OSAKA } }), true },
+        .{ Evm(.{ .eips = .{ .hardfork = .PRAGUE, .overrides = &no_7702 } }), false },
+    };
+    inline for (cases) |case| {
+        const ForkEvm = case[0];
+        const allowed: bool = case[1];
+        var db = Database.init(allocator);
+        defer db.deinit();
+        // Normalized delegated EOA: no code hash, delegated_address set.
+        try db.set_account(alice.bytes, .{
+            .balance = 1_000_000_000,
+            .nonce = 4,
+            .code_hash = @splat(0),
+            .storage_root = primitives.EMPTY_TRIE_ROOT,
+            .delegated_address = delegate,
+        });
+        try db.set_account(contract.bytes, .{
+            .balance = 1_000_000_000,
+            .nonce = 1,
+            .code_hash = try db.set_code(&[_]u8{0x00}),
+            .storage_root = primitives.EMPTY_TRIE_ROOT,
+        });
+        const stored = (try db.get_account(alice.bytes)).?;
+        try testing.expectEqual(@as(?Address, delegate), stored.delegated_address);
+        try testing.expect(!Account.is_code_hash_present(stored.code_hash));
+        // tx_runner and Evm.call share one rule.
+        try testing.expectEqual(!allowed, ForkEvm.senderHasCode(stored));
+        try testing.expect(ForkEvm.senderHasCode((try db.get_account(contract.bytes)).?));
+
+        const block_info = BlockInfo{
+            .chain_id = 1,
+            .number = 100,
+            .timestamp = 1_800_000_000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = Address.fromU256(0x9999),
+            .base_fee = 10,
+            .prev_randao = @splat(0),
+            .blob_base_fee = 2,
+        };
+        const tx_ctx = TransactionContext{ .gas_limit = 30_000_000, .coinbase = block_info.coinbase, .chain_id = 1 };
+        var vm = try ForkEvm.init(allocator, &db, block_info, tx_ctx, 0, alice);
+        defer vm.deinit();
+
+        // Contract code is rejected on every fork, and state is untouched.
+        try testing.expectError(error.SenderHasCode, executeTx(ForkEvm, allocator, &vm, .{
+            .tx_type = 2,
+            .from = contract,
+            .to = bob,
+            .nonce = 1,
+            .value = 1,
+            .gas_limit = 21_000,
+            .max_fee_per_gas = 20,
+        }));
+        try testing.expectEqual(@as(u256, 1_000_000_000), (try db.get_account(contract.bytes)).?.balance);
+
+        const tx = Transaction{
+            .tx_type = 2,
+            .from = alice,
+            .to = bob,
+            .nonce = 4,
+            .value = 5_000,
+            .gas_limit = 21_000,
+            .max_fee_per_gas = 20,
+            .max_priority_fee_per_gas = 2,
+        };
+        if (allowed) {
+            var result = try executeTx(ForkEvm, allocator, &vm, tx);
+            defer result.deinit(allocator);
+            try testing.expect(result.success);
+            try testing.expectEqual(@as(u64, 21_000), result.gas_used);
+            try testing.expectEqual(@as(usize, 0), result.output.len);
+            const after = (try db.get_account(alice.bytes)).?;
+            try testing.expectEqual(@as(u64, 5), after.nonce);
+            try testing.expectEqual(@as(u256, 1_000_000_000 - 5_000 - 21_000 * 12), after.balance);
+            try testing.expectEqual(@as(?Address, delegate), after.delegated_address);
+            try testing.expectEqual(@as(u256, 5_000), (try db.get_account(bob.bytes)).?.balance);
+        } else {
+            try testing.expectError(error.SenderHasCode, executeTx(ForkEvm, allocator, &vm, tx));
+            const after = (try db.get_account(alice.bytes)).?;
+            try testing.expectEqual(@as(u64, 4), after.nonce);
+            try testing.expectEqual(@as(u256, 1_000_000_000), after.balance);
+            try testing.expect((try db.get_account(bob.bytes)) == null);
+        }
+    }
+}
+
+test "tx_runner enforces the EIP-7594 six-blob transaction cap from Osaka only" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+
+    const alice = Address.fromU256(0x1111);
+    const bob = Address.fromU256(0x2222);
+    const hashes: [7][32]u8 = @splat([_]u8{0x01} ++ @as([31]u8, @splat(0xab)));
+    // (EVM type, whether a seven-blob transaction is valid)
+    const bpo2 = eips_mod.Eips{ .hardfork = .OSAKA, .blob_schedule_override = eips_mod.BlobScheduleParams.BPO2 };
+    const cases = .{
+        .{ Evm(.{ .eips = .{ .hardfork = .PRAGUE } }), true },
+        .{ Evm(.{ .eips = .{ .hardfork = .OSAKA } }), false },
+        .{ Evm(.{ .eips = bpo2 }), false },
+    };
+    inline for (cases) |case| {
+        const ForkEvm = case[0];
+        const seven_ok: bool = case[1];
+        var db = Database.init(allocator);
+        defer db.deinit();
+        const funds: u256 = 1_000_000_000_000;
+        try db.set_account(alice.bytes, .{
+            .balance = funds,
+            .nonce = 0,
+            .code_hash = @splat(0),
+            .storage_root = primitives.EMPTY_TRIE_ROOT,
+        });
+        const block_info = BlockInfo{
+            .chain_id = 1,
+            .number = 100,
+            .timestamp = 1_800_000_000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = Address.fromU256(0x9999),
+            .base_fee = 10,
+            .prev_randao = @splat(0),
+            .blob_base_fee = 2,
+        };
+        const tx_ctx = TransactionContext{ .gas_limit = 30_000_000, .coinbase = block_info.coinbase, .chain_id = 1 };
+        var vm = try ForkEvm.init(allocator, &db, block_info, tx_ctx, 0, alice);
+        defer vm.deinit();
+
+        const seven = Transaction{
+            .tx_type = 3,
+            .from = alice,
+            .to = bob,
+            .nonce = 0,
+            .gas_limit = 21_000,
+            .max_fee_per_gas = 10,
+            .max_priority_fee_per_gas = 0,
+            .blob_hashes = hashes[0..7],
+            .max_fee_per_blob_gas = 2,
+        };
+        if (seven_ok) {
+            var result = try executeTx(ForkEvm, allocator, &vm, seven);
+            defer result.deinit(allocator);
+            try testing.expect(result.success);
+            const blob_fee: u256 = 7 * 131_072 * 2;
+            try testing.expectEqual(funds - 21_000 * 10 - blob_fee, (try db.get_account(alice.bytes)).?.balance);
+        } else {
+            try testing.expectError(error.InvalidBlobTransaction, executeTx(ForkEvm, allocator, &vm, seven));
+            const after = (try db.get_account(alice.bytes)).?;
+            try testing.expectEqual(funds, after.balance);
+            try testing.expectEqual(@as(u64, 0), after.nonce);
+        }
+
+        // Six blobs, the per-transaction cap, are valid on every fork.
+        const nonce_before = (try db.get_account(alice.bytes)).?.nonce;
+        const balance_before = (try db.get_account(alice.bytes)).?.balance;
+        var six = seven;
+        six.nonce = nonce_before;
+        six.blob_hashes = hashes[0..6];
+        var result = try executeTx(ForkEvm, allocator, &vm, six);
+        defer result.deinit(allocator);
+        try testing.expect(result.success);
+        const after = (try db.get_account(alice.bytes)).?;
+        try testing.expectEqual(nonce_before + 1, after.nonce);
+        try testing.expectEqual(balance_before - 21_000 * 10 - 6 * 131_072 * 2, after.balance);
+    }
 }
