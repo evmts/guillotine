@@ -15,4 +15,4 @@ Experimental Arbitrum Nitro / ArbOS execution module and real-EVM host for **Arb
 
 ## Status & Known Limits
 
-See [`../README.md`](../README.md) for the authoritative experimental status, network reconciliation rules (checked by `.smithers/docs/arbitrum-networks.mjs`), and known limits (nested state-changing precompile calls, L1 poster-fee LZ77 estimation vs Nitro Brotli, and unmodeled Nitro features).
+See [`../README.md`](../README.md) for the authoritative experimental status, network reconciliation rules (checked by `.smithers/docs/arbitrum-networks.mjs`), and known limits (unsupported call types, L1 poster fee estimates and unmodeled Nitro features).
