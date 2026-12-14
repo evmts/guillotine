@@ -257,6 +257,9 @@ pub fn simulateTx(
     tx: Transaction,
     options: ExecuteOptions,
 ) TxError!TxResult {
+    const previous = vm.suppress_dump;
+    vm.suppress_dump = true;
+    defer vm.suppress_dump = previous;
     const db = vm.database;
     if (comptime @hasDecl(EvmType.Db, "begin_ephemeral_view") and @hasDecl(EvmType.Db, "discard_ephemeral_view")) {
         db.begin_ephemeral_view() catch return error.HostFailure;
@@ -325,7 +328,7 @@ fn executeTxInternal(
     const schedule = computeGasSchedule(eips, tx);
     if (tx.gas_limit < @max(schedule.intrinsic, schedule.floor)) return error.GasBelowIntrinsic;
 
-    vm.resetForTx();
+    vm.resetForTxKeepingTouches();
     const db = vm.database;
     var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-3607: reject transactions from accounts with code. A delegated EOA
@@ -366,7 +369,7 @@ fn executeTxInternal(
     if (!tx.disable_balance_check) sender.balance -= actual_upfront;
     sender.nonce = next_nonce;
     db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
-    // Sender has nonce >= 1 (cannot be EIP-161 empty), so no touch needed for tx.from.
+    vm.touchAddress(tx.from) catch return error.HostFailure;
 
     configureVmContext(EvmType, vm, tx, effective_price);
     const saved_skip = vm.skip_balance_checks;
@@ -472,6 +475,7 @@ fn processAuthorizations(
     for (applied.results) |res| {
         if (res.authority) |authority| {
             vm.access_list.pre_warm_addresses(&[_]Address{authority}) catch return error.HostFailure;
+            vm.touchAddress(authority) catch return error.HostFailure;
         }
     }
     return if (applied.refund > 0) @intCast(applied.refund) else 0;
@@ -536,7 +540,7 @@ fn settlePostExecution(
             const fee = @as(u256, gas_used) * tip;
             cb.balance = std.math.add(u256, cb.balance, fee) catch return error.HostFailure;
             db.set_account(vm.block_info.coinbase.bytes, cb) catch return error.HostFailure;
-            if (cb.is_empty()) vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
+            vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
         }
     }
 
@@ -808,7 +812,7 @@ fn executeFrameTxInternal(
     // Enforce that sum(frame.gas_limit) + intrinsic fits inside tx.gas_limit (no silent clamping).
     if (intrinsic_wide + frame_gas_sum > @as(u128, tx.gas_limit)) return error.InvalidFrameTransaction;
 
-    vm.resetForTx();
+    vm.resetForTxKeepingTouches();
     const db = vm.database;
     const sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-8141 relaxes EIP-3607 for Type 0x06 so smart-contract PQ wallets originate directly.
@@ -924,14 +928,18 @@ fn executeFrameTxInternal(
                     if (payer_acc.balance < max_gas_cost) return error.InsufficientBalance;
                     payer_acc.balance -= actual_gas_cost;
                     db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
+                    vm.touchAddress(payer) catch return error.HostFailure;
                 }
                 if (tx.nonce_key == 0) {
                     var sender_acc = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
                     sender_acc.nonce = next_nonce;
                     db.set_account(tx.from.bytes, sender_acc) catch return error.HostFailure;
+                    vm.touchAddress(tx.from) catch return error.HostFailure;
                 } else {
                     const slot = keyedNonceSlot(tx.from, tx.nonce_key);
                     db.set_storage(EIP8250_NONCE_MANAGER.bytes, slot, next_nonce) catch return error.HostFailure;
+                    vm.touchAddress(EIP8250_NONCE_MANAGER) catch return error.HostFailure;
+                    vm.touchStorageSlot(EIP8250_NONCE_MANAGER, slot) catch return error.HostFailure;
                 }
                 payment_collected = true;
             }
@@ -1625,6 +1633,16 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     try testing.expectEqual(@as(u256, 21_000 * 5), (try db.get_account(coinbase.bytes)).?.balance);
     try testing.expectEqual(alice_before - 5_000 - 21_000 * 15, (try db.get_account(alice.bytes)).?.balance);
 
+    try testing.expect(vm.touched_addresses.contains(coinbase));
+    try testing.expectError(error.NonceMismatch, executeTx(OsakaEvm, allocator, &vm, .{
+        .from = alice,
+        .to = sstore_contract,
+        .nonce = 0,
+        .gas_limit = 50_000,
+        .gas_price = 10,
+    }));
+    try testing.expect(vm.touched_addresses.contains(bob));
+
     // 4) Type 1 EIP-2930 access list + Type 2 EIP-1559 SSTORE set->clear refund (EIP-3529 1/5 cap).
     const al_keys = [_]u256{0};
     const al = [_]AccessListEntry{.{ .address = sstore_contract, .storage_keys = &al_keys }};
@@ -1642,6 +1660,7 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     });
     defer r1.deinit(allocator);
     try testing.expect(r1.success);
+    try testing.expect(vm.touched_addresses.contains(bob));
     try testing.expectEqual(@as(u256, 1), try db.get_storage(sstore_contract.bytes, 0));
 
     // Clear slot 0 back to 0 -> triggers EIP-3529 refund.
@@ -2023,4 +2042,55 @@ test "tx_runner enforces the EIP-7594 six-blob transaction cap from Osaka only" 
         try testing.expectEqual(nonce_before + 1, after.nonce);
         try testing.expectEqual(balance_before - 21_000 * 10 - 6 * 131_072 * 2, after.balance);
     }
+}
+
+test "serial settlement preserves earlier dump touches and tracks fee recipients" {
+    const Vm = @import("evm.zig").Evm(.{ .eips = .{ .hardfork = .OSAKA }, .enable_precompiles = false });
+    const Database = @import("storage/database.zig").Database;
+    const allocator = testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    const previous = Address.fromU256(0x2222);
+    const miner = Address.fromU256(0x3333);
+    var vm = try Vm.init(allocator, &db, .{
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = miner,
+        .base_fee = 1,
+        .prev_randao = @splat(0),
+    }, .{ .gas_limit = 21_000, .coinbase = miner, .chain_id = 1 }, 1, sender);
+    defer vm.deinit();
+    var account = Account.zero();
+    account.balance = 1;
+    try db.set_account(previous.bytes, account);
+    try db.set_storage(previous.bytes, 1, 42);
+    try vm.touchAddress(previous);
+    try vm.touchStorageSlot(previous, 1);
+    const tx = Transaction{ .from = sender, .to = previous, .gas_limit = 21_000, .gas_price = 2 };
+    vm.resetForTxKeepingTouches();
+    _ = try settlePostExecution(Vm, &vm, tx, sender, 2, 21_000, 0, true, 0);
+    var dump = try vm.dumpState(allocator);
+    defer dump.deinit(allocator);
+    const paid = dump.accounts.get("0x0000000000000000000000000000000000003333") orelse return error.MissingFee;
+    try testing.expectEqual(@as(u256, 21_000), paid.balance);
+    const prior = dump.accounts.get("0x0000000000000000000000000000000000002222") orelse return error.MissingRecipient;
+    try testing.expectEqual(@as(u256, 42), prior.storage.get(1).?);
+    var random = std.Random.DefaultPrng.init(1559);
+    var expected: u256 = 21_000;
+    for (0..32) |_| {
+        const tip: u256 = random.random().int(u16);
+        vm.resetForTxKeepingTouches();
+        _ = try settlePostExecution(Vm, &vm, tx, sender, tip + 1, 21_000, 0, true, 0);
+        expected += tip * 21_000;
+        try testing.expectEqual(expected, try db.get_balance(miner.bytes));
+        try testing.expect(vm.touched_addresses.contains(previous));
+        try testing.expect(vm.touched_addresses.contains(miner));
+    }
+    vm.resetTouched();
+    try testing.expectEqual(@as(usize, 0), vm.touched_addresses.count());
+    try testing.expectEqual(@as(usize, 0), vm.touched_storage.count());
+    try testing.expectEqual(expected, try db.get_balance(miner.bytes));
 }

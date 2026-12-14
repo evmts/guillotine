@@ -1316,6 +1316,15 @@ pub fn Evm(config: EvmConfig) type {
         /// Reset per-transaction state while retaining `DispatchCache`, pooled frame
         /// stacks/memory, and map capacities for fast multi-transaction replay.
         pub fn resetForTx(self: *Self) void {
+            self.resetForTxKeepingTouches();
+            if (comptime state_dump_enabled) {
+                if (!self.suppress_dump) self.resetTouched();
+            }
+        }
+
+        /// The serial transaction API accumulates diagnostic state until resetTouched.
+        /// Consensus touches, access warmth and transient storage still reset every time.
+        pub fn resetForTxKeepingTouches(self: *Self) void {
             self.tracer.assert(self.frame_stacks.in_use == 0, "resetForTx: frame stacks still in use");
             self.depth = 0;
             self.clear_return_data();
@@ -1342,9 +1351,6 @@ pub fn Evm(config: EvmConfig) type {
             }
             self.frame_memory.trim();
             self.frame_stacks.trim();
-            if (comptime state_dump_enabled) {
-                if (!self.suppress_dump) self.resetTouched();
-            }
             self.call_arena.resetRetainCapacity();
         }
 
