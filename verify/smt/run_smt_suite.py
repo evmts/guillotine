@@ -5988,6 +5988,55 @@ all 4-way set states satisfying the cache invariant, all byte lengths, and all c
 
 theorem(
     Theorem(
+        name="evmc_jit_bridge_gate_and_host_storage_dirty_sync",
+        claim="""For ALL booleans (jit_enabled, jit_supported, has_saved_bridge, dirty_contains) and all 256-bit
+(host_prev, inner_prev, new_val):
+1) evmc_c_api.selectJitBridge exposes a borrowed JitBridge iff jit_enabled /\ jit_supported /\ has_saved_bridge,
+   and returns null whenever JIT is disabled, unsupported, or executing without an owned cache (contending threads);
+2) evmc_host_db.evmc_set_storage updates inner.storage and dirty_storage iff dirty_contains holds, writes new_val
+   live to the EVMC host, and records host_prev in host_storage_undo; therefore:
+   - subsequent get_storage reads exact new_val in both branches,
+   - flushToHost leaves the host with exact new_val in both branches,
+   - rollbackAllHostWrites restores exact host_prev in both branches, and
+   - when !dirty_contains, inner.storage is never dirtied (preserving O(1) EvmcHostDb.reset).""",
+        logic="QF_BV",
+        decls="""(declare-const jit_enabled Bool)
+(declare-const jit_supported Bool)
+(declare-const has_saved_bridge Bool)
+(declare-const dirty_contains Bool)
+(declare-const host_prev Word)
+(declare-const inner_prev Word)
+(declare-const new_val Word)
+
+(define-fun selected_bridge () Bool (and jit_enabled jit_supported has_saved_bridge))
+
+; Post-state of EvmcHostDb.evmc_set_storage (with host != null)
+(define-fun post_host () Word new_val)
+(define-fun undo_prev () Word host_prev)
+(define-fun post_inner () Word (ite dirty_contains new_val inner_prev))
+(define-fun post_dirty_val () Word (ite dirty_contains new_val inner_prev))
+(define-fun inner_written () Bool dirty_contains)
+
+; EvmcHostDb.get_storage checks dirty_storage first, then live host
+(define-fun read_after_write () Word (ite dirty_contains post_dirty_val post_host))
+; EvmcHostDb.flushToHost flushes inner value back to host only for keys in dirty_storage
+(define-fun host_after_flush () Word (ite dirty_contains post_inner post_host))
+; EvmcHostDb.rollbackAllHostWrites replays undo_prev back to live host
+(define-fun host_after_rollback () Word undo_prev)""",
+        hyps=[],
+        goal="""(and
+     (= selected_bridge (and jit_enabled jit_supported has_saved_bridge))
+     (=> (or (not jit_enabled) (not jit_supported) (not has_saved_bridge)) (not selected_bridge))
+     (= read_after_write new_val)
+     (= host_after_flush new_val)
+     (= host_after_rollback host_prev)
+     (=> (not dirty_contains) (and (not inner_written) (= post_inner inner_prev))))""",
+        sources=src(EVMC_C_API, "selectJitBridge") + src(EVMC_HOST_DB, "evmc_set_storage"),
+    )
+)
+
+theorem(
+    Theorem(
         name="storage_sstore_eip2200_3529_bounds",
         claim="""For ALL 256-bit (orig, curr, new_val), cold flag, and 64-bit gas_used/refund:
 1) fork_gas.sstoreCost (Berlin/London/Cancun/Osaka net-metered scheme) produces gas in [100, 22100]

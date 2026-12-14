@@ -593,8 +593,12 @@ pub fn Evm(config: EvmConfig) type {
         /// Optional zero-cost comptime execution inspector (0 bytes when `InspectorType == void`).
         inspector: if (config.InspectorType == void) void else ?*config.InspectorType =
             if (config.InspectorType == void) {} else null,
-        /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
-        jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
+        /// Compiled programs and counters of the native JIT (0 bytes unless owned by this EVM).
+        jit_bridge: if (config.enable_jit and !config.borrow_jit_bridge) JitBridge else void =
+            if (config.enable_jit and !config.borrow_jit_bridge) .{} else {},
+        /// Borrowed native JIT bridge when `config.borrow_jit_bridge` is enabled (null skips JIT).
+        borrowed_jit: if (config.enable_jit and config.borrow_jit_bridge) ?*JitBridge else void =
+            if (config.enable_jit and config.borrow_jit_bridge) null else {},
         /// Suppresses a duplicate JIT admission lookup when a nested fast path
         /// already evaluated JIT admission and fell back to `inner_call`.
         skip_next_jit_lookup: if (config.enable_jit) bool else void = if (config.enable_jit) false else {},
@@ -809,7 +813,8 @@ pub fn Evm(config: EvmConfig) type {
             self.runtime_precompile_overrides = &.{};
             self.stateful_precompile_dispatcher = null;
             self.inspector = if (config.InspectorType == void) {} else null;
-            self.jit_bridge = if (config.enable_jit) .{} else {};
+            self.jit_bridge = if (config.enable_jit and !config.borrow_jit_bridge) .{} else {};
+            self.borrowed_jit = if (config.enable_jit and config.borrow_jit_bridge) null else {};
             self.skip_next_jit_lookup = if (config.enable_jit) false else {};
             self.jit_child_gas = if (config.enable_jit) 0 else {};
             self.jit_child_ticks = if (config.enable_jit) 0 else {};
@@ -1184,7 +1189,7 @@ pub fn Evm(config: EvmConfig) type {
                 worker.destroy();
                 self.large_stack_worker = null;
             }
-            if (comptime config.enable_jit) self.jit_bridge.deinit();
+            if (comptime config.enable_jit and !config.borrow_jit_bridge) self.jit_bridge.deinit();
             self.dispatch_cache.deinit();
             if (comptime cold_tier0_enabled) self.block_scratch.deinit();
             self.tracer.deinit();
@@ -1352,6 +1357,27 @@ pub fn Evm(config: EvmConfig) type {
             self.frame_memory.trim();
             self.frame_stacks.trim();
             self.call_arena.resetRetainCapacity();
+        }
+
+        /// Update per-message block and transaction metadata on an already-reset EVM instance.
+        pub fn configureForMessage(
+            self: *Self,
+            block_info: BlockInfo,
+            context: TransactionContext,
+            gas_price: u256,
+            origin: primitives.Address,
+        ) void {
+            self.block_info = block_info;
+            self.context = context;
+            self.gas_price = gas_price;
+            self.origin = origin;
+            self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
+            if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = false;
+                self.jit_child_gas = 0;
+                self.jit_child_ticks = 0;
+                self.jit_uncompiled_ancestors = 0;
+            }
         }
 
         // ====================================================================
@@ -5288,12 +5314,19 @@ pub fn Evm(config: EvmConfig) type {
             timed: bool = false,
         };
 
+        inline fn activeJit(self: *Self) ?*JitBridge {
+            if (comptime !config.enable_jit) return null;
+            if (comptime config.borrow_jit_bridge) return self.borrowed_jit;
+            return &self.jit_bridge;
+        }
+
         inline fn beginJitWorkBeforeLookup(self: *Self) JitWorkFrame {
             if (comptime !config.enable_jit) return .{};
             if (self.jit_uncompiled_ancestors > 0) {
                 @branchHint(.unlikely);
-                if (!self.jit_bridge.tracksWork()) return .{};
-                const wf_timed = self.jit_bridge.tracksTicks();
+                const bridge = self.activeJit() orelse return .{};
+                if (!bridge.tracksWork()) return .{};
+                const wf_timed = bridge.tracksTicks();
                 const wf = JitWorkFrame{
                     .saved_child_gas = self.jit_child_gas,
                     .saved_child_ticks = self.jit_child_ticks,
@@ -5313,14 +5346,15 @@ pub fn Evm(config: EvmConfig) type {
         inline fn enterUncompiledJitWork(self: *Self, wf: *JitWorkFrame, has_hash: bool, code_len: usize) void {
             if (comptime !config.enable_jit) return;
             if (!has_hash) return;
-            if (!self.jit_bridge.eligibleForWorkTracking(code_len)) return;
+            const bridge = self.activeJit() orelse return;
+            if (!bridge.eligibleForWorkTracking(code_len)) return;
             if (!wf.saved) {
                 wf.saved_child_gas = self.jit_child_gas;
                 wf.saved_child_ticks = self.jit_child_ticks;
                 self.jit_child_gas = 0;
                 self.jit_child_ticks = 0;
                 wf.saved = true;
-                if (self.jit_bridge.tracksTicks()) {
+                if (bridge.tracksTicks()) {
                     wf.timed = true;
                     wf.start_ticks = jit_cache_mod.readTicks();
                 }
@@ -5358,7 +5392,9 @@ pub fn Evm(config: EvmConfig) type {
             wf.saved = false;
             if (record_self) {
                 if (code_hash) |hash| {
-                    self.jit_bridge.recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
+                    if (self.activeJit()) |bridge| {
+                        bridge.recordInterpretedWork(self.allocator, hash, code_len, self_gas, self_ticks);
+                    }
                 }
             }
         }
@@ -5455,61 +5491,63 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime config.enable_jit) {
                 const skip_jit = self.skip_next_jit_lookup;
                 self.skip_next_jit_lookup = false;
-                if (!skip_jit) {
-                    if (comptime config.enable_jit_audit) {
-                        const compiled_opt = self.jit_bridge.acquireProgram(self.allocator, code.bytes, code.hash);
-                        my_compile_event = self.jit_bridge.last_compile_event;
-                        if (compiled_opt) |compiled| {
-                            defer self.jit_bridge.unpin(compiled);
-                            const jit_status = self.jit_bridge.executePinned(compiled, &frame, code.bytes);
-                            const rev = jit_status == error.REVERT;
-                            const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or rev);
-                            const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                            self.finishJitWork(&jit_work, null, 0, gas -| gleft);
-                            if (self.jit_audit) |rec| {
-                                rec.endFrame(audit_tok, gleft, true, my_compile_event, rev, halted, .general);
-                                audit_closed = true;
+                if (self.activeJit()) |bridge| {
+                    if (!skip_jit) {
+                        if (comptime config.enable_jit_audit) {
+                            const compiled_opt = bridge.acquireProgram(self.allocator, code.bytes, code.hash);
+                            my_compile_event = bridge.last_compile_event;
+                            if (compiled_opt) |compiled| {
+                                defer bridge.unpin(compiled);
+                                const jit_status = bridge.executePinned(compiled, &frame, code.bytes);
+                                const rev = jit_status == error.REVERT;
+                                const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or rev);
+                                const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                                self.finishJitWork(&jit_work, null, 0, gas -| gleft);
+                                if (self.jit_audit) |rec| {
+                                    rec.endFrame(audit_tok, gleft, true, my_compile_event, rev, halted, .general);
+                                    audit_closed = true;
+                                }
+                                switch (jit_status) {
+                                    error.REVERT => return self.handleFrameRevert(&frame),
+                                    error.Stop, error.SelfDestruct, error.Return => {
+                                        const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
+                                        const output = try self.copyFrameOutput(raw);
+                                        var native = CallResult.success_adopting(
+                                            @intCast(@max(frame.gas_remaining, 0)),
+                                            output,
+                                        );
+                                        native.trace = try self.topLevelTrace();
+                                        return native;
+                                    },
+                                    else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
+                                }
                             }
-                            switch (jit_status) {
-                                error.REVERT => return self.handleFrameRevert(&frame),
-                                error.Stop, error.SelfDestruct, error.Return => {
-                                    const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
-                                    const output = try self.copyFrameOutput(raw);
-                                    var native = CallResult.success_adopting(
-                                        @intCast(@max(frame.gas_remaining, 0)),
-                                        output,
-                                    );
-                                    native.trace = try self.topLevelTrace();
-                                    return native;
-                                },
-                                else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
+                        } else {
+                            if (bridge.tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
+                                const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or jit_status == error.REVERT);
+                                const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
+                                self.finishJitWork(&jit_work, null, 0, gas -| gleft);
+                                switch (jit_status) {
+                                    error.REVERT => return self.handleFrameRevert(&frame),
+                                    error.Stop, error.SelfDestruct, error.Return => {
+                                        const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
+                                        const output = try self.copyFrameOutput(raw);
+                                        var native = CallResult.success_adopting(
+                                            @intCast(@max(frame.gas_remaining, 0)),
+                                            output,
+                                        );
+                                        native.trace = try self.topLevelTrace();
+                                        return native;
+                                    },
+                                    else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
+                                }
                             }
                         }
-                    } else {
-                        if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |jit_status| {
-                            const halted = !(jit_status == error.Stop or jit_status == error.SelfDestruct or jit_status == error.Return or jit_status == error.REVERT);
-                            const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                            self.finishJitWork(&jit_work, null, 0, gas -| gleft);
-                            switch (jit_status) {
-                                error.REVERT => return self.handleFrameRevert(&frame),
-                                error.Stop, error.SelfDestruct, error.Return => {
-                                    const raw: []const u8 = if (jit_status == error.Return) frame.output_data else &.{};
-                                    const output = try self.copyFrameOutput(raw);
-                                    var native = CallResult.success_adopting(
-                                        @intCast(@max(frame.gas_remaining, 0)),
-                                        output,
-                                    );
-                                    native.trace = try self.topLevelTrace();
-                                    return native;
-                                },
-                                else => return self.handleFrameHalt(jit_status, code.bytes.len, gas),
-                            }
-                        }
+                    } else if (comptime config.enable_jit_audit) {
+                        my_compile_event = bridge.last_compile_event;
                     }
-                } else if (comptime config.enable_jit_audit) {
-                    my_compile_event = self.jit_bridge.last_compile_event;
+                    self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
                 }
-                self.enterUncompiledJitWork(&jit_work, code.hash != null, code.bytes.len);
             }
 
             // Analysis reports to the tracer only in builds that have one. Without it
@@ -5636,8 +5674,10 @@ pub fn Evm(config: EvmConfig) type {
             };
             const code_bytes: []const u8 = code.bytes;
             if (comptime config.enable_jit) {
-                const burned: u64 = gas -| @as(u64, @intCast(@max(frame.gas_remaining, 0)));
-                self.jit_bridge.recordGas(code_bytes, code.hash, burned);
+                if (self.activeJit()) |bridge| {
+                    const burned: u64 = gas -| @as(u64, @intCast(@max(frame.gas_remaining, 0)));
+                    bridge.recordGas(code_bytes, code.hash, burned);
+                }
             }
 
             if (comptime config.enable_jit) {
@@ -5793,16 +5833,19 @@ pub fn Evm(config: EvmConfig) type {
             };
             var jit_work: JitWorkFrame = if (comptime config.enable_jit) self.beginJitWorkBeforeLookup() else .{};
             defer if (comptime config.enable_jit) self.abortJitWork(&jit_work);
+            const jit_bridge_opt = self.activeJit();
             const jit_prog = if (comptime config.enable_jit)
-                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
+                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
             else
                 null;
             const my_compile_event: jit_audit_mod.CompileEvent = if (comptime config.enable_jit and config.enable_jit_audit)
-                self.jit_bridge.last_compile_event
+                (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
             else
                 .{};
             defer if (comptime config.enable_jit) {
-                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
+                if (jit_prog) |prog| {
+                    if (jit_bridge_opt) |bridge| bridge.unpin(prog);
+                }
             };
             const cached: ?*DispatchCache.Entry = if (jit_prog == null) blk: {
                 const entry = self.lookupHintedDispatch(to, code_hash, code_bytes) orelse {
@@ -5870,7 +5913,7 @@ pub fn Evm(config: EvmConfig) type {
             const exit_code: handler_abi.ExitCode = exec: {
                 if (comptime config.enable_jit) {
                     if (jit_prog) |prog| {
-                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                        const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
                         break :exec handler_abi.exitFromError(Frame.Error, status);
                     }
                     self.enterUncompiledJitWork(&jit_work, true, code_bytes.len);
@@ -5908,7 +5951,9 @@ pub fn Evm(config: EvmConfig) type {
                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
                 const burned = gas -| gleft;
                 self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
-                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
+                if (jit_prog == null) {
+                    if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
+                }
             }
             if (comptime config.enable_jit_audit) {
                 if (self.jit_audit) |rec| {
@@ -6076,16 +6121,19 @@ pub fn Evm(config: EvmConfig) type {
             };
             var jit_work: JitWorkFrame = if (comptime config.enable_jit) self.beginJitWorkBeforeLookup() else .{};
             defer if (comptime config.enable_jit) self.abortJitWork(&jit_work);
+            const jit_bridge_opt = self.activeJit();
             const jit_prog = if (comptime config.enable_jit)
-                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
+                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
             else
                 null;
             const my_compile_event: jit_audit_mod.CompileEvent = if (comptime config.enable_jit and config.enable_jit_audit)
-                self.jit_bridge.last_compile_event
+                (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
             else
                 .{};
             defer if (comptime config.enable_jit) {
-                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
+                if (jit_prog) |prog| {
+                    if (jit_bridge_opt) |bridge| bridge.unpin(prog);
+                }
             };
             const cached: ?*DispatchCache.Entry = if (jit_prog == null) blk: {
                 const entry = self.lookupHintedDispatch(code_addr, code_hash, code_bytes) orelse {
@@ -6169,7 +6217,7 @@ pub fn Evm(config: EvmConfig) type {
                 const exit_code: handler_abi.ExitCode = exec: {
                     if (comptime config.enable_jit) {
                         if (jit_prog) |prog| {
-                            const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                            const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
                             break :exec handler_abi.exitFromError(Frame.Error, status);
                         }
                         self.enterUncompiledJitWork(&jit_work, true, code_bytes.len);
@@ -6207,7 +6255,9 @@ pub fn Evm(config: EvmConfig) type {
                     const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
                     const burned = gas -| gleft;
                     self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
-                    if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
+                    if (jit_prog == null) {
+                        if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
+                    }
                 }
                 if (comptime config.enable_jit_audit) {
                     if (self.jit_audit) |rec| {
@@ -6295,7 +6345,7 @@ pub fn Evm(config: EvmConfig) type {
             const exit_code: handler_abi.ExitCode = exec: {
                 if (comptime config.enable_jit) {
                     if (jit_prog) |prog| {
-                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                        const status = jit_bridge_opt.?.executePinned(prog, &frame, code_bytes);
                         break :exec handler_abi.exitFromError(Frame.Error, status);
                     }
                     self.enterUncompiledJitWork(&jit_work, true, code_bytes.len);
@@ -6333,7 +6383,9 @@ pub fn Evm(config: EvmConfig) type {
                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
                 const burned = gas -| gleft;
                 self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
-                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
+                if (jit_prog == null) {
+                    if (jit_bridge_opt) |bridge| bridge.recordGas(code_bytes, code_hash, burned);
+                }
             }
             if (comptime config.enable_jit_audit) {
                 if (self.jit_audit) |rec| {
@@ -6510,7 +6562,7 @@ pub fn Evm(config: EvmConfig) type {
             else
                 false;
             const jit_track_ticks: bool = if (comptime config.enable_jit)
-                jit_track_precompile and self.jit_bridge.tracksTicks()
+                jit_track_precompile and (if (self.activeJit()) |bridge| bridge.tracksTicks() else false)
             else
                 false;
             const jit_t0: u64 = if (comptime config.enable_jit)

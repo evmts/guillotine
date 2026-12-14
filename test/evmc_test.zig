@@ -1840,3 +1840,119 @@ test "EVMC v12 E2E: host digest consistency across address/code swaps, stale hos
     try testing.expectEqualSlices(u8, &hash_alpha.bytes, r_h2.output_data.?[32..64]);
     try testing.expectEqual(@as(u8, 0xf9), r_h2.output_data.?[95]);
 }
+
+test "EVMC v12 E2E: hosted Tier 2 JIT parity across stateful host ops, static violation, revert rollback, and code swaps" {
+    const vm_interp = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_interp.destroy(vm_interp);
+    const vm_jit = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_jit.destroy(vm_jit);
+    const set_jit = vm_jit.set_option orelse return error.MissingSetOption;
+    const jit_res = set_jit(vm_jit, "jit", "1");
+    if (jit_res == .invalid_value) return; // Target without native JIT backend.
+    try testing.expectEqual(evmc.EvmcSetOptionResult.success, jit_res);
+
+    // 512-byte stateful hot contract (size >= 256 so default TierPolicy promotes after 2 calls of >400k self-gas):
+    //   1. Burn ~416k self-gas in a 16_000-iteration countdown loop
+    //   2. slot0 = SLOAD(0) + 1; SSTORE(0, slot0)
+    //   3. TSTORE(1, slot0 + 10); tval = TLOAD(1)
+    //   4. LOG1(0, 0, tval)
+    //   5. If CALLDATALOAD(0) != 0 -> REVERT(0, 32) (must roll back host SSTORE & TSTORE!)
+    //   6. Return (tag << 8) | tval, plus EXTCODEHASH(ADDRESS)
+    var code: [512]u8 = @splat(0x00);
+    const prog = [_]u8{
+        0x61, 0x3e, 0x80, // 00: PUSH2 16000
+        0x5b, // 03: JUMPDEST
+        0x60, 0x01, 0x90, 0x03, // 04: n - 1
+        0x80, 0x60, 0x03, 0x57, // 08: DUP1; PUSH1 3; JUMPI
+        0x50, // 0c: POP (0)
+        0x5f, 0x54, 0x60, 0x01, 0x01, // 0d: slot0 = SLOAD(0) + 1
+        0x80, 0x5f, 0x55, // 12: DUP1; SSTORE(0, slot0)
+        0x60, 0x0a, 0x01, // 15: slot0 + 10
+        0x60, 0x01, 0x5d, // 18: TSTORE(1, slot0 + 10)
+        0x60, 0x01, 0x5c, // 1b: tval = TLOAD(1)
+        0x80, 0x5f, 0x5f, 0xa1, // 1e: LOG1(0, 0, topic=tval)
+        0x60, 0x11, 0x61, 0x01, 0x00, 0x02, 0x17, // 22: (0x11 * 256) | tval -> tag byte is at offset 0x23!
+        0x5f, 0x52, // 29: MSTORE(0, tagged)
+        0x30, 0x3f, 0x60, 0x20, 0x52, // 2b: MSTORE(32, EXTCODEHASH(ADDRESS))
+        0x5f, 0x35, 0x60, 0x39, 0x57, // 30: if CALLDATALOAD(0) != 0 goto 0x39 (REVERT)
+        0x60, 0x40, 0x5f, 0xf3, // 35: RETURN(0, 64)
+        0x5b, 0x60, 0x20, 0x5f, 0xfd, // 39: JUMPDEST; REVERT(0, 32)
+    };
+    @memcpy(code[0..prog.len], &prog);
+
+    var host_i = MockHost.init(testing.allocator);
+    defer host_i.deinit();
+    var host_j = MockHost.init(testing.allocator);
+    defer host_j.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0x91;
+    var cd: [32]u8 = @splat(0);
+    var msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 1_500_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = &cd,
+        .input_size = cd.len,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    // 4 calls: calls 1-2 interpret and warm self_gas; calls 3-4 execute natively in Tier 2 JIT!
+    for (1..5) |step| {
+        const ri = vm_interp.execute(vm_interp, &MockHost.vtable, @ptrCast(&host_i), .osaka, &msg, &code, code.len);
+        defer if (ri.release) |rel| rel(&ri);
+        const rj = vm_jit.execute(vm_jit, &MockHost.vtable, @ptrCast(&host_j), .osaka, &msg, &code, code.len);
+        defer if (rj.release) |rel| rel(&rj);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, ri.status_code);
+        try testing.expectEqual(ri.status_code, rj.status_code);
+        try testing.expectEqual(ri.gas_left, rj.gas_left);
+        try testing.expectEqual(ri.gas_refund, rj.gas_refund);
+        try testing.expectEqual(@as(usize, 64), rj.output_size);
+        try testing.expectEqualSlices(u8, ri.output_data.?[0..64], rj.output_data.?[0..64]);
+        try testing.expectEqual(@as(u8, 0x11), rj.output_data.?[30]);
+        try testing.expectEqual(@as(u8, @intCast(step + 10)), rj.output_data.?[31]);
+        try testing.expectEqual(host_i.log_count, host_j.log_count);
+        try testing.expectEqual(step, host_j.log_count);
+    }
+
+    // Revert call while JIT-compiled: live host SSTORE and TSTORE must roll back identically!
+    cd[31] = 1;
+    const ri_rev = vm_interp.execute(vm_interp, &MockHost.vtable, @ptrCast(&host_i), .osaka, &msg, &code, code.len);
+    defer if (ri_rev.release) |rel| rel(&ri_rev);
+    const rj_rev = vm_jit.execute(vm_jit, &MockHost.vtable, @ptrCast(&host_j), .osaka, &msg, &code, code.len);
+    defer if (rj_rev.release) |rel| rel(&rj_rev);
+    try testing.expectEqual(evmc.EvmcStatusCode.revert, rj_rev.status_code);
+    try testing.expectEqual(ri_rev.gas_left, rj_rev.gas_left);
+    const slot0_key = MockHost.SlotKey{ .addr = recipient.bytes, .key = @splat(0) };
+    try testing.expectEqual(@as(u8, 4), host_j.storage.get(slot0_key).?.bytes[31]);
+    try testing.expectEqual(host_i.storage.get(slot0_key).?.bytes[31], host_j.storage.get(slot0_key).?.bytes[31]);
+
+    // Static-mode SSTORE violation while JIT-compiled must return exact EVMC_STATIC_MODE_VIOLATION!
+    cd[31] = 0;
+    var static_msg = msg;
+    static_msg.flags = evmc.EVMC_STATIC;
+    const ri_st = vm_interp.execute(vm_interp, &MockHost.vtable, @ptrCast(&host_i), .osaka, &static_msg, &code, code.len);
+    defer if (ri_st.release) |rel| rel(&ri_st);
+    const rj_st = vm_jit.execute(vm_jit, &MockHost.vtable, @ptrCast(&host_j), .osaka, &static_msg, &code, code.len);
+    defer if (rj_st.release) |rel| rel(&rj_st);
+    try testing.expectEqual(evmc.EvmcStatusCode.static_mode_violation, rj_st.status_code);
+    try testing.expectEqual(ri_st.gas_left, rj_st.gas_left);
+    try testing.expectEqual(@as(u8, 4), host_j.storage.get(slot0_key).?.bytes[31]);
+
+    // In-place equal-length code swap at the SAME address & buffer pointer while JIT cache is hot!
+    code[0x23] = 0x22;
+    const ri_sw = vm_interp.execute(vm_interp, &MockHost.vtable, @ptrCast(&host_i), .osaka, &msg, &code, code.len);
+    defer if (ri_sw.release) |rel| rel(&ri_sw);
+    const rj_sw = vm_jit.execute(vm_jit, &MockHost.vtable, @ptrCast(&host_j), .osaka, &msg, &code, code.len);
+    defer if (rj_sw.release) |rel| rel(&rj_sw);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, rj_sw.status_code);
+    try testing.expectEqual(ri_sw.gas_left, rj_sw.gas_left);
+    try testing.expectEqual(@as(u8, 0x22), rj_sw.output_data.?[30]);
+}

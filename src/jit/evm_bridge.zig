@@ -1157,6 +1157,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.host.codecopy = &codecopyDirect;
             table.host.returndatasize = &returndatasizeDirect;
             table.host.returndatacopy = &returndatacopyDirect;
+            // EVMC hosts own original values, warmth, logs, call semantics, and
+            // refunds. Route stateful opcodes through canonical handlers while
+            // keeping native arithmetic, control flow, memory, and Keccak on Tier 2.
+            if (@hasDecl(EvmType.Db, "evmc_call")) break :blk table;
             table.host.sload = &sloadDirect;
             table.host.sstore = &sstoreDirect;
             table.host.tload = &tloadDirect;

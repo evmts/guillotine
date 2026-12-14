@@ -160,6 +160,9 @@ pub const EvmConfig = struct {
     dispatch_cache_entries: usize = 256,
     /// Let an embedding lend a same-type dispatch cache across message lifetimes.
     borrow_dispatch_cache: bool = false,
+    /// Let an embedding lend a same-type native JIT bridge across message lifetimes.
+    /// When true, `borrowed_jit == null` disables JIT lookup for that call with zero allocation.
+    borrow_jit_bridge: bool = false,
     /// Maximum total bytes kept by DispatchCache (default 32 MiB).
     dispatch_cache_bytes: usize = 32 * 1024 * 1024,
 

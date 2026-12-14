@@ -434,8 +434,8 @@ pub const EvmcHostDb = struct {
             return self.noteFailure(err);
         };
         errdefer _ = self.host_storage_undo.pop();
-        self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
         if (self.dirty_storage.contains(sk)) {
+            self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
             self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
         }
         const c_val = u256ToBytes32(value);
@@ -858,5 +858,15 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     try std.testing.expectEqual(@as(i64, 0), db.host_refund);
     try std.testing.expectEqual(@as(?EvmcHostDb.Error, null), db.failure);
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 5));
+    try std.testing.expect(!db.innerNeedsReset());
+
+    // Hosted evmc_set_storage without dirty_storage writes directly to the host,
+    // keeps `inner` untouched (O(1) reset), and rolls back cleanly on revert.
+    db.reset(&MockHost.iface, @ptrCast(&mock));
+    _ = try db.evmc_set_storage(addr, 42, 12345);
+    try std.testing.expectEqual(@as(u256, 12345), try db.get_storage(addr, 42));
+    try std.testing.expect(!db.innerNeedsReset());
+    db.rollbackAllHostWrites();
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 42));
     try std.testing.expect(!db.innerNeedsReset());
 }

@@ -38,7 +38,7 @@ pub const EvmcVm = types.EvmcVm;
 /// retain one bounded dispatch cache, exact-byte code digest cache, and bounded
 /// reusable frame scratch pool for a particular hardfork and fusion mode.
 const cold_tier0 = true;
-const jit = false;
+const jit_supported = MessageVm(.OSAKA, true).JitBridge.supported;
 
 const zero_code_hash: [32]u8 = @splat(0);
 const empty_code_hash = [32]u8{
@@ -76,24 +76,36 @@ fn SavedState(comptime Vm: type) type {
 
         dispatch: Vm.DispatchCache,
         digests: CodeDigestCache,
+        jit_bridge: Vm.JitBridge = .{},
         scratch_free: ?*FrameScratch = null,
         scratch_pooled: usize = 0,
 
         fn initInPlace(self: *Self) void {
             self.dispatch.initInPlace(c_alloc);
             self.digests = CodeDigestCache.init(c_alloc);
+            self.jit_bridge = .{};
             self.scratch_free = null;
             self.scratch_pooled = 0;
         }
 
         fn createScratch() !*FrameScratch {
             const node = try c_alloc.create(FrameScratch);
+            errdefer c_alloc.destroy(node);
             node.next = null;
             node.db = EvmcHostDb.init(c_alloc, null, null);
+            errdefer node.db.deinit();
+            const empty_tx = evm.TransactionContext{
+                .gas_limit = 0,
+                .coinbase = primitives.ZERO_ADDRESS,
+                .chain_id = 1,
+            };
+            try node.vm.initInPlace(c_alloc, &node.db, evm.BlockInfo.init(), empty_tx, 0, primitives.ZERO_ADDRESS);
+            node.vm.frame_stacks.roots = .{ &node.roots[0].words, &node.roots[1].words };
             return node;
         }
 
         fn destroyScratch(node: *FrameScratch) void {
+            node.vm.deinit();
             node.db.deinit();
             c_alloc.destroy(node);
         }
@@ -104,6 +116,7 @@ fn SavedState(comptime Vm: type) type {
                 destroyScratch(node);
             }
             self.scratch_pooled = 0;
+            self.jit_bridge.deinit();
             self.digests.deinit();
             self.dispatch.deinit();
         }
@@ -133,6 +146,7 @@ fn SavedState(comptime Vm: type) type {
 const GuillotineEvmcInstance = struct {
     vm: EvmcVm,
     enable_fusion: bool = true,
+    enable_jit: bool = false,
     verify_code_hash: bool = false,
     lock: std.atomic.Mutex = .unlocked,
     cache: ?Cache = null,
@@ -303,11 +317,20 @@ fn MessageVm(comptime hardfork: evm.Hardfork, comptime enable_fusion: bool) type
         .eips = .{ .hardfork = hardfork },
         .enable_fusion = enable_fusion,
         .enable_cold_tier0 = cold_tier0,
+        .enable_jit = true,
+        .borrow_jit_bridge = true,
+        .track_state_dump = false,
+        .arena_capacity_limit = 256 * 1024,
         .DatabaseType = EvmcHostDb,
         .borrow_dispatch_cache = true,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = false,
     });
+}
+
+fn selectJitBridge(comptime Bridge: type, enabled: bool, supported: bool, bridge: ?*Bridge) ?*Bridge {
+    if (!enabled or !supported) return null;
+    return bridge;
 }
 
 const DigestResolution = union(enum) {
@@ -457,6 +480,11 @@ fn executeForFork(
         (Saved.createScratch() catch return emptyResult(.out_of_memory, 0));
     defer {
         scratch.db.reset(null, null);
+        scratch.vm.borrowed_dispatch = null;
+        scratch.vm.borrowed_jit = null;
+        scratch.vm.context.blob_versioned_hashes = &.{};
+        scratch.vm.context.is_blob_transaction = false;
+        scratch.vm.resetForTx();
         if (saved_opt) |saved| saved.returnScratch(scratch) else Saved.destroyScratch(scratch);
     }
     scratch.db.reset(host, ctx);
@@ -483,12 +511,16 @@ fn executeForFork(
 
     const env = buildBlockAndTx(host, ctx, msg);
     const vm = &scratch.vm;
-    vm.initInPlace(c_alloc, &scratch.db, env.block, env.tx, env.gas_price, env.origin) catch {
-        return emptyResult(.internal_error, 0);
-    };
-    defer vm.deinit();
-    vm.frame_stacks.roots = .{ &scratch.roots[0].words, &scratch.roots[1].words };
-    if (saved_opt) |saved| vm.borrowed_dispatch = &saved.dispatch;
+    vm.configureForMessage(env.block, env.tx, env.gas_price, env.origin);
+    if (saved_opt) |saved| {
+        vm.borrowed_dispatch = &saved.dispatch;
+        vm.borrowed_jit = selectJitBridge(
+            EvmType.JitBridge,
+            @atomicLoad(bool, &inst.enable_jit, .monotonic),
+            jit_supported,
+            &saved.jit_bridge,
+        );
+    }
 
     const call_res = vm.executePreFundedCode(
         .{ .bytes = exec_bytes, .hash = code_hash, .has_sentinel = has_sentinel },
@@ -561,9 +593,14 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8)
         @atomicStore(bool, &inst.verify_code_hash, parseSwitch(value) orelse return .invalid_value, .monotonic);
         return .success;
     }
-    // The fixed tiers accept the value they have, so a host can assert its setup.
+    if (std.mem.eql(u8, name, "jit")) {
+        const wanted = parseSwitch(value) orelse return .invalid_value;
+        if (wanted and !jit_supported) return .invalid_value;
+        @atomicStore(bool, &inst.enable_jit, wanted, .monotonic);
+        return .success;
+    }
+    // Tier 0 is always on; accept its fixed value so hosts can assert their setup.
     if (std.mem.eql(u8, name, "cold_tier0")) return fixedSwitch(value, cold_tier0);
-    if (std.mem.eql(u8, name, "jit")) return fixedSwitch(value, jit);
     return .invalid_name;
 }
 
@@ -668,8 +705,15 @@ test "EVMC set_option switches fusion and reports the fixed Tier 0 and JIT setti
     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "cold_tier0", "true"));
     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "0"));
     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "2"));
+    try std.testing.expect(!inst.enable_jit);
     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "jit", "0"));
-    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "1"));
+    try std.testing.expectEqual(
+        if (jit_supported) EvmcSetOptionResult.success else EvmcSetOptionResult.invalid_value,
+        set(vm, "jit", "1"),
+    );
+    try std.testing.expectEqual(jit_supported, inst.enable_jit);
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "jit", "false"));
+    try std.testing.expect(!inst.enable_jit);
     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "on"));
     try std.testing.expectEqual(EvmcSetOptionResult.invalid_name, set(vm, "tier9", "1"));
 }
@@ -867,6 +911,73 @@ test "guillotine_evmc_execute_with_code_hash validates handles, sentinels, and v
     try std.testing.expectEqual(EvmcStatusCode.rejected, r_bad.status_code);
     try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "verify_code_hash", "0"));
     try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "verify_code_hash", "maybe"));
+}
+
+test "EVMC set_option jit=1 promotes hot loops to native Tier 2 with exact gas parity and zero alloc when off" {
+    const vm_off = evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_off.destroy(vm_off);
+    const vm_on = evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_on.destroy(vm_on);
+    const set_on = vm_on.set_option orelse return error.MissingSetOption;
+
+    if (jit_supported) {
+        try std.testing.expectEqual(EvmcSetOptionResult.success, set_on(vm_on, "jit", "1"));
+    }
+
+    // Hot countdown loop (~26 gas/iter * 16_000 = ~416k self-gas/call; 2 calls > 762k Tier 2 self_gas threshold),
+    // padded to 300 bytes (>= min_code_bytes = 256) so default TierPolicy promotes it on call #3.
+    var code: [300]u8 = @splat(0x00);
+    const loop_prog = [_]u8{
+        0x61, 0x3e, 0x80, // PUSH2 16000
+        0x5b, // JUMPDEST (pc=3)
+        0x60, 0x01, 0x90, 0x03, // n - 1
+        0x80, 0x60, 0x03, 0x57, // DUP1; PUSH1 3; JUMPI
+        0x60, 0x42, 0x5f, 0x52, // MSTORE(0, 0x42)
+        0x60, 0x20, 0x5f, 0xf3, // RETURN(0, 32)
+    };
+    @memcpy(code[0..loop_prog.len], &loop_prog);
+    const code_hash = EvmcBytes32{ .bytes = fullDigest(&code) };
+
+    var recipient: EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xd2;
+    const msg = EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 1_000_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    for (0..4) |_| {
+        const r_off = guillotine_evmc_execute_with_code_hash(vm_off, null, null, .osaka, &msg, &code, code.len, &code_hash);
+        defer if (r_off.release) |rel| rel(&r_off);
+        const r_on = guillotine_evmc_execute_with_code_hash(vm_on, null, null, .osaka, &msg, &code, code.len, &code_hash);
+        defer if (r_on.release) |rel| rel(&r_on);
+        try std.testing.expectEqual(EvmcStatusCode.success, r_off.status_code);
+        try std.testing.expectEqual(r_off.status_code, r_on.status_code);
+        try std.testing.expectEqual(r_off.gas_left, r_on.gas_left);
+        try std.testing.expectEqual(r_off.output_size, r_on.output_size);
+        try std.testing.expectEqual(@as(u8, 0x42), r_on.output_data.?[31]);
+    }
+
+    const inst_off: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_off);
+    const saved_off = inst_off.cachedState(MessageVm(.OSAKA, true), .OSAKA, true).?;
+    try std.testing.expect(saved_off.jit_bridge.cache == null);
+    try std.testing.expectEqual(@as(u64, 0), saved_off.jit_bridge.stats.native_frames);
+
+    if (jit_supported) {
+        const inst_on: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_on);
+        const saved_on = inst_on.cachedState(MessageVm(.OSAKA, true), .OSAKA, true).?;
+        try std.testing.expect(saved_on.jit_bridge.stats.native_frames > 0);
+    }
 }
 
 test {
