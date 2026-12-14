@@ -254,8 +254,10 @@ test "chains, disasm and diff run end to end" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const chains = try runArgs(arena, &.{"chains"});
-    try testing.expect(std.mem.startsWith(u8, chains.text, "count: 20\n"));
-    try testing.expect(std.mem.indexOf(u8, chains.text, "chains[20]{name,chain_id,family,hardfork,") != null);
+    try testing.expect(std.mem.startsWith(u8, chains.text, "count: 21\n"));
+    try testing.expect(std.mem.indexOf(u8, chains.text, "chains[21]{name,chain_id,family,hardfork,") != null);
+    try testing.expect(std.mem.indexOf(u8, chains.text, "robinhood,4663,") != null);
+    try testing.expect(std.mem.indexOf(u8, chains.text, "robinhood-testnet") == null);
     const base = try runArgs(arena, &.{ "chains", "base", "--filter-output", "chain_id" });
     try testing.expectEqualStrings("chain_id: 8453\n", base.text);
 

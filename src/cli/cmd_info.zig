@@ -288,15 +288,27 @@ fn infoContext(arena: std.mem.Allocator, pairs: []const [2][]const u8) !Context 
     };
 }
 
-test "chains lists the 20 mainnets by default and every network with --testnets" {
+test "chains lists only registered mainnets by default and includes testnets on request" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var ctx = try infoContext(arena, &.{});
     const out = try chains(&ctx);
-    try testing.expectEqual(@as(i64, 20), out.object.get("count").?.integer);
-    try testing.expectEqual(@as(i64, 20), out.object.get("mainnets").?.integer);
+    // Check membership independently of the CLI's name-based testnet filter.
+    const mainnet_ids = [_]i64{
+        1,   8453, 10, 42161, 42170, 137,  5000,  999, 43114, 14,   56,
+        100, 143,  25, 9745,  5042,  4217, 57073, 480, 196,   4663,
+    };
+    try testing.expectEqual(@as(i64, mainnet_ids.len), out.object.get("count").?.integer);
+    try testing.expectEqual(@as(i64, mainnet_ids.len), out.object.get("mainnets").?.integer);
     const rows = out.object.get("chains").?.array.items;
+    for (mainnet_ids) |id| {
+        var matches: usize = 0;
+        for (rows) |row| {
+            if (row.object.get("chain_id").?.integer == id) matches += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), matches);
+    }
     try testing.expectEqualStrings("ethereum", rows[0].object.get("name").?.string);
     try testing.expectEqual(@as(i64, 1), rows[0].object.get("chain_id").?.integer);
     try testing.expectEqualStrings("ethereum_l1", rows[0].object.get("family").?.string);
@@ -307,6 +319,12 @@ test "chains lists the 20 mainnets by default and every network with --testnets"
     var all_ctx = try infoContext(arena, &.{.{ "testnets", "true" }});
     const all = try chains(&all_ctx);
     try testing.expectEqual(@as(i64, @intCast(exec.chains().len)), all.object.get("count").?.integer);
+    for (all.object.get("chains").?.array.items) |row| {
+        if (row.object.get("chain_id").?.integer == 46_630) {
+            try testing.expectEqualStrings("robinhood-testnet", row.object.get("name").?.string);
+            break;
+        }
+    } else return error.TestExpectedEqual;
     try testing.expectEqual(
         all.object.get("count").?.integer,
         all.object.get("mainnets").?.integer + all.object.get("testnets").?.integer,

@@ -150,7 +150,7 @@ const chains = Command{
         },
     },
     .examples = &.{
-        .{ .command = "guillotine chains", .description = "List the 20 mainnets" },
+        .{ .command = "guillotine chains", .description = "List supported mainnets" },
         .{ .command = "guillotine chains base", .description = "Inspect Base" },
         .{ .command = "guillotine chains 137 --json", .description = "Inspect Polygon PoS as JSON" },
     },
