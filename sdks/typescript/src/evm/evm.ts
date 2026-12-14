@@ -30,7 +30,7 @@ export interface BlockInfo {
 	gasLimit?: bigint
 	coinbase?: Address
 	baseFee?: bigint
-	/** 0 to 2^64-1 as a bigint, or a non-negative safe integer number. Defaults to 1. */
+	/** 0 to 2^64-1 as a bigint, or a non-negative safe integer number. Defaults to the selected chain or 1. */
 	chainId?: bigint | number
 	difficulty?: bigint
 	/** Exactly 32 bytes. */
@@ -215,7 +215,7 @@ function chainId(value: bigint | number): bigint {
 	return u64('chainId', value)
 }
 
-function encodeBlockInfo(blockInfo: BlockInfo): Uint8Array {
+function encodeBlockInfo(blockInfo: BlockInfo, defaultChainId = 1n): Uint8Array {
 	const block = new Uint8Array(BLOCK_INFO_SIZE)
 	const view = new DataView(block.buffer)
 	view.setBigUint64(0, u64('number', blockInfo.number ?? 0n), true)
@@ -223,7 +223,7 @@ function encodeBlockInfo(blockInfo: BlockInfo): Uint8Array {
 	view.setBigUint64(16, u64('gasLimit', blockInfo.gasLimit ?? 30_000_000n), true)
 	block.set((blockInfo.coinbase ?? Address.zero()).toBytes(), 24)
 	view.setBigUint64(48, u64('baseFee', blockInfo.baseFee ?? 0n), true)
-	view.setBigUint64(56, chainId(blockInfo.chainId ?? 1n), true)
+	view.setBigUint64(56, chainId(blockInfo.chainId ?? defaultChainId), true)
 	view.setBigUint64(64, u64('difficulty', blockInfo.difficulty ?? 0n), true)
 	if (blockInfo.prevRandao !== undefined) {
 		if (blockInfo.prevRandao.length() !== 32) {
@@ -453,7 +453,13 @@ export class GuillotineEvm implements Disposable {
 	readonly tracing: boolean
 	readonly callTracer: boolean
 
-	private constructor(backend: NativeBackend, handle: HandleToken, tracing: boolean, callTracer: boolean) {
+	private constructor(
+		backend: NativeBackend,
+		handle: HandleToken,
+		tracing: boolean,
+		callTracer: boolean,
+		private readonly selectedChainId?: bigint,
+	) {
 		this.backend = backend
 		this.tracing = tracing
 		this.callTracer = callTracer
@@ -508,7 +514,7 @@ export class GuillotineEvm implements Disposable {
 		if (handle === null) {
 			throw GuillotineError.vmCreationFailed(`Failed to create EVM: ${backend.getLastError()}`)
 		}
-		return new GuillotineEvm(backend, handle, tracing, callTracer)
+		return new GuillotineEvm(backend, handle, tracing, callTracer, selected)
 	}
 
 	/** True until `dispose()` or `close()` releases the native handle. */
@@ -519,7 +525,7 @@ export class GuillotineEvm implements Disposable {
 	/** Update block context in place without recreating the EVM or discarding its dispatch cache. */
 	async setBlockInfo(blockInfo: BlockInfo): Promise<void> {
 		const handle = this.open()
-		const block = encodeBlockInfo(blockInfo)
+		const block = encodeBlockInfo(blockInfo, this.selectedChainId)
 		this.check(this.backend.setBlockInfo(handle, block), 'set block info')
 	}
 

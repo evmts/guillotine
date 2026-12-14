@@ -64,3 +64,18 @@ describe('CHAINID round-trip through the native EVM', () => {
 		await expectChainIdOpcode(U64_MAX)
 	})
 })
+
+describe('chain-selected block updates', () => {
+	it('keeps the selected chain across updates and rejects a conflicting ID', async () => {
+		for (const chain of ['polygon', 137n] as const) {
+			using evm = await GuillotineEvm.create({ number: 90_000_000n }, { chain })
+			for (const number of [90_000_001n, 90_000_002n]) {
+				await evm.setBlockInfo({ number })
+				expect(await evm.getChainId()).toBe(137n)
+			}
+			await evm.setBlockInfo({ number: 90_000_003n, chainId: 137 })
+			await expect(evm.setBlockInfo({ number: 90_000_004n, chainId: 1n })).rejects.toThrow()
+			expect(await evm.getChainId()).toBe(137n)
+		}
+	})
+})
