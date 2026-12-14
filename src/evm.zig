@@ -682,8 +682,8 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// EIP-8037: restore state-gas consumption when a child frame reverts or halts.
-        /// Explicit REVERT refills `gas_left` spillover AND `state_gas_reservoir` (LIFO);
-        /// exceptional halts burn execution gas and restore only `state_gas_reservoir`.
+        /// REVERT undoes both charges and provisional refunds against execution gas.
+        /// Exceptional halts burn execution gas. Both restore the exact state counters.
         pub inline fn restoreStateGasOnRevert(
             self: *Self,
             ckpt: StateGasCheckpoint,
@@ -691,12 +691,15 @@ pub fn Evm(config: EvmConfig) type {
             is_explicit_revert: bool,
         ) void {
             if (comptime !eip8037_active) return;
-            const reservoir_spent = ckpt.reservoir -| self.state_gas_reservoir;
-            const spill_spent = self.state_gas_from_gas_left -| ckpt.from_gas_left;
-            self.state_gas_reservoir +|= reservoir_spent;
+            const spill = self.state_gas_from_gas_left;
+            self.state_gas_reservoir = ckpt.reservoir;
             self.state_gas_from_gas_left = ckpt.from_gas_left;
             if (is_explicit_revert) {
-                child_gas_left.* +|= spill_spent;
+                if (spill >= ckpt.from_gas_left) {
+                    child_gas_left.* +|= spill - ckpt.from_gas_left;
+                } else {
+                    child_gas_left.* -|= ckpt.from_gas_left - spill;
+                }
             }
         }
 
@@ -5966,6 +5969,7 @@ pub fn Evm(config: EvmConfig) type {
         const NestedMutableKind = enum { call, delegatecall };
 
         const MutableCheckpoints = struct {
+            state_gas: if (eip8037_active) StateGasCheckpoint else void,
             refund_before: u64,
             logs_before: usize,
             access_mark: AccessList.Checkpoint,
@@ -5977,7 +5981,7 @@ pub fn Evm(config: EvmConfig) type {
             stateful_mark: ?usize,
         };
 
-        inline fn revertNestedMutable(self: *Self, cp: MutableCheckpoints) void {
+        inline fn revertNestedMutable(self: *Self, cp: MutableCheckpoints, remaining: ?u64) NestedCallOutcome {
             self.journal.revert_to_snapshot(cp.journal_mark);
             self.database.revert_to_depth(cp.database_depth);
             self.statefulRevert(cp.stateful_mark);
@@ -5987,6 +5991,9 @@ pub fn Evm(config: EvmConfig) type {
             self.created_contracts.revert(cp.created_mark);
             self.revertTouches(cp.touched_mark, true);
             self.access_list.revert(cp.access_mark);
+            var left: u64 = remaining orelse 0;
+            if (comptime eip8037_active) self.restoreStateGasOnRevert(cp.state_gas, &left, remaining != null);
+            return .{ .gas_left = left, .success = false };
         }
 
         noinline fn nestedMutableFallback(
@@ -6217,6 +6224,7 @@ pub fn Evm(config: EvmConfig) type {
                 return .{ .gas_left = 0, .success = false };
             };
             const cp: MutableCheckpoints = .{
+                .state_gas = if (comptime eip8037_active) self.checkpointStateGas() else {},
                 .refund_before = self.gas_refund_counter,
                 .logs_before = self.logs.items.len,
                 .access_mark = self.access_list.checkpoint(),
@@ -6248,14 +6256,12 @@ pub fn Evm(config: EvmConfig) type {
             };
             self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = false }) catch |err| {
                 self.failHost(err);
-                self.revertNestedMutable(cp);
-                return .{ .gas_left = 0, .success = false };
+                return self.revertNestedMutable(cp, null);
             };
             self.clear_return_data();
             const stack_buffer = self.frame_stacks.acquire() catch |err| {
                 self.failHost(err);
-                self.revertNestedMutable(cp);
-                return .{ .gas_left = 0, .success = false };
+                return self.revertNestedMutable(cp, null);
             };
             defer self.frame_stacks.release();
             var inline_backing: Frame.Memory.InlineBacking = undefined;
@@ -6270,8 +6276,7 @@ pub fn Evm(config: EvmConfig) type {
                 @ptrCast(self),
             ) catch |err| {
                 self.failHost(err);
-                self.revertNestedMutable(cp);
-                return .{ .gas_left = 0, .success = false };
+                return self.revertNestedMutable(cp, null);
             };
             frame.contract_address = exec_addr;
             defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
@@ -6344,16 +6349,14 @@ pub fn Evm(config: EvmConfig) type {
             if (self.host_failure != null) {
                 @branchHint(.cold);
                 self.clear_return_data();
-                self.revertNestedMutable(cp);
-                return .{ .gas_left = 0, .success = false };
+                return self.revertNestedMutable(cp, null);
             }
             switch (exit_code) {
                 .@"return" => {
                     @branchHint(.likely);
                     self.publishNestedOutput(frame.output_data, out_buf);
                     if (self.host_failure != null) {
-                        self.revertNestedMutable(cp);
-                        return .{ .gas_left = 0, .success = false };
+                        return self.revertNestedMutable(cp, null);
                     }
                     self.database.commit_to_depth(cp.database_depth);
                     self.statefulCommit(cp.stateful_mark);
@@ -6368,9 +6371,8 @@ pub fn Evm(config: EvmConfig) type {
                 .revert => {
                     @branchHint(.cold);
                     self.publishNestedOutput(frame.output_data, out_buf);
-                    self.revertNestedMutable(cp);
-                    if (self.host_failure != null) return .{ .gas_left = 0, .success = false };
-                    return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = false };
+                    const left: ?u64 = if (self.host_failure == null) @intCast(@max(frame.gas_remaining, 0)) else null;
+                    return self.revertNestedMutable(cp, left);
                 },
                 else => {
                     @branchHint(.cold);
@@ -6379,8 +6381,7 @@ pub fn Evm(config: EvmConfig) type {
                         self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
                     }
                     self.clear_return_data();
-                    self.revertNestedMutable(cp);
-                    return .{ .gas_left = 0, .success = false };
+                    return self.revertNestedMutable(cp, null);
                 },
             }
         }
@@ -11944,4 +11945,110 @@ test "TlsStackCache warm_slots reuse invalidates prior journal versions and scru
     TlsStackCache.releaseWarmSlots(third.table, 1, 1);
     deinitThreadStackCache();
     try testing.expect(TlsStackCache.thread_bucket == null);
+}
+
+test "Amsterdam state gas rollback cancels child draws and provisional slot refunds" {
+    const Vm = Evm(.{ .eips = .{ .hardfork = .AMSTERDAM } });
+    const cost = @import("frame/fork_gas.zig").eip8037_new_slot_state_gas;
+    var prng = std.Random.DefaultPrng.init(8037);
+    for (0..131) |i| {
+        var vm: Vm = undefined;
+        vm.state_gas_from_gas_left = 0;
+        vm.state_gas_reservoir = switch (i) {
+            0 => 0,
+            1 => 50_000,
+            2 => 150_000,
+            else => prng.random().intRangeAtMost(u64, 0, 3 * cost),
+        };
+        var parent: u64 = 250_000;
+        try std.testing.expect(vm.chargeStateGasU64(cost, &parent));
+        const before = vm.checkpointStateGas();
+        var child: i64 = 20_000;
+        vm.refundStateGasSigned(i64, cost, &child);
+        var left: u64 = @intCast(child - 17);
+        vm.restoreStateGasOnRevert(before, &left, true);
+        try std.testing.expectEqual(before, vm.checkpointStateGas());
+        try std.testing.expectEqual(@as(u64, 19_983), left);
+
+        // A child that spent the provisional credit cannot return negative gas.
+        vm.refundStateGasSigned(i64, cost, &child);
+        left = 0;
+        vm.restoreStateGasOnRevert(before, &left, true);
+        try std.testing.expectEqual(before, vm.checkpointStateGas());
+        try std.testing.expectEqual(@as(u64, 0), left);
+
+        inline for (.{ true, false }) |explicit| {
+            left = 150_000;
+            try std.testing.expect(vm.chargeStateGasU64(cost, &left));
+            if (!explicit) left = 0;
+            vm.restoreStateGasOnRevert(before, &left, explicit);
+            try std.testing.expectEqual(before, vm.checkpointStateGas());
+            try std.testing.expectEqual(@as(u64, if (explicit) 150_000 else 0), left);
+        }
+    }
+}
+
+test "Amsterdam state gas rollback agrees across cold and cached CALL and DELEGATECALL" {
+    const Vm = Evm(.{ .eips = .{ .hardfork = .AMSTERDAM }, .enable_cold_tier0 = false, .enable_jit = false });
+    const allocator = std.testing.allocator;
+    const sender = primitives.Address.fromU256(0x1111);
+    const parent = primitives.Address.fromU256(0x2222);
+    const child = primitives.Address.fromU256(0x3333);
+    const cap = @as(u64, 1) << 24;
+    const info = BlockInfo{
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 1,
+        .prev_randao = @splat(0),
+    };
+    const context = TransactionContext{ .gas_limit = info.gas_limit, .coinbase = info.coinbase, .chain_id = 1 };
+    for ([_]bool{ false, true }) |delegate| {
+        for ([_]u8{ 0xfd, 0xfe }) |exit| {
+            var db = Database.init(allocator);
+            defer db.deinit();
+            var funded = Account.zero();
+            funded.balance = 1_000_000_000;
+            try db.set_account(sender.bytes, funded);
+            // CALL creates a slot in the child. DELEGATECALL clears a fresh parent slot.
+            const call = [_]u8{ 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x33, 0x33, 0x62, 7, 0xa1, 0x20, 0xf1, 0x00 };
+            const delegated = [_]u8{
+                0x60, 1, 0x5f, 0x55, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x33, 0x33, 0x62, 7, 0xa1, 0x20, 0xf4, 0x00,
+            };
+            var contract = Account.zero();
+            contract.code_hash = try db.set_code(if (delegate) &delegated else &call);
+            try db.set_account(parent.bytes, contract);
+            contract.code_hash = try db.set_code(&.{ 0x60, @intFromBool(!delegate), 0x5f, 0x55, 0x5f, 0x5f, exit });
+            try db.set_account(child.bytes, contract);
+            var vm = try Vm.init(allocator, &db, info, context, 1, sender);
+            defer vm.deinit();
+            var cold: ?u64 = null;
+            for ([_]u64{ 150_000, 150_000, 0, 50_000 }, 0..) |budget, nonce| {
+                if (delegate) try db.set_storage(parent.bytes, 0, 0);
+                const before = try db.get_balance(sender.bytes);
+                var result = try @import("tx_runner.zig").executeTx(Vm, allocator, &vm, .{
+                    .from = sender,
+                    .to = parent,
+                    .nonce = nonce,
+                    .gas_limit = cap + budget,
+                    .gas_price = 1,
+                });
+                defer result.deinit(allocator);
+                try std.testing.expect(result.success);
+                try std.testing.expectEqual(@as(u256, 0), try db.get_storage(child.bytes, 0));
+                try std.testing.expectEqual(@as(u256, @intFromBool(delegate)), try db.get_storage(parent.bytes, 0));
+                try std.testing.expectEqual(before - result.gas_used, try db.get_balance(sender.bytes));
+                if (exit == 0xfe) {
+                    try std.testing.expect(result.gas_used > 500_000);
+                } else if (delegate) {
+                    try std.testing.expect(result.gas_used > 100_000);
+                } else {
+                    try std.testing.expect(result.gas_used < 100_000);
+                }
+                if (cold) |expected| try std.testing.expectEqual(expected, result.gas_used) else cold = result.gas_used;
+            }
+        }
+    }
 }
