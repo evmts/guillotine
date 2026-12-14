@@ -177,6 +177,7 @@ const ffi_targets = blk: {
         .{ .name = "c_api_trace_budget", .weight = 2, .max_len = 8, .func = c_api_fuzz.fuzzSimulateIsolationAndTraceBudget, .single_thread_only = true },
         .{ .name = "c_api_handle_lifetime", .weight = 2, .max_len = 48, .func = c_api_fuzz.fuzzCApiHandleLifetime, .single_thread_only = true },
         .{ .name = "evmc_execute_revisions", .weight = 8, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcExecuteAndRevisions },
+        .{ .name = "evmc_code_digest_trusted", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcCodeDigestAndTrustedHash },
         .{ .name = "evmc_host_db_snapshots", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcHostDbSnapshots },
         .{ .name = "c_api_block_parallel", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiBlockParallel, .single_thread_only = true },
         .{ .name = "c_api_callback_host_db", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCallbackHostDbModel, .single_thread_only = true },

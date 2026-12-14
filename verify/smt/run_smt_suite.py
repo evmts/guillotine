@@ -5709,6 +5709,7 @@ PRECOMPILE_MODEXP = "lib/voltaire/src/precompiles/modexp.zig"
 PRECOMPILE_BLAKE2F = "lib/voltaire/src/precompiles/blake2f.zig"
 BASE_FEES = "src/layer2/base/fees.zig"
 EVMC_C_API = "src/evmc_c_api.zig"
+EVMC_CODE_DIGEST = "src/evmc_code_digest.zig"
 EVMC_HOST_DB = "src/evmc_host_db.zig"
 FORK_GAS = "src/frame/fork_gas.zig"
 FRAME_TX_STATE = "src/frame/frame_tx_state.zig"
@@ -5868,6 +5869,120 @@ theorem(
      (=> (not committed)
          (= post_l_acc l_acc)))""",
         sources=src(EVMC_C_API, "releaseOutput") + src(EVMC_HOST_DB, "clearLogsIfCommitted"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="evmc_code_digest_cache_soundness",
+        claim="""For ALL arbitrary uninterpreted keccak(code) and arbitrary colliding fingerprints fp(code),
+all 4-way set states satisfying the cache invariant, all byte lengths, and all caller-supplied digests:
+1) CodeDigestCache.resolveInSet returns exact keccak(code) on hits, misses, bypasses (len == 0 or len > 24576),
+   and OOM allocation failures — even when all 4 ways share the exact same colliding fingerprint;
+2) Replacing/inserting into a victim way preserves the per-slot digest invariant across all 4 ways and keeps
+   total_bytes within [0, 1048576] without integer overflow or underflow;
+3) evmc_c_api.resolveCodeHash rejects zero and KECCAK_EMPTY sentinels by falling back to exact keccak(code),
+   rejects any non-sentinel mismatch when verify_code_hash=true, and returns exact keccak(code) whenever the
+   caller supplies the true digest or omits it.""",
+        logic="QF_UFBV",
+        decls="""(declare-fun keccak ((_ BitVec 64)) Word)
+(declare-fun fp ((_ BitVec 64)) (_ BitVec 64))
+
+(declare-const code_id (_ BitVec 64))
+(declare-const code_len (_ BitVec 64))
+(declare-const total_bytes (_ BitVec 64))
+(declare-const evicted_budget (_ BitVec 64))
+(declare-const alloc_ok Bool)
+
+(declare-const occ0 Bool)
+(declare-const len0 (_ BitVec 64))
+(declare-const fp0 (_ BitVec 64))
+(declare-const cid0 (_ BitVec 64))
+(declare-const dig0 Word)
+
+(declare-const occ1 Bool)
+(declare-const len1 (_ BitVec 64))
+(declare-const fp1 (_ BitVec 64))
+(declare-const cid1 (_ BitVec 64))
+(declare-const dig1 Word)
+
+(declare-const occ2 Bool)
+(declare-const len2 (_ BitVec 64))
+(declare-const fp2 (_ BitVec 64))
+(declare-const cid2 (_ BitVec 64))
+(declare-const dig2 Word)
+
+(declare-const occ3 Bool)
+(declare-const len3 (_ BitVec 64))
+(declare-const fp3 (_ BitVec 64))
+(declare-const cid3 (_ BitVec 64))
+(declare-const dig3 Word)
+
+(declare-const victim (_ BitVec 2))
+(declare-const has_supplied Bool)
+(declare-const supplied_hash Word)
+(declare-const verify_supplied Bool)
+
+(define-fun max_code_len () (_ BitVec 64) #x0000000000006000) ; 24576
+(define-fun max_bytes () (_ BitVec 64) #x0000000000100000)    ; 1048576
+(define-fun zero_hash () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun empty_hash () Word #xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470)
+
+(define-fun cacheable () Bool (and (bvugt code_len #x0000000000000000) (bvule code_len max_code_len)))
+(define-fun hit0 () Bool (and cacheable occ0 (= len0 code_len) (= fp0 (fp code_id)) (= cid0 code_id)))
+(define-fun hit1 () Bool (and cacheable occ1 (= len1 code_len) (= fp1 (fp code_id)) (= cid1 code_id)))
+(define-fun hit2 () Bool (and cacheable occ2 (= len2 code_len) (= fp2 (fp code_id)) (= cid2 code_id)))
+(define-fun hit3 () Bool (and cacheable occ3 (= len3 code_len) (= fp3 (fp code_id)) (= cid3 code_id)))
+(define-fun any_hit () Bool (or hit0 hit1 hit2 hit3))
+
+(define-fun cache_out () Word
+  (ite hit0 dig0
+    (ite hit1 dig1
+      (ite hit2 dig2
+        (ite hit3 dig3 (keccak code_id))))))
+
+; Budget accounting on miss + eviction + insertion
+(define-fun victim_len () (_ BitVec 64)
+  (ite (= victim #b00) (ite occ0 len0 #x0000000000000000)
+    (ite (= victim #b01) (ite occ1 len1 #x0000000000000000)
+      (ite (= victim #b10) (ite occ2 len2 #x0000000000000000)
+        (ite occ3 len3 #x0000000000000000)))))
+(define-fun after_victim () (_ BitVec 64) (bvsub total_bytes victim_len))
+(define-fun after_evict () (_ BitVec 64) (bvsub after_victim evicted_budget))
+(define-fun can_insert () Bool (and cacheable (not any_hit) alloc_ok (bvule (bvadd after_evict code_len) max_bytes)))
+(define-fun post_total_bytes () (_ BitVec 64)
+  (ite (or (not cacheable) any_hit)
+    total_bytes
+    (ite can_insert (bvadd after_evict code_len) after_evict)))
+
+; Post-insertion slot 0 invariant (symmetric across all 4 ways)
+(define-fun ins0 () Bool (and can_insert (= victim #b00)))
+(define-fun post_occ0 () Bool (ite ins0 true occ0))
+(define-fun post_cid0 () (_ BitVec 64) (ite ins0 code_id cid0))
+(define-fun post_len0 () (_ BitVec 64) (ite ins0 code_len len0))
+(define-fun post_dig0 () Word (ite ins0 (keccak code_id) dig0))
+
+; resolveCodeHash + isSentinelHash model
+(define-fun is_sentinel () Bool (or (= supplied_hash zero_hash) (= supplied_hash empty_hash)))
+(define-fun use_supplied () Bool (and has_supplied (not is_sentinel)))
+(define-fun mismatch () Bool (and use_supplied verify_supplied (not (= supplied_hash (keccak code_id)))))
+(define-fun resolved_out () Word (ite use_supplied supplied_hash cache_out))""",
+        hyps=[
+            ("slot 0 invariant", "(=> occ0 (and (= dig0 (keccak cid0)) (bvugt len0 #x0000000000000000) (bvule len0 max_code_len)))"),
+            ("slot 1 invariant", "(=> occ1 (and (= dig1 (keccak cid1)) (bvugt len1 #x0000000000000000) (bvule len1 max_code_len)))"),
+            ("slot 2 invariant", "(=> occ2 (and (= dig2 (keccak cid2)) (bvugt len2 #x0000000000000000) (bvule len2 max_code_len)))"),
+            ("slot 3 invariant", "(=> occ3 (and (= dig3 (keccak cid3)) (bvugt len3 #x0000000000000000) (bvule len3 max_code_len)))"),
+            ("total_bytes bounded and covers victim", "(and (bvule total_bytes max_bytes) (bvule victim_len total_bytes))"),
+            ("evicted_budget does not exceed remaining total_bytes", "(bvule evicted_budget after_victim)"),
+        ],
+        goal="""(and
+     (= cache_out (keccak code_id))
+     (=> post_occ0 (and (= post_dig0 (keccak post_cid0)) (bvugt post_len0 #x0000000000000000) (bvule post_len0 max_code_len)))
+     (bvule post_total_bytes max_bytes)
+     (=> (and has_supplied is_sentinel) (and (not mismatch) (= resolved_out (keccak code_id))))
+     (=> (and has_supplied (not is_sentinel) verify_supplied (not (= supplied_hash (keccak code_id)))) mismatch)
+     (=> (or (not has_supplied) (= supplied_hash (keccak code_id))) (and (not mismatch) (= resolved_out (keccak code_id)))))""",
+        sources=src(EVMC_CODE_DIGEST, "resolveInSet", "insert") + src(EVMC_C_API, "resolveCodeHash", "isSentinelHash"),
     )
 )
 

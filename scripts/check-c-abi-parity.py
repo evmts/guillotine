@@ -90,7 +90,7 @@ def check_repo(repo_root: pathlib.Path = REPO_ROOT) -> Tuple[Dict[str, int], Lis
     errors: List[str] = []
     prefix_map = {
         "guillotine_ffi": ("guillotine_", "evm_bytecode_", "evm_dispatch_"),
-        "guillotine_evmc": ("evmc_create_guillotine",),
+        "guillotine_evmc": ("evmc_create_guillotine", "guillotine_evmc_"),
     }
     for group, zig_files, header_rel in HEADER_GROUPS:
         zig_texts = {

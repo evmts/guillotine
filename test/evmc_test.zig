@@ -1113,9 +1113,14 @@ test "EVMC v12 compliance: exact status codes, depth/null guards, pre-Paris DIFF
     const delegate_code = [_]u8{
         0x60, 0x77, 0x3b, 0x50,
         0x60, 0x77, 0x3f, 0x50,
-        0x60, 0x04, 0x5f, 0x5f, 0x60, 0x77, 0x3c,
-        0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x07, 0x60, 0x88, 0x61, 0xc3, 0x50, 0xf1, 0x50,
-        0x60, 0x01, 0x5f, 0x5f, 0x5f, 0xf5, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x60, 0x04, 0x5f, 0x5f,
+        0x60, 0x77, 0x3c, 0x5f,
+        0x5f, 0x5f, 0x5f, 0x60,
+        0x07, 0x60, 0x88, 0x61,
+        0xc3, 0x50, 0xf1, 0x50,
+        0x60, 0x01, 0x5f, 0x5f,
+        0x5f, 0xf5, 0x5f, 0x52,
+        0x60, 0x20, 0x5f, 0xf3,
     };
     const r_del = vm.execute(vm, &ProbeHost.vtable, @ptrCast(&host), .osaka, &base_msg, &delegate_code, delegate_code.len);
     defer if (r_del.release) |rel| rel(&r_del);
@@ -1135,4 +1140,703 @@ test "EVMC v12 compliance: exact status codes, depth/null guards, pre-Paris DIFF
     defer if (r_sd.release) |rel| rel(&r_sd);
     try testing.expectEqual(evmc.EvmcStatusCode.success, r_sd.status_code);
     try testing.expectEqual(@as(usize, 1), host.selfdestruct_calls);
+}
+
+fn keccak256Bytes(bytes: []const u8) evmc.EvmcBytes32 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(bytes, &out, .{});
+    return .{ .bytes = out };
+}
+
+test "EVMC v12 E2E: EIP-7702 delegation, re-delegation, DELEGATECALL, and verify_code_hash mismatch rejection" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+
+    // Two distinct >1 KiB delegate implementations that return distinct words (0x11 vs 0x22)
+    // and write ADDRESS into storage slot 0.
+    var delegate_a: [1200]u8 = @splat(0x00);
+    var delegate_b: [1200]u8 = @splat(0x00);
+    // ADDRESS -> PUSH0 -> SSTORE -> PUSH1 val -> PUSH0 -> MSTORE -> PUSH1 32 -> PUSH0 -> RETURN
+    const prog_a = [_]u8{ 0x30, 0x5f, 0x55, 0x60, 0x11, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const prog_b = [_]u8{ 0x30, 0x5f, 0x55, 0x60, 0x22, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    @memcpy(delegate_a[0..prog_a.len], &prog_a);
+    @memcpy(delegate_b[0..prog_b.len], &prog_b);
+    // Shared header/trailer padding; differ also at unsampled interior offset 211.
+    delegate_a[211] = 0xAA;
+    delegate_b[211] = 0xBB;
+
+    const eoa_addr: [20]u8 = @as([19]u8, @splat(0)) ++ [_]u8{0x70};
+    const del_a_addr: [20]u8 = @as([19]u8, @splat(0)) ++ [_]u8{0x71};
+    const del_b_addr: [20]u8 = @as([19]u8, @splat(0)) ++ [_]u8{0x72};
+    const caller_addr: [20]u8 = @as([19]u8, @splat(0)) ++ [_]u8{0x79};
+
+    const DelegatingHost = struct {
+        vm: *evmc.EvmcVm,
+        storage: std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32),
+        active_delegate: [20]u8,
+        delegate_a_code: []const u8,
+        delegate_b_code: []const u8,
+        use_hashed: bool = false,
+        pass_wrong_authority_hash: bool = false,
+        warm_addrs: std.AutoHashMap([20]u8, void),
+        call_count: usize = 0,
+
+        fn fromCtx(ctx: ?*evmc.EvmcHostContext) *@This() {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn designatorBytes(self: *const @This()) [23]u8 {
+            return [_]u8{ 0xef, 0x01, 0x00 } ++ self.active_delegate;
+        }
+        fn codeFor(self: *const @This(), addr: [20]u8) ?[]const u8 {
+            if (std.mem.eql(u8, &addr, &del_a_addr)) return self.delegate_a_code;
+            if (std.mem.eql(u8, &addr, &del_b_addr)) return self.delegate_b_code;
+            return null;
+        }
+        fn accountExists(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return true;
+        }
+        fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return fromCtx(ctx).storage.get(.{ .addr = addr.bytes, .key = key.bytes }) orelse .{ .bytes = @splat(0) };
+        }
+        fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+            fromCtx(ctx).storage.put(.{ .addr = addr.bytes, .key = key.bytes }, val.*) catch return .assigned;
+            return .modified;
+        }
+        fn getBalance(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn getCodeSize(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) usize {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &eoa_addr)) return 23;
+            if (self.codeFor(addr.bytes)) |c| return c.len;
+            return 0;
+        }
+        fn getCodeHash(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &eoa_addr)) {
+                const d = self.designatorBytes();
+                return keccak256Bytes(&d);
+            }
+            if (self.codeFor(addr.bytes)) |c| return keccak256Bytes(c);
+            return .{ .bytes = @splat(0) };
+        }
+        fn copyCode(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, off: usize, out: [*]u8, sz: usize) callconv(.c) usize {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &eoa_addr)) {
+                const d = self.designatorBytes();
+                if (off >= d.len) return 0;
+                const n = @min(sz, d.len - off);
+                @memcpy(out[0..n], d[off .. off + n]);
+                return n;
+            }
+            if (self.codeFor(addr.bytes)) |c| {
+                if (off >= c.len) return 0;
+                const n = @min(sz, c.len - off);
+                @memcpy(out[0..n], c[off .. off + n]);
+                return n;
+            }
+            return 0;
+        }
+        fn accessAccount(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcAccessStatus {
+            const self = fromCtx(ctx);
+            const gop = self.warm_addrs.getOrPut(addr.bytes) catch return .cold;
+            return if (gop.found_existing) .warm else .cold;
+        }
+        fn call(ctx: ?*evmc.EvmcHostContext, msg: *const evmc.EvmcMessage) callconv(.c) evmc.EvmcResult {
+            const self = fromCtx(ctx);
+            self.call_count += 1;
+            const target_code = if (std.mem.eql(u8, &msg.code_address.bytes, &eoa_addr))
+                (self.codeFor(self.active_delegate) orelse &.{})
+            else
+                (self.codeFor(msg.code_address.bytes) orelse &.{});
+            if (self.use_hashed) {
+                const h = if (self.pass_wrong_authority_hash) blk: {
+                    const d = self.designatorBytes();
+                    break :blk keccak256Bytes(&d);
+                } else keccak256Bytes(target_code);
+                return evmc.guillotine_evmc_execute_with_code_hash(
+                    self.vm,
+                    &vtable,
+                    ctx,
+                    .osaka,
+                    msg,
+                    target_code.ptr,
+                    target_code.len,
+                    &h,
+                );
+            }
+            return self.vm.execute(self.vm, &vtable, ctx, .osaka, msg, target_code.ptr, target_code.len);
+        }
+
+        const vtable = evmc.EvmcHostInterface{
+            .account_exists = accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = getBalance,
+            .get_code_size = getCodeSize,
+            .get_code_hash = getCodeHash,
+            .copy_code = copyCode,
+            .selfdestruct = MockHost.selfdestruct,
+            .call = call,
+            .get_tx_context = MockHost.getTxContext,
+            .get_block_hash = MockHost.getBlockHash,
+            .emit_log = MockHost.emitLog,
+            .access_account = accessAccount,
+            .access_storage = MockHost.accessStorage,
+            .get_transient_storage = MockHost.getTransient,
+            .set_transient_storage = MockHost.setTransient,
+        };
+    };
+
+    // Caller executes CALL(gas=100000, addr=0x70, val=0, 0, 0, 0, 32) and returns the 32-byte result.
+    const caller_call = [_]u8{
+        0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x70, 0x62, 0x01, 0x86, 0xa0, 0xf1,
+        0x50, 0x60, 0x20, 0x5f, 0xf3,
+    };
+    // Caller executes DELEGATECALL(gas=100000, addr=0x70, 0, 0, 0, 32) and returns the 32-byte result.
+    const caller_delegatecall = [_]u8{
+        0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x60, 0x70, 0x62, 0x01, 0x86, 0xa0, 0xf4,
+        0x50, 0x60, 0x20, 0x5f, 0xf3,
+    };
+
+    const root_msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 400_000,
+        .recipient = .{ .bytes = caller_addr },
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = .{ .bytes = caller_addr },
+        .code = null,
+        .code_size = 0,
+    };
+
+    var gas_standard_a: i64 = 0;
+    var gas_standard_b: i64 = 0;
+    for ([_]bool{ false, true }) |use_hashed| {
+        var host = DelegatingHost{
+            .vm = vm,
+            .storage = std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32).init(testing.allocator),
+            .active_delegate = del_a_addr,
+            .delegate_a_code = &delegate_a,
+            .delegate_b_code = &delegate_b,
+            .use_hashed = use_hashed,
+            .warm_addrs = std.AutoHashMap([20]u8, void).init(testing.allocator),
+        };
+        defer host.storage.deinit();
+        defer host.warm_addrs.deinit();
+
+        const caller_hash = keccak256Bytes(&caller_call);
+        const r_a = if (use_hashed)
+            evmc.guillotine_evmc_execute_with_code_hash(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_call, caller_call.len, &caller_hash)
+        else
+            vm.execute(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_call, caller_call.len);
+        defer if (r_a.release) |rel| rel(&r_a);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r_a.status_code);
+        try testing.expectEqual(@as(u8, 0x11), r_a.output_data.?[31]);
+        try testing.expectEqual(@as(u8, 0x70), host.storage.get(.{ .addr = eoa_addr, .key = @splat(0) }).?.bytes[31]);
+
+        // Re-delegate the SAME EOA address 0x70 to delegate B (same address, new code!).
+        host.active_delegate = del_b_addr;
+        const r_b = if (use_hashed)
+            evmc.guillotine_evmc_execute_with_code_hash(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_call, caller_call.len, &caller_hash)
+        else
+            vm.execute(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_call, caller_call.len);
+        defer if (r_b.release) |rel| rel(&r_b);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r_b.status_code);
+        try testing.expectEqual(@as(u8, 0x22), r_b.output_data.?[31]);
+
+        // DELEGATECALL into delegated EOA 0x70 executes delegate B in caller_addr (0x79) storage!
+        const dc_hash = keccak256Bytes(&caller_delegatecall);
+        const r_dc = if (use_hashed)
+            evmc.guillotine_evmc_execute_with_code_hash(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_delegatecall, caller_delegatecall.len, &dc_hash)
+        else
+            vm.execute(vm, &DelegatingHost.vtable, @ptrCast(&host), .osaka, &root_msg, &caller_delegatecall, caller_delegatecall.len);
+        defer if (r_dc.release) |rel| rel(&r_dc);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r_dc.status_code);
+        try testing.expectEqual(@as(u8, 0x22), r_dc.output_data.?[31]);
+        try testing.expectEqual(@as(u8, 0x79), host.storage.get(.{ .addr = caller_addr, .key = @splat(0) }).?.bytes[31]);
+
+        if (!use_hashed) {
+            gas_standard_a = r_a.gas_left;
+            gas_standard_b = r_b.gas_left;
+        } else {
+            try testing.expectEqual(gas_standard_a, r_a.gas_left);
+            try testing.expectEqual(gas_standard_b, r_b.gas_left);
+        }
+    }
+
+    // With verify_code_hash=1, mistakenly passing the EOA's 23-byte designator hash for
+    // the delegate bytecode must fail closed inside the nested call.
+    try testing.expectEqual(evmc.EvmcSetOptionResult.success, set(vm, "verify_code_hash", "1"));
+    defer _ = set(vm, "verify_code_hash", "0");
+    var bad_host = DelegatingHost{
+        .vm = vm,
+        .storage = std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32).init(testing.allocator),
+        .active_delegate = del_a_addr,
+        .delegate_a_code = &delegate_a,
+        .delegate_b_code = &delegate_b,
+        .use_hashed = true,
+        .pass_wrong_authority_hash = true,
+        .warm_addrs = std.AutoHashMap([20]u8, void).init(testing.allocator),
+    };
+    defer bad_host.storage.deinit();
+    defer bad_host.warm_addrs.deinit();
+    const caller_hash = keccak256Bytes(&caller_call);
+    const r_rejected = evmc.guillotine_evmc_execute_with_code_hash(
+        vm,
+        &DelegatingHost.vtable,
+        @ptrCast(&bad_host),
+        .osaka,
+        &root_msg,
+        &caller_call,
+        caller_call.len,
+        &caller_hash,
+    );
+    defer if (r_rejected.release) |rel| rel(&r_rejected);
+    try testing.expectEqual(evmc.EvmcStatusCode.internal_error, r_rejected.status_code);
+}
+
+test "EVMC v12 E2E: CREATE/CREATE2 ignore supplied code_hash even under verify_code_hash=1" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+    try testing.expectEqual(evmc.EvmcSetOptionResult.success, set(vm, "verify_code_hash", "1"));
+    defer _ = set(vm, "verify_code_hash", "0");
+
+    const initcode = [_]u8{ 0x61, 0x60, 0x00, 0x5f, 0x52, 0x60, 0x02, 0x60, 0x1e, 0xf3 };
+    const bogus_hash = evmc.EvmcBytes32{ .bytes = @splat(0xab) };
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xcd;
+
+    for ([_]evmc.EvmcCallKind{ .create, .create2 }) |kind| {
+        const msg = evmc.EvmcMessage{
+            .kind = kind,
+            .flags = 0,
+            .depth = 0,
+            .gas = 100_000,
+            .recipient = recipient,
+            .sender = .{ .bytes = @splat(0) },
+            .input_data = null,
+            .input_size = 0,
+            .value = .{ .bytes = @splat(0) },
+            .create2_salt = .{ .bytes = @splat(0) },
+            .code_address = recipient,
+            .code = null,
+            .code_size = 0,
+        };
+        const r = evmc.guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, &msg, &initcode, initcode.len, &bogus_hash);
+        defer if (r.release) |rel| rel(&r);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r.status_code);
+        try testing.expectEqual(@as(usize, 2), r.output_size);
+        try testing.expectEqualSlices(u8, &.{ 0x60, 0x00 }, r.output_data.?[0..2]);
+        try testing.expectEqual(@as(i64, 100_000 - 17 - 400), r.gas_left);
+    }
+}
+
+test "EVMC v12 E2E: deep reentrancy, cross-fork/fusion isolation, rollback, in-place byte mutation, and concurrency" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    // 1. In-place mutation of a >1 KiB buffer at the exact same address & pointer,
+    //    including an interior byte outside the 4-window fingerprint.
+    var mutable_code: [1500]u8 = @splat(0x00);
+    // PUSH1 0x01, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN (10 bytes), plus reachable JUMPDEST at offset 300.
+    // Let's jump to PC 300 where the returned constant lives (outside 0..32, q1=489..521, q2=978..1010, 1468..1500)!
+    const stub = [_]u8{ 0x61, 0x01, 0x2c, 0x56 }; // PUSH2 300; JUMP
+    @memcpy(mutable_code[0..stub.len], &stub);
+    const tail_prog = [_]u8{ 0x5b, 0x60, 0x33, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 }; // JUMPDEST; PUSH1 0x33; MSTORE(0); RETURN(0,32)
+    @memcpy(mutable_code[300 .. 300 + tail_prog.len], &tail_prog);
+
+    var host = MockHost.init(testing.allocator);
+    defer host.deinit();
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xe5;
+    const base_msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+    const r_m1 = vm.execute(vm, &MockHost.vtable, @ptrCast(&host), .osaka, &base_msg, &mutable_code, mutable_code.len);
+    defer if (r_m1.release) |rel| rel(&r_m1);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_m1.status_code);
+    try testing.expectEqual(@as(u8, 0x33), r_m1.output_data.?[31]);
+
+    // Flip only byte 302 (the PUSH1 immediate at an unsampled interior offset!).
+    mutable_code[302] = 0x77;
+    const r_m2 = vm.execute(vm, &MockHost.vtable, @ptrCast(&host), .osaka, &base_msg, &mutable_code, mutable_code.len);
+    defer if (r_m2.release) |rel| rel(&r_m2);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_m2.status_code);
+    try testing.expectEqual(@as(u8, 0x77), r_m2.output_data.?[31]);
+    try testing.expectEqual(r_m1.gas_left, r_m2.gas_left);
+
+    // 2. Deep synchronous reentrancy (depth 0..10 > scratch pool cap 8), rollback on child revert,
+    //    and cross-fork/cross-fusion nested reentry on the SAME evmc_vm!
+    const ReentrantHost = struct {
+        vm: *evmc.EvmcVm,
+        storage: std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32),
+        code: []const u8,
+        max_depth_seen: i32 = 0,
+        switch_fork_at_depth: i32 = -1,
+        toggle_fusion_at_depth: i32 = -1,
+
+        fn fromCtx(ctx: ?*evmc.EvmcHostContext) *@This() {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return fromCtx(ctx).storage.get(.{ .addr = addr.bytes, .key = key.bytes }) orelse .{ .bytes = @splat(0) };
+        }
+        fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+            fromCtx(ctx).storage.put(.{ .addr = addr.bytes, .key = key.bytes }, val.*) catch return .assigned;
+            return .modified;
+        }
+        fn call(ctx: ?*evmc.EvmcHostContext, msg: *const evmc.EvmcMessage) callconv(.c) evmc.EvmcResult {
+            const self = fromCtx(ctx);
+            if (msg.depth > self.max_depth_seen) self.max_depth_seen = msg.depth;
+            const rev: evmc.EvmcRevision = if (msg.depth == self.switch_fork_at_depth) .london else .osaka;
+            const toggled = msg.depth == self.toggle_fusion_at_depth;
+            if (toggled) _ = self.vm.set_option.?(self.vm, "fusion", "0");
+            defer if (toggled) {
+                _ = self.vm.set_option.?(self.vm, "fusion", "1");
+            };
+            return self.vm.execute(self.vm, &vtable, ctx, rev, msg, self.code.ptr, self.code.len);
+        }
+
+        const vtable = evmc.EvmcHostInterface{
+            .account_exists = MockHost.accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = MockHost.getBalance,
+            .get_code_size = MockHost.getCodeSize,
+            .get_code_hash = MockHost.getCodeHash,
+            .copy_code = MockHost.copyCode,
+            .selfdestruct = MockHost.selfdestruct,
+            .call = call,
+            .get_tx_context = MockHost.getTxContext,
+            .get_block_hash = MockHost.getBlockHash,
+            .emit_log = MockHost.emitLog,
+            .access_account = MockHost.accessAccount,
+            .access_storage = MockHost.accessStorage,
+            .get_transient_storage = MockHost.getTransient,
+            .set_transient_storage = MockHost.setTransient,
+        };
+    };
+
+    // Compatible with London+ (uses PUSH1 0 instead of PUSH0):
+    // If CALLDATALOAD(0) == 0 -> write slot 0 = 0x99; if CALLDATALOAD(32) != 0 -> REVERT; else return 1.
+    // Else -> recurse with (n-1, revert_flag) and return child_ret + ok.
+    const rec_exact = [_]u8{
+        0x60, 0x00, 0x35, // 0x00: n
+        0x80, 0x60, 0x22, 0x57, // 0x03: if n != 0 goto 0x22
+        0x60, 0x99, 0x60, 0x00, 0x55, // 0x07: SSTORE(0, 0x99)
+        0x60, 0x20, 0x35, 0x60, 0x1c, 0x57, // 0x0c: if flag != 0 goto 0x1c
+        0x60, 0x01, 0x60, 0x00, 0x52, // 0x12: MSTORE(0, 1)
+        0x60, 0x20, 0x60, 0x00, 0xf3, // 0x17: RETURN(0, 32)
+        0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd, // 0x1c: JUMPDEST; REVERT(0, 0)
+        0x5b, // 0x22: JUMPDEST (n > 0)
+        0x60, 0x01, 0x90, 0x03, // 0x23: n - 1
+        0x60, 0x00, 0x52, // 0x27: MSTORE(0, n - 1)
+        0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // 0x2a: MSTORE(32, flag)
+        0x60, 0x20, 0x60, 0x40, // 0x30: retSize=32, retOff=64
+        0x60, 0x40, 0x60, 0x00, // 0x34: argSize=64, argOff=0
+        0x60, 0x00, 0x60, 0xe5, // 0x38: value=0, addr=0xe5
+        0x62, 0x01, 0x86, 0xa0, // 0x3c: gas=100000
+        0xf1, // 0x40: CALL -> [ok]
+        0x60, 0x40, 0x51, 0x01, // 0x41: MLOAD(64) + ok
+        0x60, 0x00, 0x52, // 0x45: MSTORE(0, sum)
+        0x60, 0x20, 0x60, 0x00, 0xf3, // 0x48: RETURN(0, 32)
+    };
+
+    var rhost = ReentrantHost{
+        .vm = vm,
+        .storage = std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32).init(testing.allocator),
+        .code = &rec_exact,
+        .switch_fork_at_depth = 3,
+        .toggle_fusion_at_depth = 5,
+    };
+    defer rhost.storage.deinit();
+
+    var cd: [64]u8 = @splat(0);
+    cd[31] = 10; // depth 0..10 (11 nested frames > 8 scratch pool cap)
+    var rmsg = base_msg;
+    rmsg.gas = 1_000_000;
+    rmsg.input_data = &cd;
+    rmsg.input_size = cd.len;
+    const r_rec = vm.execute(vm, &ReentrantHost.vtable, @ptrCast(&rhost), .osaka, &rmsg, &rec_exact, rec_exact.len);
+    defer if (r_rec.release) |rel| rel(&r_rec);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_rec.status_code);
+    try testing.expectEqual(@as(i32, 10), rhost.max_depth_seen);
+    try testing.expectEqual(@as(u8, 11), r_rec.output_data.?[31]);
+    try testing.expectEqual(@as(u8, 0x99), rhost.storage.get(.{ .addr = recipient.bytes, .key = @splat(0) }).?.bytes[31]);
+
+    // Now set revert_flag = 1 at leaf depth 10: leaf SSTORE(0, 0x99) must roll back!
+    rhost.storage.clearRetainingCapacity();
+    cd[63] = 1;
+    const r_rev = vm.execute(vm, &ReentrantHost.vtable, @ptrCast(&rhost), .osaka, &rmsg, &rec_exact, rec_exact.len);
+    defer if (r_rev.release) |rel| rel(&r_rev);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_rev.status_code);
+    const rolled = rhost.storage.get(.{ .addr = recipient.bytes, .key = @splat(0) });
+    try testing.expect(rolled == null or rolled.?.bytes[31] == 0);
+
+    // 3. Concurrent multi-thread execution on the SAME evmc_vm instance (contending threads safely isolate).
+    var failed = std.atomic.Value(bool).init(false);
+    const Worker = struct {
+        fn run(shared_vm: *evmc.EvmcVm, id: u8, err_flag: *std.atomic.Value(bool)) void {
+            var code_buf: [256]u8 = @splat(0x00);
+            const body = [_]u8{ 0x60, id, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+            @memcpy(code_buf[0..body.len], &body);
+            var rec: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+            rec.bytes[19] = id;
+            const m = evmc.EvmcMessage{
+                .kind = .call,
+                .flags = 0,
+                .depth = 0,
+                .gas = 100_000,
+                .recipient = rec,
+                .sender = .{ .bytes = @splat(0) },
+                .input_data = null,
+                .input_size = 0,
+                .value = .{ .bytes = @splat(0) },
+                .create2_salt = .{ .bytes = @splat(0) },
+                .code_address = rec,
+                .code = null,
+                .code_size = 0,
+            };
+            const h = keccak256Bytes(&code_buf);
+            for (0..64) |iter| {
+                const res = if ((iter & 1) == 0)
+                    shared_vm.execute(shared_vm, null, null, .osaka, &m, &code_buf, code_buf.len)
+                else
+                    evmc.guillotine_evmc_execute_with_code_hash(shared_vm, null, null, .osaka, &m, &code_buf, code_buf.len, &h);
+                defer if (res.release) |rel| rel(&res);
+                if (res.status_code != .success or res.output_size != 32 or res.output_data.?[31] != id) {
+                    err_flag.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, idx| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ vm, @as(u8, @intCast(0x40 + idx)), &failed });
+    }
+    for (&threads) |*t| t.join();
+    try testing.expect(!failed.load(.acquire));
+}
+
+test "EVMC v12 E2E: host digest consistency across address/code swaps, stale host get_code_hash, and cross-host scratch reuse" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+
+    // 1536-byte program that jumps to offset 300 (outside 0..32, q1=501..533, q2=1002..1034, 1504..1536):
+    //   MSTORE(0, <tag byte at offset 302>);
+    //   MSTORE(32, EXTCODEHASH(ADDRESS));
+    //   MSTORE(64, SLOAD(0));
+    //   RETURN(0, 96);
+    var shared_buf: [1536]u8 = @splat(0x00);
+    const jump_hdr = [_]u8{ 0x61, 0x01, 0x2c, 0x56 }; // PUSH2 300; JUMP
+    @memcpy(shared_buf[0..jump_hdr.len], &jump_hdr);
+    const body = [_]u8{
+        0x5b, // 300: JUMPDEST
+        0x60, 0x11, // 301..302: PUSH1 <tag>
+        0x5f, 0x52, // MSTORE(0, tag)
+        0x30, 0x3f, // ADDRESS; EXTCODEHASH
+        0x60, 0x20, 0x52, // MSTORE(32, extcodehash)
+        0x5f, 0x54, // SLOAD(0)
+        0x60, 0x40, 0x52, // MSTORE(64, sload(0))
+        0x60, 0x60, 0x5f, 0xf3, // RETURN(0, 96)
+    };
+    @memcpy(shared_buf[300 .. 300 + body.len], &body);
+
+    const hash_alpha = keccak256Bytes(&shared_buf);
+    var buf_beta = shared_buf;
+    buf_beta[302] = 0x22;
+    const hash_beta = keccak256Bytes(&buf_beta);
+    try testing.expect(!std.mem.eql(u8, &hash_alpha.bytes, &hash_beta.bytes));
+
+    const SwapHost = struct {
+        hash_a: evmc.EvmcBytes32,
+        hash_b: evmc.EvmcBytes32,
+        slot0_a: evmc.EvmcBytes32 = .{ .bytes = @splat(0) },
+        slot0_b: evmc.EvmcBytes32 = .{ .bytes = @splat(0) },
+
+        const addr_a: [20]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa };
+        const addr_b: [20]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xbb };
+
+        fn fromCtx(ctx: ?*evmc.EvmcHostContext) *@This() {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn accountExists(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return true;
+        }
+        fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &addr_a)) return self.slot0_a;
+            if (std.mem.eql(u8, &addr.bytes, &addr_b)) return self.slot0_b;
+            return .{ .bytes = @splat(0) };
+        }
+        fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &addr_a)) self.slot0_a = val.*;
+            if (std.mem.eql(u8, &addr.bytes, &addr_b)) self.slot0_b = val.*;
+            return .modified;
+        }
+        fn getCodeHash(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            const self = fromCtx(ctx);
+            if (std.mem.eql(u8, &addr.bytes, &addr_a)) return self.hash_a;
+            if (std.mem.eql(u8, &addr.bytes, &addr_b)) return self.hash_b;
+            return .{ .bytes = @splat(0) };
+        }
+        fn getCodeSize(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) usize {
+            return 1536;
+        }
+
+        const vtable = evmc.EvmcHostInterface{
+            .account_exists = accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = MockHost.getBalance,
+            .get_code_size = getCodeSize,
+            .get_code_hash = getCodeHash,
+            .copy_code = MockHost.copyCode,
+            .selfdestruct = MockHost.selfdestruct,
+            .call = MockHost.call,
+            .get_tx_context = MockHost.getTxContext,
+            .get_block_hash = MockHost.getBlockHash,
+            .emit_log = MockHost.emitLog,
+            .access_account = MockHost.accessAccount,
+            .access_storage = MockHost.accessStorage,
+            .get_transient_storage = MockHost.getTransient,
+            .set_transient_storage = MockHost.setTransient,
+        };
+    };
+
+    var host1 = SwapHost{ .hash_a = hash_alpha, .hash_b = hash_beta };
+    host1.slot0_a.bytes[31] = 0xa1;
+    host1.slot0_b.bytes[31] = 0xb1;
+
+    var msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = .{ .bytes = SwapHost.addr_a },
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = .{ .bytes = SwapHost.addr_a },
+        .code = null,
+        .code_size = 0,
+    };
+
+    // Warm both CodeDigestCache and DispatchCache on addr_a -> code_alpha.
+    var baseline_gas: i64 = 0;
+    for (0..3) |_| {
+        const r = vm.execute(vm, &SwapHost.vtable, @ptrCast(&host1), .osaka, &msg, &shared_buf, shared_buf.len);
+        defer if (r.release) |rel| rel(&r);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r.status_code);
+        try testing.expectEqual(@as(usize, 96), r.output_size);
+        try testing.expectEqual(@as(u8, 0x11), r.output_data.?[31]);
+        try testing.expectEqualSlices(u8, &hash_alpha.bytes, r.output_data.?[32..64]);
+        try testing.expectEqual(@as(u8, 0xa1), r.output_data.?[95]);
+        baseline_gas = r.gas_left;
+    }
+
+    // 1. In-place equal-length swap at the SAME address & pointer while host.get_code_hash
+    //    remains STALE (still returns hash_alpha!). vm->execute MUST NOT trust host.get_code_hash.
+    shared_buf[302] = 0x22;
+    const r_stale = vm.execute(vm, &SwapHost.vtable, @ptrCast(&host1), .osaka, &msg, &shared_buf, shared_buf.len);
+    defer if (r_stale.release) |rel| rel(&r_stale);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_stale.status_code);
+    try testing.expectEqual(baseline_gas, r_stale.gas_left);
+    try testing.expectEqual(@as(u8, 0x22), r_stale.output_data.?[31]);
+    try testing.expectEqualSlices(u8, &hash_alpha.bytes, r_stale.output_data.?[32..64]);
+
+    // 2. Swap host digests across addr_a and addr_b and run DELEGATECALL (recipient=addr_a, code_address=addr_b)
+    //    via both standard vm->execute and guillotine_evmc_execute_with_code_hash.
+    host1.hash_a = hash_beta;
+    host1.hash_b = hash_alpha;
+    var dc_msg = msg;
+    dc_msg.kind = .delegatecall;
+    dc_msg.recipient = .{ .bytes = SwapHost.addr_a };
+    dc_msg.code_address = .{ .bytes = SwapHost.addr_b };
+    shared_buf[302] = 0x11; // addr_b now holds alpha!
+    const r_dc_std = vm.execute(vm, &SwapHost.vtable, @ptrCast(&host1), .osaka, &dc_msg, &shared_buf, shared_buf.len);
+    defer if (r_dc_std.release) |rel| rel(&r_dc_std);
+    const r_dc_hash = evmc.guillotine_evmc_execute_with_code_hash(
+        vm,
+        &SwapHost.vtable,
+        @ptrCast(&host1),
+        .osaka,
+        &dc_msg,
+        &shared_buf,
+        shared_buf.len,
+        &hash_alpha,
+    );
+    defer if (r_dc_hash.release) |rel| rel(&r_dc_hash);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_dc_std.status_code);
+    try testing.expectEqual(r_dc_std.status_code, r_dc_hash.status_code);
+    try testing.expectEqual(r_dc_std.gas_left, r_dc_hash.gas_left);
+    try testing.expectEqualSlices(u8, r_dc_std.output_data.?[0..96], r_dc_hash.output_data.?[0..96]);
+    try testing.expectEqual(@as(u8, 0x11), r_dc_hash.output_data.?[31]);
+    // ADDRESS inside DELEGATECALL is recipient (addr_a), whose host hash is now hash_beta.
+    try testing.expectEqualSlices(u8, &hash_beta.bytes, r_dc_hash.output_data.?[32..64]);
+    try testing.expectEqual(@as(u8, 0xa1), r_dc_hash.output_data.?[95]);
+
+    // 3. Under verify_code_hash=1, passing stale equal-length swap hash_alpha for code_beta
+    //    must fail closed with EVMC_REJECTED and full gas_left, even with DispatchCache hot.
+    try testing.expectEqual(evmc.EvmcSetOptionResult.success, set(vm, "verify_code_hash", "1"));
+    defer _ = set(vm, "verify_code_hash", "0");
+    shared_buf[302] = 0x22;
+    const r_bad = evmc.guillotine_evmc_execute_with_code_hash(
+        vm,
+        &SwapHost.vtable,
+        @ptrCast(&host1),
+        .osaka,
+        &msg,
+        &shared_buf,
+        shared_buf.len,
+        &hash_alpha,
+    );
+    defer if (r_bad.release) |rel| rel(&r_bad);
+    try testing.expectEqual(evmc.EvmcStatusCode.rejected, r_bad.status_code);
+    try testing.expectEqual(msg.gas, r_bad.gas_left);
+
+    // 4. Cross-host pooled FrameScratch reuse: a completely separate host with distinct storage
+    //    and distinct EXTCODEHASH sees zero stale host state from host1.
+    var host2 = SwapHost{ .hash_a = hash_alpha, .hash_b = hash_beta };
+    host2.slot0_a.bytes[31] = 0xf9;
+    const r_h2 = evmc.guillotine_evmc_execute_with_code_hash(
+        vm,
+        &SwapHost.vtable,
+        @ptrCast(&host2),
+        .osaka,
+        &msg,
+        &shared_buf,
+        shared_buf.len,
+        &hash_beta,
+    );
+    defer if (r_h2.release) |rel| rel(&r_h2);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_h2.status_code);
+    try testing.expectEqual(@as(u8, 0x22), r_h2.output_data.?[31]);
+    try testing.expectEqualSlices(u8, &hash_alpha.bytes, r_h2.output_data.?[32..64]);
+    try testing.expectEqual(@as(u8, 0xf9), r_h2.output_data.?[95]);
 }

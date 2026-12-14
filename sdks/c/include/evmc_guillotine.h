@@ -140,6 +140,32 @@ struct evmc_vm *evmc_create_guillotine(void);
 /* Filename-derived factory used by evmc_load("libguillotine_evmc.so"). */
 struct evmc_vm *evmc_create_guillotine_evmc(void);
 
+/* Optional extension for embedded clients that already hold the canonical
+ * Keccak-256 digest of the exact `code[0..code_size]` bytes being executed.
+ *
+ * Preconditions when `code_hash != NULL`, `code_size > 0`, and `msg->kind`
+ * is not `EVMC_CREATE` or `EVMC_CREATE2`:
+ *   - `*code_hash` MUST equal `keccak256(code[0..code_size])` for the exact
+ *     bytes passed in `(code, code_size)` (never `EXTCODEHASH(msg->recipient)`
+ *     during `DELEGATECALL`/`CALLCODE`, and never an EIP-7702 authority's
+ *     23-byte designator hash when executing delegate bytecode).
+ *   - `code_hash == NULL`, all-zero hashes, and `KECCAK_EMPTY` sentinels on
+ *     non-empty code transparently fall back to Guillotine's bounded exact-byte
+ *     verification cache.
+ *   - Enable `vm->set_option(vm, "verify_code_hash", "1")` during client CI or
+ *     differential testing to verify every supplied digest and reject mismatches
+ *     with `EVMC_REJECTED`.
+ */
+struct evmc_result guillotine_evmc_execute_with_code_hash(
+    struct evmc_vm *vm,
+    const struct evmc_host_interface *host,
+    struct evmc_host_context *context,
+    enum evmc_revision rev,
+    const struct evmc_message *msg,
+    const uint8_t *code,
+    size_t code_size,
+    const evmc_bytes32 *code_hash);
+
 #ifdef __cplusplus
 }
 #endif

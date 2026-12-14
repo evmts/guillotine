@@ -1206,6 +1206,139 @@ pub fn fuzzCApiExtendedTiersAndDump(_: void, input: []const u8) anyerror!void {
 }
 
 // ============================================================================
+// 6. EVMC Code Digest Cache & Trusted-Hash Differential Fuzzer
+// ============================================================================
+
+pub fn fuzzEvmcCodeDigestAndTrustedHash(_: void, input: []const u8) anyerror!void {
+    if (input.len < 8) return;
+    const allocator = fuzz_alloc.get();
+
+    // Shared VM (exercises exact-byte digest cache + pooled FrameScratch across mutations)
+    // vs trusted-hash VM vs fresh single-shot oracle VM per step.
+    const vm_cached = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_cached.destroy(vm_cached);
+    const vm_hashed = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_hashed.destroy(vm_hashed);
+
+    const set_h = vm_hashed.set_option orelse return error.MissingSetOption;
+    try std.testing.expectEqual(evmc.EvmcSetOptionResult.success, set_h(vm_hashed, "verify_code_hash", "1"));
+
+    // Mutable single buffer reused at the exact same address & pointer across 4 steps.
+    var buf: [320]u8 = @splat(0);
+    const base_len: usize = @min(buf.len, 1 + @as(usize, input[0]) + (if ((input[1] & 1) != 0) @as(usize, 64) else 0));
+    for (0..base_len) |idx| {
+        buf[idx] = input[4 + (idx % (input.len - 4))];
+    }
+
+    const rev: evmc.EvmcRevision = switch (input[2] % 5) {
+        0 => .london,
+        1 => .shanghai,
+        2 => .cancun,
+        3 => .prague,
+        else => .osaka,
+    };
+    const kind: evmc.EvmcCallKind = switch (input[3] % 5) {
+        0 => .call,
+        1 => .delegatecall,
+        2 => .callcode,
+        3 => .create,
+        else => .create2,
+    };
+    const use_host = (input[1] & 2) != 0;
+
+    var host_cached = FuzzEvmcHost.init(allocator);
+    defer host_cached.deinit();
+    var host_hashed = FuzzEvmcHost.init(allocator);
+    defer host_hashed.deinit();
+    var host_oracle = FuzzEvmcHost.init(allocator);
+    defer host_oracle.deinit();
+
+    const recipient = evmc.EvmcAddress{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc0} };
+    const sender = evmc.EvmcAddress{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xa0} };
+    const code_addr = evmc.EvmcAddress{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc1} };
+    const msg = evmc.EvmcMessage{
+        .kind = kind,
+        .flags = if ((input[1] & 4) != 0) evmc.EVMC_STATIC else 0,
+        .depth = @intCast(input[1] & 3),
+        .gas = 200_000,
+        .recipient = recipient,
+        .sender = sender,
+        .input_data = input.ptr,
+        .input_size = @min(input.len, 32),
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = code_addr,
+        .code = null,
+        .code_size = 0,
+    };
+
+    // Execute 4 steps on the same pointer & recipient, mutating bytes in-place on steps 2 & 3.
+    for (0..4) |step| {
+        if (step == 2) buf[0] ^= 0x13;
+        if (step == 3 and base_len > 140) buf[139] ^= 0x7f;
+
+        var digest: evmc.EvmcBytes32 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(buf[0..base_len], &digest.bytes, .{});
+
+        const h_iface: ?*const evmc.EvmcHostInterface = if (use_host) &FuzzEvmcHost.vtable else null;
+        const r_cached = vm_cached.execute(
+            vm_cached,
+            h_iface,
+            if (use_host) @ptrCast(&host_cached) else null,
+            rev,
+            &msg,
+            &buf,
+            base_len,
+        );
+        defer if (r_cached.release) |rel| rel(&r_cached);
+
+        const r_hashed = evmc.guillotine_evmc_execute_with_code_hash(
+            vm_hashed,
+            h_iface,
+            if (use_host) @ptrCast(&host_hashed) else null,
+            rev,
+            &msg,
+            &buf,
+            base_len,
+            &digest,
+        );
+        defer if (r_hashed.release) |rel| rel(&r_hashed);
+
+        const vm_oracle = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+        defer vm_oracle.destroy(vm_oracle);
+        const r_oracle = vm_oracle.execute(
+            vm_oracle,
+            h_iface,
+            if (use_host) @ptrCast(&host_oracle) else null,
+            rev,
+            &msg,
+            &buf,
+            base_len,
+        );
+        defer if (r_oracle.release) |rel| rel(&r_oracle);
+
+        for ([_]evmc.EvmcResult{ r_cached, r_hashed }) |cand| {
+            try std.testing.expectEqual(r_oracle.status_code, cand.status_code);
+            try std.testing.expectEqual(r_oracle.gas_left, cand.gas_left);
+            try std.testing.expectEqual(r_oracle.gas_refund, cand.gas_refund);
+            try std.testing.expectEqual(r_oracle.output_size, cand.output_size);
+            if (r_oracle.output_size > 0) {
+                try std.testing.expectEqualSlices(
+                    u8,
+                    r_oracle.output_data.?[0..r_oracle.output_size],
+                    cand.output_data.?[0..cand.output_size],
+                );
+            }
+            try std.testing.expectEqualSlices(u8, &r_oracle.create_address.bytes, &cand.create_address.bytes);
+        }
+        try std.testing.expectEqual(host_oracle.log_count, host_cached.log_count);
+        try std.testing.expectEqual(host_oracle.log_count, host_hashed.log_count);
+        try std.testing.expectEqual(host_oracle.selfdestruct_count, host_cached.selfdestruct_count);
+        try std.testing.expectEqual(host_oracle.selfdestruct_count, host_hashed.selfdestruct_count);
+    }
+}
+
+// ============================================================================
 // Seed Corpora & std.testing.fuzz Registration
 // ============================================================================
 
@@ -1246,8 +1379,21 @@ const tiers_corpus: []const []const u8 = &.{
     &.{ 3, 0b101, 5, 0xcc, 0x04, 0x60, 0x05, 0x60, 0x03, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 },
 };
 
+const digest_corpus: []const []const u8 = &.{
+    &.{ 20, 0x02, 4, 0, 0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 },
+    &.{ 180, 0x03, 4, 1, 0x30, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, 0x00, 0x00, 0x00 },
+    &.{ 160, 0x00, 3, 2, 0x60, 0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 },
+    &.{ 24, 0x02, 4, 3, 0x61, 0x60, 0x00, 0x5f, 0x52, 0x60, 0x02, 0x60, 0x1e, 0xf3 },
+    &.{ 24, 0x06, 4, 4, 0x60, 0x01, 0x5f, 0xf3 },
+    &.{ 23, 0x02, 3, 0, 0xef, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x71 },
+};
+
 test "fuzz EVMC v12 execute across all revisions, call kinds, boundaries, and fusion parity" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzEvmcExecuteAndRevisions), .{ .corpus = evmc_corpus });
+}
+
+test "fuzz EVMC code digest cache and trusted-hash differential parity across mutations" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzEvmcCodeDigestAndTrustedHash), .{ .corpus = digest_corpus });
 }
 
 test "fuzz EvmcHostDb stateful snapshots, flushToHost, and rollbackAllHostWrites model" {

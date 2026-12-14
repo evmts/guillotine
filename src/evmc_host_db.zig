@@ -90,6 +90,59 @@ pub const EvmcHostDb = struct {
         self.inner.deinit();
     }
 
+    fn innerNeedsReset(self: *const EvmcHostDb) bool {
+        return self.inner.accounts.count() != 0 or
+            self.inner.storage.count() != 0 or
+            self.inner.code_storage.count() != 0 or
+            self.inner.transient_storage.count() != 0 or
+            self.inner.transient_dirty or
+            self.inner.transient_inline_len != 0 or
+            self.inner.transient_spilled or
+            self.inner.delegation_targets.count() != 0 or
+            self.inner.overlay_active or
+            !self.inner.overlayIsClean() or
+            self.inner.undo_log.len() != 0 or
+            self.inner.snapshots.items.len != 0 or
+            self.inner.failure != null or
+            self.inner.precompile_accounts_mask != 0 or
+            self.inner.precompile_p256_account_present or
+            self.inner.storage_epoch != 1 or
+            self.inner.transient_epoch != 1 or
+            self.inner.nested_views.items.len != 0 or
+            self.inner.code_pool.slabs != null;
+    }
+
+    /// Reset per-message state in place while retaining empty map/list capacities.
+    /// Avoids re-zeroing `inner.hot_code` (20 KiB) on hosted calls that never wrote
+    /// to `inner`. Always clears `host`/`ctx` when called with `(null, null)` on pool return.
+    pub fn reset(self: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext) void {
+        self.host = host;
+        self.ctx = ctx;
+        self.host_refund = 0;
+        self.failure = null;
+        if (self.loaded_accounts.count() != 0) self.loaded_accounts.clearRetainingCapacity();
+        if (self.loaded_storage.count() != 0) self.loaded_storage.clearRetainingCapacity();
+        if (self.loaded_transient.count() != 0) self.loaded_transient.clearRetainingCapacity();
+        if (self.dirty_storage.count() != 0) self.dirty_storage.clearRetainingCapacity();
+        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
+        self.loaded_account_log.clearRetainingCapacity();
+        self.loaded_storage_log.clearRetainingCapacity();
+        self.loaded_transient_log.clearRetainingCapacity();
+        self.dirty_storage_log.clearRetainingCapacity();
+        self.dirty_transient_log.clearRetainingCapacity();
+        self.host_storage_undo.clearRetainingCapacity();
+        self.host_transient_undo.clearRetainingCapacity();
+        self.snap_marks.clearRetainingCapacity();
+        if (self.innerNeedsReset()) {
+            const alloc = self.inner.allocator;
+            self.inner.deinit();
+            self.inner = evm.Database.init(alloc);
+        } else {
+            self.inner.next_snapshot_id = 1;
+            self.inner.snapshot_epoch = 1;
+        }
+    }
+
     fn recordFailure(self: *EvmcHostDb, err: Error) void {
         if (self.failure == null) self.failure = err;
     }
@@ -490,6 +543,12 @@ pub const EvmcHostDb = struct {
     pub fn set_code(self: *EvmcHostDb, code: []const u8) Error![32]u8 {
         return self.inner.set_code(code);
     }
+    pub fn set_code_hashed(self: *EvmcHostDb, hash: [32]u8, code: []const u8) Error![]const u8 {
+        return self.inner.set_code_hashed_slice(hash, code);
+    }
+    pub fn set_code_borrowed_hashed(self: *EvmcHostDb, hash: [32]u8, code: [:0]const u8) Error!void {
+        return self.inner.set_code_borrowed_hashed(hash, code);
+    }
     pub fn create_snapshot(self: *EvmcHostDb) Error!u64 {
         try self.snap_marks.ensureUnusedCapacity(self.inner.allocator, 1);
         const id = try self.inner.create_snapshot();
@@ -789,4 +848,15 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     try std.testing.expectEqual(@as(?u256, 222), mock.transient.get(2));
     try std.testing.expectEqual(@as(usize, 0), db.host_storage_undo.items.len);
     try std.testing.expectEqual(@as(usize, 0), db.host_transient_undo.items.len);
+
+    // Reset clears dirty/loaded maps, inner database, refund, failure, and detaches host pointers.
+    try db.set_storage(addr, 5, 777);
+    db.evmc_add_refund(4200);
+    db.recordFailure(error.OutOfMemory);
+    db.reset(null, null);
+    try std.testing.expect(!db.hasHost());
+    try std.testing.expectEqual(@as(i64, 0), db.host_refund);
+    try std.testing.expectEqual(@as(?EvmcHostDb.Error, null), db.failure);
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 5));
+    try std.testing.expect(!db.innerNeedsReset());
 }

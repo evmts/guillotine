@@ -8,9 +8,12 @@
 const std = @import("std");
 const evm = @import("evm");
 const primitives = @import("voltaire");
+const crypto = @import("crypto");
 const types = @import("evmc_types.zig");
+const code_digest = @import("evmc_code_digest.zig");
 
 pub const guillotine_embedded = true;
+pub const CodeDigestCache = code_digest.CodeDigestCache;
 
 pub const EVMC_ABI_VERSION = types.EVMC_ABI_VERSION;
 pub const EVMC_CAPABILITY_EVM1 = types.EVMC_CAPABILITY_EVM1;
@@ -32,13 +35,105 @@ pub const EvmcHostInterface = types.EvmcHostInterface;
 pub const EvmcVm = types.EvmcVm;
 
 /// Each EVMC message gets fresh host-backed execution state. A VM instance can
-/// retain one bounded dispatch cache for a particular hardfork and fusion mode.
+/// retain one bounded dispatch cache, exact-byte code digest cache, and bounded
+/// reusable frame scratch pool for a particular hardfork and fusion mode.
 const cold_tier0 = true;
 const jit = false;
+
+const zero_code_hash: [32]u8 = @splat(0);
+const empty_code_hash = [32]u8{
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+    0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+    0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+};
+
+threadlocal var active_owner: ?*GuillotineEvmcInstance = null;
+
+fn fullDigest(code: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    crypto.keccak_fast.keccak256Bytes(code, &out);
+    return out;
+}
+
+fn isSentinelHash(hash: [32]u8) bool {
+    return std.mem.eql(u8, &hash, &zero_code_hash) or std.mem.eql(u8, &hash, &empty_code_hash);
+}
+
+fn SavedState(comptime Vm: type) type {
+    return struct {
+        const Self = @This();
+        const max_pooled_scratch: usize = 8;
+
+        pub const FrameScratch = struct {
+            next: ?*FrameScratch = null,
+            db: EvmcHostDb,
+            vm: Vm,
+            roots: [2]struct {
+                words: [Vm.Frame.Stack.buffer_len]Vm.Frame.WordType align(64),
+            },
+        };
+
+        dispatch: Vm.DispatchCache,
+        digests: CodeDigestCache,
+        scratch_free: ?*FrameScratch = null,
+        scratch_pooled: usize = 0,
+
+        fn initInPlace(self: *Self) void {
+            self.dispatch.initInPlace(c_alloc);
+            self.digests = CodeDigestCache.init(c_alloc);
+            self.scratch_free = null;
+            self.scratch_pooled = 0;
+        }
+
+        fn createScratch() !*FrameScratch {
+            const node = try c_alloc.create(FrameScratch);
+            node.next = null;
+            node.db = EvmcHostDb.init(c_alloc, null, null);
+            return node;
+        }
+
+        fn destroyScratch(node: *FrameScratch) void {
+            node.db.deinit();
+            c_alloc.destroy(node);
+        }
+
+        fn deinit(self: *Self) void {
+            while (self.scratch_free) |node| {
+                self.scratch_free = node.next;
+                destroyScratch(node);
+            }
+            self.scratch_pooled = 0;
+            self.digests.deinit();
+            self.dispatch.deinit();
+        }
+
+        fn takeScratch(self: *Self) !*FrameScratch {
+            if (self.scratch_free) |node| {
+                self.scratch_free = node.next;
+                self.scratch_pooled -= 1;
+                node.next = null;
+                return node;
+            }
+            return createScratch();
+        }
+
+        fn returnScratch(self: *Self, node: *FrameScratch) void {
+            if (self.scratch_pooled < max_pooled_scratch) {
+                node.next = self.scratch_free;
+                self.scratch_free = node;
+                self.scratch_pooled += 1;
+                return;
+            }
+            destroyScratch(node);
+        }
+    };
+}
 
 const GuillotineEvmcInstance = struct {
     vm: EvmcVm,
     enable_fusion: bool = true,
+    verify_code_hash: bool = false,
     lock: std.atomic.Mutex = .unlocked,
     cache: ?Cache = null,
 
@@ -49,24 +144,36 @@ const GuillotineEvmcInstance = struct {
         destroy: *const fn (*anyopaque) void,
     };
 
+    fn cachedState(
+        self: *GuillotineEvmcInstance,
+        comptime Vm: type,
+        comptime fork: evm.Hardfork,
+        comptime fusion: bool,
+    ) ?*SavedState(Vm) {
+        const cached = self.cache orelse return null;
+        if (cached.fork != fork or cached.fusion != fusion) return null;
+        return @ptrCast(@alignCast(cached.data));
+    }
+
     fn acquire(
         self: *GuillotineEvmcInstance,
         comptime Vm: type,
         comptime fork: evm.Hardfork,
         comptime fusion: bool,
-    ) !*Vm.DispatchCache {
+    ) !*SavedState(Vm) {
+        if (self.cachedState(Vm, fork, fusion)) |existing| return existing;
         if (self.cache) |cached| {
-            if (cached.fork == fork and cached.fusion == fusion) return @ptrCast(@alignCast(cached.data));
             cached.destroy(cached.data);
             self.cache = null;
         }
-        const saved = try c_alloc.create(Vm.DispatchCache);
-        saved.initInPlace(c_alloc);
+        const Saved = SavedState(Vm);
+        const saved = try c_alloc.create(Saved);
+        saved.initInPlace();
         self.cache = .{ .fork = fork, .fusion = fusion, .data = saved, .destroy = struct {
             fn destroy(data: *anyopaque) void {
-                const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
-                cache.deinit();
-                c_alloc.destroy(cache);
+                const state: *Saved = @ptrCast(@alignCast(data));
+                state.deinit();
+                c_alloc.destroy(state);
             }
         }.destroy };
         return saved;
@@ -203,16 +310,15 @@ fn MessageVm(comptime hardfork: evm.Hardfork, comptime enable_fusion: bool) type
     });
 }
 
-fn executeForFork(
-    comptime hardfork: evm.Hardfork,
-    comptime enable_fusion: bool,
-    inst: *GuillotineEvmcInstance,
-    host: ?*const EvmcHostInterface,
-    ctx: ?*EvmcHostContext,
-    msg: *const EvmcMessage,
-    code_ptr: ?[*]const u8,
-    code_size: usize,
-) EvmcResult {
+const DigestResolution = union(enum) {
+    ok: struct {
+        hash: [32]u8,
+        padded: ?[:0]const u8 = null,
+    },
+    mismatch,
+};
+
+fn validateMessage(msg: *const EvmcMessage, code_ptr: ?[*]const u8, code_size: usize) ?EvmcResult {
     if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
     if (msg.depth < 0) return emptyResult(.rejected, msg.gas);
     if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, 0);
@@ -222,66 +328,74 @@ fn executeForFork(
         .call, .delegatecall, .callcode, .create, .create2 => {},
         else => return emptyResult(.rejected, msg.gas),
     }
-
-    const EvmType = MessageVm(hardfork, enable_fusion);
-
-    var db = EvmcHostDb.init(c_alloc, host, ctx);
-    defer db.deinit();
-
-    const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
-    const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
     const is_create = msg.kind == .create or msg.kind == .create2;
-    const is_static = (msg.flags & EVMC_STATIC) != 0;
-    if (is_create and is_static) return emptyResult(.static_mode_violation, 0);
+    if (is_create and (msg.flags & EVMC_STATIC) != 0) return emptyResult(.static_mode_violation, 0);
+    return null;
+}
 
-    var code_hash: ?[32]u8 = null;
-    if (code_slice.len > 0 and !is_create) {
-        const hash = db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
-        code_hash = hash;
-        if (host == null) {
-            const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
-            const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
-            var acc = existing orelse evm.Account.zero();
-            acc.code_hash = hash;
-            db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
+fn resolveCodeHash(
+    code_slice: []const u8,
+    supplied_hash: ?[32]u8,
+    verify_supplied: bool,
+    digests: ?*CodeDigestCache,
+) DigestResolution {
+    if (supplied_hash) |hash| {
+        if (!isSentinelHash(hash)) {
+            if (verify_supplied) {
+                const actual = fullDigest(code_slice);
+                if (!std.mem.eql(u8, &actual, &hash)) return .mismatch;
+            }
+            return .{ .ok = .{ .hash = hash } };
         }
     }
+    if (digests) |cache| {
+        const resolved = cache.resolve(code_slice, fullDigest);
+        return .{ .ok = .{ .hash = resolved.digest, .padded = resolved.padded } };
+    }
+    return .{ .ok = .{ .hash = fullDigest(code_slice) } };
+}
 
-    const env = buildBlockAndTx(host, ctx, msg);
-    var vm = EvmType.init(c_alloc, &db, env.block, env.tx, env.gas_price, env.origin) catch {
-        return emptyResult(.internal_error, 0);
-    };
-    defer vm.deinit();
-    // Host callbacks may reenter this instance. Contending executions use
-    // their own bounded cache and never wait on an outer message.
-    const locked = inst.lock.tryLock();
-    defer if (locked) inst.lock.unlock();
-    if (locked) vm.borrowed_dispatch = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
+fn prepareStatelessCode(
+    db: *EvmcHostDb,
+    msg: *const EvmcMessage,
+    code_slice: []const u8,
+    hash: [32]u8,
+    padded: ?[:0]const u8,
+) EvmcHostDb.Error!struct { bytes: []const u8, has_sentinel: bool } {
+    const exec_bytes: []const u8 = if (padded) |cached_padded| blk: {
+        try db.set_code_borrowed_hashed(hash, cached_padded);
+        break :blk cached_padded;
+    } else try db.set_code_hashed(hash, code_slice);
 
-    var call_res = vm.executePreFundedCode(
-        .{ .bytes = code_slice, .hash = code_hash },
-        if (is_create) &.{} else input_slice,
-        @intCast(msg.gas),
-        primitives.Address{ .bytes = msg.recipient.bytes },
-        primitives.Address{ .bytes = msg.sender.bytes },
-        bytes32ToU256(msg.value),
-        is_static,
-        @intCast(msg.depth),
-    );
-    if (vm.host_failure != null or db.failure != null) {
+    const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
+    const existing = try db.get_account(target_addr.bytes);
+    var acc = existing orelse evm.Account.zero();
+    acc.code_hash = hash;
+    try db.set_account(target_addr.bytes, acc);
+    return .{ .bytes = exec_bytes, .has_sentinel = true };
+}
+
+fn finishExecution(
+    comptime hardfork: evm.Hardfork,
+    db: *EvmcHostDb,
+    vm_host_failure: ?anyerror,
+    vm_gas_refund: u64,
+    is_create: bool,
+    call_res_in: anytype,
+) EvmcResult {
+    var call_res = call_res_in;
+    if (vm_host_failure != null or db.failure != null) {
         db.rollbackAllHostWrites();
-        const vm_oom = if (vm.host_failure) |err| err == error.OutOfMemory else false;
+        const vm_oom = if (vm_host_failure) |err| err == error.OutOfMemory else false;
         const db_oom = if (db.failure) |err| err == error.OutOfMemory else false;
         return emptyResult(if (vm_oom or db_oom) .out_of_memory else .internal_error, 0);
     }
-
     if (is_create and call_res.success) {
         if (finalizeCreateCode(hardfork, &call_res)) |create_err| {
             db.rollbackAllHostWrites();
             return emptyResult(create_err, 0);
         }
     }
-
     const out_dup: ?[]const u8 = if (call_res.output.len > 0)
         (c_alloc.dupe(u8, call_res.output) catch {
             db.rollbackAllHostWrites();
@@ -295,8 +409,98 @@ fn executeForFork(
     } else {
         db.rollbackAllHostWrites();
     }
-    const total_refund: i64 = db.host_refund +| @as(i64, @intCast(vm.gas_refund_counter));
+    const total_refund: i64 = db.host_refund +| @as(i64, @intCast(vm_gas_refund));
     return packEvmcResult(call_res, total_refund, null, out_dup);
+}
+
+fn executeForFork(
+    comptime hardfork: evm.Hardfork,
+    comptime enable_fusion: bool,
+    inst: *GuillotineEvmcInstance,
+    host: ?*const EvmcHostInterface,
+    ctx: ?*EvmcHostContext,
+    msg: *const EvmcMessage,
+    code_ptr: ?[*]const u8,
+    code_size: usize,
+    supplied_hash: ?[32]u8,
+) EvmcResult {
+    if (validateMessage(msg, code_ptr, code_size)) |rejected| return rejected;
+
+    const EvmType = MessageVm(hardfork, enable_fusion);
+    const Saved = SavedState(EvmType);
+    const code_slice: []const u8 = if (code_ptr) |p| p[0..code_size] else &.{};
+    const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
+    const is_create = msg.kind == .create or msg.kind == .create2;
+    const is_static = (msg.flags & EVMC_STATIC) != 0;
+
+    // Acquire instance lock for top-level execution; allow same-thread synchronous
+    // host reentry to reuse the active `(fork, fusion)` cache while contending
+    // threads or cross-fork/fusion nested calls isolate cleanly.
+    const locked = inst.lock.tryLock();
+    defer if (locked) inst.lock.unlock();
+    const prior_owner = active_owner;
+    if (locked) active_owner = inst;
+    defer if (locked) {
+        active_owner = prior_owner;
+    };
+
+    const saved_opt: ?*Saved = if (locked)
+        (inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0))
+    else if (active_owner == inst)
+        inst.cachedState(EvmType, hardfork, enable_fusion)
+    else
+        null;
+
+    const scratch = if (saved_opt) |saved|
+        (saved.takeScratch() catch return emptyResult(.out_of_memory, 0))
+    else
+        (Saved.createScratch() catch return emptyResult(.out_of_memory, 0));
+    defer {
+        scratch.db.reset(null, null);
+        if (saved_opt) |saved| saved.returnScratch(scratch) else Saved.destroyScratch(scratch);
+    }
+    scratch.db.reset(host, ctx);
+
+    var code_hash: ?[32]u8 = null;
+    var exec_bytes: []const u8 = code_slice;
+    var has_sentinel = false;
+    if (code_slice.len > 0 and !is_create) {
+        const verify_hash = @atomicLoad(bool, &inst.verify_code_hash, .monotonic);
+        const digests = if (saved_opt) |saved| &saved.digests else null;
+        const resolved = switch (resolveCodeHash(code_slice, supplied_hash, verify_hash, digests)) {
+            .ok => |ok| ok,
+            .mismatch => return emptyResult(.rejected, msg.gas),
+        };
+        code_hash = resolved.hash;
+        if (host == null) {
+            const prepared = prepareStatelessCode(&scratch.db, msg, code_slice, resolved.hash, resolved.padded) catch {
+                return emptyResult(.out_of_memory, 0);
+            };
+            exec_bytes = prepared.bytes;
+            has_sentinel = prepared.has_sentinel;
+        }
+    }
+
+    const env = buildBlockAndTx(host, ctx, msg);
+    const vm = &scratch.vm;
+    vm.initInPlace(c_alloc, &scratch.db, env.block, env.tx, env.gas_price, env.origin) catch {
+        return emptyResult(.internal_error, 0);
+    };
+    defer vm.deinit();
+    vm.frame_stacks.roots = .{ &scratch.roots[0].words, &scratch.roots[1].words };
+    if (saved_opt) |saved| vm.borrowed_dispatch = &saved.dispatch;
+
+    const call_res = vm.executePreFundedCode(
+        .{ .bytes = exec_bytes, .hash = code_hash, .has_sentinel = has_sentinel },
+        if (is_create) &.{} else input_slice,
+        @intCast(msg.gas),
+        primitives.Address{ .bytes = msg.recipient.bytes },
+        primitives.Address{ .bytes = msg.sender.bytes },
+        bytes32ToU256(msg.value),
+        is_static,
+        @intCast(msg.depth),
+    );
+    return finishExecution(hardfork, &scratch.db, vm.host_failure, vm.gas_refund_counter, is_create, call_res);
 }
 
 fn dispatchRevision(
@@ -308,23 +512,24 @@ fn dispatchRevision(
     msg: *const EvmcMessage,
     code: ?[*]const u8,
     code_size: usize,
+    supplied_hash: ?[32]u8,
 ) EvmcResult {
     return switch (rev) {
-        .frontier => executeForFork(.FRONTIER, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .homestead => executeForFork(.HOMESTEAD, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .petersburg => executeForFork(.PETERSBURG, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .istanbul => executeForFork(.ISTANBUL, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .berlin => executeForFork(.BERLIN, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .london => executeForFork(.LONDON, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .paris => executeForFork(.MERGE, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .shanghai => executeForFork(.SHANGHAI, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .cancun => executeForFork(.CANCUN, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .prague => executeForFork(.PRAGUE, enable_fusion, inst, host, ctx, msg, code, code_size),
-        .osaka => executeForFork(.OSAKA, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .frontier => executeForFork(.FRONTIER, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .homestead => executeForFork(.HOMESTEAD, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .petersburg => executeForFork(.PETERSBURG, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .istanbul => executeForFork(.ISTANBUL, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .berlin => executeForFork(.BERLIN, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .london => executeForFork(.LONDON, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .paris => executeForFork(.MERGE, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .shanghai => executeForFork(.SHANGHAI, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .cancun => executeForFork(.CANCUN, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .prague => executeForFork(.PRAGUE, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
+        .osaka => executeForFork(.OSAKA, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
         _ => emptyResult(.rejected, msg.gas),
     };
 }
@@ -352,6 +557,10 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8)
         @atomicStore(bool, &inst.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
         return .success;
     }
+    if (std.mem.eql(u8, name, "verify_code_hash")) {
+        @atomicStore(bool, &inst.verify_code_hash, parseSwitch(value) orelse return .invalid_value, .monotonic);
+        return .success;
+    }
     // The fixed tiers accept the value they have, so a host can assert its setup.
     if (std.mem.eql(u8, name, "cold_tier0")) return fixedSwitch(value, cold_tier0);
     if (std.mem.eql(u8, name, "jit")) return fixedSwitch(value, jit);
@@ -371,6 +580,22 @@ fn parseSwitch(value: []const u8) ?bool {
     return null;
 }
 
+fn executeWithOptionalHash(
+    inst: *GuillotineEvmcInstance,
+    host: ?*const EvmcHostInterface,
+    ctx: ?*EvmcHostContext,
+    rev: EvmcRevision,
+    msg: *const EvmcMessage,
+    code: ?[*]const u8,
+    code_size: usize,
+    supplied_hash: ?[32]u8,
+) EvmcResult {
+    if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
+        return dispatchRevision(true, inst, host, ctx, rev, msg, code, code_size, supplied_hash);
+    }
+    return dispatchRevision(false, inst, host, ctx, rev, msg, code, code_size, supplied_hash);
+}
+
 fn evmcExecute(
     vm_ptr: *EvmcVm,
     host: ?*const EvmcHostInterface,
@@ -381,10 +606,27 @@ fn evmcExecute(
     code_size: usize,
 ) callconv(.c) EvmcResult {
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
-    if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
-        return dispatchRevision(true, inst, host, ctx, rev, msg, code, code_size);
-    }
-    return dispatchRevision(false, inst, host, ctx, rev, msg, code, code_size);
+    return executeWithOptionalHash(inst, host, ctx, rev, msg, code, code_size, null);
+}
+
+/// Execute an EVMC v12 message using a caller-verified canonical Keccak-256 digest
+/// of `code[0..code_size]`. See `sdks/c/include/evmc_guillotine.h` for preconditions.
+pub export fn guillotine_evmc_execute_with_code_hash(
+    vm_ptr: ?*EvmcVm,
+    host: ?*const EvmcHostInterface,
+    ctx: ?*EvmcHostContext,
+    rev: EvmcRevision,
+    msg: ?*const EvmcMessage,
+    code: ?[*]const u8,
+    code_size: usize,
+    code_hash: ?*const EvmcBytes32,
+) callconv(.c) EvmcResult {
+    const vm = vm_ptr orelse return emptyResult(.rejected, 0);
+    const message = msg orelse return emptyResult(.rejected, 0);
+    if (vm.execute != evmcExecute) return emptyResult(.rejected, message.gas);
+    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+    const supplied: ?[32]u8 = if (code_hash) |h| h.bytes else null;
+    return executeWithOptionalHash(inst, host, ctx, rev, message, code, code_size, supplied);
 }
 
 /// EVMC loaders derive this symbol from the installed libguillotine_evmc filename.
@@ -511,8 +753,10 @@ test "EVMC repeated messages reuse analysis and read the current calldata" {
         try std.testing.expectEqualSlices(u8, &input, res.output_data.?[0..res.output_size]);
         try std.testing.expectEqual(msg.gas - 21, res.gas_left);
     }
-    const cached: *MessageVm(.OSAKA, true).DispatchCache = @ptrCast(@alignCast(inst.cache.?.data));
+    const saved = inst.cachedState(MessageVm(.OSAKA, true), .OSAKA, true).?;
+    const cached = &saved.dispatch;
     try std.testing.expectEqual(@as(u64, 1), cached.hits);
+    try std.testing.expectEqual(@as(u64, 2), saved.digests.hits);
     // A host callback can execute another revision while its caller owns the cache.
     {
         try std.testing.expect(inst.lock.tryLock());
@@ -532,7 +776,99 @@ test "EVMC repeated messages reuse analysis and read the current calldata" {
     try std.testing.expectEqual(@as(u8, 1), changed.output_data.?[31]);
 }
 
-test "evmc_c_api bytes32 u256 roundtrip" {
+test "evmc_c_api bytes32 u256 roundtrip and sentinel digest constants" {
     const val: u256 = 0x1234_5678_9abc_def0;
     try std.testing.expectEqual(val, bytes32ToU256(u256ToBytes32(val)));
+    try std.testing.expectEqual(empty_code_hash, fullDigest(&.{}));
+    try std.testing.expect(isSentinelHash(zero_code_hash));
+    try std.testing.expect(isSentinelHash(empty_code_hash));
+    try std.testing.expect(!isSentinelHash(fullDigest(&.{0x00})));
+}
+
+test "guillotine_evmc_execute_with_code_hash validates handles, sentinels, and verify_code_hash option" {
+    const vm = evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+
+    // NULL vm or NULL msg fails closed with EVMC_REJECTED.
+    const r_null_vm = guillotine_evmc_execute_with_code_hash(null, null, null, .osaka, null, null, 0, null);
+    try std.testing.expectEqual(EvmcStatusCode.rejected, r_null_vm.status_code);
+    const r_null_msg = guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, null, null, 0, null);
+    try std.testing.expectEqual(EvmcStatusCode.rejected, r_null_msg.status_code);
+
+    const code = [_]u8{ 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const true_hash = EvmcBytes32{ .bytes = fullDigest(&code) };
+    var wrong_hash = true_hash;
+    wrong_hash.bytes[0] ^= 0xff;
+    const zero_hash = EvmcBytes32{ .bytes = zero_code_hash };
+    const empty_hash = EvmcBytes32{ .bytes = empty_code_hash };
+
+    var recipient: EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc5;
+    const msg = EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 100_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    // Foreign EvmcVm with different execute pointer is rejected safely without UB.
+    var foreign = vm.*;
+    foreign.execute = struct {
+        fn fake(
+            _: *EvmcVm,
+            _: ?*const EvmcHostInterface,
+            _: ?*EvmcHostContext,
+            _: EvmcRevision,
+            _: *const EvmcMessage,
+            _: ?[*]const u8,
+            _: usize,
+        ) callconv(.c) EvmcResult {
+            return emptyResult(.failure, 0);
+        }
+    }.fake;
+    const r_foreign = guillotine_evmc_execute_with_code_hash(&foreign, null, null, .osaka, &msg, &code, code.len, &true_hash);
+    try std.testing.expectEqual(EvmcStatusCode.rejected, r_foreign.status_code);
+
+    // Valid hash succeeds without allocating the exact-byte fallback digest cache sets.
+    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+    const r_ok = guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, &msg, &code, code.len, &true_hash);
+    defer if (r_ok.release) |rel| rel(&r_ok);
+    try std.testing.expectEqual(EvmcStatusCode.success, r_ok.status_code);
+    try std.testing.expectEqual(@as(u8, 0x2a), r_ok.output_data.?[31]);
+    const saved = inst.cachedState(MessageVm(.OSAKA, true), .OSAKA, true).?;
+    try std.testing.expect(saved.digests.sets == null);
+
+    // Zero and KECCAK_EMPTY sentinels fall back safely to exact-byte verification cache.
+    for ([_]EvmcBytes32{ zero_hash, empty_hash }) |sentinel| {
+        const r_sent = guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, &msg, &code, code.len, &sentinel);
+        defer if (r_sent.release) |rel| rel(&r_sent);
+        try std.testing.expectEqual(EvmcStatusCode.success, r_sent.status_code);
+        try std.testing.expectEqual(@as(u8, 0x2a), r_sent.output_data.?[31]);
+    }
+    try std.testing.expect(saved.digests.sets != null);
+    try std.testing.expectEqual(@as(u64, 1), saved.digests.hits);
+
+    // verify_code_hash=1 accepts matching hash and rejects mismatched hash.
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "verify_code_hash", "1"));
+    const r_verified = guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, &msg, &code, code.len, &true_hash);
+    defer if (r_verified.release) |rel| rel(&r_verified);
+    try std.testing.expectEqual(EvmcStatusCode.success, r_verified.status_code);
+    const r_bad = guillotine_evmc_execute_with_code_hash(vm, null, null, .osaka, &msg, &code, code.len, &wrong_hash);
+    try std.testing.expectEqual(EvmcStatusCode.rejected, r_bad.status_code);
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "verify_code_hash", "0"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "verify_code_hash", "maybe"));
+}
+
+test {
+    _ = @import("evmc_code_digest.zig");
 }

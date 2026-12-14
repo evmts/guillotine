@@ -1670,9 +1670,15 @@ pub const Database = struct {
 
     /// Store contract code and return both its hash and owned stored slice.
     pub fn set_code_and_slice(self: *Database, code: []const u8) Error!struct { hash: [32]u8, bytes: []const u8 } {
-        errdefer self.noteAllocationFailure();
         var hash: [32]u8 = undefined;
         keccak_fast.keccak256Bytes(code, &hash);
+        const bytes = try self.set_code_hashed_slice(hash, code);
+        return .{ .hash = hash, .bytes = bytes };
+    }
+
+    /// Store contract code under a caller-verified `hash == keccak256(code)` and return the stored slice.
+    pub fn set_code_hashed_slice(self: *Database, hash: [32]u8, code: []const u8) Error![]const u8 {
+        errdefer self.noteAllocationFailure();
 
         if (!self.overlay_active) {
             if (delegationTarget(code)) |target| try self.delegation_targets.put(hash, target);
@@ -1680,9 +1686,9 @@ pub const Database = struct {
 
         // Code is content-addressed: a hash any visible layer holds needs no new copy.
         if (self.overlay_active) {
-            if (self.overlay_code.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
+            if (self.overlay_code.get(hash)) |existing| return existing;
         }
-        if (self.code_storage.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
+        if (self.code_storage.get(hash)) |existing| return existing;
 
         try self.reserveUndo(.code);
 
@@ -1699,7 +1705,7 @@ pub const Database = struct {
             try self.code_storage.put(hash, code_copy);
             self.recordCodeUndo(.base, hash);
         }
-        return .{ .hash = hash, .bytes = code_copy };
+        return code_copy;
     }
 
     // State root operations
@@ -4799,4 +4805,27 @@ test "Database set_code_borrowed registers padded code without copying and refus
     try db.begin_ephemeral_view();
     try testing.expectError(Database.Error.WriteProtection, db.set_code_borrowed(slice));
     db.discard_ephemeral_view();
+}
+
+test "Database set_code_hashed_slice stores code, registers EIP-7702 designator, and rolls back snapshots" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+
+    const target: [20]u8 = @as([19]u8, @splat(0)) ++ [_]u8{0x77};
+    const designator = [_]u8{ 0xef, 0x01, 0x00 } ++ target;
+    var des_hash: [32]u8 = undefined;
+    keccak_fast.keccak256Bytes(&designator, &des_hash);
+
+    const stored = try db.set_code_hashed_slice(des_hash, &designator);
+    try testing.expectEqualSlices(u8, &designator, stored);
+    try testing.expectEqualSlices(u8, &target, &db.delegation_targets.get(des_hash).?);
+
+    const code = [_]u8{ 0x60, 0x2a, 0x00 };
+    var code_hash: [32]u8 = undefined;
+    keccak_fast.keccak256Bytes(&code, &code_hash);
+    const snap = try db.create_snapshot();
+    _ = try db.set_code_hashed_slice(code_hash, &code);
+    try testing.expectEqualSlices(u8, &code, try db.get_code(code_hash));
+    try db.revert_to_snapshot(snap);
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(code_hash));
 }
