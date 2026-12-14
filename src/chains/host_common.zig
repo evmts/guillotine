@@ -245,13 +245,16 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), tx.fee.cap()) catch {
                 return error.FeeOverflow;
             };
+            // The block extension setter can update the VM in place between block changes.
+            // Validate and charge at exactly the price visible to BLOBBASEFEE.
+            const blob_base_fee = self.vm.block_info.blob_base_fee;
             const blob_cap = tx.max_fee_per_blob_gas orelse 0;
             if (tx.kind == .eip4844) {
-                try eips.validate_blob_gas(true, tx.blob_hashes, blob_cap, self.block.blob_base_fee, tx.to);
+                try eips.validate_blob_gas(true, tx.blob_hashes, blob_cap, blob_base_fee, tx.to);
             }
             const blobs = tx.blob_hashes.len;
             const blob_limit = eips.max_blob_gas_cost(blob_cap, blobs) orelse return error.FeeOverflow;
-            const blob_fee = eips.blob_gas_cost(self.block.blob_base_fee, blobs) orelse return error.FeeOverflow;
+            const blob_fee = eips.blob_gas_cost(blob_base_fee, blobs) orelse return error.FeeOverflow;
             const max_fee = std.math.add(u256, max_gas_cost, blob_limit) catch return error.FeeOverflow;
             const max_total = std.math.add(u256, max_fee, tx.value) catch return error.FeeOverflow;
             const upfront_gas = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch {
@@ -974,4 +977,50 @@ test "ChainHost prunes pre-existing empty coinbase on zero-tip tx and clears vm 
     try testing.expectEqual(@as(usize, 0), hook_host.vm.logs.items.len);
     // empty_victim was only touched inside the reverted frame so it must survive pruning!
     try testing.expect((try db.get_account(empty_victim.bytes)) != null);
+}
+
+test "ChainHost validates and bills blobs at the current VM block extension price" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    var funded = Account.zero();
+    funded.balance = std.math.maxInt(u256);
+    try db.set_account(sender.bytes, funded);
+    const Host = ChainHost(evm.chains.registry.ETHEREUM_SPEC, .portable);
+    // Validation only reads the VM's block info. The C ABI test runs both full transaction paths.
+    var host: Host = undefined;
+    host.database = &db;
+    host.list_gas = null;
+    host.block = .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 1,
+    };
+    var hashes: [1][32]u8 = @splat(@splat(0));
+    hashes[0][0] = 1;
+    var tx = Transaction{
+        .kind = .eip4844,
+        .sender = sender,
+        .to = Address.fromU256(0x2222),
+        .gas_limit = 50_000,
+        .nonce = 0,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 1, .max_priority_fee_per_gas = 0 } },
+        .blob_hashes = &hashes,
+    };
+    var random = std.Random.DefaultPrng.init(4844);
+    for (0..32) |_| {
+        var info = makeBlockInfo(host.block);
+        const price: u256 = @as(u256, random.random().int(u32)) + 1;
+        info.blob_base_fee = price;
+        host.vm.setBlockInfo(info);
+        tx.max_fee_per_blob_gas = price - 1;
+        try testing.expectError(error.MaxFeePerBlobGasTooLow, host.validateTx(tx));
+        tx.max_fee_per_blob_gas = price;
+        const valid = try host.validateTx(tx);
+        try testing.expectEqual(price * 131_072, valid.blob_fee);
+        try testing.expectEqual(price * 131_072 + 50_000, valid.upfront_fee);
+    }
 }

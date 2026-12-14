@@ -3,6 +3,73 @@
 #include <stdio.h>
 #include <string.h>
 
+static void test_ethereum_blob_settlement(void) {
+    BlockInfoFFI block = {.chain_id = 1, .gas_limit = 30000000, .base_fee = 1};
+    for (int chain = 0; chain < 2; ++chain) {
+        EvmHandle *vm = chain ? guillotine_evm_create_for_chain(&block, 1, NULL) : guillotine_evm_create(&block);
+        assert(vm);
+        TxParamsFFI tx = {.tx_type = 3, .has_to = true, .gas_limit = 50000, .has_max_fee = true};
+        tx.from[19] = 0xc1;
+        tx.to[19] = 0xc2;
+        tx.max_fee_per_gas[31] = 1;
+        uint8_t funds[32] = {[27] = 1}, got[32];
+        const uint8_t hashes[1][32] = {{1}};
+        const uint8_t fee[32] = {[31] = 3}, low[32] = {[31] = 2};
+        assert(guillotine_set_balance(vm, tx.from, funds));
+        assert(guillotine_set_blob_hashes(vm, hashes, 1));
+        assert(guillotine_set_blob_base_fee(vm, fee));
+        assert(guillotine_set_max_fee_per_blob_gas(vm, low));
+        EvmResult *r = chain ? guillotine_execute_chain_tx(vm, &tx, NULL) : guillotine_execute_tx(vm, &tx);
+        assert(!r);
+        uint64_t nonce;
+        assert(guillotine_get_nonce(vm, tx.from, &nonce) && nonce == 0);
+        assert(guillotine_get_balance(vm, tx.from, got) && !memcmp(got, funds, 32));
+        assert(guillotine_set_max_fee_per_blob_gas(vm, fee));
+        for (int updated = 0; updated < 2; ++updated) {
+            if (updated) assert(guillotine_set_block_info(vm, &block));
+            r = chain ? guillotine_execute_chain_tx(vm, &tx, NULL) : guillotine_execute_tx(vm, &tx);
+            assert(r && r->success && r->gas_left == 29000);
+            guillotine_free_result(r);
+            assert(guillotine_get_balance(vm, tx.from, got));
+            uint64_t balance = 0;
+            for (size_t b = 24; b < 32; ++b) balance = (balance << 8) | got[b];
+            assert(balance == (UINT64_C(1) << 32) - 3 * 131072 - (updated ? 42000 : 21000));
+        }
+        guillotine_evm_destroy(vm);
+    }
+}
+
+static void test_arbitrum_deposit_logs(void) {
+    BlockInfoFFI block = {.chain_id = 42161, .gas_limit = 30000000, .base_fee = 100000000};
+    EvmHandle *vm = guillotine_evm_create_for_chain(&block, 42161, NULL);
+    assert(vm);
+    TxParamsFFI tx = {.has_to = true, .gas_limit = 500000};
+    tx.from[18] = 0x12;
+    tx.to[18] = 0x34;
+    tx.gas_price[28] = 0x10;
+    uint8_t funds[32] = {[23] = 1};
+    const uint8_t code[] = {0x5f, 0x5f, 0xa0, 0x00}; /* LOG0 then STOP */
+    assert(guillotine_set_balance(vm, tx.from, funds));
+    assert(guillotine_set_code(vm, tx.to, code, sizeof(code)));
+    const uint8_t envelope[] = {0xc0}, deposit[] = {0x64};
+    GuillotineChainTxMeta meta = {.tx_envelope = envelope, .tx_envelope_len = sizeof(envelope), .has_l1_context = true};
+    EvmResult *result = guillotine_execute_chain_tx(vm, &tx, &meta);
+    assert(result && result->success && result->logs_len == 1);
+    assert(!memcmp(result->logs[0].address, tx.to, 20));
+    guillotine_free_result(result);
+    meta.tx_envelope = deposit;
+    meta.tx_envelope_len = sizeof(deposit);
+    meta.is_deposit = true;
+    tx.value[31] = 1;
+    for (int i = 0; i < 2; ++i) {
+        result = guillotine_execute_chain_tx(vm, &tx, &meta);
+        assert(result && result->success && result->logs_len == 0);
+        assert(result->selfdestructs_len == 0 && result->accessed_storage_len == 0);
+        guillotine_free_result(result);
+    }
+    guillotine_evm_destroy(vm);
+}
+
 int main(void) {
     size_t count = guillotine_chain_count();
     assert(count > 0);
@@ -49,6 +116,8 @@ int main(void) {
     assert(!guillotine_chain_id_from_name("base\0extra", 10, &id));
     assert(!guillotine_get_chain_id(NULL, &id));
     guillotine_init();
+    test_ethereum_blob_settlement();
+    test_arbitrum_deposit_logs();
     BlockInfoFFI block = {0};
     block.chain_id = UINT64_MAX;
     block.gas_limit = 30000000;

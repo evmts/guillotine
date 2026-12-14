@@ -196,10 +196,19 @@ fn setL1Context(db: *evm.Database, meta: Meta) !void {
 
 fn copyReceipt(instance: anytype, receipt: anytype, limit: u64) !*api.EvmResult {
     const Logs = @FieldType(evm.tx_runner.TxResult, "logs");
-    const logs = try alloc.alloc(std.meta.Child(Logs), instance.logs.items.len);
-    defer alloc.free(logs);
-    for (logs, 0..) |*entry, i| entry.* = instance.logAt(i);
     const R = @TypeOf(receipt);
+    // ArbOS owns the transaction's full log list, including any scheduled retries.
+    const arb = @hasField(R, "arb_logs");
+    const count = if (arb) receipt.arb_logs.len else instance.logs.items.len;
+    const logs = try alloc.alloc(std.meta.Child(Logs), count);
+    defer alloc.free(logs);
+    if (arb) {
+        for (logs, receipt.arb_logs) |*entry, log| {
+            entry.* = .{ .address = log.address, .topics = log.topics, .data = log.data };
+        }
+    } else {
+        for (logs, 0..) |*entry, i| entry.* = instance.logAt(i);
+    }
     const result = evm.tx_runner.TxResult{
         .success = receipt.success,
         .gas_used = receipt.gas_used,
@@ -327,6 +336,8 @@ fn executeArbitrum(host: anytype, tx: common.Transaction, meta: Meta, envelope: 
     if (tx.access_list.len != 0 or tx.authorization_list.len != 0)
         return error.ArbitrumTransactionMetadataUnsupported;
     if (!meta.has_l1_context and !meta.is_deposit) return error.MissingL1FeeContext;
+    // Deposits mint and transfer without entering a frame that would reset the VM.
+    if (meta.is_deposit) instance.resetForTx();
     host.state.l1_base_fee_estimate = std.mem.readInt(u256, &meta.l1_base_fee, .big);
     host.state.l1_block_number = meta.l1_block_number;
     const receipt = try host.host.execute(.{
@@ -345,6 +356,7 @@ fn executeArbitrum(host: anytype, tx: common.Transaction, meta: Meta, envelope: 
         .gas_used = receipt.gas_used,
         .output = host.host.frame_output,
         .created_address = host.host.frame_created,
+        .arb_logs = host.host.logs.items,
     }, tx.gas_limit);
 }
 
