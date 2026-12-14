@@ -257,6 +257,8 @@ pub fn simulateTx(
     tx: Transaction,
     options: ExecuteOptions,
 ) TxError!TxResult {
+    const mark = vm.statefulSnapshot() catch return error.HostFailure;
+    defer vm.statefulRevert(mark);
     const previous = vm.suppress_dump;
     vm.suppress_dump = true;
     defer vm.suppress_dump = previous;
@@ -366,6 +368,8 @@ fn executeTxInternal(
     const depth = db.snapshot_depth();
     _ = db.create_snapshot() catch return error.HostFailure;
     errdefer db.revert_to_depth(depth);
+    const mark = vm.statefulSnapshot() catch return error.HostFailure;
+    errdefer vm.statefulRevert(mark);
     if (!tx.disable_balance_check) sender.balance -= actual_upfront;
     sender.nonce = next_nonce;
     db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
@@ -430,6 +434,7 @@ fn executeTxInternal(
     const trace = call_res.trace;
     call_res.trace = null;
     db.commit_to_depth(depth);
+    vm.statefulCommit(mark);
     return TxResult{
         .success = call_res.success,
         .gas_used = settled.gas_used,
@@ -578,13 +583,14 @@ pub fn runSystemCall(comptime EvmType: type, vm: *EvmType, target: Address, inpu
     vm.origin = SYSTEM_ADDRESS;
     vm.gas_price = 0;
     vm.context.gas_limit = 30_000_000;
-    const res = vm.inner_call(.{ .call = .{
+    var res = vm.inner_call(.{ .call = .{
         .caller = SYSTEM_ADDRESS,
         .to = target,
         .value = 0,
         .input = input,
         .gas = 30_000_000,
     } });
+    defer if (res.trace) |*trace| trace.deinit();
     if (vm.host_failure != null) return error.HostFailure;
     if (!res.success) return error.SystemCallFailed;
     vm.tracer.assert(vm.depth == 0, "runSystemCall: call depth not unwound after system call");
@@ -606,21 +612,34 @@ pub fn runSystemCallWithOutput(
         std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH)) return error.SystemContractMissing;
     vm.resetForTx();
     defer vm.resetForTx();
+    // A successful inner call may consume the queue. Keep both stores reversible
+    // until the caller owns the request bytes.
+    const db = vm.database;
+    const snapshot = db.create_snapshot() catch return error.HostFailure;
+    errdefer db.revert_to_snapshot(snapshot) catch |err| {
+        @import("log.zig").err("system call rollback failed with {s}", .{@errorName(err)});
+    };
+    const mark = vm.statefulSnapshot() catch return error.HostFailure;
+    errdefer vm.statefulRevert(mark);
     vm.origin = SYSTEM_ADDRESS;
     vm.gas_price = 0;
     vm.context.gas_limit = 30_000_000;
-    const res = vm.inner_call(.{ .call = .{
+    var res = vm.inner_call(.{ .call = .{
         .caller = SYSTEM_ADDRESS,
         .to = target,
         .value = 0,
         .input = input,
         .gas = 30_000_000,
     } });
+    defer if (res.trace) |*trace| trace.deinit();
     if (vm.host_failure != null) return error.HostFailure;
     if (!res.success) return error.SystemCallFailed;
     vm.tracer.assert(vm.depth == 0, "runSystemCallWithOutput: call depth not unwound after system call");
-    if (res.output.len == 0) return &.{};
-    return try allocator.dupe(u8, res.output);
+    const owned: []u8 = if (res.output.len == 0) &.{} else try allocator.dupe(u8, res.output);
+    errdefer if (owned.len != 0) allocator.free(owned);
+    db.commit_snapshot(snapshot) catch return error.HostFailure;
+    vm.statefulCommit(mark);
+    return owned;
 }
 
 fn appendRlpLengthPrefix(
@@ -841,6 +860,8 @@ fn executeFrameTxInternal(
     const depth = db.snapshot_depth();
     _ = db.create_snapshot() catch return error.HostFailure;
     errdefer db.revert_to_depth(depth);
+    const mark = vm.statefulSnapshot() catch return error.HostFailure;
+    errdefer vm.statefulRevert(mark);
 
     configureVmContext(EvmType, vm, tx, effective_price);
     const saved_skip = vm.skip_balance_checks;
@@ -971,6 +992,7 @@ fn executeFrameTxInternal(
     const owned_logs = if (options.clone_logs and vm.logs.items.len > 0) try vm.cloneLogsTo(allocator) else &.{};
 
     db.commit_to_depth(depth);
+    vm.statefulCommit(mark);
     return TxResult{
         .success = all_success,
         .gas_used = settled.gas_used,
@@ -1776,11 +1798,13 @@ test "tx_runner fails closed on system calls, enforces envelope rules, and block
         .code_hash = try db.set_code(&[_]u8{ 0x5f, 0x5f, 0xfd }),
         .storage_root = primitives.EMPTY_TRIE_ROOT,
     });
-    // Returning system contract: PUSH1 0xAB PUSH0 MSTORE8 PUSH1 1 PUSH0 RETURN
+    // Write 123 to slot 1, then return 0xAB. A failed output copy must undo the write.
     try db.set_account(output_sys.bytes, .{
         .balance = 0,
         .nonce = 1,
-        .code_hash = try db.set_code(&[_]u8{ 0x60, 0xab, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3 }),
+        .code_hash = try db.set_code(&[_]u8{
+            0x60, 123, 0x60, 1, 0x55, 0x60, 0xab, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3,
+        }),
         .storage_root = primitives.EMPTY_TRIE_ROOT,
     });
 
@@ -1802,9 +1826,18 @@ test "tx_runner fails closed on system calls, enforces envelope rules, and block
     // Fail-closed system calls + Prague output capture.
     try testing.expectError(error.SystemContractMissing, runSystemCall(OsakaEvm, &vm, missing_sys, &.{}));
     try testing.expectError(error.SystemCallFailed, runSystemCall(OsakaEvm, &vm, revert_sys, &.{}));
+    const outer = try db.create_snapshot();
+    var empty: [0]u8 = .{};
+    var buffer = std.heap.FixedBufferAllocator.init(&empty);
+    try testing.expectError(error.OutOfMemory, runSystemCallWithOutput(OsakaEvm, buffer.allocator(), &vm, output_sys, &.{}));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(output_sys.bytes, 1));
+    try testing.expectEqual(@as(usize, 1), db.snapshot_depth());
     const sys_out = try runSystemCallWithOutput(OsakaEvm, allocator, &vm, output_sys, &.{});
     defer allocator.free(sys_out);
     try testing.expectEqualSlices(u8, &[_]u8{0xab}, sys_out);
+    try testing.expectEqual(@as(u256, 123), try db.get_storage(output_sys.bytes, 1));
+    try db.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(output_sys.bytes, 1));
 
     // Committing executeTx MUST reject disable_balance_check = true (prevents ETH minting),
     // while reverting simulateTx permits it and leaves state untouched.
@@ -2093,4 +2126,88 @@ test "serial settlement preserves earlier dump touches and tracks fee recipients
     try testing.expectEqual(@as(usize, 0), vm.touched_addresses.count());
     try testing.expectEqual(@as(usize, 0), vm.touched_storage.count());
     try testing.expectEqual(expected, try db.get_balance(miner.bytes));
+}
+
+test "stateful precompile effects follow simulation and system output ownership" {
+    const config = @import("evm_config.zig");
+    const Vm = @import("evm.zig").Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    const Database = @import("storage/database.zig").Database;
+    const allocator = testing.allocator;
+    const sender = Address.fromU256(0x1111);
+    const target = comptime Address.fromU256(0x2222);
+    const Counter = struct {
+        value: usize = 0,
+        depth: usize = 0,
+
+        fn execute(raw: ?*anyopaque, call: config.StatefulPrecompileCall) anyerror!?config.StatefulPrecompileOutput {
+            if (!call.address.equals(target)) return null;
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.value += 1;
+            return .{ .status = if (call.input.len == 0) .success else .revert, .gas_used = 10, .output = "x" };
+        }
+        fn snapshot(raw: ?*anyopaque) anyerror!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.depth += 1;
+            return self.value;
+        }
+        fn commit(raw: ?*anyopaque, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.depth -= 1;
+        }
+        fn revert(raw: ?*anyopaque, mark: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.value = mark;
+            self.depth -= 1;
+        }
+    };
+    var db = Database.init(allocator);
+    defer db.deinit();
+    var funded = Account.zero();
+    funded.balance = 1_000_000;
+    try db.set_account(sender.bytes, funded);
+    var contract = Account.zero();
+    contract.code_hash = try db.set_code(&.{0x00});
+    try db.set_account(target.bytes, contract);
+    var vm = try Vm.init(allocator, &db, .{
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 1,
+        .prev_randao = @splat(0),
+    }, .{ .gas_limit = 100_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 1, sender);
+    defer vm.deinit();
+    var state = Counter{};
+    vm.setStatefulPrecompileDispatcher(.{
+        .context = &state,
+        .execute = Counter.execute,
+        .on_snapshot = Counter.snapshot,
+        .on_commit = Counter.commit,
+        .on_revert = Counter.revert,
+    });
+    var message = vm.simulate(.{ .call = .{ .caller = sender, .to = target, .gas = 100_000, .value = 0, .input = &.{} } });
+    defer message.deinit(allocator);
+    try testing.expect(message.success);
+    try testing.expectEqualStrings("x", message.output);
+    try testing.expectEqual(Counter{}, state);
+    var tx = Transaction{ .from = sender, .to = target, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 };
+    for ([_][]const u8{ "", "revert" }) |input| {
+        tx.input = input;
+        var simulated = try simulateTx(Vm, allocator, &vm, tx, .{});
+        defer simulated.deinit(allocator);
+        try testing.expectEqual(input.len == 0, simulated.success);
+        try testing.expectEqual(Counter{}, state);
+        try testing.expectEqual(@as(u64, 0), try db.get_nonce(sender.bytes));
+    }
+    var empty: [0]u8 = .{};
+    var buffer = std.heap.FixedBufferAllocator.init(&empty);
+    try testing.expectError(error.OutOfMemory, runSystemCallWithOutput(Vm, buffer.allocator(), &vm, target, &.{}));
+    try testing.expectEqual(Counter{}, state);
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+    tx.input = &.{};
+    var real = try executeTx(Vm, allocator, &vm, tx);
+    defer real.deinit(allocator);
+    try testing.expect(real.success);
+    try testing.expectEqual(Counter{ .value = 1 }, state);
 }

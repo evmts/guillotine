@@ -1386,6 +1386,9 @@ pub fn Evm(config: EvmConfig) type {
                 return self.hostFailureResult(err);
             };
             defer isolation.end(self);
+            // The database overlay does not cover state held by native precompiles.
+            const mark = self.statefulSnapshot() catch |err| return self.hostFailureResult(err);
+            defer self.statefulRevert(mark);
             if (comptime @hasDecl(Db, "begin_ephemeral_view") and @hasDecl(Db, "discard_ephemeral_view")) {
                 // Use database ephemeral overlay to avoid mutating base state
                 self.database.begin_ephemeral_view() catch |err| {
@@ -3113,14 +3116,16 @@ pub fn Evm(config: EvmConfig) type {
             };
         }
 
-        inline fn statefulSnapshot(self: *Self) anyerror!?usize {
+        /// Pair an outer database scope with a dispatcher checkpoint. Finish it exactly
+        /// once before replacing the dispatcher, including on output allocation failure.
+        pub inline fn statefulSnapshot(self: *Self) anyerror!?usize {
             if (self.stateful_precompile_dispatcher) |d| {
                 if (d.on_snapshot) |snap_fn| return try snap_fn(d.context);
             }
             return null;
         }
 
-        inline fn statefulCommit(self: *Self, maybe_mark: ?usize) void {
+        pub inline fn statefulCommit(self: *Self, maybe_mark: ?usize) void {
             if (maybe_mark) |mark| {
                 if (self.stateful_precompile_dispatcher) |d| {
                     if (d.on_commit) |commit_fn| commit_fn(d.context, mark);
@@ -3128,7 +3133,7 @@ pub fn Evm(config: EvmConfig) type {
             }
         }
 
-        inline fn statefulRevert(self: *Self, maybe_mark: ?usize) void {
+        pub inline fn statefulRevert(self: *Self, maybe_mark: ?usize) void {
             if (maybe_mark) |mark| {
                 if (self.stateful_precompile_dispatcher) |d| {
                     if (d.on_revert) |revert_fn| revert_fn(d.context, mark);
