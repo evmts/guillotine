@@ -281,6 +281,25 @@ pub fn executeTxWithOptions(
     return executeTxInternal(EvmType, allocator, vm, tx, options, false);
 }
 
+/// Only a reverting simulation may estimate beyond the current block budget.
+/// Block executors additionally enforce the remaining cumulative gas limit.
+fn validateBlockLimit(requested: u64, limit: u64, simulation: bool) TxError!void {
+    if (!simulation and requested > limit) return error.GasLimitExceedsBlock;
+}
+
+test "serial block gas admission uses the entire declared limit" {
+    var prng = std.Random.DefaultPrng.init(7825);
+    for (0..128) |_| {
+        const limit = prng.random().int(u64);
+        try validateBlockLimit(limit, limit, false);
+        try validateBlockLimit(limit -| 1, limit, false);
+        try validateBlockLimit(std.math.maxInt(u64), limit, true);
+        if (limit < std.math.maxInt(u64)) {
+            try testing.expectError(error.GasLimitExceedsBlock, validateBlockLimit(limit + 1, limit, false));
+        }
+    }
+}
+
 fn executeTxInternal(
     comptime EvmType: type,
     allocator: std.mem.Allocator,
@@ -298,6 +317,7 @@ fn executeTxInternal(
         return executeFrameTxInternal(EvmType, allocator, vm, tx, options, allow_balance_check_bypass);
     }
     try validateTxEnvelope(eips, hardfork, tx, vm.block_info.blob_base_fee);
+    try validateBlockLimit(tx.gas_limit, vm.block_info.gas_limit, allow_balance_check_bypass);
 
     const base_fee = if (eips.eip_1559_is_enabled()) vm.block_info.base_fee else 0;
     if (tx.max_fee_per_gas == null and tx.gas_price < base_fee) return error.MaxFeeBelowBaseFee;
@@ -754,6 +774,7 @@ fn executeFrameTxInternal(
         return error.InvalidFrameTransaction;
     }
 
+    try validateBlockLimit(tx.gas_limit, vm.block_info.gas_limit, allow_balance_check_bypass);
     if (tx.eip8288_claims.len > 0) {
         if (!eips.is_eip_active(8288)) return error.InvalidProof;
         const verifier = options.proof_verifier orelse return error.InvalidProof;
@@ -1114,6 +1135,15 @@ test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, 
     const unapproved_frames = [_]TxFrame{
         .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
     };
+    vm.block_info.gas_limit = 199_999;
+    try testing.expectError(error.GasLimitExceedsBlock, executeFrameTx(BogotaPqEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = sender,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = 10,
+        .frames = &unapproved_frames,
+    }, .{}));
+    vm.block_info.gas_limit = block_info.gas_limit;
     try testing.expectError(error.NotApproved, executeTx(BogotaPqEvm, allocator, &vm, .{
         .tx_type = 6,
         .from = sender,
@@ -1513,6 +1543,25 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     try runSystemCall(OsakaEvm, &vm, sys_contract, &.{});
     try testing.expectEqual(@as(u256, 0xCAFE), try db.get_storage(sys_contract.bytes, 7));
     try testing.expectEqual(@as(u64, 0), (try db.get_account(alice.bytes)).?.nonce);
+
+    vm.block_info.gas_limit = 50_000;
+    const depth = db.snapshot_depth();
+    const transfer = Transaction{ .from = alice, .to = bob, .gas_limit = 50_001, .gas_price = 10 };
+    try testing.expectError(error.GasLimitExceedsBlock, executeTx(OsakaEvm, allocator, &vm, transfer));
+    try testing.expectEqual(depth, db.snapshot_depth());
+    try testing.expectEqual(@as(u64, 0), (try db.get_account(alice.bytes)).?.nonce);
+    try testing.expectEqual(@as(u256, 1_000_000_000), try db.get_balance(alice.bytes));
+    for ([_]u64{ 49_999, 50_000 }) |limit| {
+        const outer = try db.create_snapshot();
+        var permitted = transfer;
+        permitted.gas_limit = limit;
+        var result = try executeTx(OsakaEvm, allocator, &vm, permitted);
+        defer result.deinit(allocator);
+        try testing.expect(result.success);
+        try testing.expectEqual(@as(u64, 21_000), result.gas_used);
+        try db.revert_to_snapshot(outer);
+    }
+    vm.block_info.gas_limit = block_info.gas_limit;
 
     // 2) Admission rejections leave state untouched.
     try testing.expectError(error.NonceMismatch, executeTx(OsakaEvm, allocator, &vm, .{
