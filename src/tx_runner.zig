@@ -965,16 +965,32 @@ pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxEr
         @hasDecl(DbT, "snapshot_depth") and
         @hasDecl(DbT, "revert_to_depth") and
         @hasDecl(DbT, "commit_to_depth");
-    const depth = if (has_snapshots) database.snapshot_depth() else 0;
-    if (has_snapshots) _ = database.create_snapshot() catch return error.HostFailure;
-    errdefer if (has_snapshots) database.revert_to_depth(depth);
+    if (comptime has_snapshots) {
+        const depth = database.snapshot_depth();
+        _ = database.create_snapshot() catch return error.HostFailure;
+        errdefer database.revert_to_depth(depth);
+        try creditWithdrawals(database, withdrawals);
+        database.commit_to_depth(depth);
+        return;
+    }
+    if (comptime !@hasDecl(DbT, "create_snapshot") or !@hasDecl(DbT, "commit_snapshot") or
+        !@hasDecl(DbT, "revert_to_snapshot")) return error.HostFailure;
+
+    const id = database.create_snapshot() catch return error.HostFailure;
+    errdefer database.revert_to_snapshot(id) catch |err| {
+        @import("log.zig").err("withdrawal rollback failed with {s}", .{@errorName(err)});
+    };
+    try creditWithdrawals(database, withdrawals);
+    database.commit_snapshot(id) catch return error.HostFailure;
+}
+
+fn creditWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
     for (withdrawals) |w| {
         if (w.amount_wei == 0) continue;
         var acc = (database.get_account(w.address.bytes) catch return error.HostFailure) orelse Account.zero();
         acc.balance = std.math.add(u256, acc.balance, w.amount_wei) catch return error.HostFailure;
         database.set_account(w.address.bytes, acc) catch return error.HostFailure;
     }
-    if (has_snapshots) database.commit_to_depth(depth);
 }
 
 const testing = std.testing;
@@ -1380,39 +1396,61 @@ test "EIP-8141 security invariants: C1 unauthorized approver, C2 unapproved defa
     try testing.expectEqual(expected_sponsor_bal, (try db.get_account(sponsor.bytes)).?.balance);
 }
 
-test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, and u256 overflow" {
-    const Database = @import("storage/database.zig").Database;
-    var db = Database.init(testing.allocator);
-    defer db.deinit();
-
-    const validator_a = Address{ .bytes = [_]u8{0xaa} ++ @as([19]u8, @splat(0)) };
-    const validator_b = Address{ .bytes = [_]u8{0xbb} ++ @as([19]u8, @splat(0)) };
-    const zero_target = Address{ .bytes = [_]u8{0xcc} ++ @as([19]u8, @splat(0)) };
-
-    try db.set_account(
-        validator_a.bytes,
-        .{ .balance = 1_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
-    );
-    try applyWithdrawals(&db, &[_]Withdrawal{
-        .{ .address = zero_target, .amount_wei = 0 },
-        .{ .address = validator_a, .amount_wei = 500 },
-        .{ .address = validator_b, .amount_wei = 2_500 },
-    });
-    try testing.expect((try db.get_account(zero_target.bytes)) == null);
-    try testing.expectEqual(@as(u256, 1_500), (try db.get_account(validator_a.bytes)).?.balance);
-    try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
-
-    // Checked u256 addition must return error.HostFailure AND roll back earlier credits in the batch.
-    try db.set_account(
-        validator_a.bytes,
-        .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
-    );
-    try testing.expectError(error.HostFailure, applyWithdrawals(&db, &[_]Withdrawal{
-        .{ .address = validator_b, .amount_wei = 9_999 },
-        .{ .address = validator_a, .amount_wei = 10 },
+test "tx_runner applyWithdrawals rejects a database without rollback before writing" {
+    var unsupported = struct {}{};
+    try testing.expectError(error.HostFailure, applyWithdrawals(&unsupported, &.{
+        .{ .address = Address.fromU256(0x1111), .amount_wei = 1 },
     }));
-    try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
-    try testing.expectEqual(std.math.maxInt(u256) - 5, (try db.get_account(validator_a.bytes)).?.balance);
+}
+
+test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, and u256 overflow" {
+    const stores = .{ @import("storage/database.zig").Database, @import("storage/memory_database.zig").MemoryDatabase };
+    inline for (stores) |Database| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+
+        const validator_a = Address{ .bytes = [_]u8{0xaa} ++ @as([19]u8, @splat(0)) };
+        const validator_b = Address{ .bytes = [_]u8{0xbb} ++ @as([19]u8, @splat(0)) };
+        const zero_target = Address{ .bytes = [_]u8{0xcc} ++ @as([19]u8, @splat(0)) };
+
+        try db.set_account(
+            validator_a.bytes,
+            .{ .balance = 1_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+        );
+        try applyWithdrawals(&db, &[_]Withdrawal{
+            .{ .address = zero_target, .amount_wei = 0 },
+            .{ .address = validator_a, .amount_wei = 500 },
+            .{ .address = validator_b, .amount_wei = 2_500 },
+        });
+        try testing.expect((try db.get_account(zero_target.bytes)) == null);
+        try testing.expectEqual(@as(u256, 1_500), (try db.get_account(validator_a.bytes)).?.balance);
+        try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
+
+        // Checked u256 addition must return error.HostFailure AND roll back earlier credits in the batch.
+        try db.set_account(
+            validator_a.bytes,
+            .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+        );
+        const outer = try db.create_snapshot();
+        try testing.expectError(error.HostFailure, applyWithdrawals(&db, &[_]Withdrawal{
+            .{ .address = validator_b, .amount_wei = 9_999 },
+            .{ .address = validator_a, .amount_wei = 10 },
+        }));
+        try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
+        try testing.expectEqual(std.math.maxInt(u256) - 5, (try db.get_account(validator_a.bytes)).?.balance);
+        var prng = std.Random.DefaultPrng.init(4895);
+        for (0..32) |_| {
+            try testing.expectError(error.HostFailure, applyWithdrawals(&db, &.{
+                .{ .address = zero_target, .amount_wei = prng.random().int(u64) },
+                .{ .address = validator_a, .amount_wei = 6 },
+            }));
+            try testing.expect((try db.get_account(zero_target.bytes)) == null);
+        }
+        try applyWithdrawals(&db, &.{.{ .address = validator_b, .amount_wei = 1 }});
+        try testing.expectEqual(@as(u256, 2_501), (try db.get_account(validator_b.bytes)).?.balance);
+        try db.revert_to_snapshot(outer);
+        try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
+    }
 }
 
 test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settlement, and runSystemCall" {
