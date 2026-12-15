@@ -53,6 +53,7 @@ GAS_CONSTANTS = "lib/voltaire/src/primitives/gas_constants.zig"
 ARITH_SYN = "src/instructions/handlers_arithmetic_synthetic.zig"
 BITWISE_SYN = "src/instructions/handlers_bitwise_synthetic.zig"
 ADV_SYN = "src/instructions/handlers_advanced_synthetic.zig"
+REPEAT_SYN = "src/instructions/handlers_repeat_synthetic.zig"
 MEMORY_SYN = "src/instructions/handlers_memory_synthetic.zig"
 MEMORY_HANDLERS = "src/instructions/handlers_memory.zig"
 FUSED_LIMB_OPS = "src/instructions/fused_limb_ops.zig"
@@ -1901,6 +1902,419 @@ matching SWAP2_SWAP1 (`sp[2] = a`, `sp[1] = c`, `tos = b`) bit-for-bit.""",
         goal=_g_s2s1,
         sources=src(ADV_SYN, "swap2_swap1"),
         structural_error=_err_s2s1,
+    )
+)
+
+# Repeated same-depth DUPn + binary op fusions (DUP_*_REPEAT, DUP_SWAP1_SUB_REPEAT)
+# and limb-level multiply-add / multiply-subtract helpers in fused_limb_ops.zig.
+def _u128_zext(expr: str) -> str:
+    return f"((_ zero_extend 64) {expr})"
+
+
+def _u128_hi64(expr: str) -> str:
+    return f"((_ extract 127 64) {expr})"
+
+
+def _u128_lo64(expr: str) -> str:
+    return f"((_ extract 63 0) {expr})"
+
+
+def _u256_limb(word: str, i: int) -> str:
+    return f"((_ extract {64 * i + 63} {64 * i}) {word})"
+
+
+_B64 = 1 << 64
+_B128 = 1 << 128
+_B192 = 1 << 192
+_B256 = 1 << 256
+
+# 1. fused_limb_ops.mulU64Limbs: (x * k) mod 2^256 with overflow-free u128 intermediates.
+theorem(
+    Theorem(
+        name="fused_mul_u64_limbs_equiv",
+        claim="""For ALL 256-bit words x (limbs x0..x3 in [0, 2^64)) and 64-bit multipliers k:
+fused_limb_ops.mulU64Limbs produces `(x * k) mod 2^256` bit-for-bit, and every u128
+intermediate p0, p1, p2 stays strictly below 2^128 without wrapping.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const x0 Int) (declare-const x1 Int) (declare-const x2 Int) (declare-const x3 Int)
+(declare-const k Int)
+(define-fun x () Int (+ x0 (* {_B64} x1) (* {_B128} x2) (* {_B192} x3)))
+(define-fun p0 () Int (* x0 k))
+(define-fun p1 () Int (+ (* x1 k) (div p0 {_B64})))
+(define-fun p2 () Int (+ (* x2 k) (div p1 {_B64})))
+(define-fun r0 () Int (mod p0 {_B64}))
+(define-fun r1 () Int (mod p1 {_B64}))
+(define-fun r2 () Int (mod p2 {_B64}))
+(define-fun r3 () Int (mod (+ (* x3 k) (div p2 {_B64})) {_B64}))
+(define-fun fused () Int (+ r0 (* {_B64} r1) (* {_B128} r2) (* {_B192} r3)))""",
+        hyps=[
+            ("x0 in u64", f"(and (<= 0 x0) (< x0 {_B64}))"),
+            ("x1 in u64", f"(and (<= 0 x1) (< x1 {_B64}))"),
+            ("x2 in u64", f"(and (<= 0 x2) (< x2 {_B64}))"),
+            ("x3 in u64", f"(and (<= 0 x3) (< x3 {_B64}))"),
+            ("k in u64", f"(and (<= 0 k) (< k {_B64}))"),
+        ],
+        goal=conj([
+            f"(= fused (mod (* x k) {_B256}))",
+            f"(< p0 {_B128})",
+            f"(< p1 {_B128})",
+            f"(< p2 {_B128})",
+        ]),
+        sources=src(FUSED_LIMB_OPS, "mulU64Limbs"),
+        notes="Formulated in QF_NIA (exact integer ring) because bit-blasting 256x64 bvmul is exponential in QF_BV.",
+    )
+)
+
+# 2. fused_limb_ops.mulAddU64Limbs: (acc + x * k) mod 2^256 with overflow-free u128 intermediates.
+theorem(
+    Theorem(
+        name="fused_mul_add_u64_limbs_equiv",
+        claim="""For ALL 256-bit words acc, x (limbs in [0, 2^64)) and 64-bit multipliers k:
+fused_limb_ops.mulAddU64Limbs produces `(acc + x * k) mod 2^256` bit-for-bit, and every
+u128 intermediate p0, p1, p2 stays strictly below 2^128 without wrapping.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const a0 Int) (declare-const a1 Int) (declare-const a2 Int) (declare-const a3 Int)
+(declare-const x0 Int) (declare-const x1 Int) (declare-const x2 Int) (declare-const x3 Int)
+(declare-const k Int)
+(define-fun acc () Int (+ a0 (* {_B64} a1) (* {_B128} a2) (* {_B192} a3)))
+(define-fun x () Int (+ x0 (* {_B64} x1) (* {_B128} x2) (* {_B192} x3)))
+(define-fun p0 () Int (+ (* x0 k) a0))
+(define-fun p1 () Int (+ (* x1 k) a1 (div p0 {_B64})))
+(define-fun p2 () Int (+ (* x2 k) a2 (div p1 {_B64})))
+(define-fun r0 () Int (mod p0 {_B64}))
+(define-fun r1 () Int (mod p1 {_B64}))
+(define-fun r2 () Int (mod p2 {_B64}))
+(define-fun r3 () Int (mod (+ (* x3 k) a3 (div p2 {_B64})) {_B64}))
+(define-fun fused () Int (+ r0 (* {_B64} r1) (* {_B128} r2) (* {_B192} r3)))""",
+        hyps=[
+            ("a0 in u64", f"(and (<= 0 a0) (< a0 {_B64}))"),
+            ("a1 in u64", f"(and (<= 0 a1) (< a1 {_B64}))"),
+            ("a2 in u64", f"(and (<= 0 a2) (< a2 {_B64}))"),
+            ("a3 in u64", f"(and (<= 0 a3) (< a3 {_B64}))"),
+            ("x0 in u64", f"(and (<= 0 x0) (< x0 {_B64}))"),
+            ("x1 in u64", f"(and (<= 0 x1) (< x1 {_B64}))"),
+            ("x2 in u64", f"(and (<= 0 x2) (< x2 {_B64}))"),
+            ("x3 in u64", f"(and (<= 0 x3) (< x3 {_B64}))"),
+            ("k in u64", f"(and (<= 0 k) (< k {_B64}))"),
+        ],
+        goal=conj([
+            f"(= fused (mod (+ acc (* x k)) {_B256}))",
+            f"(< p0 {_B128})",
+            f"(< p1 {_B128})",
+            f"(< p2 {_B128})",
+        ]),
+        sources=src(FUSED_LIMB_OPS, "mulAddU64Limbs"),
+        notes="Tight upper bound: p1, p2 <= (2^64-1)^2 + 2*(2^64-1) = 2^128 - 1 < 2^128.",
+    )
+)
+
+# 3. fused_limb_ops.subLimbs & mulSubU64Limbs: (a - b) in QF_BV and (a - x * k) mod 2^256.
+theorem(
+    Theorem(
+        name="fused_sub_and_mul_sub_u64_limbs_equiv",
+        claim="""For ALL 256-bit words a, b: fused_limb_ops.subLimbs equals `(a - b) mod 2^256`
+bit-for-bit. Here b is arbitrary, so it can be the product supplied by mulSubU64Limbs.
+The product is proved separately in fused_mul_u64_limbs_equiv.""",
+        logic="QF_BV",
+        decls=f"""(declare-const a Word)
+(declare-const b Word)
+(define-fun subL ((u Word) (v Word)) Word
+  (let ((u0 {_u256_limb("u", 0)}) (u1 {_u256_limb("u", 1)}) (u2 {_u256_limb("u", 2)}) (u3 {_u256_limb("u", 3)})
+        (v0 {_u256_limb("v", 0)}) (v1 {_u256_limb("v", 1)}) (v2 {_u256_limb("v", 2)}) (v3 {_u256_limb("v", 3)}))
+    (let ((r0 (bvsub u0 v0)) (bw0 (ite (bvult u0 v0) {bv(1, 64)} {bv(0, 64)})))
+      (let ((s1a (bvsub u1 v1)) (bw1a (bvult u1 v1)))
+        (let ((r1 (bvsub s1a bw0)) (bw1 (ite (or bw1a (bvult s1a bw0)) {bv(1, 64)} {bv(0, 64)})))
+          (let ((s2a (bvsub u2 v2)) (bw2a (bvult u2 v2)))
+            (let ((r2 (bvsub s2a bw1)) (bw2 (ite (or bw2a (bvult s2a bw1)) {bv(1, 64)} {bv(0, 64)})))
+              (let ((r3 (bvsub (bvsub u3 v3) bw2)))
+                {from_limbs("r0", "r1", "r2", "r3")}))))))))""",
+        hyps=[],
+        goal="(= (subL a b) (bvsub a b))",
+        sources=src(FUSED_LIMB_OPS, "subLimbs", "mulSubU64Limbs"),
+    )
+)
+
+# 4. handlers_repeat_synthetic.packMeta / unpackDupN / unpackCount round-trip.
+theorem(
+    Theorem(
+        name="fusion_repeat_pack_meta_roundtrip",
+        claim="""For ALL dup_n in 1..16 and ALL u32 count >= 2: packMeta encodes both losslessly
+in one u64 (`(zext(count) << 8) | zext(dup_n)`), and unpackDupN / unpackCount recover them.""",
+        logic="QF_BV",
+        decls=f"""(declare-const dup_n (_ BitVec 8))
+(declare-const count (_ BitVec 32))
+(define-fun packed () (_ BitVec 64) (bvor (bvshl ((_ zero_extend 32) count) {bv(8, 64)}) ((_ zero_extend 56) dup_n)))
+(define-fun got_n () (_ BitVec 8) ((_ extract 7 0) (bvand packed {bv(0xFF, 64)})))
+(define-fun got_c () (_ BitVec 64) (bvlshr packed {bv(8, 64)}))""",
+        hyps=[
+            ("dup_n >= 1", f"(bvuge dup_n {bv(1, 8)})"),
+            ("dup_n <= 16", f"(bvule dup_n {bv(16, 8)})"),
+            ("count >= 2", f"(bvuge count {bv(2, 32)})"),
+        ],
+        goal=conj([
+            "(= got_n dup_n)",
+            "(= got_c ((_ zero_extend 32) count))",
+        ]),
+        sources=src(REPEAT_SYN, "packMeta", "unpackDupN", "unpackCount"),
+    )
+)
+
+# 5. DUP_ADD_REPEAT: base cases + inductive step for n = 1 and n >= 2.
+_decls, _items = stack_vars(16)
+_dar_goals = []
+_dar_err = None
+for _n in range(1, 17):
+    for _k in (2, 3, 5):
+        _e = EvmStack(_items)
+        for _ in range(_k):
+            _e.items.append(_e.items[-_n])
+            _e.binop("bvadd")
+        _f = ZigStack(_items)
+        if _n == 1:
+            _f.set_top_unsafe(f"(bvshl {_items[-1]} {w(_k)})")
+        else:
+            _f.set_top_unsafe(f"(bvadd {_items[-1]} (bvmul {_items[-_n]} {w(_k)}))")
+        _g, _err = stack_goal(_e.items, _f.items)
+        _dar_goals.append(_g)
+        _dar_err = _dar_err or _err
+_dar_goals.extend([
+    # Inductive step for n >= 2: (a + k*x) + x == a + (k+1)*x for ALL a, x, k
+    f"(= (bvadd (bvadd {_items[-1]} (bvmul {_items[-2]} k_word)) {_items[-2]}) (bvadd {_items[-1]} (bvmul {_items[-2]} (bvadd k_word {w(1)}))))",
+    # Inductive step for n == 1: (a << k) + (a << k) == (k == 255 ? 0 : a << (k+1)) for ALL k < 256
+    f"(=> (bvult k_word {w(256)}) (= (bvadd (bvshl {_items[-1]} k_word) (bvshl {_items[-1]} k_word)) (ite (= k_word {w(255)}) {w(0)} (bvshl {_items[-1]} (bvadd k_word {w(1)})))))",
+])
+theorem(
+    Theorem(
+        name="fusion_dup_add_repeat_equiv",
+        claim="""For ALL 16-word stacks, depths n in {1..16}, and repetition counts k >= 2:
+sequential `(DUPn; ADD)^k` matches DUP_ADD_REPEAT (`tos << k` or 0 for n=1;
+`tos +% k *% sp[n-1]` for n>=2), proved by base cases k in {2,3,5} and exact induction step.""",
+        logic="QF_BV",
+        decls=_decls + "\n(declare-const k_word Word)",
+        hyps=[],
+        goal=conj(_dar_goals),
+        sources=src(REPEAT_SYN, "dup_add_repeat"),
+        structural_error=_dar_err,
+    )
+)
+
+# 6. DUP_MUL_REPEAT: base cases + repeatSquareWord even-zero & odd-unit congruence laws.
+_decls, _items = stack_vars(16)
+_dmr_goals = []
+_dmr_err = None
+for _n in range(1, 17):
+    for _k in (2, 3, 4):
+        _e = EvmStack(_items)
+        for _ in range(_k):
+            _e.items.append(_e.items[-_n])
+            _e.binop("bvmul")
+        _f = ZigStack(_items)
+        if _n == 1:
+            _sq = _items[-1]
+            for _ in range(_k):
+                _sq = f"(bvmul {_sq} {_sq})"
+            _f.set_top_unsafe(_sq)
+        else:
+            _acc, _base, _exp = _items[-1], _items[-_n], _k
+            while _exp:
+                if _exp & 1:
+                    _acc = f"(bvmul {_acc} {_base})"
+                if _exp > 1:
+                    _base = f"(bvmul {_base} {_base})"
+                _exp >>= 1
+            _f.set_top_unsafe(_acc)
+        _g, _err = stack_goal(_e.items, _f.items)
+        _dmr_goals.append(_g)
+        _dmr_err = _dmr_err or _err
+# Even bound for repeatSquareWord: 8 squarings of any even 256-bit word == 0 (mod 2^256).
+_sq8 = "a_even"
+for _ in range(8):
+    _sq8 = f"(bvmul {_sq8} {_sq8})"
+_dmr_goals.append(f"(=> (= (bvand a_even {w(1)}) {w(0)}) (= {_sq8} {w(0)}))")
+# Odd base step: for every odd a, a^2 == 1 (mod 8).
+_dmr_goals.append(f"(=> (= (bvand a_odd {w(1)}) {w(1)}) (= (bvand (bvmul a_odd a_odd) {w(7)}) {w(1)}))")
+# Odd induction step: if x == 1 (mod 2^m) with m >= 2 (i.e. x = 1 + t*2^m), then x^2 == 1 (mod 2^(m+1)).
+_dmr_goals.append(
+    f"(=> (and (bvuge m_sh {w(2)}) (bvult m_sh {w(256)})) "
+    f"(let ((x (bvadd {w(1)} (bvshl t_mul m_sh)))) "
+    f"(= (bvand (bvsub (bvmul x x) {w(1)}) (bvsub (bvshl {w(1)} (bvadd m_sh {w(1)})) {w(1)})) {w(0)})))"
+)
+theorem(
+    Theorem(
+        name="fusion_dup_mul_repeat_equiv",
+        claim="""For 16-word stacks, DUP depths 1..16 and counts 2, 3, 4, sequential MUL
+matches the unrolled squaring or binary exponentiation steps. The additional goals
+prove the even-input cutoff after eight squarings and the odd-input base and lifting
+lemmas used to infer the 254-squaring cutoff. The loop for arbitrary counts is not modeled.""",
+        logic="QF_BV",
+        decls=_decls
+        + "\n(declare-const a_even Word)\n(declare-const a_odd Word)\n(declare-const t_mul Word)\n(declare-const m_sh Word)",
+        hyps=[],
+        goal=conj(_dmr_goals),
+        sources=src(REPEAT_SYN, "dup_mul_repeat") + src(FUSED_LIMB_OPS, "repeatSquareWord", "mulPowWord"),
+        structural_error=_dmr_err,
+        timeout=60,
+    )
+)
+
+# 7. DUP_SUB_REPEAT & DUP_XOR_REPEAT: involutions for n >= 2, zero for n == 1.
+_decls, _items = stack_vars(16)
+_dsx_goals = []
+_dsx_err = None
+for _op in ("bvsub", "bvxor"):
+    for _n in range(1, 17):
+        for _k in (2, 3, 4, 5):
+            _e = EvmStack(_items)
+            for _ in range(_k):
+                _e.items.append(_e.items[-_n])
+                _e.binop(_op)
+            _f = ZigStack(_items)
+            if _n == 1:
+                _f.set_top_unsafe(w(0))
+            elif (_k & 1) == 1:
+                _f.set_top_unsafe(f"({_op} {_items[-_n]} {_items[-1]})")
+            else:
+                _f.set_top_unsafe(_items[-1])
+            _g, _err = stack_goal(_e.items, _f.items)
+            _dsx_goals.append(_g)
+            _dsx_err = _dsx_err or _err
+theorem(
+    Theorem(
+        name="fusion_dup_sub_and_xor_repeat_equiv",
+        claim="""For ALL 16-word stacks, depths n in {1..16}, and counts k in {2,3,4,5}:
+sequential `(DUPn; SUB)^k` and `(DUPn; XOR)^k` match DUP_SUB_REPEAT and DUP_XOR_REPEAT
+(0 for n=1; period-2 involution for n>=2).""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=conj(_dsx_goals),
+        sources=src(REPEAT_SYN, "dup_sub_repeat", "dup_xor_repeat"),
+        structural_error=_dsx_err,
+    )
+)
+
+# 8. DUP_AND_REPEAT & DUP_OR_REPEAT: idempotent for all k >= 1.
+_decls, _items = stack_vars(16)
+_dao_goals = []
+_dao_err = None
+for _op in ("bvand", "bvor"):
+    for _n in range(1, 17):
+        for _k in (2, 3, 4):
+            _e = EvmStack(_items)
+            for _ in range(_k):
+                _e.items.append(_e.items[-_n])
+                _e.binop(_op)
+            _f = ZigStack(_items)
+            if _n == 1:
+                _f.set_top_unsafe(_items[-1])
+            else:
+                _f.set_top_unsafe(f"({_op} {_items[-1]} {_items[-_n]})")
+            _g, _err = stack_goal(_e.items, _f.items)
+            _dao_goals.append(_g)
+            _dao_err = _dao_err or _err
+theorem(
+    Theorem(
+        name="fusion_dup_and_and_or_repeat_equiv",
+        claim="""For ALL 16-word stacks, depths n in {1..16}, and counts k in {2,3,4}:
+sequential `(DUPn; AND)^k` and `(DUPn; OR)^k` match DUP_AND_REPEAT and DUP_OR_REPEAT
+(no-op for n=1; idempotent single mask/join for n>=2).""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=conj(_dao_goals),
+        sources=src(REPEAT_SYN, "dup_and_repeat", "dup_or_repeat"),
+        structural_error=_dao_err,
+    )
+)
+
+# 9. DUP_SWAP1_SUB_REPEAT: (DUPn; SWAP1; SUB)^k -> 0 (n=1) or tos -% k *% sp[n-1] (n>=2).
+_decls, _items = stack_vars(16)
+_dss_goals = []
+_dss_err = None
+for _n in range(1, 17):
+    for _k in (2, 3, 5):
+        _e = EvmStack(_items)
+        for _ in range(_k):
+            _e.items.append(_e.items[-_n])  # DUPn
+            _e.items[-1], _e.items[-2] = _e.items[-2], _e.items[-1]  # SWAP1
+            _e.binop("bvsub")  # SUB: tos -% item(n)
+        _f = ZigStack(_items)
+        if _n == 1:
+            _f.set_top_unsafe(w(0))
+        else:
+            _f.set_top_unsafe(f"(bvsub {_items[-1]} (bvmul {_items[-_n]} {w(_k)}))")
+        _g, _err = stack_goal(_e.items, _f.items)
+        _dss_goals.append(_g)
+        _dss_err = _dss_err or _err
+_dss_goals.append(
+    f"(= (bvsub (bvsub {_items[-1]} (bvmul {_items[-2]} k_word)) {_items[-2]}) (bvsub {_items[-1]} (bvmul {_items[-2]} (bvadd k_word {w(1)}))))"
+)
+theorem(
+    Theorem(
+        name="fusion_dup_swap1_sub_repeat_equiv",
+        claim="""For ALL 16-word stacks, depths n in {1..16}, and counts k >= 2:
+sequential `(DUPn; SWAP1; SUB)^k` matches DUP_SWAP1_SUB_REPEAT (0 for n=1;
+`tos -% k *% sp[n-1]` for n>=2), proved by base cases k in {2,3,5} and exact induction step.""",
+        logic="QF_BV",
+        decls=_decls + "\n(declare-const k_word Word)",
+        hyps=[],
+        goal=conj(_dss_goals),
+        sources=src(REPEAT_SYN, "dup_swap1_sub_repeat"),
+        structural_error=_dss_err,
+    )
+)
+
+# 10. BlockAccumulator O(1) repeated-pair / repeated-triple accumulation equivalence.
+theorem(
+    Theorem(
+        name="block_accumulator_dup_repeat_equiv",
+        claim="""For ALL initial BlockAccumulator states (gas, se, min_s, max_s), DUP depths n in 1..16,
+and positive static gas costs (g_dup, g_op, g_swap1): stepping one (DUPn; OP) pair or
+(DUPn; SWAP1; SUB) triple preserves stack_effect (`se' = se`), so repeating it a second time
+leaves (se, min_s, max_s) identically unchanged and only adds static gas via associative
+saturating u64 addition. Thus O(1) `accumulateFusedAcc` equals stepping all `count` copies.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const gas Int) (declare-const se Int) (declare-const min_s Int) (declare-const max_s Int)
+(declare-const n Int) (declare-const g_dup Int) (declare-const g_op Int) (declare-const g_swap1 Int)
+(declare-const k Int)
+(define-fun satAdd ((a Int) (b Int)) Int (ite (>= (+ a b) {_B64 - 1}) {_B64 - 1} (+ a b)))
+(define-fun imin ((a Int) (b Int)) Int (ite (< a b) a b))
+(define-fun imax ((a Int) (b Int)) Int (ite (> a b) a b))
+; One (DUPn; OP) pair: stepDup(n) then stepRegular(2, 1)
+(define-fun min1_pair () Int (imin (imin min_s (- se n)) (- (+ se 1) 2)))
+(define-fun max1_pair () Int (imax (imax max_s (+ se 1)) se))
+(define-fun se1_pair () Int se)
+; Second (DUPn; OP) pair starting from (se1_pair, min1_pair, max1_pair)
+(define-fun min2_pair () Int (imin (imin min1_pair (- se1_pair n)) (- (+ se1_pair 1) 2)))
+(define-fun max2_pair () Int (imax (imax max1_pair (+ se1_pair 1)) se1_pair))
+; One (DUPn; SWAP1; SUB) triple: stepDup(n), stepSwap(1), stepRegular(2, 1)
+(define-fun min1_tri () Int (imin (imin (imin min_s (- se n)) (- (+ se 1) 2)) (- (+ se 1) 2)))
+(define-fun max1_tri () Int (imax (imax max_s (+ se 1)) se))
+(define-fun min2_tri () Int (imin (imin (imin min1_tri (- se n)) (- (+ se 1) 2)) (- (+ se 1) 2)))
+(define-fun max2_tri () Int (imax (imax max1_tri (+ se 1)) se))
+; Associativity of saturating u64 gas sum for k-step induction
+(define-fun pair_g () Int (+ g_dup g_op))
+(define-fun tri_g () Int (+ g_dup g_swap1 g_op))""",
+        hyps=[
+            ("gas in u64", f"(and (<= 0 gas) (< gas {_B64}))"),
+            ("n in 1..16", "(and (<= 1 n) (<= n 16))"),
+            ("g_dup non-negative small", "(and (<= 0 g_dup) (<= g_dup 65535))"),
+            ("g_op non-negative small", "(and (<= 0 g_op) (<= g_op 65535))"),
+            ("g_swap1 non-negative small", "(and (<= 0 g_swap1) (<= g_swap1 65535))"),
+            ("k in u32 >= 2", f"(and (<= 2 k) (< k {1 << 32}))"),
+        ],
+        goal=conj([
+            "(= min2_pair min1_pair)",
+            "(= max2_pair max1_pair)",
+            "(= min2_tri min1_tri)",
+            "(= max2_tri max1_tri)",
+            "(= (satAdd (satAdd gas pair_g) (* (- k 1) pair_g)) (satAdd gas (* k pair_g)))",
+            "(= (satAdd (satAdd gas tri_g) (* (- k 1) tri_g)) (satAdd gas (* k tri_g)))",
+        ]),
+        sources=src(DISPATCH, "accumulateFusedAcc"),
     )
 )
 

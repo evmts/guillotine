@@ -25,6 +25,7 @@ const stack_frame_bitwise_synthetic = @import("../instructions/handlers_bitwise_
 const stack_frame_memory_synthetic = @import("../instructions/handlers_memory_synthetic.zig");
 const stack_frame_jump_synthetic = @import("../instructions/handlers_jump_synthetic.zig");
 const stack_frame_advanced_synthetic = @import("../instructions/handlers_advanced_synthetic.zig");
+const stack_frame_repeat_synthetic = @import("../instructions/handlers_repeat_synthetic.zig");
 
 /// Type for handler overrides that depends on FrameType
 pub fn HandlerOverride(FrameType: type) type {
@@ -256,6 +257,7 @@ fn selectedHandler(FrameType: type, comptime synthetic_opcode: OpcodeSynthetic) 
     const MemorySyntheticHandlers = stack_frame_memory_synthetic.Handlers(FrameType);
     const JumpSyntheticHandlers = stack_frame_jump_synthetic.Handlers(FrameType);
     const AdvancedSyntheticHandlers = stack_frame_advanced_synthetic.Handlers(FrameType);
+    const RepeatSyntheticHandlers = stack_frame_repeat_synthetic.Handlers(FrameType);
 
     return switch (synthetic_opcode) {
         .PUSH_ADD_INLINE => &ArithmeticSyntheticHandlers.push_add_inline,
@@ -313,6 +315,13 @@ fn selectedHandler(FrameType: type, comptime synthetic_opcode: OpcodeSynthetic) 
         .CONST_FOLD5_AND_MASK160 => &AdvancedSyntheticHandlers.const_fold5_and_mask160,
         .DUP_AND => &AdvancedSyntheticHandlers.dup_and,
         .SWAP2_SWAP1 => &AdvancedSyntheticHandlers.swap2_swap1,
+        .DUP_ADD_REPEAT => &RepeatSyntheticHandlers.dup_add_repeat,
+        .DUP_MUL_REPEAT => &RepeatSyntheticHandlers.dup_mul_repeat,
+        .DUP_SUB_REPEAT => &RepeatSyntheticHandlers.dup_sub_repeat,
+        .DUP_AND_REPEAT => &RepeatSyntheticHandlers.dup_and_repeat,
+        .DUP_OR_REPEAT => &RepeatSyntheticHandlers.dup_or_repeat,
+        .DUP_XOR_REPEAT => &RepeatSyntheticHandlers.dup_xor_repeat,
+        .DUP_SWAP1_SUB_REPEAT => &RepeatSyntheticHandlers.dup_swap1_sub_repeat,
         .COUNTDOWN_JUMPI => &AdvancedSyntheticHandlers.countdown_jumpi,
         .DUP1_ISZERO_JUMPI => &AdvancedSyntheticHandlers.dup1_iszero_jumpi,
         .DUPN_ISZERO_JUMPI => &AdvancedSyntheticHandlers.dupn_iszero_jumpi,

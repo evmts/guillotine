@@ -286,6 +286,7 @@ test {
     _ = @import("preprocessor/handler_abi.zig");
     _ = @import("preprocessor/dispatch_jump_table.zig");
     _ = @import("instructions/handlers_advanced_synthetic.zig");
+    _ = @import("instructions/handlers_repeat_synthetic.zig");
     _ = @import("bytecode/bytecode_bench_test.zig");
     _ = @import("memory/frame_memory_pool.zig");
     _ = @import("memory/memory.zig");

@@ -478,3 +478,183 @@ test "schedule: Wave 4 superinstructions fuse, validate, and pretty-print cleanl
     try testing.expectEqualStrings("push", @tagName((try ns_iter.next()).?));
     try testing.expectEqualStrings("push_jump_fusion", @tagName((try ns_iter.next()).?));
 }
+
+test "schedule: DUP_*_REPEAT fusions detect arbitrary lengths, depths 1..16, validate, and pretty-print" {
+    const allocator = testing.allocator;
+    const opcode_handlers = frame_handlers.getOpcodeHandlers(TestFrame, &.{});
+
+    const PairSpec = struct { op: u8, expected: OpcodeSynthetic, pair_gas: u32 };
+    const pair_specs = [_]PairSpec{
+        .{ .op = 0x01, .expected = .DUP_ADD_REPEAT, .pair_gas = 6 },
+        .{ .op = 0x02, .expected = .DUP_MUL_REPEAT, .pair_gas = 8 },
+        .{ .op = 0x03, .expected = .DUP_SUB_REPEAT, .pair_gas = 6 },
+        .{ .op = 0x16, .expected = .DUP_AND_REPEAT, .pair_gas = 6 },
+        .{ .op = 0x17, .expected = .DUP_OR_REPEAT, .pair_gas = 6 },
+        .{ .op = 0x18, .expected = .DUP_XOR_REPEAT, .pair_gas = 6 },
+    };
+    const counts = [_]usize{ 2, 3, 7, 8, 9, 15, 16, 17, 33, 500 };
+
+    for (pair_specs) |spec| {
+        for ([_]u8{ 1, 2, 8, 16 }) |dup_n| {
+            const dup_op: u8 = 0x7F + dup_n;
+            for (counts) |count| {
+                const code = try allocator.alloc(u8, count * 2 + 1);
+                defer allocator.free(code);
+                for (0..count) |i| {
+                    code[i * 2] = dup_op;
+                    code[i * 2 + 1] = spec.op;
+                }
+                code[count * 2] = 0x00;
+
+                var bytecode = try DefaultBytecode.init(allocator, code);
+                defer bytecode.deinit();
+                var schedule = try TestDispatch.DispatchSchedule.init(allocator, &bytecode, &opcode_handlers, null);
+                defer schedule.deinit();
+                var single_pass = try TestDispatch.initFromCode(DefaultBytecode, allocator, code, &opcode_handlers);
+                defer single_pass.deinit();
+
+                try testing.expect(schedule.validate());
+                try testing.expect(single_pass.validate());
+                try testing.expectEqual(schedule.items.len, single_pass.items.len);
+                // [0] first_block_gas, [1] handler, [2] packed meta, [3] STOP, [4] impl STOP, [5] INVALID_JUMP, [6..7] STOPs
+                try testing.expectEqual(@as(usize, 8), schedule.items.len);
+                try testing.expectEqual(@as(u32, @intCast(count)) * spec.pair_gas, schedule.items[0].first_block_gas.gas);
+                try testing.expectEqual(@as(i16, dup_n), schedule.items[0].first_block_gas.min_stack);
+                try testing.expectEqual(@as(i16, 1), schedule.items[0].first_block_gas.max_stack);
+                try testing.expectEqual(
+                    frame_handlers.getSyntheticHandler(TestFrame, spec.expected),
+                    schedule.items[1].opcode_handler,
+                );
+                const expected_meta: u64 = (@as(u64, @intCast(count)) << 8) | dup_n;
+                try testing.expectEqual(expected_meta, schedule.items[2].push_inline.value);
+                try testing.expectEqual(expected_meta, single_pass.items[2].push_inline.value);
+
+                if (count == 2 or count == 17) {
+                    const printed = try TestDispatch.pretty_print(allocator, schedule.items, &bytecode);
+                    defer allocator.free(printed);
+                    try testing.expect(std.mem.indexOf(u8, printed, @tagName(spec.expected)) != null);
+                }
+            }
+        }
+    }
+
+    // DUP_SWAP1_SUB_REPEAT across depths 1, 2, 16 and counts 2, 3, 17, 200.
+    for ([_]u8{ 1, 2, 16 }) |dup_n| {
+        const dup_op: u8 = 0x7F + dup_n;
+        for ([_]usize{ 2, 3, 17, 200 }) |count| {
+            const code = try allocator.alloc(u8, count * 3 + 1);
+            defer allocator.free(code);
+            for (0..count) |i| {
+                code[i * 3] = dup_op;
+                code[i * 3 + 1] = 0x90;
+                code[i * 3 + 2] = 0x03;
+            }
+            code[count * 3] = 0x00;
+
+            var bytecode = try DefaultBytecode.init(allocator, code);
+            defer bytecode.deinit();
+            var schedule = try TestDispatch.DispatchSchedule.init(allocator, &bytecode, &opcode_handlers, null);
+            defer schedule.deinit();
+            var single_pass = try TestDispatch.initFromCode(DefaultBytecode, allocator, code, &opcode_handlers);
+            defer single_pass.deinit();
+
+            try testing.expect(schedule.validate());
+            try testing.expect(single_pass.validate());
+            try testing.expectEqual(@as(usize, 8), schedule.items.len);
+            try testing.expectEqual(@as(u32, @intCast(count)) * 9, schedule.items[0].first_block_gas.gas);
+            try testing.expectEqual(@as(i16, dup_n), schedule.items[0].first_block_gas.min_stack);
+            try testing.expectEqual(@as(i16, 1), schedule.items[0].first_block_gas.max_stack);
+            try testing.expectEqual(
+                frame_handlers.getSyntheticHandler(TestFrame, .DUP_SWAP1_SUB_REPEAT),
+                schedule.items[1].opcode_handler,
+            );
+            const expected_meta: u64 = (@as(u64, @intCast(count)) << 8) | dup_n;
+            try testing.expectEqual(expected_meta, schedule.items[2].push_inline.value);
+            try testing.expectEqual(expected_meta, single_pass.items[2].push_inline.value);
+            if (count == 2) {
+                const printed = try TestDispatch.pretty_print(allocator, schedule.items, &bytecode);
+                defer allocator.free(printed);
+                try testing.expect(std.mem.indexOf(u8, printed, "DUP_SWAP1_SUB_REPEAT") != null);
+            }
+        }
+    }
+}
+
+test "schedule: single DUP pairs stay single-pair/plain, and block boundaries or PUSH data never fuse across" {
+    const allocator = testing.allocator;
+    const opcode_handlers = frame_handlers.getOpcodeHandlers(TestFrame, &.{});
+
+    // k=1 preserves DUP_ADD, DUP_AND, and plain handlers for MUL/SUB/OR/XOR/SWAP1+SUB.
+    {
+        const code = [_]u8{ 0x81, 0x01, 0x81, 0x16, 0x81, 0x02, 0x81, 0x90, 0x03, 0x00 };
+        var bytecode = try DefaultBytecode.init(allocator, &code);
+        defer bytecode.deinit();
+        var iter = bytecode.createIterator();
+        try testing.expectEqualStrings("dup_add", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("dup_and", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("stop", @tagName((try iter.next()).?));
+    }
+
+    // JUMPDEST and GAS split repeated runs cleanly; PUSH4 bytes mimicking DUP2 ADD DUP2 ADD do not fuse.
+    {
+        const code = [_]u8{
+            0x63, 0x81, 0x01, 0x81, 0x01, // PUSH4 0x81018101
+            0x81, 0x01, 0x81, 0x01, // DUP_ADD_REPEAT(2, 2)
+            0x5B, // JUMPDEST
+            0x81, 0x01, 0x81, 0x01, 0x81, 0x01, // DUP_ADD_REPEAT(2, 3)
+            0x5A, // GAS
+            0x81, 0x01, // single DUP_ADD
+            0x81, 0x52, // DUP2_MSTORE
+            0x00,
+        };
+        var bytecode = try DefaultBytecode.init(allocator, &code);
+        defer bytecode.deinit();
+        var iter = bytecode.createIterator();
+        try testing.expectEqualStrings("push", @tagName((try iter.next()).?));
+        const r1 = (try iter.next()).?;
+        try testing.expectEqual(@as(u8, 2), r1.dup_add_repeat.dup_n);
+        try testing.expectEqual(@as(u32, 2), r1.dup_add_repeat.count);
+        try testing.expectEqualStrings("jumpdest", @tagName((try iter.next()).?));
+        const r2 = (try iter.next()).?;
+        try testing.expectEqual(@as(u8, 2), r2.dup_add_repeat.dup_n);
+        try testing.expectEqual(@as(u32, 3), r2.dup_add_repeat.count);
+        try testing.expectEqualStrings("regular", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("dup_add", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("dup2_mstore", @tagName((try iter.next()).?));
+        try testing.expectEqualStrings("stop", @tagName((try iter.next()).?));
+
+        var schedule = try TestDispatch.DispatchSchedule.init(allocator, &bytecode, &opcode_handlers, null);
+        defer schedule.deinit();
+        try testing.expect(schedule.validate());
+    }
+
+    // Selective FusionProfile: DUP_ADD_REPEAT only vs DUP_ADD only vs legacy.
+    {
+        const only_repeat = comptime evm.FusionProfile{ .mask = evm.FusionMask.initMany(&.{.DUP_ADD_REPEAT}) };
+        const only_single = comptime evm.FusionProfile{ .mask = evm.FusionMask.initMany(&.{.DUP_ADD}) };
+        const code = [_]u8{ 0x81, 0x01, 0x81, 0x01, 0x5B, 0x81, 0x01, 0x00 };
+
+        const RepeatBc = evm.Bytecode(.{ .max_bytecode_size = size_limit, .fusion_profile = only_repeat });
+        var r_bc = try RepeatBc.init(allocator, &code);
+        defer r_bc.deinit();
+        var r_it = r_bc.createIterator();
+        try testing.expectEqualStrings("dup_add_repeat", @tagName((try r_it.next()).?));
+        try testing.expectEqualStrings("jumpdest", @tagName((try r_it.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try r_it.next()).?));
+        try testing.expectEqualStrings("regular", @tagName((try r_it.next()).?));
+
+        const SingleBc = evm.Bytecode(.{ .max_bytecode_size = size_limit, .fusion_profile = only_single });
+        var s_bc = try SingleBc.init(allocator, &code);
+        defer s_bc.deinit();
+        var s_it = s_bc.createIterator();
+        try testing.expectEqualStrings("dup_add", @tagName((try s_it.next()).?));
+        try testing.expectEqualStrings("dup_add", @tagName((try s_it.next()).?));
+        try testing.expectEqualStrings("jumpdest", @tagName((try s_it.next()).?));
+        try testing.expectEqualStrings("dup_add", @tagName((try s_it.next()).?));
+    }
+}
