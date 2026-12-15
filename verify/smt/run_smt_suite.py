@@ -2935,6 +2935,39 @@ form of the same function, with the carry and borrow flags of the 256-bit operat
 
 theorem(
     Theorem(
+        name="rem_divisor_width_dispatch",
+        claim="""For every u256 divisor, counting high zero limbs selects zero, the
+one-limb routine, or algorithm D with exactly the original significant limb count.
+The multi-limb branches can replace the runtime width by the selected constant
+without changing any argument to the division kernel.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""
+(declare-const d (_ BitVec 256))
+; significant(4, v) decrements the length for each leading zero limb.
+(define-fun n () (_ BitVec 4)
+  (ite (distinct ((_ extract 255 192) d) (_ bv0 64)) #x4
+  (ite (distinct ((_ extract 191 128) d) (_ bv0 64)) #x3
+  (ite (distinct ((_ extract 127 64) d) (_ bv0 64)) #x2
+  (ite (distinct ((_ extract 63 0) d) (_ bv0 64)) #x1 #x0)))))
+(define-fun selected () (_ BitVec 4)
+  (ite (= n #x0) #x0 (ite (= n #x1) #x1
+  (ite (= n #x2) #x2 (ite (= n #x3) #x3 #x4)))))""",
+        hyps=[],
+        goal=f"""(and (= selected n)
+  (= (= selected #x0) (= d (_ bv0 256)))
+  (= (= selected #x1) (and (bvugt d (_ bv0 256)) (bvult d (_ bv{1<<64} 256))))
+  (= (= selected #x2) (and (bvuge d (_ bv{1<<64} 256)) (bvult d (_ bv{1<<128} 256))))
+  (= (= selected #x3) (and (bvuge d (_ bv{1<<128} 256)) (bvult d (_ bv{1<<192} 256))))
+  (= (= selected #x4) (bvuge d (_ bv{1<<192} 256))))""",
+        sources=src(WIDE_ARITH, "significant", "divRemOpts", "divMany"),
+        notes="""Assumes little-endian 64-bit limbs and the existing arithmetic kernel.
+Only dispatch equivalence is modeled. The width sweep checks the kernel against native u256 remainder.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="addmod_fast_path_dispatch_total",
         claim="""For ALL u256 a, b, modulus, including modulus = 0, modulus = 1,
 modulus = 2^256 - 1 and sums a + b >= 2^256: wide_arith.addmod, which the ADDMOD

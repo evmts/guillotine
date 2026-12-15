@@ -143,13 +143,60 @@ pub fn Wide(comptime Limb: type) type {
             q: *[N]Limb,
         ) [M]Limb {
             comptime if (M > N) @compileError("divRem needs a dividend at least as long as the divisor");
-            var r: [M]Limb = @splat(0);
+            const r: [M]Limb = @splat(0);
             if (comptime need_q) q.* = @splat(0);
 
             const n = significant(M, v);
             if (n == 0) return r;
             if (n == 1) return divByOneLimb(N, M, need_q, need_r, u, v[0], q);
 
+            // MOD and SMOD can index the normalized divisor with constant offsets.
+            if (comptime N == 4 and M == 4 and !need_q and need_r and Limb == u64) {
+                switch (n) {
+                    inline 2, 3, 4 => |count| return divMany(N, M, need_q, need_r, u, v, q, count),
+                    else => {},
+                }
+            }
+            return divMany(N, M, need_q, need_r, u, v, q, n);
+        }
+
+        // Algorithm D, step D3. The leading bit of v_top is set by normalization.
+        inline fn estimateDigit(high: Limb, mid: Limb, low: Limb, v_top: Limb, v_next: Limb) Limb {
+            var qhat: Limb = undefined;
+            var rhat: Limb = undefined;
+            var rhat_fits = true;
+            if (high >= v_top) {
+                qhat = limb_max;
+                const sum = @addWithOverflow(mid, v_top);
+                rhat = sum[0];
+                rhat_fits = sum[1] == 0;
+            } else {
+                qhat = divWide(Limb, high, mid, v_top, &rhat);
+            }
+            while (rhat_fits) {
+                const lhs = @as(Double, qhat) * v_next;
+                const rhs = (@as(Double, rhat) << bits) | low;
+                if (lhs <= rhs) break;
+                qhat -= 1;
+                const sum = @addWithOverflow(rhat, v_top);
+                rhat = sum[0];
+                rhat_fits = sum[1] == 0;
+            }
+
+            return qhat;
+        }
+
+        inline fn divMany(
+            comptime N: usize,
+            comptime M: usize,
+            comptime need_q: bool,
+            comptime need_r: bool,
+            u: [N]Limb,
+            v: [M]Limb,
+            q: *[N]Limb,
+            n: usize,
+        ) [M]Limb {
+            var r: [M]Limb = @splat(0);
             const m = significant(N, u);
             if (m < n) {
                 if (comptime need_r) {
@@ -177,27 +224,7 @@ pub fn Wide(comptime Limb: type) type {
             const v_next = vn[n - 2];
             var j: usize = m - n;
             while (true) {
-                var qhat: Limb = undefined;
-                var rhat: Limb = undefined;
-                var rhat_fits = true;
-                if (un[j + n] >= v_top) {
-                    qhat = limb_max;
-                    const sum = @addWithOverflow(un[j + n - 1], v_top);
-                    rhat = sum[0];
-                    rhat_fits = sum[1] == 0;
-                } else {
-                    qhat = divWide(Limb, un[j + n], un[j + n - 1], v_top, &rhat);
-                }
-                while (rhat_fits) {
-                    const lhs = @as(Double, qhat) * v_next;
-                    const rhs = (@as(Double, rhat) << bits) | un[j + n - 2];
-                    if (lhs <= rhs) break;
-                    qhat -= 1;
-                    const sum = @addWithOverflow(rhat, v_top);
-                    rhat = sum[0];
-                    rhat_fits = sum[1] == 0;
-                }
-
+                var qhat = estimateDigit(un[j + n], un[j + n - 1], un[j + n - 2], v_top, v_next);
                 var carry: Limb = 0;
                 var borrow: u1 = 0;
                 for (0..n) |i| {
@@ -609,6 +636,30 @@ test "algorithm D with 8-bit limbs: 64-bit dividends by 32-bit divisors" {
         const want_r: u64 = if (divisor == 0) 0 else dividend % divisor;
         try testing.expectEqual(want_q, got_q);
         try testing.expectEqual(want_r, got_r);
+    }
+}
+
+test "remainder dispatch covers every divisor width and normalization shift" {
+    var prng = std.Random.DefaultPrng.init(0x4152_4954_4815);
+    const random = prng.random();
+    const max = std.math.maxInt(u256);
+    try testing.expectEqual(@as(u256, 0), rem(max, 0));
+    for (0..256) |bit| {
+        const high = @as(u256, 1) << @intCast(bit);
+        for (0..32) |index| {
+            const d = switch (index) {
+                0 => high,
+                1 => high | (high - 1),
+                else => high | (random.int(u256) & (high - 1)),
+            };
+            for ([_]u256{ d - 1, d, d +% 1, max, random.int(u256) }) |a| {
+                try testing.expectEqual(a % d, rem(a, d));
+                var untouched = [_]u64{ 1, 2, 3, 4 };
+                const r = W.divRemOpts(4, 4, false, true, toLimbs(a), toLimbs(d), &untouched);
+                try testing.expectEqual(a % d, fromLimbs(r));
+                try testing.expectEqual([_]u64{ 1, 2, 3, 4 }, untouched);
+            }
+        }
     }
 }
 
