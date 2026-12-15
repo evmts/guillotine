@@ -48,6 +48,7 @@ const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
 const handler_abi = @import("preprocessor/handler_abi.zig");
 const invariant = @import("internal/invariant.zig");
+const memory_mod = @import("memory/memory.zig");
 
 /// Number of slots in the direct-mapped warm storage slot cache (must be a power of two).
 const evm_warm_slots_bits: u6 = 8;
@@ -394,6 +395,10 @@ pub fn Evm(config: EvmConfig) type {
         };
         /// True when calls record what they touch for `dumpState`.
         pub const state_dump_enabled = config.track_state_dump;
+        /// True when EIP-2929 warm/cold access lists are active for this hardfork.
+        const eip2929_active = config.eips.is_eip_active(2929);
+        /// True when `Db` exposes lazy EVMC transaction/block context loading.
+        const has_lazy_evmc_tx_context = @hasDecl(Db, "evmc_get_tx_context");
         /// True when `access_list` can use its zero-allocation inline address fast path
         /// and static precompile warmth (nothing inspects `access_list.addresses` directly).
         pub const fast_access_list = !state_dump_enabled and !tracing_enabled;
@@ -599,6 +604,11 @@ pub fn Evm(config: EvmConfig) type {
         /// Borrowed native JIT bridge when `config.borrow_jit_bridge` is enabled (null skips JIT).
         borrowed_jit: if (config.enable_jit and config.borrow_jit_bridge) ?*JitBridge else void =
             if (config.enable_jit and config.borrow_jit_bridge) null else {},
+        /// Lazy EVMC tx/block context hydration state (0 bytes for non-EVMC databases).
+        evmc_tx_context_loaded: if (has_lazy_evmc_tx_context) bool else void =
+            if (has_lazy_evmc_tx_context) true else {},
+        evmc_tx_context_dirty: if (has_lazy_evmc_tx_context) bool else void =
+            if (has_lazy_evmc_tx_context) false else {},
         /// Suppresses a duplicate JIT admission lookup when a nested fast path
         /// already evaluated JIT admission and fell back to `inner_call`.
         skip_next_jit_lookup: if (config.enable_jit) bool else void = if (config.enable_jit) false else {},
@@ -815,6 +825,8 @@ pub fn Evm(config: EvmConfig) type {
             self.inspector = if (config.InspectorType == void) {} else null;
             self.jit_bridge = if (config.enable_jit and !config.borrow_jit_bridge) .{} else {};
             self.borrowed_jit = if (config.enable_jit and config.borrow_jit_bridge) null else {};
+            self.evmc_tx_context_loaded = if (has_lazy_evmc_tx_context) true else {};
+            self.evmc_tx_context_dirty = if (has_lazy_evmc_tx_context) false else {};
             self.skip_next_jit_lookup = if (config.enable_jit) false else {};
             self.jit_child_gas = if (config.enable_jit) 0 else {};
             self.jit_child_ticks = if (config.enable_jit) 0 else {};
@@ -1333,7 +1345,16 @@ pub fn Evm(config: EvmConfig) type {
             self.tracer.assert(self.frame_stacks.in_use == 0, "resetForTx: frame stacks still in use");
             self.depth = 0;
             self.clear_return_data();
-            self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
+            const kept_precompiles = self.keptWarmPrecompiles();
+            if (comptime fast_access_list) {
+                const al = &self.access_list;
+                const al_empty = kept_precompiles == 0 and self.warm_slots == null and
+                    al.inline_state.len == 0 and !al.inline_state.spilled and
+                    al.inline_state.slot_len == 0 and !al.inline_state.slot_spilled;
+                if (!al_empty) al.clearKeepingAddresses(kept_precompiles);
+            } else {
+                self.access_list.clearKeepingAddresses(kept_precompiles);
+            }
             if (self.journal.entries.items.len != 0 or self.journal.original_storage_dirty or
                 self.journal.next_snapshot_id != 0 or self.journal.original_storage.count() != 0)
             {
@@ -1342,7 +1363,7 @@ pub fn Evm(config: EvmConfig) type {
             self.gas_refund_counter = 0;
             self.state_gas_reservoir = 0;
             self.state_gas_from_gas_left = 0;
-            self.clearLogs();
+            if (self.logs.items.len != 0) self.clearLogs();
             if (self.created_contracts.count() != 0) self.created_contracts.clear();
             if (self.self_destruct.count() != 0) self.self_destruct.clear();
             if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
@@ -1371,6 +1392,10 @@ pub fn Evm(config: EvmConfig) type {
             self.context = context;
             self.gas_price = gas_price;
             self.origin = origin;
+            if (comptime has_lazy_evmc_tx_context) {
+                self.evmc_tx_context_loaded = true;
+                self.evmc_tx_context_dirty = true;
+            }
             self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
             if (comptime config.enable_jit) {
                 self.skip_next_jit_lookup = false;
@@ -1378,6 +1403,81 @@ pub fn Evm(config: EvmConfig) type {
                 self.jit_child_ticks = 0;
                 self.jit_uncompiled_ancestors = 0;
             }
+        }
+
+        /// Lightweight EVMC per-message setup. Defers `host.get_tx_context` until an
+        /// instruction actually observes a block or transaction environment field.
+        pub fn configureForEvmcMessage(
+            self: *Self,
+            gas_limit: u64,
+            sender: primitives.Address,
+            has_host: bool,
+        ) void {
+            comptime if (!has_lazy_evmc_tx_context) @compileError("configureForEvmcMessage requires evmc_get_tx_context");
+            if (has_host) {
+                self.evmc_tx_context_loaded = false;
+                self.context.gas_limit = gas_limit;
+                self.origin = sender;
+            } else {
+                if (self.evmc_tx_context_dirty) {
+                    @branchHint(.cold);
+                    self.block_info = BlockInfo.init();
+                    self.context = .{
+                        .gas_limit = gas_limit,
+                        .coinbase = primitives.ZERO_ADDRESS,
+                        .chain_id = self.block_info.chain_id,
+                    };
+                    self.gas_price = 0;
+                    self.evmc_tx_context_dirty = false;
+                } else {
+                    self.context.gas_limit = gas_limit;
+                }
+                self.origin = sender;
+                self.evmc_tx_context_loaded = true;
+            }
+            self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
+            if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = false;
+                self.jit_child_gas = 0;
+                self.jit_child_ticks = 0;
+                self.jit_uncompiled_ancestors = 0;
+            }
+        }
+
+        inline fn ensureEvmcTxContext(self: *Self) void {
+            if (comptime !has_lazy_evmc_tx_context) return;
+            if (!self.evmc_tx_context_loaded) self.loadEvmcTxContextSlow();
+        }
+
+        noinline fn loadEvmcTxContextSlow(self: *Self) void {
+            @branchHint(.cold);
+            self.evmc_tx_context_loaded = true;
+            const tc = self.database.evmc_get_tx_context() orelse return;
+            self.evmc_tx_context_dirty = true;
+            self.gas_price = memory_mod.loadWordBigEndian(&tc.tx_gas_price.bytes);
+            self.origin = .{ .bytes = tc.tx_origin.bytes };
+            self.block_info.coinbase = .{ .bytes = tc.block_coinbase.bytes };
+            self.block_info.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
+            self.block_info.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
+            self.block_info.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
+            self.block_info.difficulty = memory_mod.loadWordBigEndian(&tc.block_prev_randao.bytes);
+            self.block_info.prev_randao = tc.block_prev_randao.bytes;
+            self.block_info.chain_id = @truncate(memory_mod.loadWordBigEndian(&tc.chain_id.bytes));
+            self.block_info.base_fee = @truncate(memory_mod.loadWordBigEndian(&tc.block_base_fee.bytes));
+            self.block_info.blob_base_fee = @truncate(memory_mod.loadWordBigEndian(&tc.blob_base_fee.bytes));
+            self.context.coinbase = self.block_info.coinbase;
+            self.context.chain_id = self.block_info.chain_id;
+            self.context.blob_base_fee = self.block_info.blob_base_fee;
+            if (tc.blob_hashes) |bh_ptr| {
+                if (tc.blob_hashes_count > 0) {
+                    const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
+                    self.context.blob_versioned_hashes = raw_ptr[0..tc.blob_hashes_count];
+                    self.context.is_blob_transaction = true;
+                    return;
+                }
+            }
+            self.context.blob_versioned_hashes = &.{};
+            self.context.is_blob_transaction = false;
         }
 
         // ====================================================================
@@ -3712,10 +3812,12 @@ pub fn Evm(config: EvmConfig) type {
                 .staticcall => |p| p.to,
                 .create, .create2 => primitives.ZERO_ADDRESS,
             };
-            var val_be: [32]u8 = undefined;
-            std.mem.writeInt(u256, &val_be, value, .big);
-            var salt_be: [32]u8 = undefined;
-            std.mem.writeInt(u256, &salt_be, if (params == .create2) params.create2.salt else 0, .big);
+            var val_be: [32]u8 = @splat(0);
+            if (value != 0) memory_mod.storeWordBigEndian(&val_be, value);
+            var salt_be: [32]u8 = @splat(0);
+            if (params == .create2 and params.create2.salt != 0) {
+                memory_mod.storeWordBigEndian(&salt_be, params.create2.salt);
+            }
             const flags: u32 = if (params == .staticcall or self.is_static_context()) evmc_types.EVMC_STATIC else 0;
             const kind: evmc_types.EvmcCallKind = switch (params) {
                 .call, .staticcall => .call,
@@ -3807,29 +3909,41 @@ pub fn Evm(config: EvmConfig) type {
             }
             const total_gas_left = split.kept +| (if (res.gas_left > 0) @as(u64, @intCast(res.gas_left)) else 0);
             const raw_out: []const u8 = if (res.output_data) |p| p[0..res.output_size] else &.{};
-            const arena_out: []const u8 = if (raw_out.len > 0)
-                (self.getCallArenaAllocator().dupe(u8, raw_out) catch |err| {
-                    self.failHost(err);
-                    return CallResult.failedWithReason(0, .out_of_memory);
-                })
-            else
-                &.{};
-
             const succeeded = res.status_code == .success;
             const reverted = res.status_code == .revert;
-            const rdata: []const u8 = if ((succeeded and !is_create) or reverted) arena_out else &.{};
-            self.set_return_data(rdata) catch |err| {
-                self.failHost(err);
+            const has_rdata = (succeeded and !is_create) or reverted;
+            const out_slice: []const u8 = if (raw_out.len == 0) blk: {
                 self.clear_return_data();
-                return CallResult.failedWithReason(0, .out_of_memory);
+                break :blk &.{};
+            } else if (raw_out.len <= self.inline_return.len and self.simulation_return == null) blk: {
+                @memcpy(self.inline_return[0..raw_out.len], raw_out);
+                const inline_out = self.inline_return[0..raw_out.len];
+                if (has_rdata) {
+                    self.return_data = inline_out;
+                } else {
+                    self.clear_return_data();
+                }
+                break :blk inline_out;
+            } else blk: {
+                const arena_out = self.getCallArenaAllocator().dupe(u8, raw_out) catch |err| {
+                    self.failHost(err);
+                    return CallResult.failedWithReason(0, .out_of_memory);
+                };
+                const rdata: []const u8 = if (has_rdata) arena_out else &.{};
+                self.set_return_data(rdata) catch |err| {
+                    self.failHost(err);
+                    self.clear_return_data();
+                    return CallResult.failedWithReason(0, .out_of_memory);
+                };
+                break :blk arena_out;
             };
             if (succeeded) {
                 self.database.evmc_add_refund(res.gas_refund);
-                var out = CallResult.success_adopting(total_gas_left, arena_out);
+                var out = CallResult.success_adopting(total_gas_left, out_slice);
                 if (is_create) out.created_address = .{ .bytes = res.create_address.bytes };
                 return out;
             }
-            if (reverted) return CallResult.revert_adopting(total_gas_left, arena_out);
+            if (reverted) return CallResult.revert_adopting(total_gas_left, out_slice);
             return CallResult.failed(total_gas_left);
         }
 
@@ -4368,7 +4482,8 @@ pub fn Evm(config: EvmConfig) type {
         /// The trace of the whole transaction, built when the top-level frame ends. The
         /// tracer accumulates nested frames' steps, so nested frames build none (their
         /// results are consumed by the calling handler and would leak a copy).
-        fn topLevelTrace(self: *Self) !?@import("frame/call_result.zig").ExecutionTrace {
+        inline fn topLevelTrace(self: *Self) !?@import("frame/call_result.zig").ExecutionTrace {
+            if (comptime !tracing_enabled) return null;
             if (self.depth != 1) return null;
             return try convertTracerToExecutionTrace(self.allocator, &self.tracer);
         }
@@ -5263,6 +5378,25 @@ pub fn Evm(config: EvmConfig) type {
             const saved_depth = self.depth;
             self.depth = initial_depth;
             defer self.depth = saved_depth;
+            if (comptime @hasDecl(Db, "evmc_call")) {
+                if (self.database.hasHost()) {
+                    const result = self.execute_frame(
+                        code,
+                        input,
+                        gas,
+                        address,
+                        caller,
+                        value,
+                        is_static,
+                        0,
+                    ) catch |err| {
+                        self.noteHostFailure(err);
+                        return CallResult.failed(0);
+                    };
+                    self.tracer.assert(result.gas_left <= gas, "executePreFundedCode: frame returned more gas than it had");
+                    return result;
+                }
+            }
             const snapshot_id = self.journal.create_snapshot() catch |err| {
                 self.noteHostFailure(err);
                 return CallResult.failed(0);
@@ -5464,7 +5598,11 @@ pub fn Evm(config: EvmConfig) type {
             // address is warm already: CALL-family opcodes access their target before
             // they call, CREATE pre-warms the new address, and DELEGATECALL and
             // CALLCODE run in the address of the frame that is executing.
-            if (self.depth == 1) try config.eips.warm_contract_for_execution(&self.access_list, address);
+            // Hosted EVMC delegates all EIP-2929 account warmth to `host.access_account`.
+            if (comptime eip2929_active) {
+                const evmc_hosted = (comptime @hasDecl(Db, "hasHost")) and self.database.hasHost();
+                if (self.depth == 1 and !evmc_hosted) _ = try self.access_list.access_address(address);
+            }
 
             const audit_tok: usize = if (comptime config.enable_jit_audit)
                 (if (self.jit_audit) |rec| rec.beginFrame(
@@ -6782,6 +6920,7 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get block information
         pub fn get_block_info(self: *Self) BlockInfo {
+            self.ensureEvmcTxContext();
             return self.block_info;
         }
 
@@ -7171,6 +7310,7 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get transaction origin (original sender)
         pub fn get_tx_origin(self: *Self) primitives.Address {
+            self.ensureEvmcTxContext();
             return self.origin;
         }
 
@@ -7237,6 +7377,7 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get transaction gas price
         pub fn get_gas_price(self: *Self) u256 {
+            self.ensureEvmcTxContext();
             return self.gas_price;
         }
 
@@ -7454,12 +7595,14 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get chain ID
         pub fn get_chain_id(self: *Self) u64 {
+            self.ensureEvmcTxContext();
             return self.block_info.chain_id;
         }
         /// BLOCKHASH: the hash of one of the 256 blocks before the current block, read
         /// from `block_info.block_hashes`. EIP-2935 leaves the opcode unchanged, so it
         /// never reads the history contract.
         pub fn get_block_hash(self: *Self, block_number: u64) ?[32]u8 {
+            self.ensureEvmcTxContext();
             if (comptime @hasDecl(@TypeOf(self.database.*), "evmc_get_block_hash")) {
                 if (block_number >= self.block_info.number) return null;
                 if (self.block_info.number - block_number > 256) return null;
@@ -7470,6 +7613,7 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get blob hash for the given index (EIP-4844)
         pub fn get_blob_hash(self: *Self, index: u256) ?[32]u8 {
+            self.ensureEvmcTxContext();
             if (index >= self.context.blob_versioned_hashes.len) return null;
             const idx = @as(usize, @intCast(index));
             return self.context.blob_versioned_hashes[idx];
@@ -7477,6 +7621,7 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Get blob base fee (EIP-4844)
         pub fn get_blob_base_fee(self: *Self) u256 {
+            self.ensureEvmcTxContext();
             return self.block_info.blob_base_fee;
         }
 

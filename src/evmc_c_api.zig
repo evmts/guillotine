@@ -196,10 +196,74 @@ const GuillotineEvmcInstance = struct {
 
 const host_db = @import("evmc_host_db.zig");
 pub const EvmcHostDb = host_db.EvmcHostDb;
-const bytes32ToU256 = host_db.bytes32ToU256;
-const u256ToBytes32 = host_db.u256ToBytes32;
+pub const bytes32ToU256 = host_db.bytes32ToU256;
+pub const u256ToBytes32 = host_db.u256ToBytes32;
 
 const c_alloc = std.heap.c_allocator;
+
+/// Lock-free static pool of 256 × 64-byte output slots for common small EVMC returns
+/// (uint256, bool, address, pair). Avoids malloc/free on hot frames while remaining
+/// thread-safe across arbitrary release threads and safe after `vm->destroy`.
+const SmallOutputPool = struct {
+    const slot_size: usize = 64;
+    const lane_bits: usize = 64;
+    const num_lanes: usize = 4;
+    const num_slots: usize = num_lanes * lane_bits;
+    const all_free: u64 = std.math.maxInt(u64);
+
+    var slots: [num_slots][slot_size]u8 align(64) = @splat(@splat(0));
+    var free_masks: [num_lanes]std.atomic.Value(u64) = .{
+        .init(all_free),
+        .init(all_free),
+        .init(all_free),
+        .init(all_free),
+    };
+    threadlocal var preferred_lane: u8 = 0;
+
+    fn copySmall(src: []const u8) ?[]const u8 {
+        if (src.len == 0 or src.len > slot_size) return null;
+        const start: usize = preferred_lane & (num_lanes - 1);
+        for (0..num_lanes) |step| {
+            const lane = (start + step) & (num_lanes - 1);
+            var mask = free_masks[lane].load(.monotonic);
+            while (mask != 0) {
+                const bit_idx: u6 = @intCast(@ctz(mask));
+                const bit: u64 = @as(u64, 1) << bit_idx;
+                if (free_masks[lane].cmpxchgWeak(mask, mask & ~bit, .acquire, .monotonic)) |actual| {
+                    mask = actual;
+                } else {
+                    preferred_lane = @intCast(lane);
+                    const slot_idx = lane * lane_bits + bit_idx;
+                    const dst = slots[slot_idx][0..src.len];
+                    @memcpy(dst, src);
+                    return dst;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn release(res: *const EvmcResult) callconv(.c) void {
+        const ptr = res.output_data orelse return;
+        const base = @intFromPtr(&slots[0]);
+        const addr = @intFromPtr(ptr);
+        const total_bytes = num_slots * slot_size;
+        if (addr < base or addr >= base + total_bytes) {
+            evm.invariant.assert(false, "SmallOutputPool.release: pointer outside pool");
+            return;
+        }
+        const offset = addr - base;
+        if ((offset & (slot_size - 1)) != 0) {
+            evm.invariant.assert(false, "SmallOutputPool.release: misaligned slot pointer");
+            return;
+        }
+        const slot_idx = offset / slot_size;
+        const lane = slot_idx / lane_bits;
+        const bit: u64 = @as(u64, 1) << @as(u6, @intCast(slot_idx % lane_bits));
+        const prev = free_masks[lane].fetchOr(bit, .release);
+        evm.invariant.assert((prev & bit) == 0, "SmallOutputPool.release: double free");
+    }
+};
 
 fn releaseOutput(res: *const EvmcResult) callconv(.c) void {
     if (res.output_data) |ptr| {
@@ -217,47 +281,6 @@ fn emptyResult(status: EvmcStatusCode, gas_left: i64) EvmcResult {
         .release = null,
         .create_address = .{ .bytes = @splat(0) },
     };
-}
-
-fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg: *const EvmcMessage) struct {
-    block: evm.BlockInfo,
-    tx: evm.TransactionContext,
-    gas_price: u256,
-    origin: primitives.Address,
-} {
-    var block = evm.BlockInfo.init();
-    var origin = primitives.Address{ .bytes = msg.sender.bytes };
-    var gas_price: u256 = 0;
-    var blob_hashes: []const [32]u8 = &.{};
-    if (host) |h| {
-        const tc = h.get_tx_context(ctx);
-        gas_price = bytes32ToU256(tc.tx_gas_price);
-        origin = .{ .bytes = tc.tx_origin.bytes };
-        block.coinbase = .{ .bytes = tc.block_coinbase.bytes };
-        block.number = if (tc.block_number > 0) @intCast(tc.block_number) else 0;
-        block.timestamp = if (tc.block_timestamp > 0) @intCast(tc.block_timestamp) else 0;
-        block.gas_limit = if (tc.block_gas_limit >= 0) @intCast(tc.block_gas_limit) else 0;
-        block.difficulty = bytes32ToU256(tc.block_prev_randao);
-        block.prev_randao = tc.block_prev_randao.bytes;
-        block.chain_id = @truncate(bytes32ToU256(tc.chain_id));
-        block.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
-        block.blob_base_fee = @truncate(bytes32ToU256(tc.blob_base_fee));
-        if (tc.blob_hashes) |bh_ptr| {
-            if (tc.blob_hashes_count > 0) {
-                const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
-                blob_hashes = raw_ptr[0..tc.blob_hashes_count];
-            }
-        }
-    }
-    const tx = evm.TransactionContext{
-        .gas_limit = if (msg.gas > 0) @intCast(msg.gas) else 0,
-        .coinbase = block.coinbase,
-        .chain_id = block.chain_id,
-        .blob_base_fee = block.blob_base_fee,
-        .blob_versioned_hashes = blob_hashes,
-        .is_blob_transaction = blob_hashes.len > 0,
-    };
-    return .{ .block = block, .tx = tx, .gas_price = gas_price, .origin = origin };
 }
 
 fn statusFromCallResult(call_res: anytype) EvmcStatusCode {
@@ -296,7 +319,13 @@ fn finalizeCreateCode(comptime hardfork: evm.Hardfork, call_res: anytype) ?EvmcS
     return null;
 }
 
-fn packEvmcResult(call_res: anytype, gas_refund: i64, status_override: ?EvmcStatusCode, out_dup: ?[]const u8) EvmcResult {
+fn packEvmcResult(
+    call_res: anytype,
+    gas_refund: i64,
+    status_override: ?EvmcStatusCode,
+    out_dup: ?[]const u8,
+    out_release: ?EvmcReleaseResultFn,
+) EvmcResult {
     evm.invariant.assert(call_res.gas_left <= @as(u64, std.math.maxInt(i64)), "packEvmcResult: gas_left overflows i64");
     const status = status_override orelse statusFromCallResult(call_res);
     const out_ptr: ?[*]const u8 = if (out_dup) |buf| buf.ptr else null;
@@ -307,7 +336,7 @@ fn packEvmcResult(call_res: anytype, gas_refund: i64, status_override: ?EvmcStat
         .gas_refund = if (status == .success) gas_refund else 0,
         .output_data = out_ptr,
         .output_size = out_len,
-        .release = if (out_ptr != null) releaseOutput else null,
+        .release = if (out_ptr != null) out_release else null,
         .create_address = if (call_res.created_address) |ca| .{ .bytes = ca.bytes } else .{ .bytes = @splat(0) },
     };
 }
@@ -419,13 +448,20 @@ fn finishExecution(
             return emptyResult(create_err, 0);
         }
     }
-    const out_dup: ?[]const u8 = if (call_res.output.len > 0)
-        (c_alloc.dupe(u8, call_res.output) catch {
-            db.rollbackAllHostWrites();
-            return emptyResult(.out_of_memory, 0);
-        })
-    else
-        null;
+    var out_dup: ?[]const u8 = null;
+    var out_release: ?EvmcReleaseResultFn = null;
+    if (call_res.output.len > 0) {
+        if (SmallOutputPool.copySmall(call_res.output)) |pooled| {
+            out_dup = pooled;
+            out_release = SmallOutputPool.release;
+        } else {
+            out_dup = c_alloc.dupe(u8, call_res.output) catch {
+                db.rollbackAllHostWrites();
+                return emptyResult(.out_of_memory, 0);
+            };
+            out_release = releaseOutput;
+        }
+    }
 
     if (call_res.success) {
         db.flushToHost();
@@ -433,10 +469,10 @@ fn finishExecution(
         db.rollbackAllHostWrites();
     }
     const total_refund: i64 = db.host_refund +| @as(i64, @intCast(vm_gas_refund));
-    return packEvmcResult(call_res, total_refund, null, out_dup);
+    return packEvmcResult(call_res, total_refund, null, out_dup, out_release);
 }
 
-fn executeForFork(
+noinline fn executeForFork(
     comptime hardfork: evm.Hardfork,
     comptime enable_fusion: bool,
     inst: *GuillotineEvmcInstance,
@@ -487,7 +523,7 @@ fn executeForFork(
         scratch.vm.resetForTx();
         if (saved_opt) |saved| saved.returnScratch(scratch) else Saved.destroyScratch(scratch);
     }
-    scratch.db.reset(host, ctx);
+    scratch.db.attachHost(host, ctx);
 
     var code_hash: ?[32]u8 = null;
     var exec_bytes: []const u8 = code_slice;
@@ -509,9 +545,9 @@ fn executeForFork(
         }
     }
 
-    const env = buildBlockAndTx(host, ctx, msg);
     const vm = &scratch.vm;
-    vm.configureForMessage(env.block, env.tx, env.gas_price, env.origin);
+    const msg_gas: u64 = @intCast(msg.gas);
+    vm.configureForEvmcMessage(msg_gas, .{ .bytes = msg.sender.bytes }, host != null);
     if (saved_opt) |saved| {
         vm.borrowed_dispatch = &saved.dispatch;
         vm.borrowed_jit = selectJitBridge(
@@ -525,7 +561,7 @@ fn executeForFork(
     const call_res = vm.executePreFundedCode(
         .{ .bytes = exec_bytes, .hash = code_hash, .has_sentinel = has_sentinel },
         if (is_create) &.{} else input_slice,
-        @intCast(msg.gas),
+        msg_gas,
         primitives.Address{ .bytes = msg.recipient.bytes },
         primitives.Address{ .bytes = msg.sender.bytes },
         bytes32ToU256(msg.value),
@@ -978,6 +1014,111 @@ test "EVMC set_option jit=1 promotes hot loops to native Tier 2 with exact gas p
         const saved_on = inst_on.cachedState(MessageVm(.OSAKA, true), .OSAKA, true).?;
         try std.testing.expect(saved_on.jit_bridge.stats.native_frames > 0);
     }
+}
+
+test "SmallOutputPool handles boundaries, >256 simultaneous live fallback, release-after-destroy, and concurrency" {
+    // 1) Boundary sizes: 0 returns null, 1..64 uses pool, 65 returns null (falls back to c_alloc).
+    try std.testing.expect(SmallOutputPool.copySmall(&.{}) == null);
+    var big: [65]u8 = @splat(0xab);
+    try std.testing.expect(SmallOutputPool.copySmall(&big) == null);
+
+    // 2) Exhaust all 256 pool slots simultaneously via real EVMC calls; call #257..#264 must
+    //    transparently fall back to c_alloc, and releasing all results AFTER vm.destroy must succeed.
+    const vm = evmc_create_guillotine() orelse return error.OutOfMemory;
+    const code_small = [_]u8{ 0x5f, 0x35, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 }; // RETURN(CALLDATALOAD(0))
+    const code_large = [_]u8{ 0x60, 0x55, 0x60, 0x40, 0x52, 0x60, 0x60, 0x5f, 0xf3 }; // RETURN 96 bytes
+    var recipient: EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xee;
+
+    var live: [270]EvmcResult = undefined;
+    var cd: [32]u8 = @splat(0);
+    for (0..live.len) |i| {
+        std.mem.writeInt(u32, cd[28..32], @intCast(i + 1), .big);
+        const msg = EvmcMessage{
+            .kind = .call,
+            .flags = 0,
+            .depth = 0,
+            .gas = 100_000,
+            .recipient = recipient,
+            .sender = .{ .bytes = @splat(0) },
+            .input_data = &cd,
+            .input_size = cd.len,
+            .value = .{ .bytes = @splat(0) },
+            .create2_salt = .{ .bytes = @splat(0) },
+            .code_address = recipient,
+            .code = null,
+            .code_size = 0,
+        };
+        live[i] = vm.execute(vm, null, null, .osaka, &msg, &code_small, code_small.len);
+        try std.testing.expectEqual(EvmcStatusCode.success, live[i].status_code);
+        try std.testing.expectEqual(@as(usize, 32), live[i].output_size);
+    }
+    // 96-byte output always uses heap releaseOutput.
+    const msg_lg = EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 100_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+    const r_lg = vm.execute(vm, null, null, .osaka, &msg_lg, &code_large, code_large.len);
+    try std.testing.expectEqual(EvmcStatusCode.success, r_lg.status_code);
+    try std.testing.expectEqual(@as(usize, 96), r_lg.output_size);
+    try std.testing.expectEqual(@as(u8, 0x55), r_lg.output_data.?[95]);
+
+    // Destroy the VM BEFORE releasing any results (EVMC v12 requires release to remain valid).
+    vm.destroy(vm);
+    if (r_lg.release) |rel| rel(&r_lg);
+    var pooled_seen: usize = 0;
+    var fallback_seen: usize = 0;
+    for (&live, 0..) |*r, i| {
+        const got = std.mem.readInt(u32, r.output_data.?[28..32], .big);
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), got);
+        if (r.release.? == SmallOutputPool.release) pooled_seen += 1 else fallback_seen += 1;
+        r.release.?(r);
+    }
+    try std.testing.expect(pooled_seen > 0);
+    try std.testing.expect(fallback_seen > 0);
+
+    // 3) Multi-threaded concurrent claim/release integrity check.
+    const Worker = struct {
+        fn run(tid: usize, mismatches: *std.atomic.Value(usize)) void {
+            var payload: [64]u8 = undefined;
+            for (0..400) |iter| {
+                const len = 1 + ((tid * 17 + iter) % 64);
+                const expected: u8 = @truncate(tid * 31 + iter);
+                @memset(payload[0..len], expected);
+                if (SmallOutputPool.copySmall(payload[0..len])) |buf| {
+                    for (buf) |b| {
+                        if (b != expected) _ = mismatches.fetchAdd(1, .monotonic);
+                    }
+                    const fake = EvmcResult{
+                        .status_code = .success,
+                        .gas_left = 0,
+                        .gas_refund = 0,
+                        .output_data = buf.ptr,
+                        .output_size = buf.len,
+                        .release = SmallOutputPool.release,
+                        .create_address = .{ .bytes = @splat(0) },
+                    };
+                    SmallOutputPool.release(&fake);
+                }
+            }
+        }
+    };
+    var mismatches = std.atomic.Value(usize).init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, tid| t.* = try std.Thread.spawn(.{}, Worker.run, .{ tid, &mismatches });
+    for (&threads) |*t| t.join();
+    try std.testing.expectEqual(@as(usize, 0), mismatches.load(.monotonic));
 }
 
 test {

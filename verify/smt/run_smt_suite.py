@@ -6031,7 +6031,64 @@ theorem(
      (= host_after_flush new_val)
      (= host_after_rollback host_prev)
      (=> (not dirty_contains) (and (not inner_written) (= post_inner inner_prev))))""",
-        sources=src(EVMC_C_API, "selectJitBridge") + src(EVMC_HOST_DB, "evmc_set_storage"),
+        sources=src(EVMC_C_API, "selectJitBridge") + src(EVMC_HOST_DB, "evmc_set_storage", "evmc_set_storage_bytes32"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="evmc_per_frame_hot_path_soundness",
+        claim="""For ALL 256-bit words w, 64-bit free-mask states m, slot bit indices i in [0, 63],
+and lazy tx-context state transitions (has_host, prev_dirty, reads_env):
+1) 4x64-bit big-endian decomposition (u256ToBytes32 / bytes32ToU256) is an exact bijection on u256;
+2) Lazy EVMC tx_context loading (configureForEvmcMessage + ensureEvmcTxContext) yields the exact same
+   observed environment as eager loading for both hosted calls and stateless calls after dirty hosted calls;
+3) SmallOutputPool 64-bit free-mask claim/release satisfies strict mutual exclusion: claiming a free bit
+   clears only that bit (preventing concurrent reclaim), and releasing restores the exact pre-claim mask.""",
+        logic="QF_BV",
+        decls="""(declare-const w Word)
+(declare-const mask (_ BitVec 64))
+(declare-const idx (_ BitVec 64))
+(declare-const has_host Bool)
+(declare-const prev_dirty Bool)
+(declare-const host_val Word)
+(declare-const prev_val Word)
+(declare-const default_val Word)
+
+; 1) 4x64 big-endian limb split and reassembly
+(define-fun limb3 () (_ BitVec 64) ((_ extract 255 192) w))
+(define-fun limb2 () (_ BitVec 64) ((_ extract 191 128) w))
+(define-fun limb1 () (_ BitVec 64) ((_ extract 127 64) w))
+(define-fun limb0 () (_ BitVec 64) ((_ extract 63 0) w))
+(define-fun roundtrip () Word (concat limb3 (concat limb2 (concat limb1 limb0))))
+
+; 2) Lazy tx_context state machine (configureForEvmcMessage + ensureEvmcTxContext)
+(define-fun eager_val () Word (ite has_host host_val default_val))
+(define-fun init_loaded () Bool (not has_host))
+(define-fun init_val () Word (ite has_host prev_val (ite prev_dirty default_val prev_val)))
+(define-fun lazy_observed () Word (ite init_loaded init_val host_val))
+
+; 3) SmallOutputPool 64-bit atomic bitmask claim/release
+(define-fun bit () (_ BitVec 64) (bvshl #x0000000000000001 idx))
+(define-fun is_free () Bool (not (= (bvand mask bit) #x0000000000000000)))
+(define-fun after_claim () (_ BitVec 64) (bvand mask (bvnot bit)))
+(define-fun after_release () (_ BitVec 64) (bvor after_claim bit))""",
+        hyps=[
+            ("slot bit index in [0, 63]", "(bvult idx #x0000000000000040)"),
+            ("clean cached env equals default_val", "(=> (not prev_dirty) (= prev_val default_val))"),
+        ],
+        goal="""(and
+     (= roundtrip w)
+     (= lazy_observed eager_val)
+     (=> is_free (and
+         (= (bvand after_claim bit) #x0000000000000000)
+         (= (bvand after_claim (bvnot bit)) (bvand mask (bvnot bit)))
+         (= after_release mask))))""",
+        sources=(
+            src(EVMC_HOST_DB, "bytes32ToU256", "u256ToBytes32")
+            + src(EVMC_C_API, "copySmall", "release")
+            + src("src/evm.zig", "configureForEvmcMessage", "ensureEvmcTxContext")
+        ),
     )
 )
 

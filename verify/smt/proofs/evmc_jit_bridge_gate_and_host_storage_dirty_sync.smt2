@@ -15,28 +15,46 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/evmc_c_api.zig:326 (selectJitBridge)
+;; --- src/evmc_c_api.zig:360 (selectJitBridge)
 ;;   | fn selectJitBridge(comptime Bridge: type, enabled: bool, supported: bool, bridge: ?*Bridge) ?*Bridge {
 ;;   |     if (!enabled or !supported) return null;
 ;;   |     return bridge;
 ;;   | }
-;; --- src/evmc_host_db.zig:427 (evmc_set_storage)
+;; --- src/evmc_host_db.zig:515 (evmc_set_storage)
 ;;   |     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
-;;   |         const host = self.host orelse return null;
 ;;   |         const c_addr = EvmcAddress{ .bytes = address };
 ;;   |         const c_key = u256ToBytes32(key);
-;;   |         const host_prev = bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
-;;   |         const sk = SlotKey{ .address = address, .key = key };
-;;   |         self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = host_prev }) catch |err| {
+;;   |         return self.evmc_set_storage_bytes32(&c_addr, &c_key, key, value);
+;;   |     }
+;; --- src/evmc_host_db.zig:480 (evmc_set_storage_bytes32)
+;;   |     pub fn evmc_set_storage_bytes32(
+;;   |         self: *EvmcHostDb,
+;;   |         addr: *const EvmcAddress,
+;;   |         key: *const EvmcBytes32,
+;;   |         slot: u256,
+;;   |         value: u256,
+;;   |     ) Error!?c_int {
+;;   |         const host = self.host orelse return null;
+;;   |         const host_prev = host.get_storage(self.ctx, addr, key);
+;;   |         self.host_storage_undo.append(self.inner.allocator, .{
+;;   |             .address = addr.bytes,
+;;   |             .key = key.*,
+;;   |             .prev = host_prev,
+;;   |         }) catch |err| {
 ;;   |             return self.noteFailure(err);
 ;;   |         };
 ;;   |         errdefer _ = self.host_storage_undo.pop();
-;;   |         if (self.dirty_storage.contains(sk)) {
-;;   |             self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
-;;   |             self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
+;;   |         if (self.dirty_storage.count() != 0) {
+;;   |             @branchHint(.unlikely);
+;;   |             const sk = SlotKey{ .address = addr.bytes, .key = slot };
+;;   |             if (self.dirty_storage.contains(sk)) {
+;;   |                 self.inner_dirty = true;
+;;   |                 self.inner.set_storage(addr.bytes, slot, value) catch |err| return self.noteFailure(err);
+;;   |                 self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
+;;   |             }
 ;;   |         }
 ;;   |         const c_val = u256ToBytes32(value);
-;;   |         const status = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
+;;   |         const status = host.set_storage(self.ctx, addr, key, &c_val);
 ;;   |         return @backingInt(status);
 ;;   |     }
 ;; ==========================================================================

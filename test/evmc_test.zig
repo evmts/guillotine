@@ -1956,3 +1956,250 @@ test "EVMC v12 E2E: hosted Tier 2 JIT parity across stateful host ops, static vi
     try testing.expectEqual(ri_sw.gas_left, rj_sw.gas_left);
     try testing.expectEqual(@as(u8, 0x22), rj_sw.output_data.?[30]);
 }
+
+test "EVMC lazy get_tx_context skips unused frames, reloads on host mutation, isolates stateless calls, and matches JIT" {
+    const EnvHost = struct {
+        tx_ctx_calls: usize = 0,
+        block_number: i64 = 20_000_000,
+        block_timestamp: i64 = 1_750_000_000,
+        block_gas_limit: i64 = 30_000_000,
+        gas_price_lo: u8 = 7,
+        base_fee_lo: u8 = 3,
+        blob_base_fee_lo: u8 = 5,
+        chain_id_lo: u8 = 1,
+        origin_lo: u8 = 0xaa,
+        coinbase_lo: u8 = 0xbb,
+        randao_lo: u8 = 0xcc,
+        blob_hashes: [2]evmc.EvmcBytes32 = .{
+            .{ .bytes = [_]u8{0x01} ++ @as([30]u8, @splat(0)) ++ [_]u8{0x77} },
+            .{ .bytes = [_]u8{0x01} ++ @as([30]u8, @splat(0)) ++ [_]u8{0x88} },
+        },
+        nested_vm: ?*evmc.EvmcVm = null,
+        nested_code: []const u8 = &.{},
+
+        const Self = @This();
+        fn fromCtx(ctx: ?*evmc.EvmcHostContext) *Self {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn accountExists(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return true;
+        }
+        fn getStorage(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn setStorage(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32, _: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+            return .assigned;
+        }
+        fn getBalance(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn getCodeSize(ctx: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) usize {
+            return fromCtx(ctx).nested_code.len;
+        }
+        fn getCodeHash(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn copyCode(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: usize, _: [*]u8, _: usize) callconv(.c) usize {
+            return 0;
+        }
+        fn selfdestruct(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return false;
+        }
+        fn call(ctx: ?*evmc.EvmcHostContext, msg: *const evmc.EvmcMessage) callconv(.c) evmc.EvmcResult {
+            const self = fromCtx(ctx);
+            const vm = self.nested_vm.?;
+            return vm.execute(vm, &vtable, ctx, .osaka, msg, self.nested_code.ptr, self.nested_code.len);
+        }
+        fn getTxContext(ctx: ?*evmc.EvmcHostContext) callconv(.c) evmc.EvmcTxContext {
+            const self = fromCtx(ctx);
+            self.tx_ctx_calls += 1;
+            var gas_price: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            gas_price.bytes[31] = self.gas_price_lo;
+            var base_fee: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            base_fee.bytes[31] = self.base_fee_lo;
+            var blob_fee: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            blob_fee.bytes[31] = self.blob_base_fee_lo;
+            var chain_id: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            chain_id.bytes[31] = self.chain_id_lo;
+            var randao: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            randao.bytes[31] = self.randao_lo;
+            var origin: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+            origin.bytes[19] = self.origin_lo;
+            var coinbase: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+            coinbase.bytes[19] = self.coinbase_lo;
+            return .{
+                .tx_gas_price = gas_price,
+                .tx_origin = origin,
+                .block_coinbase = coinbase,
+                .block_number = self.block_number,
+                .block_timestamp = self.block_timestamp,
+                .block_gas_limit = self.block_gas_limit,
+                .block_prev_randao = randao,
+                .chain_id = chain_id,
+                .block_base_fee = base_fee,
+                .blob_base_fee = blob_fee,
+                .blob_hashes = &self.blob_hashes,
+                .blob_hashes_count = self.blob_hashes.len,
+                .initcodes = null,
+                .initcodes_count = 0,
+            };
+        }
+        fn getBlockHash(_: ?*evmc.EvmcHostContext, n: i64) callconv(.c) evmc.EvmcBytes32 {
+            var out: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            std.mem.writeInt(u64, out.bytes[24..32], @intCast(n), .big);
+            return out;
+        }
+        fn emitLog(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const evmc.EvmcBytes32, _: usize) callconv(.c) void {}
+        fn accessAccount(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcAccessStatus {
+            return .warm;
+        }
+        fn accessStorage(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcAccessStatus {
+            return .warm;
+        }
+        fn getTransient(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn setTransient(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcBytes32, _: *const evmc.EvmcBytes32) callconv(.c) void {}
+
+        const vtable = evmc.EvmcHostInterface{
+            .account_exists = accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = getBalance,
+            .get_code_size = getCodeSize,
+            .get_code_hash = getCodeHash,
+            .copy_code = copyCode,
+            .selfdestruct = selfdestruct,
+            .call = call,
+            .get_tx_context = getTxContext,
+            .get_block_hash = getBlockHash,
+            .emit_log = emitLog,
+            .access_account = accessAccount,
+            .access_storage = accessStorage,
+            .get_transient_storage = getTransient,
+            .set_transient_storage = setTransient,
+        };
+    };
+
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set_opt = vm.set_option orelse return error.MissingSetOption;
+
+    // 1) Pure frame reading zero tx/block env fields must trigger 0 get_tx_context calls.
+    const pure_code = [_]u8{ 0x60, 0x07, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    var host = EnvHost{ .nested_vm = vm };
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc1;
+    var sender: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    sender.bytes[19] = 0x55;
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 1_500_000,
+        .recipient = recipient,
+        .sender = sender,
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    const r_pure = vm.execute(vm, &EnvHost.vtable, @ptrCast(&host), .osaka, &msg, &pure_code, pure_code.len);
+    defer if (r_pure.release) |rel| rel(&r_pure);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_pure.status_code);
+    try testing.expectEqual(@as(usize, 0), host.tx_ctx_calls);
+
+    // 2) Contract reading ALL 12 block/tx env opcodes (padded >= 256B with loop so JIT also promotes!).
+    //    Returns XOR of: ORIGIN, GASPRICE, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO, GASLIMIT,
+    //    CHAINID, BASEFEE, BLOBBASEFEE, BLOBHASH(0), BLOCKHASH(NUMBER - 1).
+    var env_code: [320]u8 = @splat(0x00);
+    const env_prog = [_]u8{
+        0x61, 0x3e, 0x80, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x50,
+        0x32, // ORIGIN
+        0x3a, 0x18, // ^ GASPRICE
+        0x41, 0x18, // ^ COINBASE
+        0x42, 0x18, // ^ TIMESTAMP
+        0x43, 0x18, // ^ NUMBER
+        0x44, 0x18, // ^ PREVRANDAO
+        0x45, 0x18, // ^ GASLIMIT
+        0x46, 0x18, // ^ CHAINID
+        0x48, 0x18, // ^ BASEFEE
+        0x4a, 0x18, // ^ BLOBBASEFEE
+        0x5f, 0x49, 0x18, // ^ BLOBHASH(0)
+        0x60, 0x01, 0x43, 0x03, 0x40, 0x18, // ^ BLOCKHASH(NUMBER - 1)
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+    };
+    @memcpy(env_code[0..env_prog.len], &env_prog);
+
+    const expectedXor = struct {
+        fn calc(h: *const EnvHost) u256 {
+            const bh0 = std.mem.readInt(u256, &h.blob_hashes[0].bytes, .big);
+            const prev_num: u256 = @intCast(h.block_number - 1);
+            return @as(u256, h.origin_lo) ^ @as(u256, h.gas_price_lo) ^ @as(u256, h.coinbase_lo) ^
+                @as(u256, @intCast(h.block_timestamp)) ^ @as(u256, @intCast(h.block_number)) ^
+                @as(u256, h.randao_lo) ^ @as(u256, @intCast(h.block_gas_limit)) ^
+                @as(u256, h.chain_id_lo) ^ @as(u256, h.base_fee_lo) ^ @as(u256, h.blob_base_fee_lo) ^
+                bh0 ^ prev_num;
+        }
+    }.calc;
+
+    // Run across both jit=0 and jit=1 (if supported), mutating host tx_context every call.
+    const jit_modes = [_][*:0]const u8{ "0", "1" };
+    for (jit_modes) |jm| {
+        const sr = set_opt(vm, "jit", jm);
+        if (sr == .invalid_value) continue;
+        for (0..4) |step| {
+            host.block_number = 20_000_000 + @as(i64, @intCast(step));
+            host.block_timestamp = 1_750_000_000 + @as(i64, @intCast(step * 12));
+            host.origin_lo = @intCast(0xa0 + step);
+            host.blob_hashes[0].bytes[31] = @intCast(0x70 + step);
+            const calls_before = host.tx_ctx_calls;
+            const res = vm.execute(vm, &EnvHost.vtable, @ptrCast(&host), .osaka, &msg, &env_code, env_code.len);
+            defer if (res.release) |rel| rel(&res);
+            try testing.expectEqual(evmc.EvmcStatusCode.success, res.status_code);
+            try testing.expectEqual(calls_before + 1, host.tx_ctx_calls);
+            const got = std.mem.readInt(u256, res.output_data.?[0..32], .big);
+            try testing.expectEqual(expectedXor(&host), got);
+        }
+    }
+
+    // 3) Stateless (host == null) call immediately after hosted call on same VM must NOT leak
+    //    hosted block_number, origin, or blob_hashes!
+    const stateless_check = [_]u8{
+        0x32, // ORIGIN (must equal msg.sender = 0x55, not hosted 0xa3!)
+        0x43, 0x18, // ^ NUMBER (must be 0, not 20_000_003!)
+        0x5f, 0x49, 0x18, // ^ BLOBHASH(0) (must be 0, not hosted blob_hash!)
+        0x5f, 0x52, 0x60,
+        0x20, 0x5f, 0xf3,
+    };
+    const r_stateless = vm.execute(vm, null, null, .osaka, &msg, &stateless_check, stateless_check.len);
+    defer if (r_stateless.release) |rel| rel(&r_stateless);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_stateless.status_code);
+    try testing.expectEqual(@as(u256, 0x55), std.mem.readInt(u256, r_stateless.output_data.?[0..32], .big));
+
+    // 4) Nested evmcInnerCall small (32B inline_return) AND large (96B call_arena) outputs.
+    const child_32 = [_]u8{ 0x60, 0x99, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const child_96 = [_]u8{ 0x60, 0x77, 0x60, 0x40, 0x52, 0x60, 0x60, 0x5f, 0xf3 };
+    const parent = [_]u8{
+        // CALL(gas=50000, addr=0xc1, val=0, in=0..0, out=0..0); RETURNDATASIZE -> copy -> RETURN
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xc1, 0x61, 0xc3, 0x50, 0xf1, 0x50,
+        0x3d, 0x5f, 0x5f, 0x3e, 0x3d, 0x5f, 0xf3,
+    };
+    host.nested_code = &child_32;
+    const r_p32 = vm.execute(vm, &EnvHost.vtable, @ptrCast(&host), .osaka, &msg, &parent, parent.len);
+    defer if (r_p32.release) |rel| rel(&r_p32);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_p32.status_code);
+    try testing.expectEqual(@as(usize, 32), r_p32.output_size);
+    try testing.expectEqual(@as(u8, 0x99), r_p32.output_data.?[31]);
+
+    host.nested_code = &child_96;
+    const r_p96 = vm.execute(vm, &EnvHost.vtable, @ptrCast(&host), .osaka, &msg, &parent, parent.len);
+    defer if (r_p96.release) |rel| rel(&r_p96);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_p96.status_code);
+    try testing.expectEqual(@as(usize, 96), r_p96.output_size);
+    try testing.expectEqual(@as(u8, 0x77), r_p96.output_data.?[95]);
+}

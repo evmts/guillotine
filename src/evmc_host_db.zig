@@ -9,13 +9,20 @@ const EvmcBytes32 = types.EvmcBytes32;
 const EvmcHostContext = types.EvmcHostContext;
 const EvmcHostInterface = types.EvmcHostInterface;
 
-pub fn bytes32ToU256(b: EvmcBytes32) u256 {
-    return std.mem.readInt(u256, &b.bytes, .big);
+pub inline fn bytes32ToU256(b: EvmcBytes32) u256 {
+    const limb3 = std.mem.bigToNative(u64, @bitCast(b.bytes[0..8].*));
+    const limb2 = std.mem.bigToNative(u64, @bitCast(b.bytes[8..16].*));
+    const limb1 = std.mem.bigToNative(u64, @bitCast(b.bytes[16..24].*));
+    const limb0 = std.mem.bigToNative(u64, @bitCast(b.bytes[24..32].*));
+    return (@as(u256, limb3) << 192) | (@as(u256, limb2) << 128) | (@as(u256, limb1) << 64) | @as(u256, limb0);
 }
 
-pub fn u256ToBytes32(v: u256) EvmcBytes32 {
+pub inline fn u256ToBytes32(v: u256) EvmcBytes32 {
     var out: EvmcBytes32 = undefined;
-    std.mem.writeInt(u256, &out.bytes, v, .big);
+    out.bytes[0..8].* = @bitCast(std.mem.nativeToBig(u64, @truncate(v >> 192)));
+    out.bytes[8..16].* = @bitCast(std.mem.nativeToBig(u64, @truncate(v >> 128)));
+    out.bytes[16..24].* = @bitCast(std.mem.nativeToBig(u64, @truncate(v >> 64)));
+    out.bytes[24..32].* = @bitCast(std.mem.nativeToBig(u64, @truncate(v)));
     return out;
 }
 
@@ -26,28 +33,29 @@ pub const EvmcHostDb = struct {
     pub const Error = evm.Database.Error;
     pub const EvmcTypes = types;
 
-    inner: evm.Database,
     host: ?*const EvmcHostInterface,
     ctx: ?*EvmcHostContext,
+    host_refund: i64 = 0,
+    failure: ?Error = null,
+    inner_dirty: bool = false,
+    host_storage_undo: std.ArrayList(HostStorageUndo) = .empty,
+    host_transient_undo: std.ArrayList(HostStorageUndo) = .empty,
+    dirty_storage: std.AutoHashMap(SlotKey, u256),
+    dirty_transient: std.AutoHashMap(SlotKey, u256),
     loaded_accounts: std.AutoHashMap([20]u8, void),
     loaded_storage: std.AutoHashMap(SlotKey, void),
     loaded_transient: std.AutoHashMap(SlotKey, void),
-    dirty_storage: std.AutoHashMap(SlotKey, u256),
-    dirty_transient: std.AutoHashMap(SlotKey, u256),
     loaded_account_log: std.ArrayList([20]u8) = .empty,
     loaded_storage_log: std.ArrayList(SlotKey) = .empty,
     loaded_transient_log: std.ArrayList(SlotKey) = .empty,
     dirty_storage_log: std.ArrayList(DirtyUndo) = .empty,
     dirty_transient_log: std.ArrayList(DirtyUndo) = .empty,
-    host_storage_undo: std.ArrayList(HostStorageUndo) = .empty,
-    host_transient_undo: std.ArrayList(HostStorageUndo) = .empty,
     snap_marks: std.ArrayList(SnapMark) = .empty,
-    host_refund: i64 = 0,
-    failure: ?Error = null,
+    inner: evm.Database,
 
     const SlotKey = struct { address: [20]u8, key: u256 };
     const DirtyUndo = struct { key: SlotKey, prev: ?u256 };
-    const HostStorageUndo = struct { key: SlotKey, prev: u256 };
+    const HostStorageUndo = struct { address: [20]u8, key: EvmcBytes32, prev: EvmcBytes32 };
     const SnapMark = struct {
         id: u64,
         acc_len: usize,
@@ -112,34 +120,46 @@ pub const EvmcHostDb = struct {
             self.inner.code_pool.slabs != null;
     }
 
+    /// Bind a host/context onto an already-clean `EvmcHostDb` without scanning cold maps.
+    pub inline fn attachHost(self: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext) void {
+        evm.invariant.assert(!self.inner_dirty, "EvmcHostDb.attachHost: dirty inner db");
+        evm.invariant.assert(self.host_storage_undo.items.len == 0, "EvmcHostDb.attachHost: stale storage undo");
+        evm.invariant.assert(self.host_transient_undo.items.len == 0, "EvmcHostDb.attachHost: stale transient undo");
+        self.host = host;
+        self.ctx = ctx;
+        self.host_refund = 0;
+        self.failure = null;
+    }
+
     /// Reset per-message state in place while retaining empty map/list capacities.
-    /// Avoids re-zeroing `inner.hot_code` (20 KiB) on hosted calls that never wrote
-    /// to `inner`. Always clears `host`/`ctx` when called with `(null, null)` on pool return.
+    /// Avoids touching `inner` (24 KiB) on hosted calls that never wrote to `inner`.
+    /// Always clears `host`/`ctx` when called with `(null, null)` on pool return.
     pub fn reset(self: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext) void {
         self.host = host;
         self.ctx = ctx;
         self.host_refund = 0;
         self.failure = null;
+        if (self.host_storage_undo.items.len != 0) self.host_storage_undo.clearRetainingCapacity();
+        if (self.host_transient_undo.items.len != 0) self.host_transient_undo.clearRetainingCapacity();
+        if (self.dirty_storage.count() != 0) self.dirty_storage.clearRetainingCapacity();
+        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
         if (self.loaded_accounts.count() != 0) self.loaded_accounts.clearRetainingCapacity();
         if (self.loaded_storage.count() != 0) self.loaded_storage.clearRetainingCapacity();
         if (self.loaded_transient.count() != 0) self.loaded_transient.clearRetainingCapacity();
-        if (self.dirty_storage.count() != 0) self.dirty_storage.clearRetainingCapacity();
-        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
-        self.loaded_account_log.clearRetainingCapacity();
-        self.loaded_storage_log.clearRetainingCapacity();
-        self.loaded_transient_log.clearRetainingCapacity();
-        self.dirty_storage_log.clearRetainingCapacity();
-        self.dirty_transient_log.clearRetainingCapacity();
-        self.host_storage_undo.clearRetainingCapacity();
-        self.host_transient_undo.clearRetainingCapacity();
-        self.snap_marks.clearRetainingCapacity();
-        if (self.innerNeedsReset()) {
+        if (self.snap_marks.items.len != 0) self.snap_marks.clearRetainingCapacity();
+        if (self.loaded_account_log.items.len != 0) self.loaded_account_log.clearRetainingCapacity();
+        if (self.loaded_storage_log.items.len != 0) self.loaded_storage_log.clearRetainingCapacity();
+        if (self.loaded_transient_log.items.len != 0) self.loaded_transient_log.clearRetainingCapacity();
+        if (self.dirty_storage_log.items.len != 0) self.dirty_storage_log.clearRetainingCapacity();
+        if (self.dirty_transient_log.items.len != 0) self.dirty_transient_log.clearRetainingCapacity();
+        if (self.inner_dirty) {
+            @branchHint(.cold);
             const alloc = self.inner.allocator;
             self.inner.deinit();
             self.inner = evm.Database.init(alloc);
+            self.inner_dirty = false;
         } else {
-            self.inner.next_snapshot_id = 1;
-            self.inner.snapshot_epoch = 1;
+            evm.invariant.assert(!self.innerNeedsReset(), "EvmcHostDb.reset: inner mutated without inner_dirty");
         }
     }
 
@@ -235,19 +255,15 @@ pub const EvmcHostDb = struct {
         while (self.host_storage_undo.items.len > mark.host_stor_undo_len) {
             const entry = self.host_storage_undo.pop().?;
             if (self.host) |host| {
-                const c_addr = EvmcAddress{ .bytes = entry.key.address };
-                const c_key = u256ToBytes32(entry.key.key);
-                const c_val = u256ToBytes32(entry.prev);
-                _ = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
+                const c_addr = EvmcAddress{ .bytes = entry.address };
+                _ = host.set_storage(self.ctx, &c_addr, &entry.key, &entry.prev);
             }
         }
         while (self.host_transient_undo.items.len > mark.host_tr_undo_len) {
             const entry = self.host_transient_undo.pop().?;
             if (self.host) |host| {
-                const c_addr = EvmcAddress{ .bytes = entry.key.address };
-                const c_key = u256ToBytes32(entry.key.key);
-                const c_val = u256ToBytes32(entry.prev);
-                host.set_transient_storage(self.ctx, &c_addr, &c_key, &c_val);
+                const c_addr = EvmcAddress{ .bytes = entry.address };
+                host.set_transient_storage(self.ctx, &c_addr, &entry.key, &entry.prev);
             }
         }
         self.host_refund = mark.host_refund;
@@ -275,6 +291,7 @@ pub const EvmcHostDb = struct {
         const bal = bytes32ToU256(host.get_balance(self.ctx, &c_addr));
         const code_len = host.get_code_size(self.ctx, &c_addr);
         var code_hash: [32]u8 = @splat(0);
+        self.inner_dirty = true;
         if (code_len > 0) {
             const buf = self.inner.allocator.alloc(u8, code_len) catch return error.OutOfMemory;
             defer self.inner.allocator.free(buf);
@@ -296,11 +313,13 @@ pub const EvmcHostDb = struct {
 
     pub fn set_account(self: *EvmcHostDb, address: [20]u8, account: evm.Account) Error!void {
         try self.markAccountLoaded(address);
+        self.inner_dirty = true;
         return self.inner.set_account(address, account);
     }
 
     pub fn delete_account(self: *EvmcHostDb, address: [20]u8) Error!void {
         try self.markAccountLoaded(address);
+        self.inner_dirty = true;
         return self.inner.delete_account(address);
     }
 
@@ -322,6 +341,7 @@ pub const EvmcHostDb = struct {
 
     pub fn set_balance(self: *EvmcHostDb, address: [20]u8, balance: u256) Error!void {
         try self.ensureAccountLoaded(address);
+        self.inner_dirty = true;
         return self.inner.set_balance(address, balance);
     }
 
@@ -333,8 +353,11 @@ pub const EvmcHostDb = struct {
     }
 
     pub fn get_storage(self: *EvmcHostDb, address: [20]u8, key: u256) Error!u256 {
-        const sk = SlotKey{ .address = address, .key = key };
-        if (self.dirty_storage.get(sk)) |val| return val;
+        if (self.dirty_storage.count() != 0) {
+            @branchHint(.unlikely);
+            const sk = SlotKey{ .address = address, .key = key };
+            if (self.dirty_storage.get(sk)) |val| return val;
+        }
         if (self.host) |host| {
             const c_addr = EvmcAddress{ .bytes = address };
             const c_key = u256ToBytes32(key);
@@ -343,8 +366,14 @@ pub const EvmcHostDb = struct {
         return self.inner.get_storage(address, key);
     }
 
-    pub fn hasHost(self: *const EvmcHostDb) bool {
+    pub inline fn hasHost(self: *const EvmcHostDb) bool {
         return self.host != null;
+    }
+
+    /// Fetch the current EVMC transaction/block context lazily from the host.
+    pub inline fn evmc_get_tx_context(self: *const EvmcHostDb) ?types.EvmcTxContext {
+        const host = self.host orelse return null;
+        return host.get_tx_context(self.ctx);
     }
 
     /// Delegate account existence directly to the EVMC host (EIP-161 dead check on Spurious Dragon+).
@@ -411,13 +440,72 @@ pub const EvmcHostDb = struct {
         return host.call(self.ctx, msg);
     }
 
+    /// Delegate Berlin+ storage warm/cold tracking to the EVMC host with a pre-converted key.
+    pub inline fn evmc_access_storage_bytes32(
+        self: *EvmcHostDb,
+        addr: *const EvmcAddress,
+        key: *const EvmcBytes32,
+    ) ?bool {
+        const host = self.host orelse return null;
+        return host.access_storage(self.ctx, addr, key) == .cold;
+    }
+
+    /// Read a storage slot from the EVMC host using a pre-converted key (avoids redundant bswap).
+    pub inline fn evmc_get_storage_bytes32(
+        self: *EvmcHostDb,
+        addr: *const EvmcAddress,
+        key: *const EvmcBytes32,
+        slot: u256,
+    ) ?u256 {
+        if (self.dirty_storage.count() != 0) {
+            @branchHint(.unlikely);
+            const sk = SlotKey{ .address = addr.bytes, .key = slot };
+            if (self.dirty_storage.get(sk)) |val| return val;
+        }
+        const host = self.host orelse return null;
+        return bytes32ToU256(host.get_storage(self.ctx, addr, key));
+    }
+
     /// Delegate Berlin+ storage warm/cold tracking to the EVMC host.
     /// Returns `true` when cold, `false` when warm, or `null` when no host is attached.
-    pub fn evmc_access_storage(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
-        const host = self.host orelse return null;
+    pub inline fn evmc_access_storage(self: *EvmcHostDb, address: [20]u8, key: u256) ?bool {
         const c_addr = EvmcAddress{ .bytes = address };
         const c_key = u256ToBytes32(key);
-        return host.access_storage(self.ctx, &c_addr, &c_key) == .cold;
+        return self.evmc_access_storage_bytes32(&c_addr, &c_key);
+    }
+
+    /// Execute `SSTORE` live against the EVMC host using a pre-converted `(addr, key)` pair.
+    /// Records the raw `EvmcBytes32` prior value so nested reverts or top-level failures restore it
+    /// without redundant endian conversions.
+    pub fn evmc_set_storage_bytes32(
+        self: *EvmcHostDb,
+        addr: *const EvmcAddress,
+        key: *const EvmcBytes32,
+        slot: u256,
+        value: u256,
+    ) Error!?c_int {
+        const host = self.host orelse return null;
+        const host_prev = host.get_storage(self.ctx, addr, key);
+        self.host_storage_undo.append(self.inner.allocator, .{
+            .address = addr.bytes,
+            .key = key.*,
+            .prev = host_prev,
+        }) catch |err| {
+            return self.noteFailure(err);
+        };
+        errdefer _ = self.host_storage_undo.pop();
+        if (self.dirty_storage.count() != 0) {
+            @branchHint(.unlikely);
+            const sk = SlotKey{ .address = addr.bytes, .key = slot };
+            if (self.dirty_storage.contains(sk)) {
+                self.inner_dirty = true;
+                self.inner.set_storage(addr.bytes, slot, value) catch |err| return self.noteFailure(err);
+                self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
+            }
+        }
+        const c_val = u256ToBytes32(value);
+        const status = host.set_storage(self.ctx, addr, key, &c_val);
+        return @backingInt(status);
     }
 
     /// Execute `SSTORE` live against the EVMC host so the host computes the
@@ -425,22 +513,9 @@ pub const EvmcHostDb = struct {
     /// slot state (required for nested EVMC messages and reused hosts).
     /// Records the previous value so nested reverts or top-level failures restore it.
     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
-        const host = self.host orelse return null;
         const c_addr = EvmcAddress{ .bytes = address };
         const c_key = u256ToBytes32(key);
-        const host_prev = bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
-        const sk = SlotKey{ .address = address, .key = key };
-        self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = host_prev }) catch |err| {
-            return self.noteFailure(err);
-        };
-        errdefer _ = self.host_storage_undo.pop();
-        if (self.dirty_storage.contains(sk)) {
-            self.inner.set_storage(address, key, value) catch |err| return self.noteFailure(err);
-            self.putDirtyStorage(sk, value) catch |err| return self.noteFailure(err);
-        }
-        const c_val = u256ToBytes32(value);
-        const status = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
-        return @backingInt(status);
+        return self.evmc_set_storage_bytes32(&c_addr, &c_key, key, value);
     }
 
     pub fn evmc_add_refund(self: *EvmcHostDb, delta: i64) void {
@@ -459,19 +534,15 @@ pub const EvmcHostDb = struct {
         while (self.host_storage_undo.items.len > 0) {
             const entry = self.host_storage_undo.pop().?;
             if (self.host) |host| {
-                const c_addr = EvmcAddress{ .bytes = entry.key.address };
-                const c_key = u256ToBytes32(entry.key.key);
-                const c_val = u256ToBytes32(entry.prev);
-                _ = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
+                const c_addr = EvmcAddress{ .bytes = entry.address };
+                _ = host.set_storage(self.ctx, &c_addr, &entry.key, &entry.prev);
             }
         }
         while (self.host_transient_undo.items.len > 0) {
             const entry = self.host_transient_undo.pop().?;
             if (self.host) |host| {
-                const c_addr = EvmcAddress{ .bytes = entry.key.address };
-                const c_key = u256ToBytes32(entry.key.key);
-                const c_val = u256ToBytes32(entry.prev);
-                host.set_transient_storage(self.ctx, &c_addr, &c_key, &c_val);
+                const c_addr = EvmcAddress{ .bytes = entry.address };
+                host.set_transient_storage(self.ctx, &c_addr, &entry.key, &entry.prev);
             }
         }
         self.host_refund = 0;
@@ -481,6 +552,7 @@ pub const EvmcHostDb = struct {
         const sk = SlotKey{ .address = address, .key = key };
         try self.markStorageLoaded(sk);
         try self.putDirtyStorage(sk, value);
+        self.inner_dirty = true;
         return self.inner.set_storage(address, key, value);
     }
 
@@ -489,6 +561,7 @@ pub const EvmcHostDb = struct {
     }
 
     pub fn clear_account_storage(self: *EvmcHostDb, address: [20]u8) Error!void {
+        self.inner_dirty = true;
         return self.inner.clear_account_storage(address);
     }
 
@@ -500,7 +573,10 @@ pub const EvmcHostDb = struct {
             const c_addr = EvmcAddress{ .bytes = address };
             const c_key = u256ToBytes32(key);
             const val = bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
-            if (val != 0) try self.inner.set_transient_storage(address, key, val);
+            if (val != 0) {
+                self.inner_dirty = true;
+                try self.inner.set_transient_storage(address, key, val);
+            }
         }
     }
 
@@ -517,9 +593,12 @@ pub const EvmcHostDb = struct {
         if (self.host) |host| {
             const c_addr = EvmcAddress{ .bytes = address };
             const c_key = u256ToBytes32(key);
-            const prev = bytes32ToU256(host.get_transient_storage(self.ctx, &c_addr, &c_key));
-            const sk = SlotKey{ .address = address, .key = key };
-            self.host_transient_undo.append(self.inner.allocator, .{ .key = sk, .prev = prev }) catch |err| {
+            const prev = host.get_transient_storage(self.ctx, &c_addr, &c_key);
+            self.host_transient_undo.append(self.inner.allocator, .{
+                .address = address,
+                .key = c_key,
+                .prev = prev,
+            }) catch |err| {
                 return self.noteFailure(err);
             };
             const c_val = u256ToBytes32(value);
@@ -528,29 +607,34 @@ pub const EvmcHostDb = struct {
         }
         const sk = SlotKey{ .address = address, .key = key };
         try self.putDirtyTransient(sk, value);
+        self.inner_dirty = true;
         return self.inner.set_transient_storage(address, key, value);
     }
 
     pub fn clear_transient_storage(self: *EvmcHostDb) void {
-        self.loaded_transient.clearRetainingCapacity();
-        self.dirty_transient.clearRetainingCapacity();
-        self.inner.clear_transient_storage();
+        if (self.loaded_transient.count() != 0) self.loaded_transient.clearRetainingCapacity();
+        if (self.dirty_transient.count() != 0) self.dirty_transient.clearRetainingCapacity();
+        if (self.inner_dirty) self.inner.clear_transient_storage();
     }
 
     pub fn get_code(self: *EvmcHostDb, code_hash: [32]u8) Error![]const u8 {
         return self.inner.get_code(code_hash);
     }
     pub fn set_code(self: *EvmcHostDb, code: []const u8) Error![32]u8 {
+        self.inner_dirty = true;
         return self.inner.set_code(code);
     }
     pub fn set_code_hashed(self: *EvmcHostDb, hash: [32]u8, code: []const u8) Error![]const u8 {
+        self.inner_dirty = true;
         return self.inner.set_code_hashed_slice(hash, code);
     }
     pub fn set_code_borrowed_hashed(self: *EvmcHostDb, hash: [32]u8, code: [:0]const u8) Error!void {
+        self.inner_dirty = true;
         return self.inner.set_code_borrowed_hashed(hash, code);
     }
     pub fn create_snapshot(self: *EvmcHostDb) Error!u64 {
         try self.snap_marks.ensureUnusedCapacity(self.inner.allocator, 1);
+        self.inner_dirty = true;
         const id = try self.inner.create_snapshot();
         self.snap_marks.appendAssumeCapacity(.{
             .id = id,
@@ -619,6 +703,7 @@ pub const EvmcHostDb = struct {
 
     /// Flush net committed storage and transient writes back to the EVMC host.
     pub fn flushToHost(self: *EvmcHostDb) void {
+        if (self.dirty_storage.count() == 0 and self.dirty_transient.count() == 0) return;
         const host = self.host orelse return;
         var st_it = self.dirty_storage.iterator();
         while (st_it.next()) |entry| {
@@ -813,7 +898,7 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     try db.set_transient_storage(addr, 2, 666);
 
     const inner = try db.create_snapshot();
-    try db.host_storage_undo.append(allocator, .{ .key = .{ .address = addr, .key = 9 }, .prev = 77 });
+    try db.host_storage_undo.append(allocator, .{ .address = addr, .key = u256ToBytes32(9), .prev = u256ToBytes32(77) });
     _ = try db.evmc_set_storage(addr, 1, 999);
     try db.set_transient_storage(addr, 2, 888);
     try std.testing.expectEqual(@as(u256, 999), try db.get_storage(addr, 1));
@@ -828,7 +913,7 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     // Append another host_storage_undo entry in outer snapshot, then commit outer:
     // the 5 local snapshot logs MUST clear, while `host_storage_undo` & `host_transient_undo`
     // MUST be preserved so `rollbackAllHostWrites()` can undo live host writes if outer fails.
-    try db.host_storage_undo.append(allocator, .{ .key = .{ .address = addr, .key = 10 }, .prev = 88 });
+    try db.host_storage_undo.append(allocator, .{ .address = addr, .key = u256ToBytes32(10), .prev = u256ToBytes32(88) });
     try db.commit_snapshot(outer);
     try std.testing.expectEqual(@as(usize, 0), db.snap_marks.items.len);
     try std.testing.expectEqual(@as(usize, 0), db.loaded_account_log.items.len);
@@ -869,4 +954,44 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     db.rollbackAllHostWrites();
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 42));
     try std.testing.expect(!db.innerNeedsReset());
+}
+
+test "EvmcHostDb 4x64 big-endian bytes32ToU256 and u256ToBytes32 match std.mem bit-for-bit" {
+    // Boundary values + all 256 single-bit positions + deterministic PRNG sweep.
+    const fixed = [_]u256{
+        0,
+        1,
+        std.math.maxInt(u64),
+        (@as(u256, 1) << 64) - 1,
+        @as(u256, 1) << 64,
+        @as(u256, 1) << 128,
+        @as(u256, 1) << 192,
+        std.math.maxInt(u256),
+        0x0102030405060708_1112131415161718_2122232425262728_3132333435363738,
+    };
+    for (fixed) |val| {
+        var ref_bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &ref_bytes, val, .big);
+        const got_bytes = u256ToBytes32(val);
+        try std.testing.expectEqualSlices(u8, &ref_bytes, &got_bytes.bytes);
+        try std.testing.expectEqual(val, bytes32ToU256(got_bytes));
+    }
+    for (0..256) |bit| {
+        const val = @as(u256, 1) << @as(u8, @intCast(bit));
+        var ref_bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &ref_bytes, val, .big);
+        const got_bytes = u256ToBytes32(val);
+        try std.testing.expectEqualSlices(u8, &ref_bytes, &got_bytes.bytes);
+        try std.testing.expectEqual(val, bytes32ToU256(got_bytes));
+    }
+    var prng = std.Random.DefaultPrng.init(0x2026_1214_be256);
+    const rng = prng.random();
+    for (0..512) |_| {
+        var raw: [32]u8 = undefined;
+        rng.bytes(&raw);
+        const ref_val = std.mem.readInt(u256, &raw, .big);
+        const got_val = bytes32ToU256(.{ .bytes = raw });
+        try std.testing.expectEqual(ref_val, got_val);
+        try std.testing.expectEqualSlices(u8, &raw, &u256ToBytes32(got_val).bytes);
+    }
 }

@@ -716,7 +716,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.evm.origin.bytes));
+            const origin = ctx.evm.get_tx_origin();
+            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&origin.bytes));
         }
 
         fn opCaller(

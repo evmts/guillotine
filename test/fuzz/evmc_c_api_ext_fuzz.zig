@@ -1339,6 +1339,140 @@ pub fn fuzzEvmcCodeDigestAndTrustedHash(_: void, input: []const u8) anyerror!voi
     }
 }
 
+const DynTxHost = struct {
+    block_number: i64,
+    timestamp: i64,
+    origin_byte: u8,
+    base_fee_byte: u8,
+    tx_ctx_calls: usize = 0,
+
+    fn getTxContext(ctx: ?*evmc.EvmcHostContext) callconv(.c) evmc.EvmcTxContext {
+        const self: *DynTxHost = @ptrCast(@alignCast(ctx.?));
+        self.tx_ctx_calls += 1;
+        var base_fee: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        base_fee.bytes[31] = self.base_fee_byte;
+        var chain_id: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        chain_id.bytes[31] = 1;
+        return .{
+            .tx_gas_price = base_fee,
+            .tx_origin = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{self.origin_byte} },
+            .block_coinbase = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{self.origin_byte ^ 0x55} },
+            .block_number = self.block_number,
+            .block_timestamp = self.timestamp,
+            .block_gas_limit = 30_000_000,
+            .block_prev_randao = .{ .bytes = @splat(self.base_fee_byte) },
+            .chain_id = chain_id,
+            .block_base_fee = base_fee,
+            .blob_base_fee = base_fee,
+            .blob_hashes = null,
+            .blob_hashes_count = 0,
+            .initcodes = null,
+            .initcodes_count = 0,
+        };
+    }
+
+    const vtable = evmc.EvmcHostInterface{
+        .account_exists = FuzzEvmcHost.accountExists,
+        .get_storage = FuzzEvmcHost.getStorage,
+        .set_storage = FuzzEvmcHost.setStorage,
+        .get_balance = FuzzEvmcHost.getBalance,
+        .get_code_size = FuzzEvmcHost.getCodeSize,
+        .get_code_hash = FuzzEvmcHost.getCodeHash,
+        .copy_code = FuzzEvmcHost.copyCode,
+        .selfdestruct = FuzzEvmcHost.selfdestruct,
+        .call = FuzzEvmcHost.call,
+        .get_tx_context = getTxContext,
+        .get_block_hash = FuzzEvmcHost.getBlockHash,
+        .emit_log = FuzzEvmcHost.emitLog,
+        .access_account = FuzzEvmcHost.accessAccount,
+        .access_storage = FuzzEvmcHost.accessStorage,
+        .get_transient_storage = FuzzEvmcHost.getTransient,
+        .set_transient_storage = FuzzEvmcHost.setTransient,
+    };
+};
+
+pub fn fuzzEvmcHotPathParity(_: void, input: []const u8) anyerror!void {
+    if (input.len < 4) return;
+    // 1. Oracle check 4x64 big-endian bytes32ToU256 / u256ToBytes32 on arbitrary input bytes.
+    var raw: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+    const copy_n = @min(input.len, 32);
+    @memcpy(raw.bytes[0..copy_n], input[0..copy_n]);
+    const ref_word = std.mem.readInt(u256, &raw.bytes, .big);
+    try std.testing.expectEqual(ref_word, evmc.bytes32ToU256(raw));
+    try std.testing.expectEqualSlices(u8, &raw.bytes, &evmc.u256ToBytes32(ref_word).bytes);
+
+    // 2. Multi-call VM reuse: alternating pure, env-reading, and varied return-size outputs (0..128B).
+    const vm_reuse = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_reuse.destroy(vm_reuse);
+    const vm_jit = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_jit.destroy(vm_jit);
+    if (vm_jit.set_option) |set_opt| _ = set_opt(vm_jit, "jit", "1");
+
+    const pure_ret = [_]u8{ 0x60, 0x00, 0x35, 0x5f, 0x52, 0x60, 0x00, 0x35, 0x60, 0x20, 0x52, 0x60, 0x00, 0x35, 0x60, 0x40, 0x52, 0x60, 0x00, 0x35, 0x60, 0x60, 0x52, 0x60, 0x20, 0x35, 0x5f, 0xf3 };
+    const env_ret = [_]u8{ 0x43, 0x32, 0x01, 0x48, 0x01, 0x42, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const sizes = [_]u8{ 0, 1, 32, 64, 65, 96, 128 };
+    const steps = @min(input.len / 4, 8);
+    for (0..steps) |step| {
+        const b0 = input[step * 4];
+        const b1 = input[step * 4 + 1];
+        const b2 = input[step * 4 + 2];
+        const b3 = input[step * 4 + 3];
+        const use_host = (b0 & 1) != 0;
+        const read_env = (b0 & 2) != 0;
+        var host_a = DynTxHost{
+            .block_number = 1000 + @as(i64, b1),
+            .timestamp = 1_700_000_000 + @as(i64, b2),
+            .origin_byte = b3,
+            .base_fee_byte = b1 ^ b2,
+        };
+        var host_b = host_a;
+        var host_o = host_a;
+        var cd: [64]u8 = @splat(0);
+        cd[31] = b1;
+        cd[63] = sizes[b2 % sizes.len];
+        const code: []const u8 = if (read_env) &env_ret else &pure_ret;
+        const msg = evmc.EvmcMessage{
+            .kind = .call,
+            .flags = 0,
+            .depth = 0,
+            .gas = 100_000,
+            .recipient = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc0} },
+            .sender = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xa0} },
+            .input_data = &cd,
+            .input_size = cd.len,
+            .value = .{ .bytes = @splat(0) },
+            .create2_salt = .{ .bytes = @splat(0) },
+            .code_address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc0} },
+            .code = null,
+            .code_size = 0,
+        };
+        const h_iface: ?*const evmc.EvmcHostInterface = if (use_host) &DynTxHost.vtable else null;
+        const ra = vm_reuse.execute(vm_reuse, h_iface, if (use_host) @ptrCast(&host_a) else null, .osaka, &msg, code.ptr, code.len);
+        defer if (ra.release) |rel| rel(&ra);
+        const rb = vm_jit.execute(vm_jit, h_iface, if (use_host) @ptrCast(&host_b) else null, .osaka, &msg, code.ptr, code.len);
+        defer if (rb.release) |rel| rel(&rb);
+        const vm_o = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+        defer vm_o.destroy(vm_o);
+        const ro = vm_o.execute(vm_o, h_iface, if (use_host) @ptrCast(&host_o) else null, .osaka, &msg, code.ptr, code.len);
+        defer if (ro.release) |rel| rel(&ro);
+
+        try std.testing.expectEqual(ro.status_code, ra.status_code);
+        try std.testing.expectEqual(ro.gas_left, ra.gas_left);
+        try std.testing.expectEqual(ro.output_size, ra.output_size);
+        try std.testing.expectEqual(ro.status_code, rb.status_code);
+        try std.testing.expectEqual(ro.gas_left, rb.gas_left);
+        try std.testing.expectEqual(ro.output_size, rb.output_size);
+        if (ro.output_size > 0) {
+            try std.testing.expectEqualSlices(u8, ro.output_data.?[0..ro.output_size], ra.output_data.?[0..ra.output_size]);
+            try std.testing.expectEqualSlices(u8, ro.output_data.?[0..ro.output_size], rb.output_data.?[0..rb.output_size]);
+        }
+        if (use_host and !read_env) {
+            try std.testing.expectEqual(@as(usize, 0), host_a.tx_ctx_calls);
+            try std.testing.expectEqual(@as(usize, 0), host_b.tx_ctx_calls);
+        }
+    }
+}
+
 // ============================================================================
 // Seed Corpora & std.testing.fuzz Registration
 // ============================================================================
@@ -1390,6 +1524,16 @@ const digest_corpus: []const []const u8 = &.{
     // Hosted JIT=1 parity seed with SLOAD/SSTORE + countdown loop
     &.{ 24, 0x0a, 4, 0, 0x60, 0x04, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x02, 0x57, 0x50, 0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 },
 };
+
+const hot_path_corpus: []const []const u8 = &.{
+    &.{ 0x01, 0x11, 0x02, 0xaa, 0x03, 0x22, 0x03, 0xbb, 0x02, 0x33, 0x04, 0xcc, 0x00, 0x44, 0x05, 0xdd },
+    &.{ 0x03, 0xff, 0x00, 0x80, 0x01, 0x00, 0x01, 0x01, 0x03, 0x7f, 0x06, 0xfe, 0x02, 0x55, 0x03, 0x00 },
+    &.{ 0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10 },
+};
+
+test "fuzz EVMC hot-path bytes32, lazy tx_context, and small output pool parity" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzEvmcHotPathParity), .{ .corpus = hot_path_corpus });
+}
 
 test "fuzz EVMC v12 execute across all revisions, call kinds, boundaries, and fusion parity" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzEvmcExecuteAndRevisions), .{ .corpus = evmc_corpus });

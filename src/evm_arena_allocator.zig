@@ -52,6 +52,8 @@ pub const GrowingArenaAllocator = struct {
     max_capacity: usize,
     /// Optional tracer for debugging and visibility
     tracer: ?*anyopaque,
+    /// True once any allocation or resize touched `arena` since the last reset.
+    dirty: bool = false,
 
     /// An arena that reserves `initial_capacity` bytes and retains no more than
     /// that across `resetRetainCapacity`.
@@ -155,6 +157,7 @@ pub const GrowingArenaAllocator = struct {
         const capacity_after = self.arena.queryCapacity();
         self.current_capacity = capacity_after;
         self.used = 0;
+        self.dirty = false;
         invariant.assert(mode != .free_all or capacity_after == 0, "GrowingArena.reset: free_all left capacity");
 
         const mode_name = switch (mode) {
@@ -174,6 +177,7 @@ pub const GrowingArenaAllocator = struct {
         _ = self.arena.reset(.free_all);
         self.current_capacity = 0;
         self.used = 0;
+        self.dirty = false;
 
         if (self.initial_capacity > 0) {
             _ = try self.arena.allocator().alloc(u8, self.initial_capacity);
@@ -200,9 +204,11 @@ pub const GrowingArenaAllocator = struct {
     /// block is reserved again. The arena stays usable in every case; the next
     /// call allocates what it needs.
     pub fn resetRetainCapacity(self: *Self) void {
-        if (self.current_capacity == 0 and self.used == 0) return;
+        if (!self.dirty and self.tracer == null and self.current_capacity <= self.max_capacity) return;
+        if (self.current_capacity == 0 and self.used == 0 and !self.dirty) return;
         const capacity_before = self.arena.queryCapacity();
         self.used = 0;
+        self.dirty = false;
         if (capacity_before <= self.max_capacity) {
             @branchHint(.likely);
             // Within the limit: `retain_with_limit` only rewinds the arena.
@@ -298,6 +304,7 @@ pub const GrowingArenaAllocator = struct {
             return null;
         };
         self.used = used_after;
+        self.dirty = true;
         invariant.assert(self.used <= MAX_ABSOLUTE_CAPACITY, "GrowingArenaAllocator.alloc: live bytes exceed hard cap");
         if (used_after > self.current_capacity) self.noteGrowth(len);
         self.traceAlloc(len, ptr_align);
@@ -315,6 +322,7 @@ pub const GrowingArenaAllocator = struct {
             return false;
         if (!self.arena.allocator().rawResize(buf, buf_align, new_len, ret_addr)) return false;
         self.used = used_after;
+        self.dirty = true;
         invariant.assert(self.used <= MAX_ABSOLUTE_CAPACITY, "GrowingArena.resize: live bytes exceed hard cap");
         return true;
     }

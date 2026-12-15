@@ -11,6 +11,7 @@ const slot_hash = @import("../storage/slot_hash.zig");
 const slot_key = @import("../storage/slot_key.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
+const memory_mod = @import("../memory/memory.zig");
 
 /// Storage operation handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
@@ -514,6 +515,61 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, .SSTORE, cursor, s, gas_after);
         }
 
+        inline fn evmcSloadHost(self: *FrameType, contract_addr: Address, slot: WordType) Error!WordType {
+            const database = self.getDatabase();
+            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
+            const c_addr = EvmcAddr{ .bytes = contract_addr.bytes };
+            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            if (comptime fork_gas.hasAccessLists(FrameType.config.hardfork)) {
+                const is_cold = database.evmc_access_storage_bytes32(&c_addr, &c_key).?;
+                const surcharge: u64 = if (is_cold)
+                    cold_sload_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
+                else
+                    0;
+                if (surcharge != 0 and !self.chargeDynamicGas(surcharge)) {
+                    self.afterComplete(.SLOAD);
+                    return Error.OutOfGas;
+                }
+            }
+            return database.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
+        }
+
+        inline fn evmcSstoreHost(
+            self: *FrameType,
+            contract_addr: Address,
+            slot: WordType,
+            value: WordType,
+        ) Error!void {
+            const hardfork = comptime FrameType.config.hardfork;
+            const database = self.getDatabase();
+            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
+            const c_addr = EvmcAddr{ .bytes = contract_addr.bytes };
+            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            const is_cold: bool = if (comptime fork_gas.hasAccessLists(hardfork))
+                database.evmc_access_storage_bytes32(&c_addr, &c_key) orelse false
+            else
+                false;
+            if (is_cold and !self.chargeDynamicGas(cold_sload_cost)) {
+                self.afterComplete(.SSTORE);
+                return Error.OutOfGas;
+            }
+            const status = (database.evmc_set_storage_bytes32(&c_addr, &c_key, slot, value) catch {
+                self.afterComplete(.SSTORE);
+                return Error.AllocationError;
+            }).?;
+            const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
+                self.afterComplete(.SSTORE);
+                return Error.AllocationError;
+            };
+            if (!self.chargeDynamicGas(cost.gas)) {
+                self.afterComplete(.SSTORE);
+                return Error.OutOfGas;
+            }
+            database.evmc_add_refund(cost.refund);
+        }
+
         /// SLOAD opcode (0x54) - Load from storage.
         /// Loads value from storage slot and pushes it onto the stack.
         pub fn sload_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
@@ -528,6 +584,13 @@ pub fn Handlers(FrameType: type) type {
             // Access storage slot and get gas cost (cold vs warm)
             const evm = self.getEvm();
             const database = self.getDatabase();
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage_bytes32")) {
+                if (database.hasHost()) {
+                    const value = try evmcSloadHost(self, contract_addr, slot);
+                    self.stack.set_top_unsafe(value);
+                    return dispatch_next.nextInstruction(FrameType, self, cursor, .SLOAD);
+                }
+            }
             const hash: u64 = if (comptime hashed) slot_hash.hash(contract_addr.bytes, slot) else 0;
 
             // Charge gas for storage access
@@ -630,29 +693,9 @@ pub fn Handlers(FrameType: type) type {
             // EVMC v12 host path: delegate SSTORE live to `host.set_storage` so the host
             // computes authoritative `evmc_storage_status` from its own original/current
             // slot state (required for nested EVMC messages and reused hosts).
-            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage")) {
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage_bytes32")) {
                 if (database.hasHost()) {
-                    const is_cold: bool = if (comptime fork_gas.hasAccessLists(hardfork))
-                        database.evmc_access_storage(contract_addr.bytes, slot) orelse false
-                    else
-                        false;
-                    if (is_cold and !self.chargeDynamicGas(cold_sload_cost)) {
-                        self.afterComplete(.SSTORE);
-                        return Error.OutOfGas;
-                    }
-                    const status = (database.evmc_set_storage(contract_addr.bytes, slot, value) catch {
-                        self.afterComplete(.SSTORE);
-                        return Error.AllocationError;
-                    }).?;
-                    const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
-                        self.afterComplete(.SSTORE);
-                        return Error.AllocationError;
-                    };
-                    if (!self.chargeDynamicGas(cost.gas)) {
-                        self.afterComplete(.SSTORE);
-                        return Error.OutOfGas;
-                    }
-                    database.evmc_add_refund(cost.refund);
+                    try evmcSstoreHost(self, contract_addr, slot, value);
                     return dispatch_next.nextInstruction(FrameType, self, cursor, .SSTORE);
                 }
             }

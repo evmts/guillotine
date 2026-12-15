@@ -74,7 +74,7 @@
 ;;   |         evm.invariant.assert(self.total_bytes <= max_bytes, "CodeDigestCache: total_bytes exceeds max_bytes");
 ;;   |         return copy;
 ;;   |     }
-;; --- src/evmc_c_api.zig:336 (resolveCodeHash)
+;; --- src/evmc_c_api.zig:388 (resolveCodeHash)
 ;;   | fn resolveCodeHash(
 ;;   |     code_slice: []const u8,
 ;;   |     supplied_hash: ?[32]u8,
