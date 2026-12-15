@@ -2464,6 +2464,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
 
     var cold_stats: ReplayStats = undefined;
     var have_cold = false;
+    // Where the Cold and Realistic Warm numbers come from. Decided before any replay runs.
+    const cold_source = coldSource(opts.warmup, pool != null);
 
     for (0..opts.warmup) |w| {
         var db = evm.Database.init(allocator);
@@ -2543,24 +2545,39 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         times_ns[iter] = st.elapsed_ns;
         cpu_ns[iter] = st.cpu_ns;
         last_stats = st;
+        // With `--warmup 0` and no prewarmed worker, the first timed replay starts from the
+        // same empty caches as a warmup pass: it is the cold pass. Before this, the last
+        // (fully warmed) timed replay was reported as Cold.
+        if (iter == 0 and cold_source == .first_timed_pass) {
+            cold_stats = st;
+            have_cold = true;
+        }
         vm.database = &dummy_db;
     }
 
-    std.mem.sort(u64, times_ns, {}, std.sort.asc(u64));
-    std.mem.sort(u64, cpu_ns, {}, std.sort.asc(u64));
-    const median_ns = times_ns[times_ns.len / 2];
+    // The cold pass is not a warm sample. It stays in the warm statistics only when it is the
+    // one timed replay there is, and `warm_includes_cold_pass` says so.
+    const warm_skip: usize = warmSkip(cold_source, opts.iterations);
+    const warm_includes_cold = cold_source == .first_timed_pass and warm_skip == 0;
+    const warm_ns = times_ns[warm_skip..];
+    const warm_cpu_ns = cpu_ns[warm_skip..];
+    std.mem.sort(u64, warm_ns, {}, std.sort.asc(u64));
+    std.mem.sort(u64, warm_cpu_ns, {}, std.sort.asc(u64));
+    const median_ns = warm_ns[warm_ns.len / 2];
     var sum_ns: u128 = 0;
-    for (times_ns) |t| sum_ns += t;
-    const mean_ns: f64 = @as(f64, @floatFromInt(sum_ns)) / @as(f64, @floatFromInt(times_ns.len));
+    for (warm_ns) |t| sum_ns += t;
+    const mean_ns: f64 = @as(f64, @floatFromInt(sum_ns)) / @as(f64, @floatFromInt(warm_ns.len));
     const median_ms: f64 = @as(f64, @floatFromInt(median_ns)) / 1_000_000.0;
     const mean_ms: f64 = mean_ns / 1_000_000.0;
-    const min_ms: f64 = @as(f64, @floatFromInt(times_ns[0])) / 1_000_000.0;
-    const cold_elapsed_ns: u64 = if (have_cold) cold_stats.elapsed_ns else last_stats.elapsed_ns;
-    const cold_ms: f64 = @as(f64, @floatFromInt(cold_elapsed_ns)) / 1_000_000.0;
-    const cold_mgas_per_sec: f64 = if (cold_elapsed_ns > 0) (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(cold_elapsed_ns)) else 0.0;
+    const min_ms: f64 = @as(f64, @floatFromInt(warm_ns[0])) / 1_000_000.0;
+    // No cold pass was measured when workers were prewarmed before the first timed replay.
+    // Then Cold and Realistic Warm are absent (`null`), never a warmed replay under that name.
     const rw_stats = if (have_cold) cold_stats else last_stats;
-    const realistic_warm_ms: f64 = @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) / 1_000_000.0;
-    const realistic_warm_mgas: f64 = if (rw_stats.realistic_warm_ns > 0) (@as(f64, @floatFromInt(rw_stats.realistic_warm_gas)) * 1_000.0) / @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) else 0.0;
+    const cold_ms: ?f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.elapsed_ns)) / 1_000_000.0 else null;
+    const cold_mgas_per_sec: ?f64 = if (have_cold and cold_stats.elapsed_ns > 0) (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(cold_stats.elapsed_ns)) else null;
+    const realistic_warm_ms: ?f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.realistic_warm_ns)) / 1_000_000.0 else null;
+    const realistic_warm_mgas: ?f64 = if (have_cold and cold_stats.realistic_warm_ns > 0) (@as(f64, @floatFromInt(cold_stats.realistic_warm_gas)) * 1_000.0) / @as(f64, @floatFromInt(cold_stats.realistic_warm_ns)) else null;
+    var number_text: [5][32]u8 = undefined;
     const ms_per_block: f64 = if (bundle.blocks.len > 0) median_ms / @as(f64, @floatFromInt(bundle.blocks.len)) else 0.0;
     const mgas_per_sec: f64 = if (median_ns > 0) (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(median_ns)) else 0.0;
     const txs_per_sec: f64 = if (median_ns > 0) (@as(f64, @floatFromInt(last_stats.tx_count)) * 1_000_000_000.0) / @as(f64, @floatFromInt(median_ns)) else 0.0;
@@ -2584,10 +2601,10 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         \\Pre-state:    {d} true pre-start accounts (filtered from {d}), {d} slots, {d} contracts
         \\Transactions: {d} (exact status+gas match: {d}/{d}, status: {d}/{d}, gas: {d}/{d})
         \\Total gas:    {d} (expected mainnet: {d})
-        \\Cold run:     {d:.2} ms ({d:.2} MGas/s)
-        \\RealWarm 2H:  {d:.2} ms ({d:.2} MGas/s)
-        \\Warm median:  {d:.2} ms ({d:.2} ms/block, {d:.2} MGas/s, {d:.0} tx/s)
-        \\Warm mean:    {d:.2} ms (min: {d:.2} ms, iters={d}, warmup={d})
+        \\Cold run:     {s} ms ({s} MGas/s) [{s}]
+        \\RealWarm 2H:  {s} ms ({s} MGas/s)
+        \\{s} median:  {d:.2} ms ({d:.2} ms/block, {d:.2} MGas/s, {d:.0} tx/s)
+        \\{s} mean:    {d:.2} ms (min: {d:.2} ms, iters={d}, warmup={d})
         \\
     , .{
         bundle.start_block,
@@ -2606,26 +2623,30 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         last_stats.tx_count,
         last_stats.actual_gas_total,
         last_stats.expected_gas_total,
-        cold_ms,
-        cold_mgas_per_sec,
-        realistic_warm_ms,
-        realistic_warm_mgas,
+        try numberText(&number_text[0], "{d:.2}", cold_ms, "n/a"),
+        try numberText(&number_text[1], "{d:.2}", cold_mgas_per_sec, "n/a"),
+        @tagName(cold_source),
+        try numberText(&number_text[2], "{d:.2}", realistic_warm_ms, "n/a"),
+        try numberText(&number_text[3], "{d:.2}", realistic_warm_mgas, "n/a"),
+        if (warm_includes_cold) "Timed" else "Warm",
         median_ms,
         ms_per_block,
         mgas_per_sec,
         txs_per_sec,
+        if (warm_includes_cold) "Timed" else "Warm",
         mean_ms,
         min_ms,
-        opts.iterations,
+        warm_ns.len,
         opts.warmup,
     });
     // Process CPU time separates the engine's work from time lost to other
     // processes on a shared host. With threads it sums over the workers.
-    const cold_cpu_ns = if (have_cold) cold_stats.cpu_ns else last_stats.cpu_ns;
-    try out.print("CPU time:     cold {d:.2} ms, warm median {d:.2} ms (min: {d:.2} ms)\n", .{
-        @as(f64, @floatFromInt(cold_cpu_ns)) / 1_000_000.0,
-        @as(f64, @floatFromInt(cpu_ns[cpu_ns.len / 2])) / 1_000_000.0,
-        @as(f64, @floatFromInt(cpu_ns[0])) / 1_000_000.0,
+    const cold_cpu_ms: ?f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.cpu_ns)) / 1_000_000.0 else null;
+    try out.print("CPU time:     cold {s} ms, {s} median {d:.2} ms (min: {d:.2} ms)\n", .{
+        try numberText(&number_text[4], "{d:.2}", cold_cpu_ms, "n/a"),
+        if (warm_includes_cold) "timed" else "warm",
+        @as(f64, @floatFromInt(warm_cpu_ns[warm_cpu_ns.len / 2])) / 1_000_000.0,
+        @as(f64, @floatFromInt(warm_cpu_ns[0])) / 1_000_000.0,
     });
     try out.flush();
 
@@ -2633,7 +2654,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         var digest_text: [192]u8 = undefined;
         const json_data = try std.fmt.allocPrint(
             allocator,
-            "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1},\"state_digest\":\"{s}\"}}\n",
+            "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{s},\"realistic_warm_ms\":{s},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{s},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1},\"warmup\":{d},\"iterations\":{d},\"cold_source\":\"{s}\",\"warm_passes\":{d},\"warm_includes_cold_pass\":{},\"state_digest\":\"{s}\"}}\n",
             .{
                 opts.threads,
                 opts.jit,
@@ -2647,16 +2668,21 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                 last_stats.gas_matches,
                 last_stats.actual_gas_total,
                 last_stats.expected_gas_total,
-                cold_ms,
-                realistic_warm_ms,
+                try numberText(&number_text[0], "{d:.2}", cold_ms, "null"),
+                try numberText(&number_text[2], "{d:.2}", realistic_warm_ms, "null"),
                 rw_stats.realistic_warm_gas,
-                realistic_warm_mgas,
+                try numberText(&number_text[3], "{d:.1}", realistic_warm_mgas, "null"),
                 median_ms,
                 mean_ms,
                 min_ms,
                 ms_per_block,
                 mgas_per_sec,
                 txs_per_sec,
+                opts.warmup,
+                opts.iterations,
+                @tagName(cold_source),
+                warm_ns.len,
+                warm_includes_cold,
                 try (final_digest orelse return error.NoTimedReplay).write(&digest_text),
             },
         );
@@ -3228,6 +3254,77 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     try std.testing.expectEqual(serial_stats.actual_gas_total, par_stats.actual_gas_total);
     try std.testing.expectEqual(serial_stats.status_matches, par_stats.status_matches);
     try verifyState(io, &serial_db, &par_db);
+}
+
+/// Which replay the Cold and Realistic Warm numbers describe.
+const ColdSource = enum {
+    /// The first `--warmup` pass: a fresh VM and empty caches, before any worker is prewarmed.
+    warmup_pass,
+    /// `--warmup 0`, one thread: the first timed replay starts just as cold.
+    first_timed_pass,
+    /// `--warmup 0` with worker threads: `prewarmWorkers` ran before the first timed replay,
+    /// so no replay of this process started cold.
+    unavailable,
+};
+
+fn coldSource(warmup: usize, workers_prewarmed: bool) ColdSource {
+    if (warmup > 0) return .warmup_pass;
+    return if (workers_prewarmed) .unavailable else .first_timed_pass;
+}
+
+/// How many leading timed replays the warm statistics leave out: the cold pass, unless it is
+/// the only timed replay.
+fn warmSkip(source: ColdSource, iterations: usize) usize {
+    return if (source == .first_timed_pass and iterations > 1) 1 else 0;
+}
+
+/// `value` printed with `fmt`, or `missing` when the replay measured no such value.
+fn numberText(buffer: *[32]u8, comptime fmt: []const u8, value: ?f64, missing: []const u8) ![]const u8 {
+    const number = value orelse return missing;
+    return std.fmt.bufPrint(buffer, fmt, .{number});
+}
+
+// These inputs exhaust the predicates used by coldSource and warmSkip:
+// zero vs positive warmup, prewarmed vs fresh, and one vs multiple timed passes.
+test "only a fresh first timed replay can be excluded from a nonempty timed sample" {
+    comptime {
+        for ([_]usize{ 0, 1, std.math.maxInt(usize) }) |warmup| {
+            for ([_]bool{ false, true }) |prewarmed| {
+                for ([_]usize{ 1, 2, std.math.maxInt(usize) }) |iterations| {
+                    const source = coldSource(warmup, prewarmed);
+                    const skip = warmSkip(source, iterations);
+                    const fresh = warmup == 0 and !prewarmed;
+                    if ((source == .first_timed_pass) != fresh or
+                        (source == .warmup_pass) != (warmup > 0) or
+                        skip >= iterations or skip != @as(usize, @intFromBool(fresh and iterations > 1)))
+                        @compileError("invalid cold replay partition");
+                }
+            }
+        }
+    }
+}
+
+test "coldSource names the replay that started cold" {
+    try std.testing.expectEqual(ColdSource.warmup_pass, coldSource(1, false));
+    try std.testing.expectEqual(ColdSource.warmup_pass, coldSource(3, true));
+    try std.testing.expectEqual(ColdSource.first_timed_pass, coldSource(0, false));
+    try std.testing.expectEqual(ColdSource.unavailable, coldSource(0, true));
+}
+
+test "warmSkip keeps the cold pass out of the warm statistics when another timed replay exists" {
+    try std.testing.expectEqual(@as(usize, 1), warmSkip(.first_timed_pass, 3));
+    try std.testing.expectEqual(@as(usize, 1), warmSkip(.first_timed_pass, 2));
+    try std.testing.expectEqual(@as(usize, 0), warmSkip(.first_timed_pass, 1));
+    try std.testing.expectEqual(@as(usize, 0), warmSkip(.warmup_pass, 3));
+    try std.testing.expectEqual(@as(usize, 0), warmSkip(.unavailable, 3));
+}
+
+test "numberText prints a measured value and never invents a missing one" {
+    var buffer: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("968.07", try numberText(&buffer, "{d:.2}", 968.07, "null"));
+    try std.testing.expectEqualStrings("2665.3", try numberText(&buffer, "{d:.1}", 2665.3, "null"));
+    try std.testing.expectEqualStrings("null", try numberText(&buffer, "{d:.2}", null, "null"));
+    try std.testing.expectEqualStrings("n/a", try numberText(&buffer, "{d:.2}", null, "n/a"));
 }
 
 test "StateDigest.write names the sum and every count" {

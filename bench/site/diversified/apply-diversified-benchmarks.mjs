@@ -13,6 +13,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { segregateLegacy } from "../../blocks/lib/five-core.mjs";
 
 const HERE = import.meta.dirname;
 const REPO_ROOT = path.resolve(HERE, "../../..");
@@ -52,7 +53,8 @@ const fusions = stripSamples(readJsonIfExists(path.join(resultsDir, "fusions.jso
 const diagnostics = stripSamples(readJsonIfExists(path.join(resultsDir, "diagnostics.json")));
 const chainBlocks = stripSamples(readJsonIfExists(path.join(resultsDir, "chain-blocks.json")));
 const randomBlocks = stripSamples(readJsonIfExists(path.join(resultsDir, "random-blocks.json")));
-const fiveCore = stripSamples(readJsonIfExists(path.join(resultsDir, "five-core.json")));
+// A five-core file written before schema 2 has no evidence of a cold pass; its Cold numbers leave the Cold fields.
+const fiveCore = segregateLegacy(stripSamples(readJsonIfExists(path.join(resultsDir, "five-core.json"))));
 
 const fullChainRevm = {
   status: "manual_only_armed",
@@ -92,10 +94,10 @@ siteData.changelog = (siteData.changelog || []).filter((c) => c.id !== changeId)
 const totalBlocksSampled = (chainBlocks?.chains || []).reduce((s, c) => s + (c.bundle_stats?.block_count || 0), 0);
 const fa = fusions?.summary?.fusion_analysis || {};
 const best5c = (fiveCore?.bundles?.[0]?.configs || [])
-  .filter((c) => c.status === "ok" && c.family === "guillotine" && c.cores === 5)
+  .filter((c) => c.status === "ok" && c.family === "guillotine" && c.cores === 5 && c.warm_mgas > 0 && !fiveCore.legacy && !c.warm_may_include_cold_pass)
   .sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
 const fiveCoreNote = best5c
-  ? ` Best-effort 5-core async JIT (1+4W) on canonical & out-of-sample 100-block Mainnet Osaka reaches ${best5c.warm_mgas} MGas/s warm (${best5c.cold_mgas} MGas/s cold) with 0-diff receipt parity.`
+  ? ` Best-effort 5-core async JIT (1+4W) on the first Mainnet Osaka bundle reaches ${best5c.warm_mgas} MGas/s warm${best5c.cold_mgas ? ` (${best5c.cold_mgas} MGas/s cold)` : ""} with 0-diff receipt parity.`
   : "";
 siteData.changelog.unshift({
   id: changeId,
