@@ -596,13 +596,16 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
         return;
     }
 
-    // Accepted. A call to an account without code and init code `STOP` both succeed
-    // on any amount of execution gas, zero included.
+    // Admission checks intrinsic gas. Amsterdam charges the account bytes
+    // during CREATE before STOP, so an admitted transaction can still exhaust
+    // execution gas. Keep this model independent of the VM gas helpers.
+    const state_cost: u64 = if (amsterdam and is_create) 120 * 1_530 else 0;
+    const required = intrinsic + state_cost;
     try std.testing.expectEqual(@as(?[]const u8, null), result.error_info);
-    try std.testing.expect(result.success);
+    try std.testing.expectEqual(gas_limit >= required, result.success);
     try std.testing.expectEqual(sender_nonce + 1, try db.get_nonce(admission_sender.bytes));
     const gas_used: u64 = gas_limit - result.gas_left;
-    try std.testing.expectEqual(intrinsic, gas_used);
+    try std.testing.expectEqual(@min(gas_limit, required), gas_used);
 
     // Fees: the sender paid for the gas used and one blob; from London the base fee
     // is burned and the coinbase gets the rest.
@@ -662,6 +665,8 @@ pub fn fuzzCheckedBlobFee(_: void, input: []const u8) !void {
 // Bytes: fork, create, sender kind, sender nonce, tx nonce, gas price, base fee,
 // access list, blob, blob fee cap, balance, gas delta.
 const admission_corpus: []const []const u8 = &.{
+    &.{ 8, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1, 1 }, // Amsterdam: admitted, no gas left to create
+    &.{ 9, 1, 0, 0, 0, 1, 0, 0x11, 1, 0, 1, 4 }, // Bogota: covers account bytes and access list
     &.{ 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1 }, // Frontier CREATE at exactly 21,004 gas
     &.{ 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0 }, // Frontier CREATE one gas short
     &.{ 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1 }, // Homestead CREATE at exactly 53,004 gas

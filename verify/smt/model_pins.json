@@ -386,6 +386,7 @@
   "src/storage/undo_log.zig::isTopLiveSlot": "bfb811adf329b043",
   "src/tracer/inspectors.zig::onCallEnter": "b0a1aa24c8eeedc4",
   "src/tracer/inspectors.zig::onCallExit": "7c37768565f78169",
-  "src/tx_runner.zig::applyWithdrawals": "a51f0b32cbce12f5",
-  "src/tx_runner.zig::computeEffectiveGasPrice": "41dece83e1e0ff13"
+  "src/tx_runner.zig::applyWithdrawals": "cae51f44cc12b2e4",
+  "src/tx_runner.zig::computeEffectiveGasPrice": "41dece83e1e0ff13",
+  "src/tx_runner.zig::creditWithdrawals": "00d40418efcf6a57"
 }
