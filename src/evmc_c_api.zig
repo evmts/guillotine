@@ -276,10 +276,12 @@ fn releaseOutput(res: *const EvmcResult) callconv(.c) void {
     }
 }
 
-fn emptyResult(status: EvmcStatusCode, gas_left: i64) EvmcResult {
+// EVMC v12 permits gas_left only for SUCCESS and REVERT. Rejected
+// messages, including unsupported revisions, are failures at this boundary.
+fn failedResult(status: EvmcStatusCode) EvmcResult {
     return .{
         .status_code = status,
-        .gas_left = gas_left,
+        .gas_left = 0,
         .gas_refund = 0,
         .output_data = null,
         .output_size = 0,
@@ -337,7 +339,7 @@ fn packEvmcResult(
     const out_len: usize = if (out_dup) |buf| buf.len else 0;
     return EvmcResult{
         .status_code = status,
-        .gas_left = @intCast(call_res.gas_left),
+        .gas_left = if (status == .success or status == .revert) @intCast(call_res.gas_left) else 0,
         .gas_refund = if (status == .success) gas_refund else 0,
         .output_data = out_ptr,
         .output_size = out_len,
@@ -376,17 +378,17 @@ const DigestResolution = union(enum) {
 };
 
 fn validateMessage(msg: *const EvmcMessage, code_ptr: ?[*]const u8, code_size: usize) ?EvmcResult {
-    if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
-    if (msg.depth < 0) return emptyResult(.rejected, msg.gas);
-    if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, 0);
-    if (code_ptr == null and code_size > 0) return emptyResult(.rejected, msg.gas);
-    if (msg.input_data == null and msg.input_size > 0) return emptyResult(.rejected, msg.gas);
+    if (msg.gas < 0) return failedResult(.out_of_gas);
+    if (msg.depth < 0) return failedResult(.rejected);
+    if (msg.depth > 1024) return failedResult(.call_depth_exceeded);
+    if (code_ptr == null and code_size > 0) return failedResult(.rejected);
+    if (msg.input_data == null and msg.input_size > 0) return failedResult(.rejected);
     switch (msg.kind) {
         .call, .delegatecall, .callcode, .create, .create2 => {},
-        else => return emptyResult(.rejected, msg.gas),
+        else => return failedResult(.rejected),
     }
     const is_create = msg.kind == .create or msg.kind == .create2;
-    if (is_create and (msg.flags & EVMC_STATIC) != 0) return emptyResult(.static_mode_violation, 0);
+    if (is_create and (msg.flags & EVMC_STATIC) != 0) return failedResult(.static_mode_violation);
     return null;
 }
 
@@ -445,12 +447,12 @@ fn finishExecution(
         db.rollbackAllHostWrites();
         const vm_oom = if (vm_host_failure) |err| err == error.OutOfMemory else false;
         const db_oom = if (db.failure) |err| err == error.OutOfMemory else false;
-        return emptyResult(if (vm_oom or db_oom) .out_of_memory else .internal_error, 0);
+        return failedResult(if (vm_oom or db_oom) .out_of_memory else .internal_error);
     }
     if (is_create and call_res.success) {
         if (finalizeCreateCode(hardfork, &call_res)) |create_err| {
             db.rollbackAllHostWrites();
-            return emptyResult(create_err, 0);
+            return failedResult(create_err);
         }
     }
     var out_dup: ?[]const u8 = null;
@@ -462,7 +464,7 @@ fn finishExecution(
         } else {
             out_dup = c_alloc.dupe(u8, call_res.output) catch {
                 db.rollbackAllHostWrites();
-                return emptyResult(.out_of_memory, 0);
+                return failedResult(.out_of_memory);
             };
             out_release = releaseOutput;
         }
@@ -509,16 +511,16 @@ noinline fn executeForFork(
     };
 
     const saved_opt: ?*Saved = if (locked)
-        (inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0))
+        (inst.acquire(EvmType, hardfork, enable_fusion) catch return failedResult(.out_of_memory))
     else if (active_owner == inst)
         inst.cachedState(EvmType, hardfork, enable_fusion)
     else
         null;
 
     const scratch = if (saved_opt) |saved|
-        (saved.takeScratch() catch return emptyResult(.out_of_memory, 0))
+        (saved.takeScratch() catch return failedResult(.out_of_memory))
     else
-        (Saved.createScratch() catch return emptyResult(.out_of_memory, 0));
+        (Saved.createScratch() catch return failedResult(.out_of_memory));
     defer {
         scratch.db.reset(null, null);
         scratch.vm.borrowed_dispatch = null;
@@ -538,12 +540,12 @@ noinline fn executeForFork(
         const digests = if (saved_opt) |saved| &saved.digests else null;
         const resolved = switch (resolveCodeHash(code_slice, supplied_hash, verify_hash, digests)) {
             .ok => |ok| ok,
-            .mismatch => return emptyResult(.rejected, msg.gas),
+            .mismatch => return failedResult(.rejected),
         };
         code_hash = resolved.hash;
         if (host == null) {
             const prepared = prepareStatelessCode(&scratch.db, msg, code_slice, resolved.hash, resolved.padded) catch {
-                return emptyResult(.out_of_memory, 0);
+                return failedResult(.out_of_memory);
             };
             exec_bytes = prepared.bytes;
             has_sentinel = prepared.has_sentinel;
@@ -603,7 +605,7 @@ fn dispatchRevision(
         .cancun => executeForFork(.CANCUN, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
         .prague => executeForFork(.PRAGUE, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
         .osaka => executeForFork(.OSAKA, enable_fusion, inst, host, ctx, msg, code, code_size, supplied_hash),
-        _ => emptyResult(.rejected, msg.gas),
+        _ => failedResult(.rejected),
     };
 }
 
@@ -622,10 +624,11 @@ fn evmcGetCapabilities(_: *EvmcVm) callconv(.c) u32 {
     return EVMC_CAPABILITY_EVM1;
 }
 
-fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8) callconv(.c) EvmcSetOptionResult {
+fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: ?[*:0]const u8) callconv(.c) EvmcSetOptionResult {
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
     const name = std.mem.span(name_z);
-    const value = std.mem.span(value_z);
+    // EVMC vmtester supplies null for an omitted option value.
+    const value = if (value_z) |v| std.mem.span(v) else "";
     if (std.mem.eql(u8, name, "fusion")) {
         @atomicStore(bool, &inst.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
         return .success;
@@ -699,9 +702,9 @@ pub export fn guillotine_evmc_execute_with_code_hash(
     code_size: usize,
     code_hash: ?*const EvmcBytes32,
 ) callconv(.c) EvmcResult {
-    const vm = vm_ptr orelse return emptyResult(.rejected, 0);
-    const message = msg orelse return emptyResult(.rejected, 0);
-    if (vm.execute != evmcExecute) return emptyResult(.rejected, message.gas);
+    const vm = vm_ptr orelse return failedResult(.rejected);
+    const message = msg orelse return failedResult(.rejected);
+    if (vm.execute != evmcExecute) return failedResult(.rejected);
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
     const supplied: ?[32]u8 = if (code_hash) |h| h.bytes else null;
     return executeWithOptionalHash(inst, host, ctx, rev, message, code, code_size, supplied);
@@ -918,7 +921,7 @@ test "guillotine_evmc_execute_with_code_hash validates handles, sentinels, and v
             _: ?[*]const u8,
             _: usize,
         ) callconv(.c) EvmcResult {
-            return emptyResult(.failure, 0);
+            return failedResult(.failure);
         }
     }.fake;
     const r_foreign = guillotine_evmc_execute_with_code_hash(&foreign, null, null, .osaka, &msg, &code, code.len, &true_hash);

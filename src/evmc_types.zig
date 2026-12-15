@@ -195,7 +195,7 @@ pub const EvmcVm = extern struct {
         usize,
     ) callconv(.c) EvmcResult,
     get_capabilities: *const fn (*EvmcVm) callconv(.c) u32,
-    set_option: ?*const fn (*EvmcVm, [*:0]const u8, [*:0]const u8) callconv(.c) EvmcSetOptionResult,
+    set_option: ?*const fn (*EvmcVm, [*:0]const u8, ?[*:0]const u8) callconv(.c) EvmcSetOptionResult,
 };
 
 test "EVMC ABI v12 struct sizes match C specification" {

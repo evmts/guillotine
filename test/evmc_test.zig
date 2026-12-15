@@ -1083,6 +1083,23 @@ test "EVMC v12 compliance: exact status codes, depth/null guards, pre-Paris DIFF
     const r_null_in = vm.execute(vm, &ProbeHost.vtable, @ptrCast(&host), .osaka, &null_in, &.{0x00}, 1);
     try testing.expectEqual(evmc.EvmcStatusCode.rejected, r_null_in.status_code);
 
+    try testing.expectEqual(@as(i64, 0), r_null_code.gas_left);
+    try testing.expectEqual(@as(i64, 0), r_null_in.gas_left);
+
+    const set_option = vm.set_option orelse return error.MissingSetOption;
+    try testing.expectEqual(evmc.EvmcSetOptionResult.invalid_name, set_option(vm, "unknown", null));
+    try testing.expectEqual(evmc.EvmcSetOptionResult.invalid_value, set_option(vm, "fusion", null));
+
+    var create = base_msg;
+    create.kind = .create;
+    create.gas = 65536;
+    // EVMC v12.1 vmtester passes revision 15 for the experimental fork.
+    for ([_]c_int{ 15, 999 }) |revision| {
+        const unsupported = vm.execute(vm, &ProbeHost.vtable, @ptrCast(&host), @fromBackingInt(revision), &create, &.{ 0xfe, 0 }, 2);
+        try testing.expectEqual(evmc.EvmcStatusCode.rejected, unsupported.status_code);
+        try testing.expectEqual(@as(i64, 0), unsupported.gas_left);
+    }
+
     // 3. Pre-Paris DIFFICULTY reads block_prev_randao and preserves block_gas_limit == 0.
     // DIFFICULTY (0x44) -> MSTORE(0); GASLIMIT (0x45) -> MSTORE(32); RETURN(0, 64)
     const london_code = [_]u8{ 0x44, 0x60, 0x00, 0x52, 0x45, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00, 0xf3 };
@@ -1818,7 +1835,7 @@ test "EVMC v12 E2E: host digest consistency across address/code swaps, stale hos
     );
     defer if (r_bad.release) |rel| rel(&r_bad);
     try testing.expectEqual(evmc.EvmcStatusCode.rejected, r_bad.status_code);
-    try testing.expectEqual(msg.gas, r_bad.gas_left);
+    try testing.expectEqual(@as(i64, 0), r_bad.gas_left);
 
     // 4. Cross-host pooled FrameScratch reuse: a completely separate host with distinct storage
     //    and distinct EXTCODEHASH sees zero stale host state from host1.

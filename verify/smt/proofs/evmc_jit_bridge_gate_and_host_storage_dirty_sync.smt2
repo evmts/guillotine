@@ -15,7 +15,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/evmc_c_api.zig:365 (selectJitBridge)
+;; --- src/evmc_c_api.zig:367 (selectJitBridge)
 ;;   | fn selectJitBridge(comptime Bridge: type, enabled: bool, supported: bool, bridge: ?*Bridge) ?*Bridge {
 ;;   |     if (!enabled or !supported) return null;
 ;;   |     return bridge;
