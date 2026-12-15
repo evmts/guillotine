@@ -56,8 +56,17 @@ fn fullDigest(code: []const u8) [32]u8 {
     return out;
 }
 
-fn isSentinelHash(hash: [32]u8) bool {
-    return std.mem.eql(u8, &hash, &zero_code_hash) or std.mem.eql(u8, &hash, &empty_code_hash);
+inline fn isSentinelHash(hash: [32]u8) bool {
+    const w0 = std.mem.readInt(u64, hash[0..8], .little);
+    const w1 = std.mem.readInt(u64, hash[8..16], .little);
+    const w2 = std.mem.readInt(u64, hash[16..24], .little);
+    const w3 = std.mem.readInt(u64, hash[24..32], .little);
+    if ((w0 | w1 | w2 | w3) == 0) return true;
+    const e0 = comptime std.mem.readInt(u64, empty_code_hash[0..8], .little);
+    const e1 = comptime std.mem.readInt(u64, empty_code_hash[8..16], .little);
+    const e2 = comptime std.mem.readInt(u64, empty_code_hash[16..24], .little);
+    const e3 = comptime std.mem.readInt(u64, empty_code_hash[24..32], .little);
+    return ((w0 ^ e0) | (w1 ^ e1) | (w2 ^ e2) | (w3 ^ e3)) == 0;
 }
 
 fn SavedState(comptime Vm: type) type {
@@ -218,13 +227,10 @@ const SmallOutputPool = struct {
         .init(all_free),
         .init(all_free),
     };
-    threadlocal var preferred_lane: u8 = 0;
 
     fn copySmall(src: []const u8) ?[]const u8 {
         if (src.len == 0 or src.len > slot_size) return null;
-        const start: usize = preferred_lane & (num_lanes - 1);
-        for (0..num_lanes) |step| {
-            const lane = (start + step) & (num_lanes - 1);
+        for (0..num_lanes) |lane| {
             var mask = free_masks[lane].load(.monotonic);
             while (mask != 0) {
                 const bit_idx: u6 = @intCast(@ctz(mask));
@@ -232,7 +238,6 @@ const SmallOutputPool = struct {
                 if (free_masks[lane].cmpxchgWeak(mask, mask & ~bit, .acquire, .monotonic)) |actual| {
                     mask = actual;
                 } else {
-                    preferred_lane = @intCast(lane);
                     const slot_idx = lane * lane_bits + bit_idx;
                     const dst = slots[slot_idx][0..src.len];
                     @memcpy(dst, src);
@@ -520,7 +525,7 @@ noinline fn executeForFork(
         scratch.vm.borrowed_jit = null;
         scratch.vm.context.blob_versioned_hashes = &.{};
         scratch.vm.context.is_blob_transaction = false;
-        scratch.vm.resetForTx();
+        scratch.vm.resetForEvmcReuse();
         if (saved_opt) |saved| saved.returnScratch(scratch) else Saved.destroyScratch(scratch);
     }
     scratch.db.attachHost(host, ctx);

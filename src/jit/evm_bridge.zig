@@ -65,6 +65,14 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
         const hardfork = Frame.config.hardfork;
         /// Total gas of a cold storage slot access on this EVM (EIP-2929: 2100).
         const cold_sload_cost: u64 = EvmType.AccessList.COLD_SLOAD_COST;
+        /// Total gas of a cold account access on this EVM (EIP-2929: 2600).
+        const cold_account_cost: u64 = EvmType.AccessList.COLD_ACCOUNT_ACCESS_COST;
+        /// Total gas of a warm account/slot access on this EVM (EIP-2929: 100).
+        const warm_access_cost: u64 = EvmType.AccessList.WARM_ACCOUNT_ACCESS_COST;
+        const is_evmc_db = @hasDecl(EvmType.Db, "evmc_call") and
+            @hasDecl(EvmType.Db, "evmc_access_storage_bytes32") and
+            @hasDecl(EvmType.Db, "evmc_get_storage_bytes32") and
+            @hasDecl(EvmType.Db, "evmc_set_storage_bytes32");
 
         pub const jit = root;
 
@@ -1158,8 +1166,30 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.host.returndatasize = &returndatasizeDirect;
             table.host.returndatacopy = &returndatacopyDirect;
             // EVMC hosts own original values, warmth, logs, call semantics, and
-            // refunds. Route stateful opcodes through canonical handlers while
-            // keeping native arithmetic, control flow, memory, and Keccak on Tier 2.
+            // refunds. Use dedicated EVMC direct trampolines so Tier 2 native code
+            // calls the EVMC host directly without bouncing through `runOp`.
+            if (is_evmc_db) {
+                table.host.sload = &sloadEvmcDirect;
+                table.host.sstore = &sstoreEvmcDirect;
+                table.host.tload = &tloadDirect;
+                table.host.tstore = &tstoreDirect;
+                table.host.log0 = &LogDirect(0).call;
+                table.host.log1 = &LogDirect(1).call;
+                table.host.log2 = &LogDirect(2).call;
+                table.host.log3 = &LogDirect(3).call;
+                table.host.log4 = &LogDirect(4).call;
+                table.host.blockhash = &blockhashDirect;
+                table.host.blobhash = &blobhashDirect;
+                table.host.balance = &balanceEvmcDirect;
+                table.host.selfbalance = &selfbalanceEvmcDirect;
+                table.host.extcodesize = &extcodesizeEvmcDirect;
+                table.host.extcodehash = &extcodehashEvmcDirect;
+                table.host.extcodecopy = &extcodecopyEvmcDirect;
+                table.host.call = &callEvmcDirect;
+                table.host.staticcall = &staticcallEvmcDirect;
+                table.host.delegatecall = &delegatecallEvmcDirect;
+                break :blk table;
+            }
             if (@hasDecl(EvmType.Db, "evmc_call")) break :blk table;
             table.host.sload = &sloadDirect;
             table.host.sstore = &sstoreDirect;
@@ -1182,6 +1212,406 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.host.selfbalance = &selfbalanceDirect;
             break :blk table;
         };
+
+        /// EVMC direct SLOAD (0x54): converts slot once, warms via host, charges exact
+        /// fork gas, and reads directly from `host.get_storage` without `runOp`.
+        fn sloadEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            const db = frame.getDatabase();
+            if (!db.hasHost()) return runOp(ctx, 0x54, true);
+            const sp = ctx.stack_ptr;
+            const slot = sp[0];
+            const c_addr = EvmType.Db.EvmcTypes.EvmcAddress{ .bytes = frame.contract_address.bytes };
+            var c_key: EvmType.Db.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            const total_gas: u64 = if (comptime fork_gas.hasAccessLists(hardfork))
+                (if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) cold_sload_cost else warm_access_cost)
+            else
+                static_gas[0x54];
+            if (!hasGas(ctx.gas_remaining, total_gas)) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(total_gas);
+            sp[0] = db.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
+            return 0;
+        }
+
+        /// EVMC direct SSTORE (0x55): enforces EIP-214 static check before EIP-2200 sentry,
+        /// charges Berlin+ cold surcharge before host write, applies `sstoreCostForEvmcStatus`
+        /// and host refund without bouncing through `runOp`.
+        fn sstoreEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !fork_gas.sstoreHasSentry(hardfork) or hardfork.isAtLeast(.AMSTERDAM)) {
+                return runOp(ctx, 0x55, true);
+            }
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            const evm = frame.getEvm();
+            const db = frame.getDatabase();
+            if (!db.hasHost()) return runOp(ctx, 0x55, true);
+            if (evm.is_static_context()) {
+                @branchHint(.cold);
+                state.exit = .write_protection;
+                return haltCode(.write_protection);
+            }
+            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas))) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            const sp = ctx.stack_ptr;
+            const slot = sp[0];
+            const value = sp[1];
+            const c_addr = EvmType.Db.EvmcTypes.EvmcAddress{ .bytes = frame.contract_address.bytes };
+            var c_key: EvmType.Db.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            if (comptime fork_gas.hasAccessLists(hardfork)) {
+                if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) {
+                    if (!hasGas(ctx.gas_remaining, cold_sload_cost)) {
+                        @branchHint(.cold);
+                        state.exit = .out_of_gas;
+                        return exitCode(.out_of_gas);
+                    }
+                    ctx.gas_remaining -= @intCast(cold_sload_cost);
+                }
+            }
+            const store_status = (db.evmc_set_storage_bytes32(&c_addr, &c_key, slot, value) catch {
+                @branchHint(.cold);
+                state.exit = .allocation_error;
+                return haltCode(.allocation_error);
+            }).?;
+            const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, store_status, false) orelse {
+                @branchHint(.cold);
+                state.exit = .allocation_error;
+                return haltCode(.allocation_error);
+            };
+            if (!hasGas(ctx.gas_remaining, cost.gas)) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(cost.gas);
+            db.evmc_add_refund(cost.refund);
+            ctx.stack_ptr = sp + 2;
+            return 0;
+        }
+
+        fn balanceEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const db = state.frame.getDatabase();
+                if (!db.hasHost()) return runOp(ctx, 0x31, true);
+                const sp = ctx.stack_ptr;
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, @truncate(sp[0]), .big);
+                const access_cost = if (db.evmc_access_account(addr.bytes).?) cold_account_cost else warm_access_cost;
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                sp[0] = db.get_balance(addr.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                return 0;
+            }
+            return runOp(ctx, 0x31, true);
+        }
+
+        fn selfbalanceEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.ISTANBUL)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const db = state.frame.getDatabase();
+                if (!db.hasHost()) return runOp(ctx, 0x47, true);
+                if (!hasGas(ctx.gas_remaining, 5)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= 5;
+                const bal = db.get_balance(state.frame.contract_address.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                const new_sp = ctx.stack_ptr - 1;
+                new_sp[0] = bal;
+                ctx.stack_ptr = new_sp;
+                return 0;
+            }
+            return runOp(ctx, 0x47, true);
+        }
+
+        fn extcodesizeEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const db = state.frame.getDatabase();
+                if (!db.hasHost()) return runOp(ctx, 0x3B, true);
+                const sp = ctx.stack_ptr;
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, @truncate(sp[0]), .big);
+                const access_cost = if (db.evmc_access_account(addr.bytes).?) cold_account_cost else warm_access_cost;
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                sp[0] = db.evmc_get_code_size(addr.bytes).?;
+                return 0;
+            }
+            return runOp(ctx, 0x3B, true);
+        }
+
+        fn extcodehashEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const db = state.frame.getDatabase();
+                if (!db.hasHost()) return runOp(ctx, 0x3F, true);
+                const sp = ctx.stack_ptr;
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, @truncate(sp[0]), .big);
+                const access_cost = if (db.evmc_access_account(addr.bytes).?) cold_account_cost else warm_access_cost;
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                const host_hash = db.evmc_get_code_hash(addr.bytes).?;
+                sp[0] = memory_mod.loadWordBigEndian(&host_hash);
+                return 0;
+            }
+            return runOp(ctx, 0x3F, true);
+        }
+
+        fn extcodecopyEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and hardfork.isAtLeast(.BERLIN)) fast: {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const db = frame.getDatabase();
+                if (!db.hasHost()) break :fast;
+                const sp = ctx.stack_ptr;
+                const dest = sp[1];
+                const src_off = sp[2];
+                const len = sp[3];
+                if (len != 0 and (dest > 0x100000 or len > 0x100000)) break :fast;
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, @truncate(sp[0]), .big);
+                const access_cost = if (db.evmc_access_account(addr.bytes).?) cold_account_cost else warm_access_cost;
+                if (len == 0) {
+                    if (!hasGas(ctx.gas_remaining, access_cost)) {
+                        @branchHint(.cold);
+                        state.exit = .out_of_gas;
+                        return exitCode(.out_of_gas);
+                    }
+                    ctx.gas_remaining -= @intCast(access_cost);
+                    ctx.stack_ptr = sp + 4;
+                    return 0;
+                }
+                syncMemoryFromCtx(frame, ctx);
+                const dest_u: usize = @intCast(dest);
+                const len_u: usize = @intCast(len);
+                const end_u = dest_u + len_u;
+                if (end_u > Frame.Memory.MEMORY_LIMIT) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_bounds;
+                    return exitCode(.out_of_bounds);
+                }
+                const mem_cost = frame.memory.get_expansion_cost(end_u);
+                const copy_cost: u64 = ((@as(u64, len_u) + 31) >> 5) * 3;
+                const total_gas = access_cost +| mem_cost +| copy_cost;
+                if (!hasGas(ctx.gas_remaining, total_gas)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), end_u) catch |err| {
+                    return failMemory(state, err);
+                };
+                ctx.gas_remaining -= @intCast(total_gas);
+                const dst = frame.memory.flat.data[dest_u..end_u];
+                if (src_off <= std.math.maxInt(usize)) {
+                    const copied = db.evmc_copy_code(addr.bytes, @intCast(src_off), dst).?;
+                    if (copied < len_u) @memset(dst[copied..len_u], 0);
+                } else {
+                    @memset(dst, 0);
+                }
+                syncMemoryToCtx(frame, ctx);
+                ctx.stack_ptr = sp + 4;
+                return 0;
+            }
+            return runOp(ctx, 0x3C, true);
+        }
+
+        const EvmcCallKind = enum { call, staticcall, delegatecall };
+
+        inline fn finishEvmcCallDirect(
+            ctx: *JitContext,
+            state: *State,
+            evm: *EvmType,
+            db: *EvmType.Db,
+            res: *const EvmType.Db.EvmcTypes.EvmcResult,
+            rem_after: u64,
+            forwarded: u64,
+            out_buf: []u8,
+            sp: [*]align(32) u256,
+            comptime pop_count: usize,
+        ) u32 {
+            var gas_returned: u64 = 0;
+            var succeeded = false;
+            if (res.status_code == .out_of_memory) {
+                evm.failHost(error.OutOfMemory);
+                evm.clear_return_data();
+                ctx.returndata_len = 0;
+            } else if (res.status_code == .internal_error or res.status_code == .rejected) {
+                evm.failHost(error.DatabaseCorrupted);
+                evm.clear_return_data();
+                ctx.returndata_len = 0;
+            } else {
+                gas_returned = if (res.gas_left > 0) @intCast(res.gas_left) else 0;
+                succeeded = res.status_code == .success;
+                const reverted = res.status_code == .revert;
+                const raw_out: []const u8 = if (res.output_data) |p| p[0..res.output_size] else &.{};
+                if ((succeeded or reverted) and raw_out.len > 0) {
+                    const copy_len = @min(raw_out.len, out_buf.len);
+                    if (copy_len > 0) @memcpy(out_buf[0..copy_len], raw_out[0..copy_len]);
+                    if (raw_out.len <= evm.inline_return.len and evm.simulation_return == null) {
+                        @memcpy(evm.inline_return[0..raw_out.len], raw_out);
+                        evm.return_data = evm.inline_return[0..raw_out.len];
+                    } else {
+                        evm.set_return_data(raw_out) catch |err| {
+                            evm.failHost(err);
+                            evm.clear_return_data();
+                            ctx.returndata_len = 0;
+                            ctx.gas_remaining = @intCast(rem_after - forwarded);
+                            sp[pop_count] = 0;
+                            ctx.stack_ptr = sp + pop_count;
+                            return 0;
+                        };
+                    }
+                    ctx.returndata_len = raw_out.len;
+                } else {
+                    evm.clear_return_data();
+                    ctx.returndata_len = 0;
+                }
+                if (succeeded) db.evmc_add_refund(res.gas_refund);
+            }
+            const new_gas = std.math.cast(i64, (rem_after - forwarded) +| gas_returned) orelse {
+                @branchHint(.cold);
+                state.exit = .gas_overflow;
+                return haltCode(.gas_overflow);
+            };
+            ctx.gas_remaining = new_gas;
+            sp[pop_count] = @intFromBool(succeeded);
+            ctx.stack_ptr = sp + pop_count;
+            return 0;
+        }
+
+        inline fn evmcCallFamilyDirect(ctx: *JitContext, comptime kind: EvmcCallKind) u32 {
+            const op: u8 = switch (kind) {
+                .call => 0xF1,
+                .staticcall => 0xFA,
+                .delegatecall => 0xF4,
+            };
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
+                hardfork.isAtLeast(.BERLIN) and !hardfork.isAtLeast(.AMSTERDAM) and
+                fork_gas.hasAllButOne64th(hardfork))
+            fast: {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                const db = frame.getDatabase();
+                const sp = ctx.stack_ptr;
+                if (comptime kind == .call) {
+                    if (sp[2] != 0) break :fast;
+                }
+                if (!db.hasHost() or evm.host_failure != null or evm.depth > EvmType.max_call_depth_const) {
+                    break :fast;
+                }
+                const arg_base: usize = if (comptime kind == .call) 3 else 2;
+                const in_off = sp[arg_base];
+                const in_size = sp[arg_base + 1];
+                const out_off = sp[arg_base + 2];
+                const out_size = sp[arg_base + 3];
+                const fm = prepareFastCallMemoryJit(ctx, in_off, in_size, out_off, out_size) orelse break :fast;
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, @truncate(sp[1]), .big);
+                var access_cost: u64 = if (db.evmc_access_account(addr.bytes).?) cold_account_cost else warm_access_cost;
+                if (comptime hardfork.isAtLeast(.PRAGUE)) {
+                    if (db.evmc_get_code_size(addr.bytes).? == 23) {
+                        var buf: [23]u8 = undefined;
+                        if (db.evmc_copy_code(addr.bytes, 0, &buf).? == 23 and
+                            buf[0] == 0xef and buf[1] == 0x01 and buf[2] == 0x00)
+                        {
+                            const del_cold = db.evmc_access_account(buf[3..23].*).?;
+                            access_cost +|= if (del_cold) cold_account_cost else warm_access_cost;
+                        }
+                    }
+                }
+                const total_cost = access_cost +| fm.mem_cost;
+                if (!hasGas(ctx.gas_remaining, total_cost)) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                commitFastCallMemoryJit(frame, ctx, fm);
+                const rem_after: u64 = @as(u64, @intCast(ctx.gas_remaining)) - total_cost;
+                const requested: u64 = if (sp[0] > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(sp[0]);
+                const forwarded = @min(requested, rem_after - rem_after / 64);
+                const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
+                const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
+                const evmc_types = EvmType.Db.EvmcTypes;
+                var val_be: [32]u8 = @splat(0);
+                if (comptime kind == .delegatecall) {
+                    if (frame.value != 0) memory_mod.storeWordBigEndian(&val_be, frame.value);
+                }
+                const sub_msg = evmc_types.EvmcMessage{
+                    .kind = if (comptime kind == .delegatecall) .delegatecall else .call,
+                    .flags = if (kind == .staticcall or evm.is_static_context()) evmc_types.EVMC_STATIC else 0,
+                    .depth = @intCast(evm.depth),
+                    .gas = @intCast(@min(forwarded, @as(u64, std.math.maxInt(i64)))),
+                    .recipient = .{ .bytes = if (comptime kind == .delegatecall) frame.contract_address.bytes else addr.bytes },
+                    .sender = .{ .bytes = if (comptime kind == .delegatecall) frame.caller.bytes else frame.contract_address.bytes },
+                    .input_data = if (in_buf.len > 0) in_buf.ptr else null,
+                    .input_size = in_buf.len,
+                    .value = .{ .bytes = val_be },
+                    .create2_salt = .{ .bytes = @splat(0) },
+                    .code_address = .{ .bytes = addr.bytes },
+                    .code = null,
+                    .code_size = 0,
+                };
+                const res = db.evmc_call(&sub_msg).?;
+                defer if (res.release) |rel| rel(&res);
+                const pop_count: usize = if (comptime kind == .call) 6 else 5;
+                return finishEvmcCallDirect(ctx, state, evm, db, &res, rem_after, forwarded, out_buf, sp, pop_count);
+            }
+            return runOp(ctx, op, true);
+        }
+
+        fn callEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            return evmcCallFamilyDirect(@ptrCast(@alignCast(raw)), .call);
+        }
+
+        fn staticcallEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            return evmcCallFamilyDirect(@ptrCast(@alignCast(raw)), .staticcall);
+        }
+
+        fn delegatecallEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
+            return evmcCallFamilyDirect(@ptrCast(@alignCast(raw)), .delegatecall);
+        }
 
         fn mcopyDirect(ctx: *JitContext) callconv(.c) u32 {
             if (comptime Frame.Memory.is_flat) {
@@ -2091,6 +2521,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 self.stats.unhashed_frames += 1;
                 return null;
             };
+            if (comptime !policy.isEager()) {
+                if (self.cache == null and !policy.admitsCodeLen(code.len)) {
+                    self.stats.interpreted_frames += 1;
+                    return null;
+                }
+            }
             const prev_compiles: u64 = if (comptime EvmType.jit_audit_enabled)
                 (if (self.cache) |*c| c.compiles else 0)
             else

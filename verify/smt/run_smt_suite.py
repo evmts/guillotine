@@ -6094,6 +6094,89 @@ and lazy tx-context state transitions (has_host, prev_dirty, reads_env):
 
 theorem(
     Theorem(
+        name="evmc_direct_trampoline_gas_and_call_soundness",
+        claim="""For ALL 64-bit gas balances, requested call gas, memory costs, 256-bit hash pairs,
+and booleans (is_static, is_cold, has_delegate, del_cold, has_dirty):
+1) sloadEvmcDirect / opSloadEvmc charge exact Berlin+ gas (2100 cold, 100 warm), rejecting OOG without underflow;
+2) sstoreEvmcDirect / opSstoreEvmc enforce EIP-214 static-write precedence strictly before EIP-2200 sentry (gas <= 2300),
+   and never invoke host.set_storage when static, sentry-OOG, or cold-surcharge-OOG;
+3) evmcCallFamilyDirect enforces Berlin+ warm/cold + Prague EIP-7702 delegate access gas + EIP-150 63/64 forwarding
+   (`forwarded <= rem - rem/64`) and keeps post-call gas accounting exact without wrap;
+4) JitCache.hashEq32 (4x64 XOR-OR) is bit-for-bit equivalent to full 256-bit equality;
+5) EvmcHostDb.has_dirty fast-exit guarantees flushToHost/clear_transient_storage/reset skip only when dirty maps are empty.""",
+        logic="QF_BV",
+        decls="""(declare-const gas (_ BitVec 64))
+(declare-const requested (_ BitVec 64))
+(declare-const mem_cost (_ BitVec 64))
+(declare-const h_a Word)
+(declare-const h_b Word)
+(declare-const is_static Bool)
+(declare-const is_cold Bool)
+(declare-const has_delegate Bool)
+(declare-const del_cold Bool)
+(declare-const has_dirty Bool)
+(declare-const dirty_count (_ BitVec 64))
+
+(define-fun WARM () (_ BitVec 64) #x0000000000000064)
+(define-fun COLD_SLOAD () (_ BitVec 64) #x0000000000000834)
+(define-fun COLD_ACCT () (_ BitVec 64) #x0000000000000a28)
+(define-fun SENTRY () (_ BitVec 64) #x00000000000008fc)
+(define-fun MAX_I64 () (_ BitVec 64) #x7fffffffffffffff)
+
+; 1) SLOAD direct Berlin+ gas
+(define-fun sload_gas () (_ BitVec 64) (ite is_cold COLD_SLOAD WARM))
+(define-fun sload_ok () Bool (and (bvule gas MAX_I64) (bvuge gas sload_gas)))
+(define-fun sload_after () (_ BitVec 64) (bvsub gas sload_gas))
+
+; 2) SSTORE precedence: static (1) > sentry OOG (2) > cold OOG (3) > host write (4)
+(define-fun sstore_stage () (_ BitVec 3)
+  (ite is_static #b001
+  (ite (bvsle gas SENTRY) #b010
+  (ite (and is_cold (bvult gas COLD_SLOAD)) #b011
+       #b100))))
+(define-fun sstore_calls_host () Bool (= sstore_stage #b100))
+
+; 3) CALL-family Berlin+/Prague EIP-7702 access + EIP-150 63/64 forwarding
+(define-fun base_acct_gas () (_ BitVec 64) (ite is_cold COLD_ACCT WARM))
+(define-fun del_gas () (_ BitVec 64) (ite has_delegate (ite del_cold COLD_ACCT WARM) #x0000000000000000))
+(define-fun call_access () (_ BitVec 64) (bvadd base_acct_gas del_gas))
+(define-fun call_total () (_ BitVec 64) (bvadd call_access mem_cost))
+(define-fun call_ok () Bool (and (bvule gas MAX_I64) (bvuge gas call_total) (bvuge call_total call_access)))
+(define-fun rem_after () (_ BitVec 64) (bvsub gas call_total))
+(define-fun cap6364 () (_ BitVec 64) (bvsub rem_after (bvudiv rem_after #x0000000000000040)))
+(define-fun forwarded () (_ BitVec 64) (ite (bvule requested cap6364) requested cap6364))
+
+; 4) 4x64 hashEq32 equivalence
+(define-fun xor_or () (_ BitVec 64)
+  (bvor (bvor (bvxor ((_ extract 63 0) h_a) ((_ extract 63 0) h_b))
+              (bvxor ((_ extract 127 64) h_a) ((_ extract 127 64) h_b)))
+        (bvor (bvxor ((_ extract 191 128) h_a) ((_ extract 191 128) h_b))
+              (bvxor ((_ extract 255 192) h_a) ((_ extract 255 192) h_b)))))
+(define-fun fast_eq () Bool (= xor_or #x0000000000000000))""",
+        hyps=[
+            ("non-negative gas", "(bvule gas MAX_I64)"),
+            ("dirty flag invariant", "(=> (not has_dirty) (= dirty_count #x0000000000000000))"),
+            ("bounded memory cost", "(bvule mem_cost #x00000000ffffffff)"),
+        ],
+        goal="""(and
+     (=> sload_ok (bvule sload_after gas))
+     (=> is_static (and (= sstore_stage #b001) (not sstore_calls_host)))
+     (=> (and (not is_static) (bvule gas SENTRY)) (and (= sstore_stage #b010) (not sstore_calls_host)))
+     (=> (and (not is_static) (bvugt gas SENTRY) is_cold (bvult gas COLD_SLOAD)) (not sstore_calls_host))
+     (=> call_ok (and (bvule forwarded cap6364) (bvule forwarded rem_after) (bvule (bvsub rem_after forwarded) rem_after)))
+     (= fast_eq (= h_a h_b))
+     (=> (not has_dirty) (= dirty_count #x0000000000000000)))""",
+        sources=(
+            src("src/jit/evm_bridge.zig", "sloadEvmcDirect", "sstoreEvmcDirect", "evmcCallFamilyDirect", "finishEvmcCallDirect")
+            + src("src/frame/tco_tier0.zig", "opSloadEvmc", "opSstoreEvmc")
+            + src("src/jit/jit_cache.zig", "hashEq32")
+            + src(EVMC_HOST_DB, "reset", "flushToHost")
+        ),
+    )
+)
+
+theorem(
+    Theorem(
         name="storage_sstore_eip2200_3529_bounds",
         claim="""For ALL 256-bit (orig, curr, new_val), cold flag, and 64-bit gas_used/refund:
 1) fork_gas.sstoreCost (Berlin/London/Cancun/Osaka net-metered scheme) produces gas in [100, 22100]

@@ -1483,6 +1483,46 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return next(ctx, pc + 1, sp, gas, slot);
         }
 
+        const has_evmc_storage = @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage_bytes32") and
+            @hasDecl(FrameType.config.DatabaseType, "evmc_get_storage_bytes32") and
+            @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage_bytes32");
+
+        fn opSloadEvmc(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const db = ctx.frame.getDatabase();
+            if (!db.hasHost()) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+            }
+            var gas = gas_in;
+            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
+            const c_addr = EvmcAddr{ .bytes = ctx.frame.contract_address.bytes };
+            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            if (comptime fork_gas.hasAccessLists(hardfork)) {
+                if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) {
+                    const surcharge: u64 = cold_sload_cost -| @as(u64, op_table[0x54].gas);
+                    if (surcharge != 0) {
+                        gas = verified_ops.chargeGasChecked(Gas, gas, surcharge) orelse {
+                            flush(ctx, sp, 0, slot);
+                            return .out_of_gas;
+                        };
+                    }
+                }
+            }
+            const value = db.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
+            return next(ctx, pc + 1, sp, gas, value);
+        }
+
         fn opSload(
             ctx: *Context,
             pc: [*]const u8,
@@ -1501,6 +1541,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (underflows(0x54, ctx, sp)) {
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime has_evmc_storage) {
+                return @call(handler_abi.tail_mod, outlined(&opSloadEvmc), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             if (comptime has_warm_slots) {
                 const evm = ctx.evm;
@@ -1654,6 +1697,63 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
         }
 
+        fn opSstoreEvmc(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const db = ctx.frame.getDatabase();
+            if (!db.hasHost()) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+            }
+            const new_sp = sp + 2;
+            if (ctx.evm.is_static_context()) {
+                @branchHint(.cold);
+                flush(ctx, new_sp, gas_in, new_sp[0]);
+                return .write_protection;
+            }
+            if (gas_in <= @as(Gas, @intCast(fork_gas.sstore_sentry_gas))) {
+                @branchHint(.cold);
+                flush(ctx, new_sp, 0, new_sp[0]);
+                return .out_of_gas;
+            }
+            var gas = gas_in;
+            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const value = sp[1];
+            const EvmcAddr = FrameType.config.DatabaseType.EvmcTypes.EvmcAddress;
+            const c_addr = EvmcAddr{ .bytes = ctx.frame.contract_address.bytes };
+            var c_key: FrameType.config.DatabaseType.EvmcTypes.EvmcBytes32 = undefined;
+            memory_mod.storeWordBigEndian(&c_key.bytes, slot);
+            if (comptime fork_gas.hasAccessLists(hardfork)) {
+                if (db.evmc_access_storage_bytes32(&c_addr, &c_key).?) {
+                    gas = verified_ops.chargeGasChecked(Gas, gas, cold_sload_cost) orelse {
+                        flush(ctx, new_sp, 0, new_sp[0]);
+                        return .out_of_gas;
+                    };
+                }
+            }
+            const status = (db.evmc_set_storage_bytes32(&c_addr, &c_key, slot, value) catch {
+                flush(ctx, new_sp, gas, new_sp[0]);
+                return .allocation_error;
+            }).?;
+            const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, false) orelse {
+                flush(ctx, new_sp, gas, new_sp[0]);
+                return .allocation_error;
+            };
+            gas = verified_ops.chargeGasChecked(Gas, gas, cost.gas) orelse {
+                flush(ctx, new_sp, 0, new_sp[0]);
+                return .out_of_gas;
+            };
+            db.evmc_add_refund(cost.refund);
+            return nextAfterBlockOp(ctx, pc, new_sp, gas, new_sp[0]);
+        }
+
         fn opSstore(
             ctx: *Context,
             pc: [*]const u8,
@@ -1667,6 +1767,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (underflows(0x55, ctx, sp)) {
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+            }
+            if (comptime has_evmc_storage and fork_gas.sstoreHasSentry(hardfork) and !hardfork.isAtLeast(.AMSTERDAM)) {
+                return @call(handler_abi.tail_mod, outlined(&opSstoreEvmc), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
             }
             if (comptime hashed_sstore and fork_gas.sstoreHasSentry(hardfork)) {
                 if (gas_in <= @as(Gas, @intCast(fork_gas.sstore_sentry_gas))) {

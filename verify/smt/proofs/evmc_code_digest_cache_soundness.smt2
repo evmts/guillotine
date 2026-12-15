@@ -74,7 +74,7 @@
 ;;   |         evm.invariant.assert(self.total_bytes <= max_bytes, "CodeDigestCache: total_bytes exceeds max_bytes");
 ;;   |         return copy;
 ;;   |     }
-;; --- src/evmc_c_api.zig:388 (resolveCodeHash)
+;; --- src/evmc_c_api.zig:393 (resolveCodeHash)
 ;;   | fn resolveCodeHash(
 ;;   |     code_slice: []const u8,
 ;;   |     supplied_hash: ?[32]u8,
@@ -97,8 +97,17 @@
 ;;   |     return .{ .ok = .{ .hash = fullDigest(code_slice) } };
 ;;   | }
 ;; --- src/evmc_c_api.zig:59 (isSentinelHash)
-;;   | fn isSentinelHash(hash: [32]u8) bool {
-;;   |     return std.mem.eql(u8, &hash, &zero_code_hash) or std.mem.eql(u8, &hash, &empty_code_hash);
+;;   | inline fn isSentinelHash(hash: [32]u8) bool {
+;;   |     const w0 = std.mem.readInt(u64, hash[0..8], .little);
+;;   |     const w1 = std.mem.readInt(u64, hash[8..16], .little);
+;;   |     const w2 = std.mem.readInt(u64, hash[16..24], .little);
+;;   |     const w3 = std.mem.readInt(u64, hash[24..32], .little);
+;;   |     if ((w0 | w1 | w2 | w3) == 0) return true;
+;;   |     const e0 = comptime std.mem.readInt(u64, empty_code_hash[0..8], .little);
+;;   |     const e1 = comptime std.mem.readInt(u64, empty_code_hash[8..16], .little);
+;;   |     const e2 = comptime std.mem.readInt(u64, empty_code_hash[16..24], .little);
+;;   |     const e3 = comptime std.mem.readInt(u64, empty_code_hash[24..32], .little);
+;;   |     return ((w0 ^ e0) | (w1 ^ e1) | (w2 ^ e2) | (w3 ^ e3)) == 0;
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

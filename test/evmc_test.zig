@@ -2203,3 +2203,378 @@ test "EVMC lazy get_tx_context skips unused frames, reloads on host mutation, is
     try testing.expectEqual(@as(usize, 96), r_p96.output_size);
     try testing.expectEqual(@as(u8, 0x77), r_p96.output_data.?[95]);
 }
+
+test "EVMC v12 E2E: Tier 2 direct EVMC trampolines match jit=0 on storage, logs, extcode, balance, calls, EIP-7702, static/sentry" {
+    const DirectHost = struct {
+        vm: *evmc.EvmcVm,
+        storage: std.AutoHashMap([52]u8, evmc.EvmcBytes32),
+        transient: std.AutoHashMap([52]u8, evmc.EvmcBytes32),
+        warm_accts: std.AutoHashMap([20]u8, void),
+        warm_slots: std.AutoHashMap([52]u8, void),
+        logs: usize = 0,
+        log_hash: u64 = 0,
+        call_count: usize = 0,
+        child_96: []const u8,
+        delegate_designator: [23]u8,
+
+        fn sk(addr: [20]u8, key: [32]u8) [52]u8 {
+            var out: [52]u8 = undefined;
+            @memcpy(out[0..20], &addr);
+            @memcpy(out[20..52], &key);
+            return out;
+        }
+        fn fromCtx(ctx: ?*evmc.EvmcHostContext) *@This() {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn accountExists(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return true;
+        }
+        fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return fromCtx(ctx).storage.get(sk(addr.bytes, key.bytes)) orelse .{ .bytes = @splat(0) };
+        }
+        fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+            const self = fromCtx(ctx);
+            const k = sk(addr.bytes, key.bytes);
+            const prev = self.storage.get(k) orelse evmc.EvmcBytes32{ .bytes = @splat(0) };
+            self.storage.put(k, val.*) catch return .assigned;
+            if (std.mem.eql(u8, &prev.bytes, &val.bytes)) return .assigned;
+            const zero: [32]u8 = @splat(0);
+            if (std.mem.eql(u8, &prev.bytes, &zero)) return .added;
+            if (std.mem.eql(u8, &val.bytes, &zero)) return .deleted;
+            return .modified;
+        }
+        fn getBalance(_: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            var b: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            b.bytes[30] = 0x10;
+            b.bytes[31] = addr.bytes[19];
+            return b;
+        }
+        fn getCodeSize(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) usize {
+            const self = fromCtx(ctx);
+            if (addr.bytes[19] == 0xd7) return self.delegate_designator.len;
+            if (addr.bytes[19] == 0xc2) return self.child_96.len;
+            return 0;
+        }
+        fn getCodeHash(_: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            var h: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            h.bytes[31] = addr.bytes[19] ^ 0x5a;
+            return h;
+        }
+        fn copyCode(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, off: usize, dst: [*]u8, size: usize) callconv(.c) usize {
+            const self = fromCtx(ctx);
+            const src: []const u8 = if (addr.bytes[19] == 0xd7)
+                &self.delegate_designator
+            else if (addr.bytes[19] == 0xc2)
+                self.child_96
+            else
+                &.{};
+            if (off >= src.len) return 0;
+            const n = @min(size, src.len - off);
+            @memcpy(dst[0..n], src[off .. off + n]);
+            return n;
+        }
+        fn selfdestruct(_: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, _: *const evmc.EvmcAddress) callconv(.c) bool {
+            return false;
+        }
+        fn call(ctx: ?*evmc.EvmcHostContext, sub: *const evmc.EvmcMessage) callconv(.c) evmc.EvmcResult {
+            const self = fromCtx(ctx);
+            self.call_count += 1;
+            const code: []const u8 = if (sub.code_address.bytes[19] == 0xc2 or sub.code_address.bytes[19] == 0xd7)
+                self.child_96
+            else
+                &.{};
+            return self.vm.execute(self.vm, &vtable, ctx, .osaka, sub, if (code.len > 0) code.ptr else null, code.len);
+        }
+        fn getTxContext(_: ?*evmc.EvmcHostContext) callconv(.c) evmc.EvmcTxContext {
+            return std.mem.zeroes(evmc.EvmcTxContext);
+        }
+        fn getBlockHash(_: ?*evmc.EvmcHostContext, num: i64) callconv(.c) evmc.EvmcBytes32 {
+            var h: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            if (num >= 0) std.mem.writeInt(u64, h.bytes[24..32], @intCast(num), .big);
+            return h;
+        }
+        fn emitLog(ctx: ?*evmc.EvmcHostContext, _: *const evmc.EvmcAddress, data: ?[*]const u8, data_len: usize, topics: ?[*]const evmc.EvmcBytes32, n: usize) callconv(.c) void {
+            const self = fromCtx(ctx);
+            self.logs += 1;
+            self.log_hash = self.log_hash *% 131 +% @as(u64, n) *% 17 +% @as(u64, data_len);
+            if (data) |p| {
+                for (p[0..data_len]) |b| self.log_hash = self.log_hash *% 31 +% b;
+            }
+            if (topics) |t| {
+                for (t[0..n]) |tp| self.log_hash ^= std.mem.readInt(u64, tp.bytes[24..32], .big);
+            }
+        }
+        fn accessAccount(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcAccessStatus {
+            const self = fromCtx(ctx);
+            const gop = self.warm_accts.getOrPut(addr.bytes) catch return .cold;
+            return if (gop.found_existing) .warm else .cold;
+        }
+        fn accessStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcAccessStatus {
+            const self = fromCtx(ctx);
+            const gop = self.warm_slots.getOrPut(sk(addr.bytes, key.bytes)) catch return .cold;
+            return if (gop.found_existing) .warm else .cold;
+        }
+        fn getTransient(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+            return fromCtx(ctx).transient.get(sk(addr.bytes, key.bytes)) orelse .{ .bytes = @splat(0) };
+        }
+        fn setTransient(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) void {
+            fromCtx(ctx).transient.put(sk(addr.bytes, key.bytes), val.*) catch {};
+        }
+
+        const vtable = evmc.EvmcHostInterface{
+            .account_exists = accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = getBalance,
+            .get_code_size = getCodeSize,
+            .get_code_hash = getCodeHash,
+            .copy_code = copyCode,
+            .selfdestruct = selfdestruct,
+            .call = call,
+            .get_tx_context = getTxContext,
+            .get_block_hash = getBlockHash,
+            .emit_log = emitLog,
+            .access_account = accessAccount,
+            .access_storage = accessStorage,
+            .get_transient_storage = getTransient,
+            .set_transient_storage = setTransient,
+        };
+    };
+
+    // Child returns 96B (>64B inline_return) with CALLVALUE in word 0, and reverts when CALLDATALOAD(0) == 1.
+    const child_96 = [_]u8{
+        0x34, 0x5f, 0x52, // 0..2: MSTORE(0, CALLVALUE)
+        0x60, 0x77, 0x60, 0x40, 0x52, // 3..7: MSTORE(64, 0x77)
+        0x5f, 0x35, 0x60, 0x01, 0x14, 0x60, 0x14, 0x57, // 8..15: if calldata[0]==1 goto 0x14 (revert)
+        0x60, 0x60, 0x5f, 0xf3, // 16..19: RETURN(0, 96)
+        0x5b, 0x60, 0x60, 0x5f, 0xfd, // 20 (0x14): REVERT(0, 96)
+    };
+    var del_code: [23]u8 = @splat(0);
+    del_code[0] = 0xef;
+    del_code[1] = 0x01;
+    del_code[2] = 0x00;
+    del_code[22] = 0xc2;
+
+    // Main contract (>= 300B + loop so Tier 2 JIT promotes cleanly on call #3):
+    // Exercises SLOAD, SSTORE (add/modify/delete), TSTORE/TLOAD, LOG0..LOG2, BALANCE, SELFBALANCE,
+    // EXTCODESIZE, EXTCODEHASH, EXTCODECOPY (normal + high-offset zero pad),
+    // STATICCALL(0xc2), DELEGATECALL(0xd7 EIP-7702!), CALL(0xc2 revert with 96B returndata).
+    var main_code: [384]u8 = @splat(0x00);
+    const prog = [_]u8{
+        // Countdown 16000 iters (~416k self-gas/call -> promotes to Tier 2 JIT on call #3)
+        0x61, 0x3e, 0x80, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57, 0x50,
+        // SLOAD(1) -> SSTORE(1, v+5) -> SSTORE(2, 9) -> SSTORE(2, 0) [refund!]
+        0x60, 0x01, 0x54, 0x60, 0x05, 0x01, 0x60, 0x01, 0x55, 0x60, 0x09, 0x60, 0x02,
+        0x55, 0x5f, 0x60, 0x02, 0x55,
+        // TSTORE(3, 0xaa) -> TLOAD(3)
+        0x60, 0xaa, 0x60, 0x03, 0x5d, 0x60, 0x03, 0x5c,
+        // + BALANCE(0xc2) + SELFBALANCE + EXTCODESIZE(0xc2) + EXTCODEHASH(0xc2)
+        0x60, 0xc2, 0x31, 0x01, 0x47, 0x01, 0x60, 0xc2, 0x3b, 0x01, 0x60, 0xc2, 0x3f,
+        0x18,
+        0x5f, 0x52, // MSTORE(0, acc)
+        // EXTCODECOPY(0xc2, dest=32, off=0, len=16) & EXTCODECOPY(0xc2, dest=48, off=999, len=16)
+        0x60, 0x10,
+        0x5f, 0x60,
+        0x20, 0x60,
+        0xc2, 0x3c,
+        0x60, 0x10,
+        0x61, 0x03,
+        0xe7, 0x60,
+        0x30, 0x60,
+        0xc2, 0x3c,
+        // LOG0(0, 32), LOG2(0, 64, 0x11, 0x22)
+        0x60, 0x20,
+        0x5f, 0xa0,
+        0x60, 0x22,
+        0x60, 0x11,
+        0x60, 0x40,
+        0x5f, 0xa2,
+        // STATICCALL(gas=50000, addr=0xc2, in=0..0, out=64..96)
+        0x60, 0x60,
+        0x60, 0x40,
+        0x5f, 0x5f,
+        0x60, 0xc2,
+        0x61, 0xc3,
+        0x50, 0xfa,
+        // DELEGATECALL(gas=50000, addr=0xd7 [EIP-7702], in=0..0, out=160..32)
+        0x60, 0x20,
+        0x60, 0xa0,
+        0x5f, 0x5f,
+        0x60, 0xd7,
+        0x61, 0xc3,
+        0x50, 0xf4,
+        0x01,
+        // CALL(gas=50000, addr=0xc2, val=0, in=256..32 [word=1 -> revert 96B], out=192..96)
+        0x60,
+        0x01, 0x61,
+        0x01, 0x00,
+        0x52, 0x60,
+        0x60, 0x60,
+        0xc0, 0x60,
+        0x20, 0x61,
+        0x01, 0x00,
+        0x5f, 0x60,
+        0xc2, 0x61,
+        0xc3, 0x50,
+        0xf1, 0x01,
+        // XOR with MLOAD(0), MLOAD(32), MLOAD(64), MLOAD(160), MLOAD(192), MLOAD(256) -> MSTORE(0); MSTORE(32, RETURNDATASIZE) -> RETURN(0, 64)
+        0x5f, 0x51,
+        0x18, 0x60,
+        0x20, 0x51,
+        0x18, 0x60,
+        0x40, 0x51,
+        0x18, 0x60,
+        0xa0, 0x51,
+        0x18, 0x60,
+        0xc0, 0x51,
+        0x18, 0x61,
+        0x01, 0x00,
+        0x51, 0x18,
+        0x5f, 0x52,
+        0x3d, 0x60,
+        0x20, 0x52,
+        0x60, 0x40,
+        0x5f, 0xf3,
+    };
+    @memcpy(main_code[0..prog.len], &prog);
+
+    const vm_ref = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_ref.destroy(vm_ref);
+    const vm_jit = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm_jit.destroy(vm_jit);
+    if (vm_jit.set_option) |set_opt| {
+        const sr = set_opt(vm_jit, "jit", "1");
+        if (sr == .invalid_value) return;
+    }
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc1;
+    var val_msg: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+    val_msg.bytes[31] = 0x33;
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 2_000_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xaa} },
+        .input_data = null,
+        .input_size = 0,
+        .value = val_msg,
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+    const hash = keccak256Bytes(&main_code);
+
+    for (0..4) |_| {
+        var h_ref = DirectHost{
+            .vm = vm_ref,
+            .storage = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+            .transient = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+            .warm_accts = std.AutoHashMap([20]u8, void).init(testing.allocator),
+            .warm_slots = std.AutoHashMap([52]u8, void).init(testing.allocator),
+            .child_96 = &child_96,
+            .delegate_designator = del_code,
+        };
+        defer {
+            h_ref.storage.deinit();
+            h_ref.transient.deinit();
+            h_ref.warm_accts.deinit();
+            h_ref.warm_slots.deinit();
+        }
+        var h_jit = DirectHost{
+            .vm = vm_jit,
+            .storage = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+            .transient = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+            .warm_accts = std.AutoHashMap([20]u8, void).init(testing.allocator),
+            .warm_slots = std.AutoHashMap([52]u8, void).init(testing.allocator),
+            .child_96 = &child_96,
+            .delegate_designator = del_code,
+        };
+        defer {
+            h_jit.storage.deinit();
+            h_jit.transient.deinit();
+            h_jit.warm_accts.deinit();
+            h_jit.warm_slots.deinit();
+        }
+
+        const r_ref = evmc.guillotine_evmc_execute_with_code_hash(vm_ref, &DirectHost.vtable, @ptrCast(&h_ref), .osaka, &msg, &main_code, main_code.len, &hash);
+        defer if (r_ref.release) |rel| rel(&r_ref);
+        const r_jit = evmc.guillotine_evmc_execute_with_code_hash(vm_jit, &DirectHost.vtable, @ptrCast(&h_jit), .osaka, &msg, &main_code, main_code.len, &hash);
+        defer if (r_jit.release) |rel| rel(&r_jit);
+
+        try testing.expectEqual(evmc.EvmcStatusCode.success, r_ref.status_code);
+        try testing.expectEqual(r_ref.status_code, r_jit.status_code);
+        try testing.expectEqual(r_ref.gas_left, r_jit.gas_left);
+        try testing.expectEqual(r_ref.gas_refund, r_jit.gas_refund);
+        try testing.expect(r_ref.gas_refund > 0);
+        try testing.expectEqual(@as(usize, 64), r_ref.output_size);
+        try testing.expectEqual(r_ref.output_size, r_jit.output_size);
+        try testing.expectEqual(@as(u8, 96), r_ref.output_data.?[63]);
+        try testing.expectEqualSlices(u8, r_ref.output_data.?[0..r_ref.output_size], r_jit.output_data.?[0..r_jit.output_size]);
+        try testing.expectEqual(@as(usize, 2), h_ref.logs);
+        try testing.expectEqual(h_ref.logs, h_jit.logs);
+        try testing.expectEqual(h_ref.log_hash, h_jit.log_hash);
+        try testing.expectEqual(@as(usize, 3), h_ref.call_count);
+        try testing.expectEqual(h_ref.call_count, h_jit.call_count);
+    }
+
+    // EIP-214 static-write precedence over EIP-2200 sentry (gas=2000 <= 2300) AND sentry OOG (gas=2300)
+    // directly inside compiled Tier 2 native code (`sstoreEvmcDirect`)!
+    // If CALLDATALOAD(0) == 0 -> countdown 16000 iters (promotes to Tier 2 JIT) & STOP;
+    // else -> SSTORE(0, 1).
+    var static_sstore: [300]u8 = @splat(0x00);
+    const ss_prog = [_]u8{
+        0x5f, 0x35, 0x60, 0x13, 0x57, // 0..4: if calldata[0] != 0 goto 0x13
+        0x61, 0x3e, 0x80, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x08, 0x57, 0x50, 0x00, // 5..18: loop & STOP
+        0x5b, 0x60, 0x01, 0x5f, 0x55, // 19 (0x13): JUMPDEST; SSTORE(0, 1)
+    };
+    @memcpy(static_sstore[0..ss_prog.len], &ss_prog);
+    const ss_hash = keccak256Bytes(&static_sstore);
+    var h_st = DirectHost{
+        .vm = vm_jit,
+        .storage = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+        .transient = std.AutoHashMap([52]u8, evmc.EvmcBytes32).init(testing.allocator),
+        .warm_accts = std.AutoHashMap([20]u8, void).init(testing.allocator),
+        .warm_slots = std.AutoHashMap([52]u8, void).init(testing.allocator),
+        .child_96 = &child_96,
+        .delegate_designator = del_code,
+    };
+    defer {
+        h_st.storage.deinit();
+        h_st.transient.deinit();
+        h_st.warm_accts.deinit();
+        h_st.warm_slots.deinit();
+    }
+    // Warm onto Tier 2 JIT (3 calls with calldata[0]=0).
+    for (0..3) |_| {
+        const rw = evmc.guillotine_evmc_execute_with_code_hash(vm_jit, &DirectHost.vtable, @ptrCast(&h_st), .osaka, &msg, &static_sstore, static_sstore.len, &ss_hash);
+        defer if (rw.release) |rel| rel(&rw);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, rw.status_code);
+    }
+    var cd_one: [32]u8 = @splat(0);
+    cd_one[31] = 1;
+    var msg_static = msg;
+    msg_static.input_data = &cd_one;
+    msg_static.input_size = cd_one.len;
+    msg_static.flags = evmc.EVMC_STATIC;
+    msg_static.gas = 2000;
+    const r_st_ref = evmc.guillotine_evmc_execute_with_code_hash(vm_ref, &DirectHost.vtable, @ptrCast(&h_st), .osaka, &msg_static, &static_sstore, static_sstore.len, &ss_hash);
+    defer if (r_st_ref.release) |rel| rel(&r_st_ref);
+    const r_st_jit = evmc.guillotine_evmc_execute_with_code_hash(vm_jit, &DirectHost.vtable, @ptrCast(&h_st), .osaka, &msg_static, &static_sstore, static_sstore.len, &ss_hash);
+    defer if (r_st_jit.release) |rel| rel(&r_st_jit);
+    try testing.expectEqual(evmc.EvmcStatusCode.static_mode_violation, r_st_ref.status_code);
+    try testing.expectEqual(evmc.EvmcStatusCode.static_mode_violation, r_st_jit.status_code);
+    // Non-static with gas=2300 must hit EIP-2200 sentry OOG without mutating host storage.
+    msg_static.flags = 0;
+    msg_static.gas = 2300;
+    const r_sen_ref = evmc.guillotine_evmc_execute_with_code_hash(vm_ref, &DirectHost.vtable, @ptrCast(&h_st), .osaka, &msg_static, &static_sstore, static_sstore.len, &ss_hash);
+    defer if (r_sen_ref.release) |rel| rel(&r_sen_ref);
+    const r_sen_jit = evmc.guillotine_evmc_execute_with_code_hash(vm_jit, &DirectHost.vtable, @ptrCast(&h_st), .osaka, &msg_static, &static_sstore, static_sstore.len, &ss_hash);
+    defer if (r_sen_jit.release) |rel| rel(&r_sen_jit);
+    try testing.expectEqual(evmc.EvmcStatusCode.out_of_gas, r_sen_ref.status_code);
+    try testing.expectEqual(evmc.EvmcStatusCode.out_of_gas, r_sen_jit.status_code);
+    try testing.expectEqual(@as(usize, 0), h_st.storage.count());
+}

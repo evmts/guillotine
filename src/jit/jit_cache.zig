@@ -520,13 +520,25 @@ pub fn Cache(comptime Backend: type) type {
             return @intCast((tag *% 0xD6E8_FEB8_6659_FD93) >> self.home_shift);
         }
 
+        inline fn hashEq32(a: *const [32]u8, b: *const [32]u8) bool {
+            const a0 = std.mem.readInt(u64, a[0..8], .little);
+            const a1 = std.mem.readInt(u64, a[8..16], .little);
+            const a2 = std.mem.readInt(u64, a[16..24], .little);
+            const a3 = std.mem.readInt(u64, a[24..32], .little);
+            const b0 = std.mem.readInt(u64, b[0..8], .little);
+            const b1 = std.mem.readInt(u64, b[8..16], .little);
+            const b2 = std.mem.readInt(u64, b[16..24], .little);
+            const b3 = std.mem.readInt(u64, b[24..32], .little);
+            return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
+        }
+
         fn findSlot(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?usize {
             const mask = self.slots.len - 1;
             var slot = self.home(tag);
             while (self.slots[slot] != 0) : (slot = (slot + 1) & mask) {
                 if (self.tags[slot] != tag) continue;
                 const entry = &self.entries[self.slots[slot] - 1];
-                if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) return slot;
+                if (entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) return slot;
             }
             return null;
         }
@@ -925,10 +937,11 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn findCompiled(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?u32 {
+            if (self.compiled_count == 0) return null;
             const rec = self.recent[hash[0] & 63];
             if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
-                if (entry.live and entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
+                if (entry.live and entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) {
                     @branchHint(.likely);
                     return rec.idx;
                 }
@@ -944,6 +957,7 @@ pub fn Cache(comptime Backend: type) type {
             options_bits: u64,
             code_len: usize,
         ) ?template.TemplateStore.AliasHit {
+            if (self.compiled_count == 0) return null;
             const tpl = if (self.templates) |*t| t else return null;
             if (!tpl.mayHaveAlias(tag)) return null;
             const rec = self.recent[hash[0] & 63];
@@ -952,7 +966,7 @@ pub fn Cache(comptime Backend: type) type {
                 if (a.entry_idx != none and a.entry_idx < self.count and
                     self.entries[a.entry_idx].live and
                     a.options_bits == options_bits and a.code_len == code_len and
-                    self.entry_gens[a.entry_idx] == a.entry_gen and std.mem.eql(u8, &a.hash, hash))
+                    self.entry_gens[a.entry_idx] == a.entry_gen and hashEq32(&a.hash, hash))
                 {
                     @branchHint(.likely);
                     return .{
@@ -973,7 +987,7 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         /// `lookupWith` under the cache's configured options using precomputed `default_options_bits`.
-        pub fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
+        pub inline fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
             return self.lookupKeyed(hash, code, self.config.options, self.default_options_bits);
         }
 
@@ -986,12 +1000,13 @@ pub fn Cache(comptime Backend: type) type {
             if (comptime tiered) {
                 if (self.tier3 != null) return null;
             }
+            if (self.compiled_count == 0) return null;
             const tag = makeTag(hash, self.default_options_bits);
             const rec = self.recent[hash[0] & 63];
             if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
                 if (entry.live and entry.options_bits == self.default_options_bits and
-                    std.mem.eql(u8, &entry.hash, hash) and self.sameCode(entry, code))
+                    hashEq32(&entry.hash, hash) and self.sameCode(entry, code))
                 {
                     @branchHint(.likely);
                     return &entry.program;
@@ -1014,6 +1029,26 @@ pub fn Cache(comptime Backend: type) type {
             return self.lookupKeyed(hash, code, options, options.bits());
         }
 
+        inline fn finishCompiledHit(
+            self: *Self,
+            entry: *Entry,
+            code: []const u8,
+            options: Options,
+        ) ?*const Backend.Program {
+            entry.hits +|= entry.work_per_hit;
+            if (!self.sameCode(entry, code)) return null;
+            if (comptime tiered) {
+                if (self.tier3) |service| {
+                    entry.runs +|= 1;
+                    if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
+                        @branchHint(.cold);
+                        self.considerTier3(entry, code, options);
+                    }
+                }
+            }
+            return &entry.program;
+        }
+
         fn lookupKeyed(
             self: *Self,
             hash: *const [32]u8,
@@ -1031,34 +1066,37 @@ pub fn Cache(comptime Backend: type) type {
                     }
                 }
             }
+            if (self.async_pool == null) {
+                if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) return null;
+                if (self.aboveCompileLimit(code.len)) return null;
+            }
             const tag = makeTag(hash, options_bits);
-            if (self.findCompiled(tag, hash, options_bits)) |number| {
-                @branchHint(.likely);
-                self.promote(number, tag);
-                const entry = &self.entries[number];
-                entry.hits +|= entry.work_per_hit;
-                if (!self.sameCode(entry, code)) return null;
-                if (comptime tiered) {
-                    if (self.tier3) |service| {
-                        entry.runs +|= 1;
-                        if (entry.tier3 == .cold and !entry.is_template and entry.runs >= service.config.threshold) {
-                            @branchHint(.cold);
-                            self.considerTier3(entry, code, options);
-                        }
+            if (self.compiled_count != 0) {
+                const rec = self.recent[hash[0] & 63];
+                if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
+                    const entry = &self.entries[rec.idx];
+                    if (entry.live and entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) {
+                        @branchHint(.likely);
+                        if (self.newest != rec.idx) self.promoteRecencyOnly(rec.idx);
+                        return self.finishCompiledHit(entry, code, options);
                     }
                 }
-                return &entry.program;
-            }
-            if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
-                @branchHint(.likely);
-                self.promoteRecencyOnly(hit.entry_idx);
-                const rec = &self.recent[hash[0] & 63];
-                if (!rec.is_alias or rec.idx != hit.alias_idx or rec.tag != tag) {
-                    rec.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                if (self.findSlot(tag, hash, options_bits)) |slot| {
+                    const number = self.slots[slot] - 1;
+                    self.promote(number, tag);
+                    return self.finishCompiledHit(&self.entries[number], code, options);
                 }
-                const entry = &self.entries[hit.entry_idx];
-                entry.hits +|= entry.work_per_hit;
-                return &entry.program;
+                if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
+                    @branchHint(.likely);
+                    self.promoteRecencyOnly(hit.entry_idx);
+                    const rec_alias = &self.recent[hash[0] & 63];
+                    if (!rec_alias.is_alias or rec_alias.idx != hit.alias_idx or rec_alias.tag != tag) {
+                        rec_alias.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                    }
+                    const entry = &self.entries[hit.entry_idx];
+                    entry.hits +|= entry.work_per_hit;
+                    return &entry.program;
+                }
             }
             return self.lookupMiss(tag, hash, code, options, options_bits);
         }

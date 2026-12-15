@@ -15,18 +15,18 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/evmc_c_api.zig:360 (selectJitBridge)
+;; --- src/evmc_c_api.zig:365 (selectJitBridge)
 ;;   | fn selectJitBridge(comptime Bridge: type, enabled: bool, supported: bool, bridge: ?*Bridge) ?*Bridge {
 ;;   |     if (!enabled or !supported) return null;
 ;;   |     return bridge;
 ;;   | }
-;; --- src/evmc_host_db.zig:515 (evmc_set_storage)
+;; --- src/evmc_host_db.zig:553 (evmc_set_storage)
 ;;   |     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
 ;;   |         const c_addr = EvmcAddress{ .bytes = address };
 ;;   |         const c_key = u256ToBytes32(key);
 ;;   |         return self.evmc_set_storage_bytes32(&c_addr, &c_key, key, value);
 ;;   |     }
-;; --- src/evmc_host_db.zig:480 (evmc_set_storage_bytes32)
+;; --- src/evmc_host_db.zig:512 (evmc_set_storage_bytes32)
 ;;   |     pub fn evmc_set_storage_bytes32(
 ;;   |         self: *EvmcHostDb,
 ;;   |         addr: *const EvmcAddress,
@@ -36,15 +36,21 @@
 ;;   |     ) Error!?c_int {
 ;;   |         const host = self.host orelse return null;
 ;;   |         const host_prev = host.get_storage(self.ctx, addr, key);
-;;   |         self.host_storage_undo.append(self.inner.allocator, .{
+;;   |         const undo_entry = HostStorageUndo{
 ;;   |             .address = addr.bytes,
 ;;   |             .key = key.*,
 ;;   |             .prev = host_prev,
-;;   |         }) catch |err| {
-;;   |             return self.noteFailure(err);
 ;;   |         };
+;;   |         if (self.host_storage_undo.items.len < self.host_storage_undo.capacity) {
+;;   |             @branchHint(.likely);
+;;   |             self.host_storage_undo.appendAssumeCapacity(undo_entry);
+;;   |         } else {
+;;   |             self.host_storage_undo.append(self.inner.allocator, undo_entry) catch |err| {
+;;   |                 return self.noteFailure(err);
+;;   |             };
+;;   |         }
 ;;   |         errdefer _ = self.host_storage_undo.pop();
-;;   |         if (self.dirty_storage.count() != 0) {
+;;   |         if (self.has_dirty and self.dirty_storage.count() != 0) {
 ;;   |             @branchHint(.unlikely);
 ;;   |             const sk = SlotKey{ .address = addr.bytes, .key = slot };
 ;;   |             if (self.dirty_storage.contains(sk)) {

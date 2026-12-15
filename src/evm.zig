@@ -1006,7 +1006,15 @@ pub fn Evm(config: EvmConfig) type {
             /// frame uses, then reset `recent_peak` for the next transaction. Matches
             /// `FrameMemoryPool.trim()`: pages a transaction actually used stay resident for
             /// a matching follow-up transaction and are returned after the next smaller one.
-            fn trim(self: *FrameStackPool) void {
+            inline fn trim(self: *FrameStackPool) void {
+                if (self.chunks.items.len == 0 and self.stacks.items.len == 0) {
+                    self.recent_peak = 0;
+                    return;
+                }
+                self.trimSlow();
+            }
+
+            noinline fn trimSlow(self: *FrameStackPool) void {
                 const live_heap = if (self.roots != null) self.in_use -| inline_depths else self.in_use;
                 invariant.assert(live_heap <= self.stacks.items.len, "FrameStackPool: live heap > stacks");
                 const keep = @max(@max(live_heap, max_retained), self.recent_peak);
@@ -1378,6 +1386,38 @@ pub fn Evm(config: EvmConfig) type {
             self.frame_memory.trim();
             self.frame_stacks.trim();
             self.call_arena.resetRetainCapacity();
+        }
+
+        /// Fast per-message reset for pooled EVMC scratch instances whose database has
+        /// already been reset by the caller (`EvmcHostDb.reset(null, null)`).
+        pub inline fn resetForEvmcReuse(self: *Self) void {
+            self.tracer.assert(self.frame_stacks.in_use == 0, "resetForEvmcReuse: frame stacks still in use");
+            self.depth = 0;
+            self.clear_return_data();
+            self.gas_refund_counter = 0;
+            self.state_gas_reservoir = 0;
+            self.state_gas_from_gas_left = 0;
+            self.current_snapshot_id = 0;
+            self.tx_sender_nonce_incremented = false;
+            self.frame_tx = null;
+            self.host_failure = null;
+            if (self.call_arena.dirty) self.call_arena.resetRetainCapacity();
+            const al_dirty = if (comptime fast_access_list)
+                self.warm_slots != null or self.access_list.inline_state.len != 0 or
+                    self.access_list.inline_state.spilled or self.access_list.inline_state.slot_len != 0 or
+                    self.access_list.inline_state.slot_spilled
+            else
+                true;
+            const any_dirty = al_dirty or self.journal.entries.items.len != 0 or
+                self.journal.original_storage_dirty or self.journal.next_snapshot_id != 0 or
+                self.journal.original_storage.count() != 0 or self.logs.items.len != 0 or
+                self.created_contracts.count() != 0 or self.self_destruct.count() != 0 or
+                self.consensus_touched.items.len != 0 or self.frame_memory.buffers.items.len != 0 or
+                self.frame_stacks.chunks.items.len != 0 or self.frame_stacks.stacks.items.len != 0;
+            if (any_dirty) {
+                @branchHint(.cold);
+                self.resetForTx();
+            }
         }
 
         /// Update per-message block and transaction metadata on an already-reset EVM instance.
@@ -1832,7 +1872,7 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Record that the host failed. The first failure of a call is kept.
-        fn failHost(self: *Self, err: anyerror) void {
+        pub fn failHost(self: *Self, err: anyerror) void {
             if (self.host_failure == null) self.host_failure = err;
         }
 
@@ -3866,7 +3906,6 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Delegate a nested CALL*/CREATE* directly to the attached EVMC v12 host.
         fn evmcInnerCall(self: *Self, params: CallParams) CallResult {
-            @branchHint(.cold);
             const is_create = params.isCreate();
             const caller = params.getCaller();
             const value: u256 = switch (params) {

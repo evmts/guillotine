@@ -29,12 +29,10 @@
 ;;   |     out.bytes[24..32].* = @bitCast(std.mem.nativeToBig(u64, @truncate(v)));
 ;;   |     return out;
 ;;   | }
-;; --- src/evmc_c_api.zig:223 (copySmall)
+;; --- src/evmc_c_api.zig:231 (copySmall)
 ;;   |     fn copySmall(src: []const u8) ?[]const u8 {
 ;;   |         if (src.len == 0 or src.len > slot_size) return null;
-;;   |         const start: usize = preferred_lane & (num_lanes - 1);
-;;   |         for (0..num_lanes) |step| {
-;;   |             const lane = (start + step) & (num_lanes - 1);
+;;   |         for (0..num_lanes) |lane| {
 ;;   |             var mask = free_masks[lane].load(.monotonic);
 ;;   |             while (mask != 0) {
 ;;   |                 const bit_idx: u6 = @intCast(@ctz(mask));
@@ -42,7 +40,6 @@
 ;;   |                 if (free_masks[lane].cmpxchgWeak(mask, mask & ~bit, .acquire, .monotonic)) |actual| {
 ;;   |                     mask = actual;
 ;;   |                 } else {
-;;   |                     preferred_lane = @intCast(lane);
 ;;   |                     const slot_idx = lane * lane_bits + bit_idx;
 ;;   |                     const dst = slots[slot_idx][0..src.len];
 ;;   |                     @memcpy(dst, src);
@@ -52,7 +49,7 @@
 ;;   |         }
 ;;   |         return null;
 ;;   |     }
-;; --- src/evmc_c_api.zig:246 (release)
+;; --- src/evmc_c_api.zig:251 (release)
 ;;   |     fn release(res: *const EvmcResult) callconv(.c) void {
 ;;   |         const ptr = res.output_data orelse return;
 ;;   |         const base = @intFromPtr(&slots[0]);
@@ -73,7 +70,7 @@
 ;;   |         const prev = free_masks[lane].fetchOr(bit, .release);
 ;;   |         evm.invariant.assert((prev & bit) == 0, "SmallOutputPool.release: double free");
 ;;   |     }
-;; --- src/evm.zig:1410 (configureForEvmcMessage)
+;; --- src/evm.zig:1450 (configureForEvmcMessage)
 ;;   |         pub fn configureForEvmcMessage(
 ;;   |             self: *Self,
 ;;   |             gas_limit: u64,
@@ -110,7 +107,7 @@
 ;;   |                 self.jit_uncompiled_ancestors = 0;
 ;;   |             }
 ;;   |         }
-;; --- src/evm.zig:1447 (ensureEvmcTxContext)
+;; --- src/evm.zig:1487 (ensureEvmcTxContext)
 ;;   |         inline fn ensureEvmcTxContext(self: *Self) void {
 ;;   |             if (comptime !has_lazy_evmc_tx_context) return;
 ;;   |             if (!self.evmc_tx_context_loaded) self.loadEvmcTxContextSlow();
