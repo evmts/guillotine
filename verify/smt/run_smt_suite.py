@@ -7569,9 +7569,9 @@ theorem(
     Theorem(
         name="eip4895_withdrawal_checked_balance_add",
         claim="""For ALL 256-bit (balance, amount_wei):
-tx_runner.applyWithdrawals skips zero-amount withdrawals unchanged, and for non-zero withdrawals
-uses checked u256 addition that either rejects overflow (`balance + amount >= 2^256`) or yields
-an exact wrap-free sum `next_balance > balance` with `next_balance - amount == balance`.""",
+In both snapshot paths of tx_runner.applyWithdrawals, creditWithdrawals skips zero amounts
+without a balance change. For each non-zero amount it uses checked u256 addition
+that either rejects overflow (`balance + amount >= 2^256`) or yields an exact wrap-free sum `next_balance > balance` with `next_balance - amount == balance`.""",
         logic="QF_BV",
         decls="""(declare-const bal Word)
 (declare-const amt Word)
@@ -7583,7 +7583,7 @@ an exact wrap-free sum `next_balance > balance` with `next_balance - amount == b
         goal="""(and (=> (= amt zero256) (and (not ovf) (= next_bal bal)))
      (=> (and (not (= amt zero256)) (not ovf))
          (and (bvugt next_bal bal) (= (bvsub next_bal amt) bal))))""",
-        sources=src(TX_RUNNER, "applyWithdrawals"),
+        sources=src(TX_RUNNER, "applyWithdrawals", "creditWithdrawals"),
     )
 )
 
