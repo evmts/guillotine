@@ -5352,6 +5352,68 @@ theorem(
 
 theorem(
     Theorem(
+        name="wide_arith_normalized_zero_high",
+        claim="""For every normalized 64-bit divisor top limb, with high limb zero,
+the compare and subtract in estimateDigit returns the exact initial quotient
+and remainder of the leading pair. A leading one in d ensures the pair is
+strictly smaller than twice d.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""(declare-const d (_ BitVec 64))
+(declare-const mid (_ BitVec 64))
+(define-fun q () (_ BitVec 64) (ite (bvuge mid d) (_ bv1 64) (_ bv0 64)))
+(define-fun r () (_ BitVec 64) (bvsub mid (bvmul q d)))""",
+        hyps=[("top limb normalized", "(= ((_ extract 63 63) d) #b1)")],
+        goal="""(and (bvult r d)
+ (= ((_ zero_extend 64) mid)
+    (bvadd (bvmul ((_ zero_extend 64) q) ((_ zero_extend 64) d)) ((_ zero_extend 64) r))))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divWideShifted", "divWideSoft"),
+        notes="""For nonzero high limbs the existing software division gets shift zero
+because normalization in divMany sets the top bit. That algorithm is assumed exact.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="wide_arith_two_limb_residual",
+        claim="""For a two-limb normalized divisor and a valid algorithm D window,
+the residual computed from the corrected digit and the stored low word of rhat
+is exactly the Euclidean remainder. A wrapped rhat changes the subtraction by
+a multiple of B squared, so no multiply-subtract loop or add-back is needed.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(define-fun B () Int 18446744073709551616)
+(declare-const top Int)
+(declare-const next Int)
+(declare-const prefix Int)
+(declare-const low Int)
+(declare-const q Int)
+(declare-const r Int)
+(declare-const stored Int)
+(define-fun divisor () Int (+ (* B top) next))
+(define-fun dividend () Int (+ (* B prefix) low))
+(define-fun residual () Int (- (+ (* r B) low) (* q next)))
+(define-fun wrapped () Int (mod (- (+ (* stored B) low) (* q next)) (* B B)))""",
+        hyps=[
+            ("normalized divisor limbs", "(and (<= 9223372036854775808 top) (< top B) (<= 0 next) (< next B))"),
+            ("valid window", "(and (<= 0 low) (< low B) (<= 0 prefix) (< dividend (* B divisor)))"),
+            ("estimate invariant", "(and (<= 0 q) (< q B) (<= 0 r) (< r (* 2 B)) (= prefix (+ (* q top) r)))"),
+            ("rhat stored modulo B", "(= stored (ite (< r B) r (- r B)))"),
+            ("correction finished or rhat overflowed", "(<= (* q next) (+ (* B r) low))"),
+            ("initial, saturated, or last decrement", "(or (< r top) (= q (- B 1)) (> (* (+ q 1) next) (+ (* B (- r top)) low)))"),
+        ],
+        goal="""(and (= wrapped residual) (<= 0 wrapped) (< wrapped divisor)
+ (= dividend (+ (* q divisor) wrapped)))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divMany"),
+        notes="""Assumes the standard algorithm D window and the estimate invariant.
+The last hypothesis holds because the initial quotient is exact for the prefix
+or saturated. Each decrement occurs only when the preceding estimate failed
+the comparison. The proof covers one step, not the whole division loop.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="wide_arith_mulmod_max_u256_fold",
         claim="""For ALL 256-bit (hi, lo) (covering every 512-bit product a * b):
 wide_arith.mulmod's carry-fold for modulus = 2^256 - 1

@@ -12,13 +12,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:95 (significant)
+;; --- src/core/wide_arith.zig:99 (significant)
 ;;   |         inline fn significant(comptime len: usize, x: [len]Limb) usize {
 ;;   |             var n: usize = len;
 ;;   |             while (n > 0 and x[n - 1] == 0) n -= 1;
 ;;   |             return n;
 ;;   |         }
-;; --- src/core/wide_arith.zig:136 (divRemOpts)
+;; --- src/core/wide_arith.zig:140 (divRemOpts)
 ;;   |         pub inline fn divRemOpts(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,
@@ -45,7 +45,7 @@
 ;;   |             }
 ;;   |             return divMany(N, M, need_q, need_r, u, v, q, n);
 ;;   |         }
-;; --- src/core/wide_arith.zig:189 (divMany)
+;; --- src/core/wide_arith.zig:249 (divMany)
 ;;   |         inline fn divMany(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,
@@ -84,34 +84,21 @@
 ;;   |             const v_next = vn[n - 2];
 ;;   |             var j: usize = m - n;
 ;;   |             while (true) {
-;;   |                 var qhat = estimateDigit(un[j + n], un[j + n - 1], un[j + n - 2], v_top, v_next);
-;;   |                 var carry: Limb = 0;
-;;   |                 var borrow: u1 = 0;
-;;   |                 for (0..n) |i| {
-;;   |                     const product = @as(Double, qhat) * vn[i] + carry;
-;;   |                     carry = @intCast(product >> bits);
-;;   |                     const d1 = @subWithOverflow(un[i + j], @as(Limb, @truncate(product)));
-;;   |                     const d2 = @subWithOverflow(d1[0], @as(Limb, borrow));
-;;   |                     un[i + j] = d2[0];
-;;   |                     borrow = d1[1] | d2[1];
+;;   |                 const fast_rem = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm and
+;;   |                     Limb == u64 and N == 4 and M == 4 and !need_q and need_r;
+;;   |                 const est = estimateDigit(un[j + n], un[j + n - 1], un[j + n - 2], v_top, v_next, fast_rem);
+;;   |                 if (fast_rem and n == 2) {
+;;   |                     // D3 compared both divisor limbs. The corrected digit is exact,
+;;   |                     // so D6 cannot occur. A wrapped rhat loses only a multiple of B^2.
+;;   |                     const pair = (@as(Double, est.r) << bits) | un[j];
+;;   |                     const residual = pair -% (@as(Double, est.q) * v_next);
+;;   |                     un[j] = @truncate(residual);
+;;   |                     un[j + 1] = @truncate(residual >> bits);
+;;   |                     un[j + 2] = 0;
+;;   |                 } else {
+;;   |                     const qhat = subtractDigit(N, M, &un, &vn, j, n, est.q);
+;;   |                     if (comptime need_q) q[j] = qhat;
 ;;   |                 }
-;;   |                 const t1 = @subWithOverflow(un[j + n], carry);
-;;   |                 const t2 = @subWithOverflow(t1[0], @as(Limb, borrow));
-;;   |                 un[j + n] = t2[0];
-;;   | 
-;;   |                 if ((t1[1] | t2[1]) != 0) {
-;;   |                     qhat -= 1;
-;;   |                     var c: u1 = 0;
-;;   |                     for (0..n) |i| {
-;;   |                         const a1 = @addWithOverflow(un[i + j], vn[i]);
-;;   |                         const a2 = @addWithOverflow(a1[0], @as(Limb, c));
-;;   |                         un[i + j] = a2[0];
-;;   |                         c = a1[1] | a2[1];
-;;   |                     }
-;;   |                     un[j + n] +%= c;
-;;   |                 }
-;;   | 
-;;   |                 if (comptime need_q) q[j] = qhat;
 ;;   |                 if (j == 0) break;
 ;;   |                 j -= 1;
 ;;   |             }
