@@ -110,6 +110,13 @@ pub fn Wide(comptime Limb: type) type {
             q: *[N]Limb,
         ) [M]Limb {
             var r: [M]Limb = @splat(0);
+            // A reciprocal amortizes the software divide over a long dividend.
+            if (comptime Limb == u64 and !has_divq and N == 4 and M == 4 and !need_q and need_r) {
+                if (u[3] != 0 or u[2] != 0) {
+                    r[0] = remOneLimbPreinv(u, d);
+                    return r;
+                }
+            }
             var carry: Limb = 0;
             comptime var idx: usize = N;
             inline while (idx > 0) {
@@ -327,6 +334,22 @@ pub inline fn divWidePreinv(hi: u64, lo: u64, d: u64, d_inv: u64, rem_out: *u64)
     }
     rem_out.* = r;
     return q1;
+}
+
+/// Remainder of four little-endian limbs by a nonzero divisor.
+/// Keep the carry scaled by 2^shift so its low bits are free for the next
+/// word's high bits. The combined high limb stays below the normalized divisor.
+inline fn remOneLimbPreinv(u: [4]u64, d: u64) u64 {
+    const shift: u6 = @intCast(@clz(d));
+    const normalized = d << shift;
+    const inverse = recip2by1(normalized);
+    var carry: u64 = 0;
+    inline for (0..4) |i| {
+        const word = u[3 - i];
+        const high = if (shift == 0) carry else carry | (word >> @intCast(@as(u7, 64) - shift));
+        _ = divWidePreinv(high, word << shift, normalized, inverse, &carry);
+    }
+    return carry >> shift;
 }
 
 /// One quotient-step of Knuth Algorithm D for a 4-limb normalized divisor `vn`.
@@ -738,6 +761,34 @@ test "one-limb fast paths match the wide routines" {
         try testing.expectEqual(want, mulmod64(a, b, m));
         try testing.expect(fitsU64(a));
         try testing.expect(!fitsU64((@as(u256, 1) << 64) | a));
+    }
+}
+
+test "single limb remainder across all shifts and the two-limb crossover" {
+    var prng = std.Random.DefaultPrng.init(0x7265_6d31_3231_35);
+    const random = prng.random();
+    const max = std.math.maxInt(u256);
+    const threshold = @as(u256, 1) << 128;
+    for (0..64) |bit| {
+        const high = @as(u64, 1) << @intCast(bit);
+        for (0..128) |i| {
+            const d = switch (i) {
+                0 => high,
+                1 => high | (high - 1),
+                else => high | (random.int(u64) & (high - 1)),
+            };
+            const wide: u256 = d;
+            const multiple = max - max % wide;
+            const inputs = [_]u256{
+                threshold - 1, threshold,     threshold + 1,    max, multiple - 1,
+                multiple,      multiple +% 1, random.int(u256),
+            };
+            for (inputs) |a| {
+                try testing.expectEqual(a % wide, rem(a, wide));
+                // Exercise the software path even on targets with hardware divq.
+                try testing.expectEqual(a % wide, @as(u256, remOneLimbPreinv(toLimbs(a), d)));
+            }
+        }
     }
 }
 
