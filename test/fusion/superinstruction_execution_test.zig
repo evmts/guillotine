@@ -626,6 +626,7 @@ test "DUP_*_REPEAT: all 7 fusions match PlainVm and MinimalEvm across depths 1..
         .{ 0, 0 },
         .{ 1, 1 },
         .{ 2, 3 },
+        .{ 3, 2 },
         .{ std.math.maxInt(u256), 1 },
         .{ std.math.maxInt(u256) - 1, std.math.maxInt(u256) },
         .{
@@ -637,7 +638,7 @@ test "DUP_*_REPEAT: all 7 fusions match PlainVm and MinimalEvm across depths 1..
             0x0000000000000000_ffffffffffffffff_0000000000000000_ffffffffffffffff,
         },
     };
-    const counts = [_]usize{ 2, 3, 7, 8, 9, 16, 17, 254, 255, 256, 257 };
+    const counts = [_]usize{ 2, 3, 7, 8, 9, 16, 17, 253, 254, 255, 256, 257 };
     const depths = [_]u8{ 1, 2, 3, 8, 16 };
     const pair_ops = [_]u8{ 0x01, 0x02, 0x03, 0x16, 0x17, 0x18 };
 
@@ -672,7 +673,7 @@ test "DUP_*_REPEAT: all 7 fusions match PlainVm and MinimalEvm across depths 1..
 
                 for (inputs, 0..) |pair, in_idx| {
                     // For long counts, run representative odd/even/high-bit inputs; for small counts run all.
-                    if (count >= 254 and in_idx > 2 and in_idx != 5 and in_idx != 6) continue;
+                    if (count >= 254 and in_idx > 3 and in_idx != 6 and in_idx != 7) continue;
                     var calldata: [64]u8 = undefined;
                     std.mem.writeInt(u256, calldata[0..32], pair[0], .big);
                     std.mem.writeInt(u256, calldata[32..64], pair[1], .big);
@@ -701,6 +702,10 @@ test "DUP_*_REPEAT: all 7 fusions match PlainVm and MinimalEvm across depths 1..
                         try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
                         gas_left[idx] = res.gas_left;
                         out_word[idx] = std.mem.readInt(u256, res.output[0..32], .big);
+                    }
+                    if (dup_n == 1 and op == 0x02 and pair[0] == 3 and count >= 253) {
+                        const expected: u256 = if (count == 253) (@as(u256, 1) << 255) | 1 else 1;
+                        try std.testing.expectEqual(expected, out_word[0]);
                     }
                     try std.testing.expectEqual(out_word[1], out_word[0]);
                     try std.testing.expectEqual(out_word[1], out_word[2]);
@@ -766,6 +771,42 @@ test "DUP_*_REPEAT: step-by-step trace capture matches unfused execution identic
         try std.testing.expectEqual(sp.gas, sf.gas);
         try std.testing.expectEqual(sp.gas_cost, sf.gas_cost);
         try std.testing.expectEqualSlices(u256, sp.stack, sf.stack);
+    }
+
+    // Stop inside the 80-step run after the first 16-step reservation.
+    // A trace budget must never change the EVM result.
+    const keep = 39;
+    try std.testing.expect(steps_p.len > keep);
+    var byte_limit: usize = 0;
+    for (vm_p.tracer.steps.items[0..keep]) |step| {
+        byte_limit += @sizeOf(@TypeOf(step)) + step.stack_before.len * @sizeOf(u256);
+    }
+    for ([_]bool{ false, true }) |by_bytes| {
+        var limited = try FusedCap.init(allocator, &db_f, evm.BlockInfo.init(), tx, 0, origin);
+        defer limited.deinit();
+        if (by_bytes) {
+            limited.tracer.config.max_bytes = byte_limit;
+        } else {
+            limited.tracer.config.max_steps = keep;
+        }
+        var result = limited.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer result.deinit(allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqual(res_p.gas_left, result.gas_left);
+        try std.testing.expectEqualSlices(u8, res_p.output, result.output);
+        try std.testing.expect(limited.tracer.isTruncated());
+        const reason: evm.TracerConfig.TruncationReason = if (by_bytes) .max_bytes else .max_steps;
+        try std.testing.expectEqual(reason, limited.tracer.truncationReason());
+        try std.testing.expectEqual(byte_limit, limited.tracer.captured_bytes);
+        const prefix = result.trace.?.steps;
+        try std.testing.expectEqual(@as(usize, keep), prefix.len);
+        for (steps_p[0..keep], prefix) |sp, sf| {
+            try std.testing.expectEqual(sp.pc, sf.pc);
+            try std.testing.expectEqual(sp.opcode, sf.opcode);
+            try std.testing.expectEqual(sp.gas, sf.gas);
+            try std.testing.expectEqual(sp.gas_cost, sf.gas_cost);
+            try std.testing.expectEqualSlices(u256, sp.stack, sf.stack);
+        }
     }
 }
 
@@ -853,8 +894,8 @@ test "DUP_*_REPEAT: stack underflow, 1024 intermediate overflow, OOG rollback, G
             try std.testing.expect(res.success);
             exact_used = 100_000 - res.gas_left;
         }
-        // exact_used - 1 must OOG and roll back slot 0 to 0; exact_used must succeed with slot 0 == 42.
-        for ([_]u64{ exact_used - 1, exact_used }) |budget| {
+        // Stop halfway through the run and one gas short. Both failures must roll back the write.
+        for ([_]u64{ exact_used - 30, exact_used - 1, exact_used }) |budget| {
             const should_succeed = budget == exact_used;
             inline for (.{ ScheduledFusedVm, PlainVm, TracedVm }) |VmType| {
                 var db = evm.Database.init(allocator);
@@ -877,8 +918,7 @@ test "DUP_*_REPEAT: stack underflow, 1024 intermediate overflow, OOG rollback, G
 
     // 4. GAS observation across repeat boundary + invalid JUMP into interior of a repeat run.
     {
-        // PUSH1 3; PUSH1 5; GAS; (DUP2 ADD)^4; GAS; SWAP2; POP; SUB -> returns exact gas delta (24 + 2 = 26)
-        // Wait: stack after GAS1 is [g1, 5, 3] -> DUP3 ADD uses 5? Better: push g1 to memory[0], then repeat, then g2 to memory[32].
+        // Return both GAS readings across the fused run and compare them with plain execution.
         const gas_prog = [_]u8{
             0x60, 0x03, 0x60, 0x05, // [5, 3]
             0x5A, 0x5F, 0x52, // MSTORE(0, gas_before)
@@ -938,14 +978,16 @@ test "DUP_*_REPEAT: stack underflow, 1024 intermediate overflow, OOG rollback, G
             0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
             0x00, 0xF3,
         };
-        const PragueFused = evm.Evm(.{ .eips = .{ .hardfork = .PRAGUE }, .fusion_profile = .all });
+        const ScheduledByzantium = evm.Evm(.{ .eips = .{ .hardfork = .BYZANTIUM }, .fusion_profile = .all, .enable_cold_tier0 = false });
+        const ScheduledLondon = evm.Evm(.{ .eips = .{ .hardfork = .LONDON }, .fusion_profile = .all, .enable_cold_tier0 = false });
+        const PragueFused = evm.Evm(.{ .eips = .{ .hardfork = .PRAGUE }, .fusion_profile = .all, .enable_cold_tier0 = false });
         const PraguePlain = evm.Evm(.{ .eips = .{ .hardfork = .PRAGUE }, .enable_fusion = false });
-        const OsakaFused = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA }, .fusion_profile = .all });
+        const OsakaFused = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA }, .fusion_profile = .all, .enable_cold_tier0 = false });
         const OsakaPlain = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA }, .enable_fusion = false });
 
         inline for (.{
-            .{ ByzantiumFusedVm, ByzantiumPlainVm },
-            .{ LondonFusedVm, LondonPlainVm },
+            .{ ScheduledByzantium, ByzantiumPlainVm },
+            .{ ScheduledLondon, LondonPlainVm },
             .{ PragueFused, PraguePlain },
             .{ OsakaFused, OsakaPlain },
         }) |pair| {

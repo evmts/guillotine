@@ -2082,6 +2082,8 @@ for _n in range(1, 17):
 _dar_goals.extend([
     # Inductive step for n >= 2: (a + k*x) + x == a + (k+1)*x for ALL a, x, k
     f"(= (bvadd (bvadd {_items[-1]} (bvmul {_items[-2]} k_word)) {_items[-2]}) (bvadd {_items[-1]} (bvmul {_items[-2]} (bvadd k_word {w(1)}))))",
+    # The saturated result remains zero for every subsequent doubling.
+    f"(=> (bvuge k_word {w(256)}) (= (bvadd (bvshl {_items[-1]} k_word) (bvshl {_items[-1]} k_word)) {w(0)}))",
     # Inductive step for n == 1: (a << k) + (a << k) == (k == 255 ? 0 : a << (k+1)) for ALL k < 256
     f"(=> (bvult k_word {w(256)}) (= (bvadd (bvshl {_items[-1]} k_word) (bvshl {_items[-1]} k_word)) (ite (= k_word {w(255)}) {w(0)} (bvshl {_items[-1]} (bvadd k_word {w(1)})))))",
 ])

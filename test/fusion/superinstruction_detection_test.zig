@@ -658,3 +658,27 @@ test "schedule: single DUP pairs stay single-pair/plain, and block boundaries or
         try testing.expectEqualStrings("dup_add", @tagName((try s_it.next()).?));
     }
 }
+
+test "PUSH_DUP1_INLINE defers to both repeat shapes in either schedule builder" {
+    const allocator = testing.allocator;
+    const opcode_handlers = frame_handlers.getOpcodeHandlers(TestFrame, &.{});
+    const pair = [_]u8{ 0x60, 7, 0x80, 0x01, 0x80, 0x01, 0x00 };
+    const triple = [_]u8{ 0x67, 1, 2, 3, 4, 5, 6, 7, 8, 0x80, 0x90, 0x03, 0x80, 0x90, 0x03, 0x00 };
+    inline for (.{ &pair, &triple }, .{ OpcodeSynthetic.DUP_ADD_REPEAT, OpcodeSynthetic.DUP_SWAP1_SUB_REPEAT }) |code, op| {
+        var bytecode = try DefaultBytecode.init(allocator, code);
+        defer bytecode.deinit();
+        var iter = bytecode.createIterator();
+        try testing.expectEqualStrings("push", @tagName((try iter.next()).?));
+        const run = (try iter.next()).?;
+        try testing.expectEqualStrings(if (op == .DUP_ADD_REPEAT) "dup_add_repeat" else "dup_swap1_sub_repeat", @tagName(run));
+        try testing.expectEqualStrings("stop", @tagName((try iter.next()).?));
+        var schedule = try TestDispatch.DispatchSchedule.init(allocator, &bytecode, &opcode_handlers, null);
+        defer schedule.deinit();
+        var single = try TestDispatch.initFromCode(DefaultBytecode, allocator, code, &opcode_handlers);
+        defer single.deinit();
+        inline for (.{ schedule.items, single.items }) |items| {
+            try testing.expectEqual(frame_handlers.getSyntheticHandler(TestFrame, op), items[3].opcode_handler);
+            try testing.expectEqual(@as(u64, 0x201), items[4].push_inline.value);
+        }
+    }
+}

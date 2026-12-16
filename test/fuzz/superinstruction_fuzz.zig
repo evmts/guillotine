@@ -816,7 +816,8 @@ test "superinstruction_fuzz: deterministic seeded differential fuzz of all 7 DUP
             else => 1_000_000,
         };
         const plain = try runOn(CancunPlain, allocator, code.items, &calldata, gas);
-        const fused = try runOn(CancunFused, allocator, code.items, &calldata, gas);
+        const Scheduled = evm.Evm(.{ .enable_cold_tier0 = false, .fusion_profile = .all, .eips = .{ .hardfork = .CANCUN } });
+        const fused = try runOn(Scheduled, allocator, code.items, &calldata, gas);
         const traced = try runOn(CancunTraced, allocator, code.items, &calldata, gas);
         try expectSameOutcome(plain, fused);
         try expectSameOutcome(plain, traced);
