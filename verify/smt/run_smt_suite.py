@@ -5352,6 +5352,101 @@ theorem(
 
 theorem(
     Theorem(
+        name="wide_arith_zero_leading_digit",
+        claim="""If the high limb is below the top half of the normalized divisor,
+the first base-2^32 quotient digit vanishes. Its correction loop cannot run
+and the input to the second digit is the concatenated dividend prefix.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""(declare-const high (_ BitVec 64))
+(declare-const mid (_ BitVec 64))
+(declare-const v (_ BitVec 64))
+(define-fun vn1 () (_ BitVec 64) (bvlshr v (_ bv32 64)))
+(define-fun vn0 () (_ BitVec 64) (bvand v #x00000000ffffffff))
+(define-fun first () (_ BitVec 64) (bvudiv high vn1))
+(define-fun un1 () (_ BitVec 64) (bvlshr mid (_ bv32 64)))
+(define-fun rhat () (_ BitVec 64) (bvsub high (bvmul first vn1)))
+(define-fun prefix () (_ BitVec 64) (bvshl high (_ bv32 64)))
+(define-fun un21 () (_ BitVec 64) (bvsub (bvadd prefix un1) (bvmul first v)))""",
+        hyps=[
+            ("normalized divisor", "(= ((_ extract 63 63) v) #b1)"),
+            ("leading quotient digit skipped", "(bvult high vn1)"),
+        ],
+        goal="""(and (= first (_ bv0 64))
+ (bvult first (_ bv4294967296 64))
+ (bvule (bvmul first vn0) (bvadd (bvshl rhat (_ bv32 64)) un1))
+ (= un21 (bvor prefix un1))
+ (= un21 (concat ((_ extract 31 0) high) ((_ extract 63 32) mid))))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divWideShifted"),
+        notes="""The model compares the skipped step with the original division.
+The remaining digit and its correction loop receive the same input.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="wide_arith_normalized_zero_high",
+        claim="""For every normalized 64-bit divisor top limb, with high limb zero,
+the compare and subtract in estimateDigit returns the exact initial quotient
+and remainder of the leading pair. A leading one in d ensures the pair is
+strictly smaller than twice d.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""(declare-const d (_ BitVec 64))
+(declare-const mid (_ BitVec 64))
+(define-fun q () (_ BitVec 64) (ite (bvuge mid d) (_ bv1 64) (_ bv0 64)))
+(define-fun r () (_ BitVec 64) (bvsub mid (bvmul q d)))""",
+        hyps=[("top limb normalized", "(= ((_ extract 63 63) d) #b1)")],
+        goal="""(and (bvult r d)
+ (= ((_ zero_extend 64) mid)
+    (bvadd (bvmul ((_ zero_extend 64) q) ((_ zero_extend 64) d)) ((_ zero_extend 64) r))))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divWideShifted", "divWideSoft"),
+        notes="""For nonzero high limbs the existing software division gets shift zero
+because normalization in divMany sets the top bit. That algorithm is assumed exact.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="wide_arith_two_limb_residual",
+        claim="""For a two-limb normalized divisor and a valid algorithm D window,
+the residual computed from the corrected digit and the stored low word of rhat
+is exactly the Euclidean remainder. A wrapped rhat changes the subtraction by
+a multiple of B squared, so no multiply-subtract loop or add-back is needed.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(define-fun B () Int 18446744073709551616)
+(declare-const top Int)
+(declare-const next Int)
+(declare-const prefix Int)
+(declare-const low Int)
+(declare-const q Int)
+(declare-const r Int)
+(declare-const stored Int)
+(define-fun divisor () Int (+ (* B top) next))
+(define-fun dividend () Int (+ (* B prefix) low))
+(define-fun residual () Int (- (+ (* r B) low) (* q next)))
+(define-fun wrapped () Int (mod (- (+ (* stored B) low) (* q next)) (* B B)))""",
+        hyps=[
+            ("normalized divisor limbs", "(and (<= 9223372036854775808 top) (< top B) (<= 0 next) (< next B))"),
+            ("valid window", "(and (<= 0 low) (< low B) (<= 0 prefix) (< dividend (* B divisor)))"),
+            ("estimate invariant", "(and (<= 0 q) (< q B) (<= 0 r) (< r (* 2 B)) (= prefix (+ (* q top) r)))"),
+            ("rhat stored modulo B", "(= stored (ite (< r B) r (- r B)))"),
+            ("correction finished or rhat overflowed", "(<= (* q next) (+ (* B r) low))"),
+            ("initial, saturated, or last decrement", "(or (< r top) (= q (- B 1)) (> (* (+ q 1) next) (+ (* B (- r top)) low)))"),
+        ],
+        goal="""(and (= wrapped residual) (<= 0 wrapped) (< wrapped divisor)
+ (= dividend (+ (* q divisor) wrapped)))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divMany"),
+        notes="""Assumes the standard algorithm D window and the estimate invariant.
+The last hypothesis holds because the initial quotient is exact for the prefix
+or saturated. Each decrement occurs only when the preceding estimate failed
+the comparison. The proof covers one step, not the whole division loop.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="wide_arith_rem_one_limb_step",
         claim="""For every nonzero u64 divisor d, its normalization shift and a carry below d,
 remOneLimbPreinv builds the exact shifted 128-bit dividend and passes a high limb
