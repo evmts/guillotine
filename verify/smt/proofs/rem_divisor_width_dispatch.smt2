@@ -18,7 +18,7 @@
 ;;   |             while (n > 0 and x[n - 1] == 0) n -= 1;
 ;;   |             return n;
 ;;   |         }
-;; --- src/core/wide_arith.zig:136 (divRemOpts)
+;; --- src/core/wide_arith.zig:144 (divRemOpts)
 ;;   |         pub inline fn divRemOpts(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,
@@ -45,7 +45,7 @@
 ;;   |             }
 ;;   |             return divMany(N, M, need_q, need_r, u, v, q, n);
 ;;   |         }
-;; --- src/core/wide_arith.zig:189 (divMany)
+;; --- src/core/wide_arith.zig:197 (divMany)
 ;;   |         inline fn divMany(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,

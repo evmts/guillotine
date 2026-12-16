@@ -5352,6 +5352,66 @@ theorem(
 
 theorem(
     Theorem(
+        name="wide_arith_rem_one_limb_step",
+        claim="""For every nonzero u64 divisor d, its normalization shift and a carry below d,
+remOneLimbPreinv builds the exact shifted 128-bit dividend and passes a high limb
+strictly below the normalized divisor to divWidePreinv. Unshifting recovers the carry.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""(declare-const shift (_ BitVec 64))
+(declare-const d (_ BitVec 64))
+(declare-const carry (_ BitVec 64))
+(declare-const word (_ BitVec 64))
+(define-fun norm () (_ BitVec 64) (bvshl d shift))
+(define-fun c () (_ BitVec 64) (bvshl carry shift))
+(define-fun hi () (_ BitVec 64)
+  (ite (= shift (_ bv0 64)) c (bvor c (bvlshr word (bvsub (_ bv64 64) shift)))))
+(define-fun lo () (_ BitVec 64) (bvshl word shift))""",
+        hyps=[
+            ("shift is a u6", "(bvult shift (_ bv64 64))"),
+            ("normalization loses no bits", "(= d (bvlshr norm shift))"),
+            ("normalized top bit is set", "(= ((_ extract 63 63) norm) #b1)"),
+            ("incoming unscaled carry is reduced", "(bvult carry d)"),
+        ],
+        goal="""(and (bvult hi norm)
+ (= (concat hi lo) (bvshl (concat carry word) ((_ zero_extend 64) shift)))
+ (= (bvlshr c shift) carry))""",
+        sources=src(WIDE_ARITH, "divByOneLimb", "remOneLimbPreinv"),
+        notes="""The two normalization hypotheses characterize clz for nonzero d.
+The first carry is zero. The scaling theorem supplies the invariant after each limb.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="wide_arith_rem_one_limb_scaling",
+        claim="""Scaling both operands by the same positive factor preserves the Euclidean
+quotient and scales the remainder exactly. Hence the carried remainder stays shifted
+by the normalization count across all four steps of remOneLimbPreinv.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(declare-const d Int)
+(declare-const n Int)
+(declare-const factor Int)
+(declare-const q Int)
+(declare-const r Int)
+(declare-const q2 Int)
+(declare-const r2 Int)""",
+        hyps=[
+            ("positive divisor and scale, unsigned dividend", "(and (> d 0) (> factor 0) (>= n 0))"),
+            ("Euclidean division of the unshifted dividend", "(and (= n (+ (* d q) r)) (<= 0 r) (< r d))"),
+            ("exact normalized division", "(and (= (* n factor) (+ (* d factor q2) r2)) (<= 0 r2) (< r2 (* d factor)))"),
+        ],
+        goal="(and (= q q2) (= (* r factor) r2))",
+        sources=src(WIDE_ARITH, "remOneLimbPreinv", "recip2by1", "divWidePreinv"),
+        notes="""Factor is 2^shift. Assumes the existing reciprocal and divWidePreinv
+contract for normalized divisors and high limbs below that divisor. The bit-vector
+step theorem establishes those preconditions. Seeded tests exercise the actual helper.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="wide_arith_mulmod_max_u256_fold",
         claim="""For ALL 256-bit (hi, lo) (covering every 512-bit product a * b):
 wide_arith.mulmod's carry-fold for modulus = 2^256 - 1
