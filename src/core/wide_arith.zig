@@ -45,11 +45,11 @@ pub inline fn divWide(comptime Limb: type, hi: Limb, lo: Limb, d: Limb, remainde
 /// `divWide` for 64-bit limbs without a 128-by-64 divide instruction: two 64-by-32
 /// divisions (Hacker's Delight, `divlu`). The caller guarantees `hi < d`.
 pub inline fn divWideSoft(hi: u64, lo: u64, d: u64, remainder: *u64) u64 {
-    return divWideShifted(hi, lo, d, remainder, @intCast(@clz(d)));
+    return divWideShifted(hi, lo, d, remainder, @intCast(@clz(d)), false);
 }
 
 // Callers that normalized their divisor already pass a zero shift.
-inline fn divWideShifted(hi: u64, lo: u64, d: u64, remainder: *u64, s: u6) u64 {
+inline fn divWideShifted(hi: u64, lo: u64, d: u64, remainder: *u64, s: u6, comptime skip_leading: bool) u64 {
     const b: u64 = 1 << 32;
     const mask: u64 = b - 1;
 
@@ -63,18 +63,24 @@ inline fn divWideShifted(hi: u64, lo: u64, d: u64, remainder: *u64, s: u6) u64 {
     const un0 = un10 & mask;
 
     // First quotient digit. The estimate is at most 2 too large.
-    var q1 = un32 / vn1;
-    var rhat = un32 - q1 * vn1;
-    while (q1 >= b or q1 * vn0 > (rhat << 32) + un1) {
-        q1 -= 1;
-        rhat += vn1;
-        if (rhat >= b) break;
+    var q1: u64 = 0;
+    var un21 = (un32 << 32) | un1;
+    // Below vn1 the first digit is zero and needs no correction.
+    // Only normalized AArch64 remainder estimates opt into this branch.
+    if (!skip_leading or un32 >= vn1) {
+        q1 = un32 / vn1;
+        var rhat = un32 - q1 * vn1;
+        while (q1 >= b or q1 * vn0 > (rhat << 32) + un1) {
+            q1 -= 1;
+            rhat += vn1;
+            if (rhat >= b) break;
+        }
+        un21 -%= q1 *% v;
     }
-    const un21 = (un32 << 32) +% un1 -% q1 *% v;
 
     // Second quotient digit.
     var q0 = un21 / vn1;
-    rhat = un21 - q0 * vn1;
+    var rhat = un21 - q0 * vn1;
     while (q0 >= b or q0 * vn0 > (rhat << 32) + un0) {
         q0 -= 1;
         rhat += vn1;
@@ -189,7 +195,7 @@ pub fn Wide(comptime Limb: type) type {
                     qhat = @intFromBool(mid >= v_top);
                     rhat = mid - qhat * v_top;
                 } else {
-                    qhat = divWideShifted(high, mid, v_top, &rhat, 0);
+                    qhat = divWideShifted(high, mid, v_top, &rhat, 0, true);
                 }
             } else {
                 qhat = divWide(Limb, high, mid, v_top, &rhat);
@@ -994,7 +1000,7 @@ test "normalized estimates across the zero high limb boundary" {
             for ([_]u64{ 0, d - 1, d, std.math.maxInt(u64), random.int(u64) }) |lo| {
                 const n = (@as(u128, hi) << 64) | lo;
                 var r: u64 = undefined;
-                const q = divWideShifted(hi, lo, d, &r, 0);
+                const q = divWideShifted(hi, lo, d, &r, 0, true);
                 try testing.expectEqual(@as(u64, @intCast(n / d)), q);
                 try testing.expectEqual(@as(u64, @intCast(n % d)), r);
             }
@@ -1013,6 +1019,32 @@ test "two-limb remainder with saturated and corrected digits" {
             const shifted = d << 64;
             for ([_]u256{ shifted - 1, shifted, shifted + 1, max, random.int(u256) }) |a| {
                 try testing.expectEqual(a % d, rem(a, d));
+            }
+        }
+    }
+}
+
+test "normalized division straddles the leading quotient digit cutoff" {
+    var prng = std.Random.DefaultPrng.init(0x918e_ca44);
+    const random = prng.random();
+    const max = std.math.maxInt(u64);
+    for (0..4096) |i| {
+        const d = switch (i) {
+            0 => @as(u64, 1) << 63,
+            1 => max,
+            else => random.int(u64) | (@as(u64, 1) << 63),
+        };
+        const cutoff = d >> 32;
+        for ([_]u64{ cutoff - 1, cutoff, cutoff + 1, random.int(u32) }) |hi| {
+            for ([_]u64{ 0, max, random.int(u64) }) |lo| {
+                const n = (@as(u128, hi) << 64) | lo;
+                var r: u64 = undefined;
+                const q = divWideShifted(hi, lo, d, &r, 0, true);
+                try testing.expectEqual(@as(u64, @intCast(n / d)), q);
+                try testing.expectEqual(@as(u64, @intCast(n % d)), r);
+                const divisor = (@as(u256, d) << 64) | random.int(u64);
+                const dividend = (@as(u256, n) << 64) | random.int(u64);
+                try testing.expectEqual(dividend % divisor, rem(dividend, divisor));
             }
         }
     }

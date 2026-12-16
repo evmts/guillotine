@@ -12,13 +12,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:99 (significant)
+;; --- src/core/wide_arith.zig:105 (significant)
 ;;   |         inline fn significant(comptime len: usize, x: [len]Limb) usize {
 ;;   |             var n: usize = len;
 ;;   |             while (n > 0 and x[n - 1] == 0) n -= 1;
 ;;   |             return n;
 ;;   |         }
-;; --- src/core/wide_arith.zig:140 (divRemOpts)
+;; --- src/core/wide_arith.zig:146 (divRemOpts)
 ;;   |         pub inline fn divRemOpts(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,
@@ -45,7 +45,7 @@
 ;;   |             }
 ;;   |             return divMany(N, M, need_q, need_r, u, v, q, n);
 ;;   |         }
-;; --- src/core/wide_arith.zig:249 (divMany)
+;; --- src/core/wide_arith.zig:255 (divMany)
 ;;   |         inline fn divMany(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,

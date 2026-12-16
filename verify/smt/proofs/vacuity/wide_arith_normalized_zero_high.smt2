@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:170 (estimateDigit)
+;; --- src/core/wide_arith.zig:176 (estimateDigit)
 ;;   |         inline fn estimateDigit(
 ;;   |             high: Limb,
 ;;   |             mid: Limb,
@@ -35,7 +35,7 @@
 ;;   |                     qhat = @intFromBool(mid >= v_top);
 ;;   |                     rhat = mid - qhat * v_top;
 ;;   |                 } else {
-;;   |                     qhat = divWideShifted(high, mid, v_top, &rhat, 0);
+;;   |                     qhat = divWideShifted(high, mid, v_top, &rhat, 0, true);
 ;;   |                 }
 ;;   |             } else {
 ;;   |                 qhat = divWide(Limb, high, mid, v_top, &rhat);
@@ -53,7 +53,7 @@
 ;;   |             return .{ .q = qhat, .r = rhat };
 ;;   |         }
 ;; --- src/core/wide_arith.zig:52 (divWideShifted)
-;;   | inline fn divWideShifted(hi: u64, lo: u64, d: u64, remainder: *u64, s: u6) u64 {
+;;   | inline fn divWideShifted(hi: u64, lo: u64, d: u64, remainder: *u64, s: u6, comptime skip_leading: bool) u64 {
 ;;   |     const b: u64 = 1 << 32;
 ;;   |     const mask: u64 = b - 1;
 ;;   | 
@@ -67,18 +67,24 @@
 ;;   |     const un0 = un10 & mask;
 ;;   | 
 ;;   |     // First quotient digit. The estimate is at most 2 too large.
-;;   |     var q1 = un32 / vn1;
-;;   |     var rhat = un32 - q1 * vn1;
-;;   |     while (q1 >= b or q1 * vn0 > (rhat << 32) + un1) {
-;;   |         q1 -= 1;
-;;   |         rhat += vn1;
-;;   |         if (rhat >= b) break;
+;;   |     var q1: u64 = 0;
+;;   |     var un21 = (un32 << 32) | un1;
+;;   |     // Below vn1 the first digit is zero and needs no correction.
+;;   |     // Only normalized AArch64 remainder estimates opt into this branch.
+;;   |     if (!skip_leading or un32 >= vn1) {
+;;   |         q1 = un32 / vn1;
+;;   |         var rhat = un32 - q1 * vn1;
+;;   |         while (q1 >= b or q1 * vn0 > (rhat << 32) + un1) {
+;;   |             q1 -= 1;
+;;   |             rhat += vn1;
+;;   |             if (rhat >= b) break;
+;;   |         }
+;;   |         un21 -%= q1 *% v;
 ;;   |     }
-;;   |     const un21 = (un32 << 32) +% un1 -% q1 *% v;
 ;;   | 
 ;;   |     // Second quotient digit.
 ;;   |     var q0 = un21 / vn1;
-;;   |     rhat = un21 - q0 * vn1;
+;;   |     var rhat = un21 - q0 * vn1;
 ;;   |     while (q0 >= b or q0 * vn0 > (rhat << 32) + un0) {
 ;;   |         q0 -= 1;
 ;;   |         rhat += vn1;
@@ -90,7 +96,7 @@
 ;;   | }
 ;; --- src/core/wide_arith.zig:47 (divWideSoft)
 ;;   | pub inline fn divWideSoft(hi: u64, lo: u64, d: u64, remainder: *u64) u64 {
-;;   |     return divWideShifted(hi, lo, d, remainder, @intCast(@clz(d)));
+;;   |     return divWideShifted(hi, lo, d, remainder, @intCast(@clz(d)), false);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

@@ -5352,6 +5352,39 @@ theorem(
 
 theorem(
     Theorem(
+        name="wide_arith_zero_leading_digit",
+        claim="""If the high limb is below the top half of the normalized divisor,
+the first base-2^32 quotient digit vanishes. Its correction loop cannot run
+and the input to the second digit is the concatenated dividend prefix.""",
+        logic="QF_BV",
+        solver="z3",
+        decls="""(declare-const high (_ BitVec 64))
+(declare-const mid (_ BitVec 64))
+(declare-const v (_ BitVec 64))
+(define-fun vn1 () (_ BitVec 64) (bvlshr v (_ bv32 64)))
+(define-fun vn0 () (_ BitVec 64) (bvand v #x00000000ffffffff))
+(define-fun first () (_ BitVec 64) (bvudiv high vn1))
+(define-fun un1 () (_ BitVec 64) (bvlshr mid (_ bv32 64)))
+(define-fun rhat () (_ BitVec 64) (bvsub high (bvmul first vn1)))
+(define-fun prefix () (_ BitVec 64) (bvshl high (_ bv32 64)))
+(define-fun un21 () (_ BitVec 64) (bvsub (bvadd prefix un1) (bvmul first v)))""",
+        hyps=[
+            ("normalized divisor", "(= ((_ extract 63 63) v) #b1)"),
+            ("leading quotient digit skipped", "(bvult high vn1)"),
+        ],
+        goal="""(and (= first (_ bv0 64))
+ (bvult first (_ bv4294967296 64))
+ (bvule (bvmul first vn0) (bvadd (bvshl rhat (_ bv32 64)) un1))
+ (= un21 (bvor prefix un1))
+ (= un21 (concat ((_ extract 31 0) high) ((_ extract 63 32) mid))))""",
+        sources=src(WIDE_ARITH, "estimateDigit", "divWideShifted"),
+        notes="""The model compares the skipped step with the original division.
+The remaining digit and its correction loop receive the same input.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="wide_arith_normalized_zero_high",
         claim="""For every normalized 64-bit divisor top limb, with high limb zero,
 the compare and subtract in estimateDigit returns the exact initial quotient
