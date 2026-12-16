@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:342 (remOneLimbPreinv)
+;; --- src/core/wide_arith.zig:343 (remOneLimbPreinv)
 ;;   | inline fn remOneLimbPreinv(u: [4]u64, d: u64) u64 {
 ;;   |     const shift: u6 = @intCast(@clz(d));
 ;;   |     const normalized = d << shift;
@@ -25,13 +25,13 @@
 ;;   |     }
 ;;   |     return carry >> shift;
 ;;   | }
-;; --- src/core/wide_arith.zig:313 (recip2by1)
+;; --- src/core/wide_arith.zig:314 (recip2by1)
 ;;   | pub inline fn recip2by1(d: u64) u64 {
 ;;   |     invariant.assert((d >> 63) == 1, "wide_arith.recip2by1: divisor must be normalized");
 ;;   |     var rem_unused: u64 = undefined;
 ;;   |     return divWide(u64, ~d, std.math.maxInt(u64), d, &rem_unused);
 ;;   | }
-;; --- src/core/wide_arith.zig:321 (divWidePreinv)
+;; --- src/core/wide_arith.zig:322 (divWidePreinv)
 ;;   | pub inline fn divWidePreinv(hi: u64, lo: u64, d: u64, d_inv: u64, rem_out: *u64) u64 {
 ;;   |     const prod: u128 = @as(u128, hi) * d_inv + ((@as(u128, hi) << 64) | lo);
 ;;   |     var q1: u64 = @truncate(prod >> 64);

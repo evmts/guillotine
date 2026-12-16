@@ -22,8 +22,9 @@
 ;;   |             q: *[N]Limb,
 ;;   |         ) [M]Limb {
 ;;   |             var r: [M]Limb = @splat(0);
-;;   |             // A reciprocal amortizes the software divide over a long dividend.
-;;   |             if (comptime Limb == u64 and !has_divq and N == 4 and M == 4 and !need_q and need_r) {
+;;   |             // LLVM on AArch64 has native multiply-high but no 128-by-64 divide.
+;;   |             const use_reciprocal = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm;
+;;   |             if (comptime Limb == u64 and use_reciprocal and N == 4 and M == 4 and !need_q and need_r) {
 ;;   |                 if (u[3] != 0 or u[2] != 0) {
 ;;   |                     r[0] = remOneLimbPreinv(u, d);
 ;;   |                     return r;
@@ -50,7 +51,7 @@
 ;;   |             if (comptime need_r) r[0] = carry;
 ;;   |             return r;
 ;;   |         }
-;; --- src/core/wide_arith.zig:342 (remOneLimbPreinv)
+;; --- src/core/wide_arith.zig:343 (remOneLimbPreinv)
 ;;   | inline fn remOneLimbPreinv(u: [4]u64, d: u64) u64 {
 ;;   |     const shift: u6 = @intCast(@clz(d));
 ;;   |     const normalized = d << shift;

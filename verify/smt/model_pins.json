@@ -97,7 +97,7 @@
   "src/core/verified_ops.zig::stackSwap1Top": "88a09ce7359f3419",
   "src/core/wide_arith.zig::addmod": "074052581a1df440",
   "src/core/wide_arith.zig::addmod64": "8d02c9d7a9fa4b72",
-  "src/core/wide_arith.zig::divByOneLimb": "81c3d31cef570206",
+  "src/core/wide_arith.zig::divByOneLimb": "6058aa06862eac13",
   "src/core/wide_arith.zig::divWidePreinv": "53c5e1f2add0fc7f",
   "src/core/wide_arith.zig::mulmod": "20665b29a78163b1",
   "src/core/wide_arith.zig::recip2by1": "e6dab99ac7f393ff",
