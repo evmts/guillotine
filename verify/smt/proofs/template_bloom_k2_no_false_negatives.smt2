@@ -10,9 +10,9 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/template.zig:471 (bloomBit)
+;; --- src/jit/template.zig:480 (bloomBit)
 ;;   |     inline fn bloomBit(tag: u64) struct { word: usize, mask: u64 }
-;; --- src/jit/template.zig:481 (mayHaveAlias)
+;; --- src/jit/template.zig:490 (mayHaveAlias)
 ;;   |     pub inline fn mayHaveAlias(self: *const TemplateStore, tag: u64) bool {
 ;;   |         if (self.alias_count == 0) return false;
 ;;   |         const b = bloomBit(tag);

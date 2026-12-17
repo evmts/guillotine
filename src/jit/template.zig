@@ -272,6 +272,15 @@ pub const TemplateStore = struct {
 
         const flag_ineligible: u8 = 1;
         const flag_diffed: u8 = 2;
+
+        // Entry generations start at one and survive eviction in Family. A
+        // comparison against a pending mask does not certify the installed
+        // mask. Reuse the result only during this family's initial warmup.
+        fn needsTemplateDiff(self: *const SkelCacheSlot, family_idx: u16, fam: *const Family, resident: bool) bool {
+            if (resident) return true;
+            if (self.htag == fam.ref_htag) return false;
+            return self.family_idx != family_idx or fam.entry_gen != 0 or (self.flags & flag_diffed) == 0;
+        }
     };
     pub const SkelCacheSet = [skel_cache_ways]SkelCacheSlot;
 
@@ -484,8 +493,14 @@ pub const TemplateStore = struct {
         return (self.alias_bloom[b.word] & b.mask) == b.mask;
     }
 
+    // JitCache.makeHotTag forces bit 0 to one. Use bits 1..11 for the
+    // set, leaving bits 12..13 independent for the replacement way.
+    inline fn skelCacheIndex(htag: u64) usize {
+        return @as(usize, @truncate(htag >> 1)) & (skel_cache_sets - 1);
+    }
+
     fn findSkelCache(self: *TemplateStore, htag: u64) ?*SkelCacheSlot {
-        const set = &self.skel_cache[@as(usize, @truncate(htag)) & (skel_cache_sets - 1)];
+        const set = &self.skel_cache[skelCacheIndex(htag)];
         for (set) |*slot| {
             if (slot.htag == htag) return slot;
         }
@@ -493,7 +508,7 @@ pub const TemplateStore = struct {
     }
 
     fn allocSkelCache(self: *TemplateStore, htag: u64) *SkelCacheSlot {
-        const set = &self.skel_cache[@as(usize, @truncate(htag)) & (skel_cache_sets - 1)];
+        const set = &self.skel_cache[skelCacheIndex(htag)];
         for (set) |*slot| {
             if (slot.htag == 0 or slot.htag == htag) return slot;
         }
@@ -625,7 +640,7 @@ pub const TemplateStore = struct {
 
     /// Evaluates a cold `lookupMiss` against the structural clone directory.
     /// Computes the skeleton fingerprint at most once per `code_hash`, diffs
-    /// at most once per warming contract, and only allocates `ref_body` once a
+    /// once per contract during initial family warmup, and only allocates `ref_body` once a
     /// 2nd distinct contract hash matches the skeleton.
     pub fn observeMiss(
         self: *TemplateStore,
@@ -681,7 +696,6 @@ pub const TemplateStore = struct {
             return .none;
         }
 
-        cache_slot.family_idx = slot.family_idx;
         const fam = &self.families[slot.family_idx];
         if (fam.ineligible) return .none;
 
@@ -694,9 +708,9 @@ pub const TemplateStore = struct {
             fam.pending_widen = false;
         }
 
-        const already_diffed = (cache_slot.flags & SkelCacheSlot.flag_diffed) != 0;
-        // Run byte-exact diff at most once while warming, or once when binding to a resident template.
-        if ((htag != fam.ref_htag and !already_diffed) or resident) {
+        const needs_diff = cache_slot.needsTemplateDiff(slot.family_idx, fam, resident);
+        cache_slot.family_idx = slot.family_idx;
+        if (needs_diff) {
             const active_mask = if (fam.pending_widen) &fam.pending_mask else &fam.param_mask;
             switch (diffAgainstTemplate(fam.ref_body, code, active_mask)) {
                 .incompatible => {
@@ -889,4 +903,128 @@ test "2-bit same-word Bloom filter sets 2 bits per tag with zero false negatives
         if (store.mayHaveAlias(rng.int(u64))) fps += 1;
     }
     try testing.expect(fps < 50);
+}
+
+test "skeleton cache retains a full table of odd hot tags" {
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    const capacity = TemplateStore.skel_cache_sets * TemplateStore.skel_cache_ways;
+    // makeHotTag reserves bit 0. Each run of 2,048 odd tags should fill one
+    // way of every set, including the first and the last sets.
+    for (0..capacity) |i| {
+        const tag: u64 = 2 * i + 1;
+        try testing.expect(store.findSkelCache(tag) == null);
+        store.allocSkelCache(tag).* = .{ .htag = tag, .skel_key = i + 1 };
+    }
+    for (0..capacity) |i| {
+        const tag: u64 = 2 * i + 1;
+        const slot = store.findSkelCache(tag) orelse return error.PrematureEviction;
+        try testing.expectEqual(i + 1, slot.skel_key);
+        try testing.expect(store.allocSkelCache(tag) == slot);
+    }
+    // A fifth tag in set zero may evict a singleton there, never in set one.
+    const extra: u64 = 2 * capacity + 1;
+    store.allocSkelCache(extra).* = .{ .htag = extra };
+    try testing.expect(store.findSkelCache(extra) != null);
+    try testing.expect(store.findSkelCache(1) == null);
+    try testing.expect(store.findSkelCache(3) != null);
+}
+
+test "skeleton cache placement agrees with the odd tag ordinal" {
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    var prng = std.Random.DefaultPrng.init(0xa675_104c_8e29_7d33);
+    const random = prng.random();
+    for (0..32_768) |i| {
+        const tag: u64 = if (i == 0) std.math.maxInt(u64) else random.int(u64) | 1;
+        const slot = store.allocSkelCache(tag);
+        slot.* = .{ .htag = tag, .skel_key = i + 1 };
+        const expected: usize = @intCast(((tag - 1) / 2) % TemplateStore.skel_cache_sets);
+        var found = false;
+        for (&store.skel_cache[expected]) |*member| {
+            if (member == slot) found = true;
+        }
+        try testing.expect(found);
+        try testing.expect(store.findSkelCache(tag) == slot);
+        if (tag != 1) try testing.expect(store.findSkelCache(tag ^ 1) == null);
+    }
+}
+
+test "skeleton cache selects every replacement way in a full family set" {
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    for (0..TemplateStore.skel_cache_sets) |idx| {
+        const set = &store.skel_cache[idx];
+        for (set, 0..) |*slot, way| {
+            slot.* = .{ .htag = 1 + 2 * idx + 4096 * way, .family_idx = 0 };
+        }
+        for (set, 0..) |*slot, way| {
+            const next: u64 = 1 + 2 * idx + 4096 * (way + 4);
+            try testing.expect(store.allocSkelCache(next) == slot);
+        }
+    }
+}
+
+test "a replacement template family compares previously seen code against its own reference" {
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    var a: [34]u8 = @splat(0);
+    a[0] = 0x7f; // PUSH32, one mutable immediate, STOP.
+    var b = a;
+    b[32] = 1;
+    _ = store.observeMiss(1, &a, 0, &.{}, false);
+    _ = store.observeMiss(3, &b, 0, &.{}, false);
+    const first = store.observeMiss(1, &a, 0, &.{}, false).ready_to_compile;
+    try testing.expect(first.mask.contains(0));
+
+    // The directory and the per-code table evict independently.
+    const cached = store.findSkelCache(1).?;
+    store.findSkelSlot(cached.skel_key, cached.body_len).?.* = .{};
+    var c = a;
+    c[32] = 2;
+    _ = store.observeMiss(5, &c, 0, &.{}, false);
+    _ = store.observeMiss(3, &b, 0, &.{}, false);
+    const retry = store.observeMiss(1, &a, 0, &.{}, false);
+    try testing.expect(retry == .ready_to_compile);
+    try testing.expect(retry.ready_to_compile.family_idx != first.family_idx);
+    try testing.expect(retry.ready_to_compile.mask.contains(0));
+}
+
+test "recompilation includes every varying immediate after a deferred template update" {
+    var store = try TemplateStore.init(testing.allocator);
+    defer store.deinit();
+    var prng = std.Random.DefaultPrng.init(0x45ab_32de_9cb1_70cc);
+    const random = prng.random();
+    var reference: [67]u8 = @splat(0);
+    reference[0] = 0x7f;
+    reference[33] = 0x7f;
+    var seed = reference;
+    seed[32] = 1;
+    _ = store.observeMiss(1, &seed, 0, &.{}, false);
+    _ = store.observeMiss(3, &reference, 0, &.{}, false);
+    const family = &store.families[0];
+    for (0..1024) |i| {
+        const gen = random.int(u32) | 1;
+        // Start each trial with a resident template that covers only pc 0.
+        family.entry_idx = 0;
+        family.entry_gen = gen;
+        family.param_mask = .{};
+        try testing.expect(family.param_mask.insert(0));
+        var clone = reference;
+        random.bytes(clone[1..33]);
+        random.bytes(clone[34..66]);
+        clone[65] |= 1;
+        const tag = 5 + 2 * i;
+        const first = store.observeMiss(tag, &clone, 0, &.{gen}, false);
+        try testing.expect(first == .widen_existing);
+        if (random.boolean()) {
+            family.pending_widen = true;
+            family.pending_mask = first.widen_existing.new_mask;
+        }
+        const retry = store.observeMiss(tag, &clone, 0, &.{gen ^ 2}, false);
+        try testing.expect(retry == .ready_to_compile);
+        const mask = retry.ready_to_compile.mask;
+        try testing.expect(mask.contains(0) and mask.contains(33));
+        try testing.expect(!family.pending_widen);
+    }
 }

@@ -2733,6 +2733,25 @@ test "template sharing pools work across PUSH32 clones, binds on call 1, widens 
     try testing.expectEqual(@as(u256, 0x100 + 0x1000 + 77), try runOne(p4, &c1));
     try testing.expectEqual(@as(u256, 0x300 + 0x1000 + 77), try runOne(p4, &c3));
     try testing.expect(cache.isConsistent());
+
+    // Repeat the pin case, but lose the narrow entry before the widening can
+    // be installed. Recompilation must still read both clone-specific values.
+    var retry = try JitCache.init(allocator, cache.config);
+    defer retry.deinit();
+    try testing.expect((try retry.lookup(&h1, &c1)) == null);
+    retry.recordWork(&h1, c1.len, opts, 10_000, 0);
+    try testing.expect((try retry.lookup(&h2, &c2)) == null);
+    retry.recordWork(&h2, c2.len, opts, 10_000, 0);
+    const narrow = (try retry.lookup(&h1, &c1)).?;
+    retry.pin(narrow);
+    try testing.expect((try retry.lookup(&h4, &c4)) == null);
+    retry.unpin(narrow);
+    try testing.expectEqual(@as(u64, 0), retry.template_widens);
+    retry.evictToFreeList(retry.oldest);
+    const rebuilt = (try retry.lookup(&h4, &c4)).?;
+    try testing.expectEqual(@as(u256, 0x400 + 0x2000 + 77), try runOne(rebuilt, &c4));
+    try testing.expectEqual(@as(u256, 0x100 + 0x1000 + 77), try runOne(rebuilt, &c1));
+    try testing.expect(retry.isConsistent());
 }
 
 test "async template compilation calibrates ticks and binds clones off-thread" {

@@ -8486,6 +8486,67 @@ and EVM `SAR(shift, zext256(val64))`.""",
 
 theorem(
     Theorem(
+        name="template_cached_diff_scope",
+        claim="""For every candidate tag, reference tag, family pair, generation and flags,
+a resident entry must be compared. A non-reference candidate may skip comparison
+only if it was compared in this same, never-installed family. Model the guard
+in needsTemplateDiff, assuming nonzero installed generations, stable reference
+tags and monotone mask growth during initial warmup. This does not model compilation.""",
+        logic="QF_BV",
+        decls="""(declare-const resident Bool)
+(declare-const tag (_ BitVec 64))
+(declare-const ref_tag (_ BitVec 64))
+(declare-const prev_family (_ BitVec 16))
+(declare-const family (_ BitVec 16))
+(declare-const gen (_ BitVec 32))
+(declare-const flags (_ BitVec 8))
+(define-fun compare () Bool
+  (ite resident true
+    (ite (= tag ref_tag) false
+      (or (distinct prev_family family) (distinct gen #x00000000)
+          (= (bvand flags #x02) #x00)))))""",
+        hyps=[],
+        goal="""(and (=> resident compare)
+     (= (not compare)
+        (and (not resident)
+             (or (= tag ref_tag)
+                 (and (= prev_family family) (= gen #x00000000)
+                      (= ((_ extract 1 1) flags) #b1))))))""",
+        sources=src(JIT_TEMPLATE, "needsTemplateDiff", "observeMiss"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="template_skeleton_set_coverage",
+        claim="""Model makeHotTag's final OR with 1 using an arbitrary 64-bit pre-OR value.
+For the 2048 sets and four ways of TemplateStore, the shared lookup and insertion
+index equals the ordinal of the odd tag modulo 2048. For every set and every
+replacement way, an odd tag selects both. The model assumes the widths in
+TemplateStore and makes no claim about the distribution of contract hashes.""",
+        logic="QF_BV",
+        decls="""(declare-const raw (_ BitVec 64))
+(declare-const target_set (_ BitVec 11))
+(declare-const target_way (_ BitVec 2))
+(define-fun tag () (_ BitVec 64) (bvor raw (_ bv1 64)))
+(define-fun idx ((t (_ BitVec 64))) (_ BitVec 64)
+  (bvand (bvlshr t (_ bv1 64)) (_ bv2047 64)))
+(define-fun way ((t (_ BitVec 64))) (_ BitVec 64)
+  (bvand (bvlshr t (_ bv12 64)) (_ bv3 64)))
+(define-fun witness () (_ BitVec 64)
+  (concat (_ bv0 50) target_way target_set #b1))""",
+        hyps=[],
+        goal="""(and (bvult (idx tag) (_ bv2048 64))
+     (= (idx tag) (bvurem (bvudiv (bvsub tag (_ bv1 64)) (_ bv2 64)) (_ bv2048 64)))
+     (= (idx witness) ((_ zero_extend 53) target_set))
+     (= (way witness) ((_ zero_extend 62) target_way)))""",
+        sources=src(JIT_CACHE, "makeHotTag") + src(JIT_TEMPLATE, "skelCacheIndex")
+        + src(JIT_TEMPLATE, "findSkelCache") + src(JIT_TEMPLATE, "allocSkelCache"),
+    )
+)
+
+theorem(
+    Theorem(
         name="template_bloom_k2_no_false_negatives",
         claim="""For ALL 64-bit tags `tag` and prior Bloom word states `prev_word` in
 `src/jit/template.zig:bloomBit` / `mayHaveAlias`:
