@@ -10,10 +10,10 @@
     "preview": "vocs preview"
   },
   "dependencies": {
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "vite": "^8.1.5",
-    "vocs": "^2.7.2",
-    "waku": "^1.0.0-beta.8"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.4",
+    "vocs": "^2.14.1",
+    "waku": "1.0.0-rc.5"
   }
 }

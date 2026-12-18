@@ -66,18 +66,18 @@
 		"stage-prebuild": "bun scripts/stage-prebuild.ts"
 	},
 	"devDependencies": {
-		"@arethetypeswrong/cli": "^0.18.5",
-		"@biomejs/biome": "^2.6.8",
-		"@types/bun": "^1.4.1",
+		"@arethetypeswrong/cli": "^0.18.6",
+		"@biomejs/biome": "^2.6.11",
+		"@types/bun": "^1.4.5",
 		"publint": "^0.3.25",
-		"tsup": "^8.5.1",
-		"typescript": "^5.9.3"
+		"tsup": "^9.0.0",
+		"typescript": "^7.1.2"
 	},
 	"publishConfig": {
 		"access": "public"
 	},
 	"dependencies": {
-		"@noble/hashes": "1.8.0"
+		"@noble/hashes": "2.5.1"
 	},
 	"optionalDependencies": {
 		"@tevm/guillotine-darwin-arm64": "0.1.1",
