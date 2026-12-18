@@ -737,7 +737,8 @@ pub const Codegen = struct {
             const body = try self.newLabel();
             self.bind(body);
             try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
-            return vs.beginCarried(block.min_stack, block.carry);
+            try vs.beginCarried(block.min_stack, block.carry);
+            return vs.applyEntryConsts(self.an.blockEntryConsts(index), block.carry);
         }
         self.bind(blockLabel(index));
         const continues = index > 0 and !block.is_dest and !block.is_cold and !blocks[index - 1].is_cold and blocks[index - 1].falls_through;
@@ -747,7 +748,8 @@ pub const Codegen = struct {
             try self.blockChecks(block, block.min_stack, block.max_growth);
             self.checked_items = block.min_stack;
             self.checked_growth = block.max_growth;
-            return vs.begin(block.min_stack);
+            try vs.begin(block.min_stack);
+            return vs.applyEntryConsts(self.an.blockEntryConsts(index), 0);
         }
         // The window covers `depth` items at and below `R.sp` and its top is
         // `len - depth` items above `R.sp`.

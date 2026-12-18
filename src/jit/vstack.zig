@@ -453,9 +453,16 @@ pub const VStack = struct {
 
     // ------------------------------------------------------- stack contents
 
+    /// A memory value only ever sits in its own home slot, so one pushed at
+    /// another height (the operand `x + 0` hands back after popping the
+    /// constant below it) is loaded into registers first.
     pub fn push(self: *VStack, val: VVal) Error!void {
         const normal: VVal = switch (val) {
             .reg256 => |limbs| VVal.fromLimbs(limbs),
+            .mem_slot => |offset| if (offset == self.home(self.items.items.len))
+                val
+            else
+                VVal.fromLimbs(try self.toRegs(val)),
             else => val,
         };
         try self.items.append(self.allocator, .{ .val = normal, .synced = false });
@@ -646,6 +653,23 @@ pub const VStack = struct {
         return false;
     }
 
+    /// Replaces the top entries of a window just started by `begin` or
+    /// `beginCarried` with the constants every path into the block leaves
+    /// there (`analysis.propagateBlockConstants`; index 0 is the top). Memory
+    /// already holds a constant below the top `carry` items, so it stays
+    /// synced and no edge stores it again; a carried one gives its registers
+    /// back and its home slot stays stale.
+    pub fn applyEntryConsts(self: *VStack, consts_opt: ?*const analysis.EntryConsts, carry: usize) void {
+        const consts = consts_opt orelse return;
+        const count = self.items.items.len;
+        for (0..@min(count, analysis.const_depth)) |position| {
+            const value = consts[position] orelse continue;
+            const entry = &self.items.items[count - 1 - position];
+            self.releaseVal(entry.val);
+            entry.* = .{ .val = .{ .const_u256 = value }, .synced = position >= carry };
+        }
+    }
+
     /// Records that code which ran on the flushed in-memory stack removed
     /// `pops` items and added `pushes`, and that `R.sp` follows the new top.
     pub fn afterCall(self: *VStack, pops: usize, pushes: usize) Error!bool {
@@ -793,6 +817,71 @@ test "an edge stores what it does not carry and fills carried items from constan
     e.words.clearRetainingCapacity();
     try vs.transfer(3);
     try testing.expectEqual(@as(usize, 6), e.words.items.len);
+}
+
+test "block-entry constants replace entry slots; one below the carry stays synced" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    var consts: analysis.EntryConsts = @splat(null);
+    consts[1] = 7;
+    consts[3] = 9;
+    try vs.beginCarried(4, 2);
+    vs.applyEntryConsts(&consts, 2);
+    try testing.expectEqual(VVal{ .reg256 = .{ 0, 1, 2, 3 } }, vs.peek(0).?);
+    try testing.expectEqual(VVal{ .const_u256 = 7 }, vs.peek(1).?);
+    try testing.expectEqual(VVal{ .mem_slot = 64 }, vs.peek(2).?);
+    try testing.expectEqual(VVal{ .const_u256 = 9 }, vs.peek(3).?);
+    // The carried constant gave x4-x7 back and its home is stale; memory
+    // already holds the deep one.
+    try testing.expectEqual(@as(u32, 0x0F), vs.liveMask());
+    try testing.expect(!vs.items.items[2].synced);
+    try testing.expect(vs.items.items[0].synced);
+    try testing.expectEqual(@as(usize, 0), e.words.items.len);
+    // Without a table, and past the window, nothing changes.
+    vs.applyEntryConsts(null, 2);
+    try testing.expectEqual(VVal{ .const_u256 = 7 }, vs.peek(1).?);
+    try vs.begin(1);
+    vs.applyEntryConsts(&consts, 0);
+    try testing.expectEqual(VVal{ .mem_slot = 0 }, vs.peek(0).?);
+    // A block entered from memory keeps every constant synced: a flush
+    // stores nothing.
+    try vs.begin(2);
+    vs.applyEntryConsts(&consts, 0);
+    try testing.expectEqual(VVal{ .const_u256 = 7 }, vs.peek(1).?);
+    try vs.flush();
+    try testing.expectEqual(@as(usize, 0), e.words.items.len);
+}
+
+test "a memory value pushed away from its home slot is loaded into registers" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    var consts: analysis.EntryConsts = @splat(null);
+    consts[1] = 0;
+    // [0, memory]: `ADD` pops both and pushes the memory operand one slot
+    // lower, where a flush would take it for a value already in place.
+    try vs.begin(2);
+    vs.applyEntryConsts(&consts, 0);
+    const top = vs.pop().?;
+    vs.releaseVal(vs.pop().?);
+    try testing.expectEqual(VVal{ .mem_slot = 0 }, top);
+    try vs.push(top);
+    try testing.expectEqual(VVal{ .reg256 = .{ 0, 1, 2, 3 } }, vs.peek(0).?);
+    // Two ldp for the load; the flush stores it at its new home: two stp
+    // and the stack pointer move.
+    try testing.expectEqual(@as(usize, 2), e.words.items.len);
+    try vs.flush();
+    try testing.expectEqual(@as(usize, 5), e.words.items.len);
+    // Pushed back at its own home it stays in memory and costs nothing.
+    e.words.clearRetainingCapacity();
+    try vs.begin(1);
+    const same = vs.pop().?;
+    try vs.push(same);
+    try testing.expectEqual(VVal{ .mem_slot = 0 }, vs.peek(0).?);
+    try testing.expectEqual(@as(usize, 0), e.words.items.len);
 }
 
 test "extend adds in-memory items below the window and keeps every home" {

@@ -679,9 +679,11 @@ test "arm64/x86_64: single-branch ccmp boundsCheck and signed MUL edge matrix" {
         0x00,
     };
     const mstore8_code = [_]u8{
-        0x60, 32, 0x35,
-        0x80, 0x15, 0x60, 14, 0x57,
-        0x61, 0xBE, 0xEF, 0x90, 0x52,
+        0x60, 32,   0x35,
+        0x80, 0x15, 0x60,
+        14,   0x57, 0x61,
+        0xBE, 0xEF, 0x90,
+        0x52,
         0x5B, // pc=14
         0x60, 0xAB, 0x5F, 0x35, 0x53, // PUSH1 0xAB PUSH0 CALLDATALOAD MSTORE8
         0x59, 0x00, // MSIZE STOP
@@ -743,8 +745,7 @@ test "arm64/x86_64: single-branch ccmp boundsCheck and signed MUL edge matrix" {
 
 /// Entry slots of `code` that the block-entry constant pass proves constant
 /// on every path into a block, below the items a loop header carries in
-/// registers. The x86-64 backend turns them into constants; AArch64 compiles
-/// without the pass.
+/// registers. Both backends turn them into constants.
 fn appliedEntryConsts(allocator: std.mem.Allocator, code: []const u8, options: Options) !usize {
     const kinds = jit.analysis.kindTable(options);
     var an: jit.analysis.Analysis = .{};
@@ -782,6 +783,12 @@ test "block-entry constants: hoisted loop mask below the register carry on both 
     };
     try testing.expect(try appliedEntryConsts(allocator, &code, .{}) > 0);
     const mask: u256 = std.math.maxInt(u64);
+    // AArch64 emits 640 bytes for this loop with the mask and the shift
+    // amount as constants and 840 when it loads both from the stack on
+    // every round.
+    var a64_asm = (try jit.assemble(allocator, &code, .{})) orelse return error.NotCompiled;
+    defer a64_asm.deinit(allocator);
+    try testing.expect(a64_asm.native_len <= 740);
     for ([_]u256{ 0, 1, ~@as(u256, 0), @as(u256, 0xDEAD_BEEF) << 200, mask << 16 }) |seed| {
         var want = seed;
         for (0..2) |_| want = ((want >> 16) & mask) + 3;

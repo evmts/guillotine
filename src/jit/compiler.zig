@@ -216,8 +216,7 @@ pub const NativeBytes = struct {
 /// code is ineligible.
 fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) AssembleError!?Built {
     if (code.len == 0 or code.len > max_code_size) return null;
-    // The AArch64 backend does not read block-entry constants.
-    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes, false)) return null;
+    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes, true)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
         // Code whose native form outgrows a branch range, or a block that
         // needs more registers than exist, is left to the interpreter.

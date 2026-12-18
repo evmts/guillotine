@@ -985,9 +985,10 @@ pub fn analyze(
 /// Like `analyze`, treating any `PUSH32` in `param_pushes` as an unknown
 /// runtime value so template compilations never specialize jump targets on it.
 /// `entry_consts` selects the block-entry constant pass that fills
-/// `block_consts`. Only the x86-64 backend reads that table. The pass costs
-/// 28% of an AArch64 compile (geomean over the 38 `bench/compare` JIT
-/// workloads), so the AArch64 build turns it off.
+/// `block_consts`. Both backends read that table. The pass costs about a
+/// fifth of an AArch64 compile (geomean over the `bench/compare` JIT
+/// workloads) and halves the run time of a loop that keeps constants on the
+/// stack across its header; `docs/performance/TWO-TIER-JIT-DESIGN.md` 8.7.
 pub fn analyzeWithParams(
     allocator: std.mem.Allocator,
     code: []const u8,

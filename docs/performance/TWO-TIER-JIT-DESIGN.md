@@ -169,7 +169,7 @@ Every phase passes `zig build check && zig build && zig build test-opcodes`, `te
 | Phase | Scope | Pass gate | Discard if |
 |---|---|---|---|
 | 0 | Matched compile metric; counters for dynamic jumps, warm hits and misses by cause, Keccak calls by size | A/A drift < 0.5% | n/a |
-| F0 | ARM64 block-entry constants: consume or skip | Done. Consume: no gain. Skip: compile −29%, run time unchanged | n/a |
+| F0 | ARM64 block-entry constants: consume or skip | Done. Consume: no gain. Skip: compile −29%, run time unchanged. Reverted in section 8.7 | n/a |
 | F1 | ARM64 inline storage | `loop_storage` ≤ 6.5 µs from 15.2 µs. Result: 10.1 µs, replay +1% slower. Discarded | `loop_storage` > 9 µs |
 | F2 | Single-compare stack check | `factorial`, `fibonacci` −5% | Any row regresses > 2% |
 | F3 | Memory cap and retention | `snailtracer` −7%, `burntpix` −5%, replay RSS + ≤ 16 MiB | Either gain < 2% |
@@ -341,3 +341,24 @@ Two consequences. F0 measured "ARM64 consumes the table: no gain" on the same 38
 | Replay warm median | 0.990 |
 
 Section 5.1 said to remove the x86-64 inline storage path if it loses the replay. It does not lose by a measurable margin: the replay runs 0.7% to 1.0% faster without it, inside the A/A floor, and the suite runs 4.5% slower without it. The path stays. The direction agrees with the ARM64 F1 result: on mainnet blocks an inline probe in front of the host trampoline buys nothing, and the suite gain comes from two storage loops.
+
+### 8.7 ARM64 reads block-entry constants (2026-12-18)
+
+Section 8.6 left `loop_stack_consts` unmeasured on ARM64. Host Apple M3 Max, base `db49fa78`, candidate `cdf9d934` (`compiler.zig` passes `entry_consts = true` for ARM64; `VStack.applyEntryConsts` turns proven entry slots into constants). `scripts/jit-ab.py`, receipts on every binary, identical gas, output and post-state digest in every paired run.
+
+| Measure | Ratio (with / without) |
+|---|---:|
+| `loop_stack_consts` run time, 8 rounds | **0.483** (168.7 µs to 81.4 µs) |
+| Suite run time, geomean of the other 38 workloads | 1.000 (largest moves: `succinct_staking` 0.986, three workloads at 1.007) |
+| Suite compile time, geomean of 39 | 1.218 |
+| Replay Cold, 100 blocks, 8 rounds | 1.006 (3 of 8 rounds faster) |
+| Replay Realistic Warm | 1.010 (3 of 8) |
+| Replay warm median | 0.992 (5 of 8) |
+| One binary against itself (A/A), 8 rounds | 0.991, 0.989, 0.993 |
+
+The two-round form of the loop compiles to 640 bytes of AArch64 code with the table and 840 without it (`edge_and_opt_test.zig` asserts at most 740). The gate was the one E1 used: no workload with different code more than 3% slower, replay inside the A/A floor. ARM64 without the pass fails it on `loop_stack_consts` by a factor of 2.07, so the pass is on for both ISAs and F0's "skip" is reverted. The cost is the F0 compile gain: 21.8% of an ARM64 compile, which the replay does not resolve from noise.
+
+Two items stay open. The suite still has no workload for the shape, so nothing guards this result. And the pass copies a 32-byte value per `PUSH`; a cheaper form would return the compile time on both ISAs.
+
+The same session measured two more ARM64 ports of x86-64 changes and discarded both: a `PRFM` of the jump table entry of a pushed return address, and call-surviving constants with a `2^64 + 1` multiply (entries 11 and 12 of `docs/research/failed-experiments.md`). It did not rebuild ARM64 inline storage: entry 8 measured it slower on the replay, and the storage trampolines have not changed since.
+
