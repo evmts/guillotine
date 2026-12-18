@@ -139,3 +139,25 @@ test("MCP server serves resources, prompts, input validation refusals, and -3270
   // Unknown JSON-RPC method returns -32601
   assert.equal(replies[5].error.code, -32601);
 });
+
+test("MCP refusal messages preserve quoted values on a single line", () => {
+  const tools = [
+    ["guillotine_run_target", "label", "Refused invalid target label"],
+    ["guillotine_explain_cache", "label", "Refused invalid target label"],
+    ["guillotine_chain_matrix", "chain", "Invalid chain slug"],
+  ];
+  const values = ['a"b', "part\nline", "one\\two", "☃ group"];
+  const cases = tools.flatMap(([name, key, prefix]) =>
+    values.map((value) => ({ name, key, prefix, value })),
+  );
+  const replies = sendBatch(cases.map(({ name, key, value }, id) => ({
+    jsonrpc: "2.0", id: id + 100, method: "tools/call",
+    params: { name, arguments: { [key]: value } },
+  })));
+  assert.equal(replies.length, cases.length);
+  for (const [index, { prefix, value }] of cases.entries()) {
+    const output = replies[index].result.structuredContent;
+    assert.equal(output.ok, false);
+    assert.equal(output.summary, `${prefix} ${JSON.stringify(value)}`);
+  }
+});

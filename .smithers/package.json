@@ -23,10 +23,12 @@
     "@smthrs/plan": "1.0.0-rc.28",
     "@smthrs/sandbox": "1.0.0-rc.28",
     "@smthrs/triggers": "1.0.0-rc.28",
-    "effect": "4.2.1"
+    "effect": "4.2.1",
+    "vibelang-runtime": "0.0.16"
   },
   "devDependencies": {
     "@smthrs/cli": "1.0.0-rc.28",
-    "@smthrs/targets": "1.0.0-rc.28"
+    "@smthrs/targets": "1.0.0-rc.28",
+    "vibelang": "0.0.16"
   }
 }

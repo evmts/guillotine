@@ -33,6 +33,7 @@ function findVibelangBin() {
   const home = process.env.HOME || "";
   const candidates = [
     process.env.VIBELANG_BIN,
+    join(SMITHERS_DIR, "node_modules", ".bin", "vibelang"),
     join(home, ".local", "bin", "vibelang"),
     "vibelang",
   ].filter(Boolean);

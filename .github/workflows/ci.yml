@@ -104,10 +104,11 @@ jobs:
       - name: Validate Lighthouse backpressure audit report
         run: node .smithers/reports/audit.mjs --check
       - name: Install Smithers factory dependencies
-        # The compiled VibeLang CLI imports `effect`, and the factory targets need @smthrs/*.
+        # Install the pinned VibeLang compiler, runtime, Effect and factory dependencies.
         run: npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
       - name: Verify VibeLang workflows, compiled artifacts, and self-improving factory analyzer
         run: |
+          .smithers/node_modules/.bin/vibelang --version
           node .smithers/vibelang/check-vibe.mjs --check
           node .smithers/vibelang/compiled/self-improve-cli.js --check
       - name: Run Smithers factory, auth, MCP, playground, wiki, and audit tests
