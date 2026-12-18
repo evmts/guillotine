@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:176 (estimateDigit)
+;; --- src/core/wide_arith.zig:184 (estimateDigit)
 ;;   |         inline fn estimateDigit(
 ;;   |             high: Limb,
 ;;   |             mid: Limb,
@@ -54,7 +54,7 @@
 ;;   | 
 ;;   |             return .{ .q = qhat, .r = rhat };
 ;;   |         }
-;; --- src/core/wide_arith.zig:255 (divMany)
+;; --- src/core/wide_arith.zig:263 (divMany)
 ;;   |         inline fn divMany(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,

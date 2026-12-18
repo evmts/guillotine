@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:176 (estimateDigit)
+;; --- src/core/wide_arith.zig:184 (estimateDigit)
 ;;   |         inline fn estimateDigit(
 ;;   |             high: Limb,
 ;;   |             mid: Limb,
@@ -54,7 +54,7 @@
 ;;   | 
 ;;   |             return .{ .q = qhat, .r = rhat };
 ;;   |         }
-;; --- src/core/wide_arith.zig:255 (divMany)
+;; --- src/core/wide_arith.zig:263 (divMany)
 ;;   |         inline fn divMany(
 ;;   |             comptime N: usize,
 ;;   |             comptime M: usize,

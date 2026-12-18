@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:176 (estimateDigit)
+;; --- src/core/wide_arith.zig:184 (estimateDigit)
 ;;   |         inline fn estimateDigit(
 ;;   |             high: Limb,
 ;;   |             mid: Limb,
