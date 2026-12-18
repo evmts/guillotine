@@ -71,7 +71,7 @@
 		"@types/bun": "^1.4.5",
 		"publint": "^0.3.25",
 		"tsup": "^9.0.0",
-		"typescript": "^7.1.2"
+		"typescript": "6.0.3"
 	},
 	"publishConfig": {
 		"access": "public"
