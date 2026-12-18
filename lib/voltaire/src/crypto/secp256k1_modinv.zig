@@ -15,10 +15,10 @@ const Matrix = struct {
     r: i64,
 };
 
-// Runs up to 62 variable-time Pornin division steps on the low limbs of f (odd)
-// and g. Choosing g - f vs g + f from bit 1 guarantees at least two trailing
-// zero bits per step (except on the final 1-bit remainder), cutting iterations
-// by ~30% while keeping |u| + |v| and |q| + |r| bounded by 2^62.
+// Runs up to 62 variable-time Pornin/Wuille division steps on the low limbs of
+// f (odd) and g. Cancelling up to `min(remaining, min(6, eta + 1))` low bits per
+// step (with a 2-bit floor for eta <= 1) cuts inner iterations nearly in half
+// while keeping |u| + |v| <= 2^62 and |q| + |r| <= 2^62.
 fn divsteps62(eta: *i64, f0: u64, g0: u64) Matrix {
     var f = f0;
     var g = g0;
@@ -55,27 +55,73 @@ fn divsteps62(eta: *i64, f0: u64, g0: u64) Matrix {
             r = 0 -% tv;
         }
 
-        // Both f and g are odd, so exactly one of g - f and g + f is divisible by 4.
-        if (((f ^ g) & 2) == 0) {
-            g -%= f;
-            q -%= u;
-            r -%= v;
+        // Cancel up to `limit` low bits of g with an odd multiplier w in (-2^(limit-1), 2^(limit-1)].
+        // Since |w| <= 2^(limit-1) - 1 (or 1 when limit == 1), the subsequent shift by >= limit
+        // preserves |u| + |v| <= 2^(62 - remaining') and |q| + |r| <= 2^(62 - remaining').
+        const max_bits: u6 = if (e >= 5) 6 else if (e <= 1) 2 else @intCast(e + 1);
+        const limit: u6 = @min(remaining, max_bits);
+        if (limit <= 2) {
+            if (((f ^ g) & 2) == 0) {
+                g -%= f;
+                q -%= u;
+                r -%= v;
+            } else {
+                g +%= f;
+                q +%= u;
+                r +%= v;
+            }
         } else {
-            g +%= f;
-            q +%= u;
-            r +%= v;
+            // For odd f, f^2 ≡ 1 (mod 8), so one Newton step gives f^-1 mod 64.
+            const f_inv = f *% (2 -% f *% f);
+            const mask: u64 = (@as(u64, 1) << limit) - 1;
+            const half: u64 = @as(u64, 1) << (limit - 1);
+            const w_u: u64 = (0 -% (g *% f_inv)) & mask;
+            const w: u64 = if (w_u > half) w_u -% (mask +% 1) else w_u;
+            g +%= w *% f;
+            q +%= w *% u;
+            r +%= w *% v;
         }
     }
     eta.* = e;
     return .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
 }
 
-// -modulus⁻¹ modulo 2^62, by Newton iteration from a 3-bit seed.
-fn negatedInverse62(comptime modulus: u256) u64 {
+// -modulus⁻¹ modulo 2^64, by Newton iteration from a 3-bit seed.
+fn negatedInverse64(comptime modulus: u256) u64 {
     const low: u64 = @truncate(modulus);
     var inv: u64 = low;
     for (0..5) |_| inv *%= 2 -% low *% inv;
-    return (0 -% inv) & ((1 << 62) - 1);
+    return 0 -% inv;
+}
+
+// -modulus⁻¹ modulo 2^62.
+fn negatedInverse62(comptime modulus: u256) u64 {
+    return negatedInverse64(modulus) & ((1 << 62) - 1);
+}
+
+// (2^256)⁻¹ modulo `modulus`, computed at comptime via extended Euclid.
+fn comptimeRInv(comptime modulus: u256) u256 {
+    @setEvalBranchQuota(100_000);
+    const m: comptime_int = modulus;
+    var r0: comptime_int = m;
+    var r1: comptime_int = @mod(@as(comptime_int, 1) << 256, m);
+    var t0: comptime_int = 0;
+    var t1: comptime_int = 1;
+    while (r1 != 0) {
+        const q = @divFloor(r0, r1);
+        const r2 = r0 - q * r1;
+        r0 = r1;
+        r1 = r2;
+        const t2 = t0 - q * t1;
+        t0 = t1;
+        t1 = t2;
+    }
+    if (r0 != 1) @compileError("modulus must be odd");
+    const inv: u256 = @intCast(@mod(t0, m));
+    if (@mod(@as(comptime_int, inv) * (@as(comptime_int, 1) << 256), m) != 1) {
+        @compileError("comptime R^-1 mod modulus verification failed");
+    }
+    return inv;
 }
 
 const Signed62 = [5]i64;
@@ -156,11 +202,11 @@ inline fn updateFG62(u: i64, v: i64, f: Signed62, g: Signed62) Signed62 {
 
 // Computes (u*f + v*g) >> 62 when high limbs f[len..5] and g[len..5] are zero,
 // sign-extending negative outputs across remaining limbs so Signed62 invariants hold.
-inline fn updateFG62Len(u: i64, v: i64, f: Signed62, g: Signed62, len: usize) Signed62 {
+inline fn updateFG62Len(u: i64, v: i64, f: Signed62, g: Signed62, comptime len: usize) Signed62 {
     var c: i128 = @as(i128, u) * f[0] + @as(i128, v) * g[0];
     c >>= 62;
     var out: Signed62 = .{ 0, 0, 0, 0, 0 };
-    for (1..len) |i| {
+    inline for (1..len) |i| {
         c += @as(i128, u) * f[i] + @as(i128, v) * g[i];
         out[i - 1] = @intCast(@as(u64, @truncate(@as(u128, @bitCast(c)))) & M62);
         c >>= 62;
@@ -168,13 +214,35 @@ inline fn updateFG62Len(u: i64, v: i64, f: Signed62, g: Signed62, len: usize) Si
     out[len - 1] = @intCast(@as(u64, @truncate(@as(u128, @bitCast(c)))) & M62);
     var top: i64 = @intCast(c >> 62);
     if (top < 0) {
-        for (len..4) |j| {
+        inline for (len..4) |j| {
             out[j] = top & M62_I64;
             top >>= 62;
         }
         out[4] = top;
     } else {
         out[len] = top;
+    }
+    return out;
+}
+
+// Specialized batch-0 combine62 when d == 0 and e == 1: computes (y / 2^62) mod modulus.
+inline fn combine62Unit(y: i64, comptime modulus: u256) Signed62 {
+    const m = comptime fromU256(modulus);
+    const neg_inv = comptime negatedInverse62(modulus);
+    var c: i128 = @as(i128, y);
+    const k: i64 = @intCast((@as(u64, @truncate(@as(u128, @bitCast(c)))) *% neg_inv) & M62);
+    c += @as(i128, k) * m[0];
+    c >>= 62;
+    var out: Signed62 = undefined;
+    inline for (1..5) |i| {
+        c += @as(i128, k) * m[i];
+        out[i - 1] = @intCast(@as(u64, @truncate(@as(u128, @bitCast(c)))) & M62);
+        c >>= 62;
+    }
+    out[4] = @intCast(c);
+    if (out[4] >= m[4]) {
+        const reduced = subMod62(out, m);
+        if (reduced[4] >= 0) return reduced;
     }
     return out;
 }
@@ -220,8 +288,69 @@ fn fermatInverse(a: u256, comptime modulus: u256) u256 {
     return result;
 }
 
-inline fn verifyInverse(a: u256, candidate: u256, comptime modulus: u256) bool {
-    return candidate != 0 and candidate < modulus and ((@as(u512, a) * candidate) % modulus) == 1;
+// Exact 4-limb CIOS Montgomery product: `a * b * 2^-256 mod modulus` in [0, modulus)
+// for canonical `a, b < modulus` and any odd `modulus < 2^256`.
+pub inline fn montMul4(a: u256, b: u256, comptime modulus: u256) u256 {
+    const m_limbs = comptime [4]u64{
+        @truncate(modulus),
+        @truncate(modulus >> 64),
+        @truncate(modulus >> 128),
+        @truncate(modulus >> 192),
+    };
+    const neg_m_inv = comptime negatedInverse64(modulus);
+    const a_limbs = [4]u64{
+        @truncate(a),
+        @truncate(a >> 64),
+        @truncate(a >> 128),
+        @truncate(a >> 192),
+    };
+    const b_limbs = [4]u64{
+        @truncate(b),
+        @truncate(b >> 64),
+        @truncate(b >> 128),
+        @truncate(b >> 192),
+    };
+
+    var t: [5]u64 = .{ 0, 0, 0, 0, 0 }; // invariant: t < 2 * modulus < 2^257 (so t[4] <= 1)
+    inline for (0..4) |i| {
+        const bi = b_limbs[i];
+        var carry: u64 = 0;
+        inline for (0..4) |j| {
+            const prod = @as(u128, a_limbs[j]) * bi + t[j] + carry;
+            t[j] = @truncate(prod);
+            carry = @intCast(prod >> 64);
+        }
+        const sum4 = @as(u128, t[4]) + carry;
+        t[4] = @truncate(sum4);
+        const t5: u64 = @intCast(sum4 >> 64);
+
+        const k = t[0] *% neg_m_inv;
+        const p0 = @as(u128, k) * m_limbs[0] + t[0];
+        carry = @intCast(p0 >> 64);
+        inline for (1..4) |j| {
+            const prod = @as(u128, k) * m_limbs[j] + t[j] + carry;
+            t[j - 1] = @truncate(prod);
+            carry = @intCast(prod >> 64);
+        }
+        const hi = @as(u128, t[4]) + carry;
+        t[3] = @truncate(hi);
+        t[4] = t5 + @as(u64, @intCast(hi >> 64));
+    }
+
+    const lo: u256 = @as(u256, t[0]) |
+        (@as(u256, t[1]) << 64) |
+        (@as(u256, t[2]) << 128) |
+        (@as(u256, t[3]) << 192);
+    if (t[4] != 0) return lo -% modulus;
+    return if (lo >= modulus) lo - modulus else lo;
+}
+
+// Verifies `a * candidate ≡ 1 (mod modulus)` without 512-bit division:
+// since `gcd(2^256, modulus) = 1`, `a * candidate * 2^-256 ≡ 2^-256 (mod modulus)`
+// iff `a * candidate ≡ 1 (mod modulus)`.
+pub inline fn verifyInverse(a: u256, candidate: u256, comptime modulus: u256) bool {
+    if (a == 0 or a >= modulus or candidate == 0 or candidate >= modulus) return false;
+    return montMul4(a, candidate, modulus) == comptime comptimeRInv(modulus);
 }
 
 /// Inverts `a` modulo the odd prime `modulus` (above 2^253) with variable-time
@@ -235,14 +364,19 @@ pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
     if (a == 0 or a >= modulus) return null;
 
     const m = comptime fromU256(modulus);
-    var f: Signed62 = m;
-    var g: Signed62 = fromU256(a);
-    var d: Signed62 = .{ 0, 0, 0, 0, 0 };
-    var e: Signed62 = .{ 1, 0, 0, 0, 0 };
+    const g0 = fromU256(a);
     var eta: i64 = -1;
-    // 256-bit inputs converge in <= 10 batches experimentally; 16 gives generous headroom.
+
+    // Batch 0 specialized for initial (d = 0, e = 1).
+    const t0 = divsteps62(&eta, @bitCast(m[0]), @bitCast(g0[0]));
+    var f: Signed62 = updateFG62(t0.u, t0.v, m, g0);
+    var g: Signed62 = updateFG62(t0.q, t0.r, m, g0);
+    var d: Signed62 = combine62Unit(t0.v, modulus);
+    var e: Signed62 = if (!isZero62(g)) combine62Unit(t0.r, modulus) else .{ 0, 0, 0, 0, 0 };
+
+    // 256-bit inputs converge in <= 10 batches; 15 remaining gives generous headroom.
     // If the budget ever expires, fall back to exact Fermat inversion below.
-    var budget: usize = 16;
+    var budget: usize = 15;
     while (!isZero62(g)) {
         if (budget == 0) {
             const fallback = fermatInverse(a, modulus);
@@ -251,24 +385,25 @@ pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
         budget -= 1;
 
         const t = divsteps62(&eta, @bitCast(f[0]), @bitCast(g[0]));
-        var len: usize = 5;
-        if (f[4] == 0 and g[4] == 0) {
-            len = 4;
-            if (f[3] == 0 and g[3] == 0) {
-                len = 3;
-                if (f[2] == 0 and g[2] == 0) {
-                    len = 2;
-                    if (f[1] == 0 and g[1] == 0) len = 1;
-                }
-            }
-        }
-        const next_f = if (len == 5) updateFG62(t.u, t.v, f, g) else updateFG62Len(t.u, t.v, f, g, len);
-        const next_g = if (len == 5) updateFG62(t.q, t.r, f, g) else updateFG62Len(t.q, t.r, f, g, len);
+        const next_f, const next_g = if (f[4] != 0 or g[4] != 0)
+            .{ updateFG62(t.u, t.v, f, g), updateFG62(t.q, t.r, f, g) }
+        else if (f[3] != 0 or g[3] != 0)
+            .{ updateFG62Len(t.u, t.v, f, g, 4), updateFG62Len(t.q, t.r, f, g, 4) }
+        else if (f[2] != 0 or g[2] != 0)
+            .{ updateFG62Len(t.u, t.v, f, g, 3), updateFG62Len(t.q, t.r, f, g, 3) }
+        else if (f[1] != 0 or g[1] != 0)
+            .{ updateFG62Len(t.u, t.v, f, g, 2), updateFG62Len(t.q, t.r, f, g, 2) }
+        else
+            .{ updateFG62Len(t.u, t.v, f, g, 1), updateFG62Len(t.q, t.r, f, g, 1) };
         const next_d = combine62(t.u, t.v, d, e, modulus);
-        e = combine62(t.q, t.r, d, e, modulus);
-        d = next_d;
         f = next_f;
         g = next_g;
+        if (isZero62(g)) {
+            d = next_d;
+            break;
+        }
+        e = combine62(t.q, t.r, d, e, modulus);
+        d = next_d;
     }
 
     // g is 0 and f is ±gcd(a, modulus); normalize d into [0, modulus).
@@ -293,8 +428,12 @@ pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
 
 test "inverse times the operand is one for the secp256k1 moduli" {
     const moduli = [_]u256{
-        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F,
-        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141,
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F, // secp256k1 P
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141, // secp256k1 N
+        0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47, // BN254 P
+        0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001, // BN254 R
+        0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF, // P-256 P
+        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551, // P-256 N
     };
     var prng = std.Random.DefaultPrng.init(0x6d6f64696e76);
     const random = prng.random();
@@ -310,6 +449,7 @@ test "inverse times the operand is one for the secp256k1 moduli" {
         // Structured operands: powers of two, their neighbours and negations.
         for (0..255) |bit| {
             const power = @as(u256, 1) << @intCast(bit);
+            if (power >= m) continue;
             for ([_]u256{ power, power + 1, power - 1, m - power, m - power - 1, power | 1, (power << 1) -% 1 }) |a| {
                 if (a == 0 or a >= m) continue;
                 const inv = inverse(a, m) orelse return error.TestUnexpectedResult;
@@ -322,8 +462,8 @@ test "inverse times the operand is one for the secp256k1 moduli" {
             var a = random.int(u256) % m;
             if (i % 5 == 1) a >>= @intCast(random.uintLessThan(u16, 250));
             if (i % 5 == 2) a = m - 1 - (a >> 200);
-            if (i % 5 == 3) a = @as(u256, 1) << @intCast(random.uintLessThan(u16, 255));
-            if (i % 5 == 4) a = m - (@as(u256, 1) << @intCast(random.uintLessThan(u16, 255)));
+            if (i % 5 == 3) a = @as(u256, 1) << @intCast(random.uintLessThan(u16, 253));
+            if (i % 5 == 4) a = m - (@as(u256, 1) << @intCast(random.uintLessThan(u16, 253)));
             if (a == 0) a = 1;
             const inv = inverse(a, m) orelse return error.TestUnexpectedResult;
             try std.testing.expect(inv < m);
@@ -333,5 +473,26 @@ test "inverse times the operand is one for the secp256k1 moduli" {
         for ([_]u256{ 1, 2, 3, m - 1, m - 2, (m >> 1) + 1 }) |a| {
             try std.testing.expectEqual(inverse(a, m).?, fermatInverse(a, m));
         }
+
+        // Montgomery multiplication & verifyInverse exactness across boundaries and seeded fuzz.
+        const r_inv = comptime comptimeRInv(m);
+        const edge_vals = [_]u256{ 0, 1, 2, m - 1, m - 2, m >> 1, (m >> 1) + 1, (1 << 128) - 1, (1 << 192) - 1 };
+        for (edge_vals) |a| {
+            if (a >= m) continue;
+            for (edge_vals) |b| {
+                if (b >= m) continue;
+                const got = montMul4(a, b, m);
+                try std.testing.expect(got < m);
+                const expected: u256 = @intCast((@as(u512, a) * b % m) * r_inv % m);
+                try std.testing.expectEqual(expected, got);
+            }
+        }
+        try std.testing.expect(!verifyInverse(0, 1, m));
+        try std.testing.expect(!verifyInverse(1, 0, m));
+        try std.testing.expect(!verifyInverse(m, 1, m));
+        try std.testing.expect(!verifyInverse(1, m, m));
+        try std.testing.expect(verifyInverse(1, 1, m));
+        try std.testing.expect(verifyInverse(m - 1, m - 1, m));
+        try std.testing.expect(!verifyInverse(2, 2, m));
     }
 }

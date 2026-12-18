@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const modinv = @import("secp256k1_modinv.zig");
 const x64 = @import("secp256k1_x64.zig");
+const arm64 = @import("secp256k1_arm64.zig");
 
 pub const P: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
 
@@ -97,6 +98,9 @@ pub inline fn reduce512(value: u512) u256 {
 /// the result is.
 pub inline fn feMul(a: u256, b: u256) u256 {
     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, b);
+    if (comptime arm64.enabled) {
+        if (!@inComptime()) return arm64.feMul(a, b);
+    }
     return reduce512(mulWide(a, b));
 }
 
@@ -132,6 +136,9 @@ noinline fn feMulSmall(a: u256, b: u256) u256 {
 /// once and doubled, so squaring takes ten limb products instead of sixteen.
 pub inline fn feSqr(a: u256) u256 {
     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, a);
+    if (comptime arm64.enabled) {
+        if (!@inComptime()) return arm64.feSqr(a);
+    }
     if (comptime builtin.cpu.arch == .aarch64) {
         // AArch64 LLVM lowers the u384/u512 cross-product shifts ~3.5x slower than u512 multiply.
         return feMul(a, a);
@@ -166,6 +173,9 @@ pub fn feSqrN(a: u256, n: usize) u256 {
         if (!@inComptime() and x64.isAvailable()) {
             return x64.feSqrN(a, n);
         }
+    }
+    if (comptime arm64.enabled) {
+        if (!@inComptime()) return arm64.feSqrN(a, n);
     }
     var result = a;
     for (0..n) |_| result = feSqr(result);
@@ -212,6 +222,9 @@ pub fn feSqrt(a: u256) ?u256 {
         if (!@inComptime() and x64.isAvailable()) {
             return x64.feSqrt(a);
         }
+    }
+    if (comptime arm64.enabled) {
+        if (!@inComptime()) return arm64.feSqrt(a);
     }
     // p ≡ 3 mod 4. Append 00001100 for a^((p+1)/4).
     const x2 = feMul(feSqr(a), a);

@@ -4,6 +4,7 @@ const primitives = @import("voltaire");
 const secp_field = @import("secp256k1_field.zig");
 const secp_scalar = @import("secp256k1_scalar.zig");
 const secp_x64 = @import("secp256k1_x64.zig");
+const secp_arm64 = @import("secp256k1_arm64.zig");
 // Direct use: primitives.Address.Address
 
 /// Public-input secp256k1 arithmetic and ECDSA recovery for EVM consensus
@@ -383,12 +384,12 @@ fn prefetchGeneratorEntries(digits: *const [secp_scalar.wnaf_len]i16, len: usize
 const beta_limbs: [4]u64 = secp_x64.u256ToLimbs(secp_field.beta);
 
 comptime {
-    if (secp_x64.enabled) {
-        if (@sizeOf(TablePoint) != 64) @compileError("TablePoint size must be 64 for x64 asm");
+    if (secp_x64.enabled or secp_arm64.enabled) {
+        if (@sizeOf(TablePoint) != 64) @compileError("TablePoint size must be 64 for asm");
         if (@offsetOf(TablePoint, "x") != 0 or @offsetOf(TablePoint, "y") != 32) {
-            @compileError("TablePoint offsets must match x64 asm layout");
+            @compileError("TablePoint offsets must match asm layout");
         }
-        if (point_table_len != 8) @compileError("point_table_len must be 8 for x64 asm");
+        if (point_table_len != 8) @compileError("point_table_len must be 8 for asm");
     }
 }
 
@@ -437,6 +438,23 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
                 .z = secp_x64.limbsToU256(secp_x64.feMulLimbs(&pt[2], &gz)),
             };
         }
+    } else if (comptime secp_arm64.enabled) {
+        const px_limbs = secp_arm64.u256ToLimbs(point.x);
+        const py_limbs = secp_arm64.u256ToLimbs(point.y);
+        var ptable: [point_table_len][2][4]u64 = undefined;
+        var endo_x: [point_table_len][4]u64 = undefined;
+        var gz: [4]u64 = undefined;
+        if (!secp_arm64.buildOddMultiples(&px_limbs, &py_limbs, &ptable, &endo_x, &gz, &beta_limbs)) {
+            return mulDoubleBase(scalar_g, generator, scalar_p, point);
+        }
+        var pt: [3][4]u64 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } };
+        secp_arm64.ecGlvLoop(&pt, &gz, &ptable, &endo_x, &generator_table, &digits_g[0], &digits_g[1], &digits_p[0], &digits_p[1], len);
+        if ((pt[2][0] | pt[2][1] | pt[2][2] | pt[2][3]) == 0) return JacobianPoint.infinity;
+        return .{
+            .x = secp_arm64.limbsToU256(pt[0]),
+            .y = secp_arm64.limbsToU256(pt[1]),
+            .z = secp_arm64.limbsToU256(secp_arm64.feMulLimbs(&pt[2], &gz)),
+        };
     }
     var table: [point_table_len]TablePoint = undefined;
     var endo_x: [point_table_len]u256 = undefined;

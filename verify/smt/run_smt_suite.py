@@ -6493,7 +6493,7 @@ theorem(
      (<= 0 res)
      (< res P_MOD)
      (= res (mod P P_MOD)))""",
-        sources=src(SECP256K1_FIELD, "feMul", "reduce512"),
+        sources=src(SECP256K1_FIELD, "feMul", "reduce512") + src("lib/voltaire/src/crypto/secp256k1_arm64.zig", "feMulLimbs", "feSqrLimbs"),
     )
 )
 
@@ -9203,6 +9203,161 @@ theorem(
             + src(EVM_ZIG, "isBuiltinPrecompileActive", "isWarmPrecompile")
             + src(PRECOMPILES_ROOT, "isPrecompile", "lastContiguousPrecompile")
         ),
+    )
+)
+
+SECP256K1_ARM64 = "lib/voltaire/src/crypto/secp256k1_arm64.zig"
+SECP256K1_MODINV = "lib/voltaire/src/crypto/secp256k1_modinv.zig"
+
+theorem(
+    Theorem(
+        name="secp256k1_arm64_branchless_field_ops_exact",
+        claim="""For ALL canonical `a, b in [0, p)` (where `p = 2^256 - C`, `C = 0x1000003D1`)
+in `lib/voltaire/src/crypto/secp256k1_arm64.zig`:
+1) `add_x0_x4_mod_p` equals `(a + b) mod p`;
+2) `sub_x0_x4_mod_p` equals `(a - b) mod p`;
+3) `mul_three_halves_x0_mod_p` (`a + half(a) mod p`) satisfies `0 <= res < p` and `(2 * res) mod p == (3 * a) mod p`;
+4) `load_neg_to_buf` computes `(p - a) mod p`.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const a Int)
+(declare-const b Int)
+(define-fun B256 () Int {_U256_MOD})
+(define-fun C () Int {0x1000003D1})
+(define-fun P () Int (- B256 C))
+; add_x0_x4_mod_p
+(define-fun add_raw () Int (+ a b))
+(define-fun add_lo () Int (mod add_raw B256))
+(define-fun add_c () Bool (>= add_raw B256))
+(define-fun add_sh () Int (+ add_lo C))
+(define-fun add_ov () Bool (or add_c (>= add_sh B256)))
+(define-fun add_res () Int (ite add_ov (mod add_sh B256) add_lo))
+; sub_x0_x4_mod_p
+(define-fun sub_borrow () Bool (< a b))
+(define-fun sub_raw () Int (ite sub_borrow (+ (- a b) B256) (- a b)))
+(define-fun sub_res () Int (ite sub_borrow (- sub_raw C) sub_raw))
+; mul_three_halves_x0_mod_p
+(define-fun is_odd () Bool (= (mod a 2) 1))
+(define-fun half_a () Int (div (ite is_odd (+ a P) a) 2))
+(define-fun h_raw () Int (+ a half_a))
+(define-fun h_lo () Int (mod h_raw B256))
+(define-fun h_sh () Int (+ h_lo C))
+(define-fun h_ov () Bool (or (>= h_raw B256) (>= h_sh B256)))
+(define-fun three_halves () Int (ite h_ov (mod h_sh B256) h_lo))
+; load_neg_to_buf
+(define-fun neg_res () Int (ite (= a 0) 0 (- P a)))""",
+        hyps=[
+            ("a, b are canonical field elements", "(and (<= 0 a) (< a P) (<= 0 b) (< b P))"),
+        ],
+        goal="""(and (<= 0 add_res) (< add_res P) (= add_res (mod (+ a b) P))
+     (<= 0 sub_res) (< sub_res P) (= sub_res (mod (+ (- a b) P) P))
+     (<= 0 three_halves) (< three_halves P) (= (mod (* 2 three_halves) P) (mod (* 3 a) P))
+     (<= 0 neg_res) (< neg_res P) (= (mod (+ a neg_res) P) 0))""",
+        sources=src(SECP256K1_ARM64, "buildOddMultiples", "ecGlvLoop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="secp256k1_modinv_cios_verify_exact",
+        claim="""For ANY odd modulus `m in (2^253, 2^256)` in `lib/voltaire/src/crypto/secp256k1_modinv.zig`:
+1) Single CIOS step invariant: if `0 <= T < 2*m`, `0 <= a < m`, `0 <= bi < 2^64`, and `0 <= k < 2^64`
+   with `T + a*bi + k*m = T_next * 2^64`, then `0 <= T_next < 2*m`;
+2) Final conditional subtraction: for any `0 <= T < 2*m`,
+   `fin_red = if T >= 2^256 then (T - 2^256) + (2^256 - m) else if T >= m then T - m else T`
+   satisfies `0 <= fin_red < m` and `T == fin_red + (if T >= m then m else 0)` (exact `T mod m`).""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const m Int)
+(declare-const a Int)
+(declare-const T Int)
+(declare-const bi Int)
+(declare-const k Int)
+(declare-const T_next Int)
+(define-fun B64 () Int {1 << 64})
+(define-fun B253 () Int {1 << 253})
+(define-fun B256 () Int {_U256_MOD})
+(define-fun step_sum () Int (+ (+ T (* a bi)) (* k m)))
+(define-fun T_lo () Int (ite (>= T B256) (- T B256) T))
+(define-fun fin_red () Int
+  (ite (>= T B256) (- (+ T_lo B256) m)
+  (ite (>= T_lo m) (- T_lo m) T_lo)))
+(define-fun fin_q () Int (ite (>= T m) 1 0))""",
+        hyps=[
+            ("m in (2^253, 2^256)", "(and (> m B253) (< m B256))"),
+            ("a canonical", "(and (<= 0 a) (< a m))"),
+            ("0 <= T < 2*m", "(and (<= 0 T) (< T (* 2 m)))"),
+            ("0 <= bi, k < 2^64", "(and (<= 0 bi) (< bi B64) (<= 0 k) (< k B64))"),
+            ("step_sum == T_next * 2^64", "(= step_sum (* T_next B64))"),
+        ],
+        goal="""(and (<= 0 T_next) (< T_next (* 2 m))
+     (<= 0 fin_red) (< fin_red m) (= T (+ fin_red (* fin_q m))))""",
+        sources=src(SECP256K1_MODINV, "montMul4", "verifyInverse"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="secp256k1_modinv_verify_bijection_exact",
+        claim="""For ANY modulus `m > 1`, Montgomery radix `R`, and canonical `t, r_inv, rem_ac in [0, m)`
+satisfying `t * R == rem_ac (mod m)` and `r_inv * R == 1 (mod m)` in
+`lib/voltaire/src/crypto/secp256k1_modinv.zig:verifyInverse`:
+`(t == r_inv) <=> (rem_ac == 1)` over all integers (Z3 QF_NIA).""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(declare-const m Int)
+(declare-const R Int)
+(declare-const t Int)
+(declare-const r_inv Int)
+(declare-const rem_ac Int)
+(declare-const k1 Int)
+(declare-const k2 Int)
+(define-fun q_diff () Int (- (* r_inv (- k1 k2)) (* k2 (- t r_inv))))""",
+        hyps=[
+            ("m > 1", "(> m 1)"),
+            ("t, r_inv, rem_ac in [0, m)", "(and (<= 0 t) (< t m) (<= 0 r_inv) (< r_inv m) (<= 0 rem_ac) (< rem_ac m))"),
+            ("t * R == rem_ac (mod m)", "(= (* t R) (+ rem_ac (* k1 m)))"),
+            ("r_inv * R == 1 (mod m)", "(= (* r_inv R) (+ 1 (* k2 m)))"),
+        ],
+        goal="""(and (= (- t r_inv) (+ (* r_inv (- rem_ac 1)) (* q_diff m)))
+     (=> (= t r_inv) (= rem_ac 1))
+     (=> (= rem_ac 1) (= (- t r_inv) (* q_diff m)))
+     (=> (and (= rem_ac 1) (= q_diff 0)) (= t r_inv))
+     (=> (and (= rem_ac 1) (>= q_diff 1)) false)
+     (=> (and (= rem_ac 1) (<= q_diff (- 1))) false))""",
+        sources=src(SECP256K1_MODINV, "verifyInverse"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="secp256k1_modinv_divsteps6_exact",
+        claim="""For ALL odd 64-bit `f, g` and `limit in {3, 4, 5, 6}` in `lib/voltaire/src/crypto/secp256k1_modinv.zig:divsteps62`:
+1) One Newton step `f_inv = f * (2 - f * f)` satisfies `(f * f_inv) mod 64 == 1`;
+2) The centered multiplier `w = -(g * f_inv) mod 2^limit` satisfies `|w| <= 2^(limit - 1) - 1`;
+3) `(g + w * f) mod 2^limit == 0`, guaranteeing at least `limit` trailing zeros are cancelled
+   while keeping matrix row-norm growth `1 + |w| <= 2^(limit - 1) <= 2^limit`.""",
+        logic="QF_BV",
+        decls="""(declare-const f (_ BitVec 64))
+(declare-const g (_ BitVec 64))
+(declare-const limit (_ BitVec 64))
+(define-fun f_inv () (_ BitVec 64) (bvmul f (bvsub (_ bv2 64) (bvmul f f))))
+(define-fun mask () (_ BitVec 64) (bvsub (bvshl (_ bv1 64) limit) (_ bv1 64)))
+(define-fun half () (_ BitVec 64) (bvshl (_ bv1 64) (bvsub limit (_ bv1 64))))
+(define-fun w_u () (_ BitVec 64) (bvand (bvneg (bvmul g f_inv)) mask))
+(define-fun w () (_ BitVec 64) (ite (bvugt w_u half) (bvsub w_u (bvadd mask (_ bv1 64))) w_u))
+(define-fun abs_w () (_ BitVec 64) (ite (bvslt w (_ bv0 64)) (bvneg w) w))
+(define-fun g_new () (_ BitVec 64) (bvadd g (bvmul w f)))""",
+        hyps=[
+            ("f is odd", "(= ((_ extract 0 0) f) #b1)"),
+            ("g is odd", "(= ((_ extract 0 0) g) #b1)"),
+            ("limit in 3..6", "(and (bvuge limit (_ bv3 64)) (bvule limit (_ bv6 64)))"),
+        ],
+        goal="""(and (= ((_ extract 5 0) (bvmul f f_inv)) (_ bv1 6))
+     (bvult abs_w half)
+     (= (bvand g_new mask) (_ bv0 64))
+     (bvule (bvadd (_ bv1 64) abs_w) half))""",
+        sources=src(SECP256K1_MODINV, "divsteps62"),
     )
 )
 

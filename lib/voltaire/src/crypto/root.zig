@@ -39,6 +39,7 @@ const secp256k1_field = @import("secp256k1_field.zig");
 const secp256k1_scalar = @import("secp256k1_scalar.zig");
 const secp256k1_modinv = @import("secp256k1_modinv.zig");
 const secp256k1_x64 = @import("secp256k1_x64.zig");
+const secp256k1_arm64 = @import("secp256k1_arm64.zig");
 const p256_x64 = @import("p256_x64.zig");
 
 test {
@@ -50,6 +51,7 @@ test {
     _ = secp256k1_scalar;
     _ = secp256k1_modinv;
     _ = secp256k1_x64;
+    _ = secp256k1_arm64;
     _ = ml_dsa;
     _ = ml_kem;
     _ = lean_sphincs;
