@@ -80,25 +80,30 @@ fn forkHandlerRegistered() bool {
     return registered;
 }
 
+/// Ask Darwin pthread for the low address of the calling thread's stack.
+fn queryDarwin() ?usize {
+    const thread = std.c.pthread_self();
+    const top = @intFromPtr(pthread_get_stackaddr_np(thread) orelse return null);
+    const size = pthread_get_stacksize_np(thread);
+    if (size == 0 or size > top) return null;
+    return top - size;
+}
+
 /// Lowest address of the calling thread's stack, or null when it cannot be determined.
 pub fn lowAddress() ?usize {
     if (comptime !supported) return null;
-    if (comptime builtin.os.tag.isDarwin()) {
-        const thread = std.c.pthread_self();
-        const top = @intFromPtr(pthread_get_stackaddr_np(thread) orelse return null);
-        const size = pthread_get_stacksize_np(thread);
-        if (size == 0 or size > top) return null;
-        return top - size;
-    }
-
     if (forkHandlerRegistered()) {
         const generation = fork_generation.load(.monotonic);
         if (cached_low != 0 and cached_generation == generation) return cached_low;
-        const low = queryLinux(std.os.linux.gettid()) orelse return null;
+        const low = if (comptime builtin.os.tag.isDarwin())
+            queryDarwin() orelse return null
+        else
+            queryLinux(std.os.linux.gettid()) orelse return null;
         cached_generation = generation;
         cached_low = low;
         return low;
     }
+    if (comptime builtin.os.tag.isDarwin()) return queryDarwin();
 
     // No fork handler: key the cache by thread id, which a fork changes.
     const tid = std.os.linux.gettid();
@@ -265,7 +270,7 @@ test "the current frame lies above the reported stack low address" {
 }
 
 test "repeated lookups reuse the per-thread entry of the current fork generation" {
-    if (comptime !supported or builtin.os.tag != .linux) return;
+    if (comptime !supported) return;
     const low = lowAddress() orelse return error.TestUnexpectedResult;
     try std.testing.expect(forkHandlerRegistered());
     try std.testing.expectEqual(low, cached_low);
@@ -281,7 +286,7 @@ test "repeated lookups reuse the per-thread entry of the current fork generation
 }
 
 test "a forked child advances the fork generation and looks its stack up again" {
-    if (comptime !supported or builtin.os.tag != .linux) return;
+    if (comptime !supported) return;
     _ = lowAddress() orelse return error.TestUnexpectedResult;
     const generation = fork_generation.load(.monotonic);
 

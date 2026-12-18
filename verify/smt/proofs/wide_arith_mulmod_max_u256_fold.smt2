@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/wide_arith.zig:430 (mulmod)
+;; --- src/core/wide_arith.zig:546 (mulmod)
 ;;   | pub inline fn mulmod(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (modulus <= 1 or a == 0 or b == 0) return 0;
 ;;   |     // Fast path for `modulus == 2^256 - 1` (Uniswap V3 FullMath.mulDiv):
@@ -34,7 +34,7 @@
 ;;   |     if ((wide >> 256) == 0) return rem(@truncate(wide), modulus);
 ;;   |     const mod_limbs = toLimbs(modulus);
 ;;   |     if (mod_limbs[3] != 0) {
-;;   |         return @import("barrett_mulmod.zig").mulmod4Limbs(a, b, wide, modulus);
+;;   |         return @import("barrett_mulmod.zig").mulmod4LimbsPrechecked(wide, modulus, a < modulus and b < modulus);
 ;;   |     }
 ;;   |     var product: [8]u64 = undefined;
 ;;   |     inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));

@@ -128,10 +128,15 @@ pub const EnvMask = packed struct(u16) {
     basefee: bool = false,
     blobbasefee: bool = false,
     slotnum: bool = false,
-    _pad: u2 = 0,
+    returndatasize: bool = false,
+    storage: bool = false,
+
+    /// Bits 0..13 are frame/tx env fields populated by `initEnvFields`; bits 14..15
+    /// track `RETURNDATASIZE` and inline storage opcodes separately.
+    const env_fields_mask: u16 = 0x3FFF;
 
     pub fn any(self: EnvMask) bool {
-        return @as(u16, @bitCast(self)) != 0;
+        return (@as(u16, @bitCast(self)) & env_fields_mask) != 0;
     }
 
     pub fn anyFrame(self: EnvMask) bool {
@@ -151,6 +156,7 @@ pub const EnvMask = packed struct(u16) {
             0x33 => self.caller = true,
             0x34 => self.callvalue = true,
             0x3A => self.gasprice = true,
+            0x3D => self.returndatasize = true,
             0x41 => self.coinbase = true,
             0x42 => self.timestamp = true,
             0x43 => self.number = true,
@@ -160,6 +166,7 @@ pub const EnvMask = packed struct(u16) {
             0x48 => self.basefee = true,
             0x4A => self.blobbasefee = true,
             0x4B => self.slotnum = true,
+            0x54, 0x55, 0x5C, 0x5D => self.storage = true,
             else => {},
         }
     }
@@ -1040,7 +1047,12 @@ pub fn analyzeWithParams(
         if (instr.kind.isHeavy()) out.live_heavy_ops += 1;
         if (instr.kind.isSlowStub()) out.live_slow_ops += 1;
         if (instr.kind == .keccak) out.uses_keccak = true;
-        if (instr.kind == .host or instr.kind == .host_exit) out.uses_host = true;
+        if (instr.kind == .host or instr.kind == .host_exit) {
+            out.uses_host = true;
+            if (instr.op == 0x54 or instr.op == 0x55 or instr.op == 0x5C or instr.op == 0x5D) {
+                out.env_mask.storage = true;
+            }
+        }
         if (instr.kind == .env_address or instr.kind == .env_word or instr.kind == .env_u64) {
             out.env_mask.record(instr.op);
         }
@@ -1907,4 +1919,41 @@ test "JUMPDEST run and bit range helpers match a byte-at-a-time scan" {
             try std.testing.expectEqual(@as(usize, 80), firstSetBit(&bits, @max(from, to), 80));
         }
     }
+}
+
+test "EnvMask tracks returndatasize and storage independently of env_fields any()" {
+    var mask: EnvMask = .{};
+    try std.testing.expect(!mask.any());
+    mask.record(0x3D);
+    try std.testing.expect(mask.returndatasize);
+    try std.testing.expect(!mask.storage);
+    try std.testing.expect(!mask.any());
+    mask.record(0x54);
+    try std.testing.expect(mask.storage);
+    try std.testing.expect(!mask.any());
+    mask.record(0x33);
+    try std.testing.expect(mask.caller);
+    try std.testing.expect(mask.any());
+
+    const allocator = std.testing.allocator;
+    var opts = Options.forFork(.cancun);
+    opts.stateful = true;
+    const kinds = kindTable(opts);
+    // Pure storage + returndatasize contract: SLOAD(0), POP, RETURNDATASIZE, POP, STOP
+    const code = [_]u8{ 0x5F, 0x54, 0x50, 0x3D, 0x50, 0x00 };
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an));
+    try std.testing.expect(an.env_mask.storage);
+    try std.testing.expect(an.env_mask.returndatasize);
+    try std.testing.expect(!an.env_mask.any());
+
+    // Pure arithmetic contract: PUSH1 1, PUSH1 2, ADD, POP, STOP
+    const arith_code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x50, 0x00 };
+    var an_arith: Analysis = .{};
+    defer an_arith.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &arith_code, &kinds, &an_arith));
+    try std.testing.expect(!an_arith.env_mask.storage);
+    try std.testing.expect(!an_arith.env_mask.returndatasize);
+    try std.testing.expect(!an_arith.env_mask.any());
 }

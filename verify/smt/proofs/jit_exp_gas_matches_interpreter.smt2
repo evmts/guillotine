@@ -20,18 +20,12 @@
 ;;   | pub fn exponentBytes(exponent: u256) u32 {
 ;;   |     return (256 - @as(u32, @clz(exponent)) + 7) / 8;
 ;;   | }
-;; --- src/jit/runtime_helpers.zig:227 (exp)
+;; --- src/jit/runtime_helpers.zig:279 (exp)
 ;;   | pub fn exp(ctx: *JitContext, byte_gas: u32) callconv(.c) u32 {
 ;;   |     const base = ctx.stack_ptr[0];
 ;;   |     const exponent = ctx.stack_ptr[1];
 ;;   |     if (!chargeGas(ctx, @as(u128, byte_gas) * exponentBytes(exponent))) return oog;
-;;   |     var result: u256 = 1;
-;;   |     var b = base;
-;;   |     var e = exponent;
-;;   |     while (e != 0) : (e >>= 1) {
-;;   |         if (e & 1 == 1) result *%= b;
-;;   |         b *%= b;
-;;   |     }
+;;   |     const result = expSpecialFast(base, exponent) orelse expBySquaring(base, exponent);
 ;;   |     ctx.stack_ptr += 1;
 ;;   |     ctx.stack_ptr[0] = result;
 ;;   |     return ok;
