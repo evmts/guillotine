@@ -18,38 +18,31 @@
  *       * revm v43 (1c, native)
  *
  * Every config MUST pass 100% exact receipt & total gas parity against the
- * bundle's ground-truth Ethereum receipts.
+ * bundle's ground-truth Ethereum receipts: each row's counters are compared with
+ * the bundle's own totals (lib/five-core.mjs checkParity), and a row that differs
+ * carries no timing.
+ *
+ * Cold: `--warmup` defaults to 1, so every runner times a cold first pass before
+ * its warm passes. Each row names where its Cold number came from (`cold_source`).
+ * With `--warmup 0` a row keeps a Cold number only when the runner itself names a
+ * cold pass; otherwise `cold_ms` is null. Before schema 2 this script defaulted to
+ * `--warmup 0` and printed a warmed replay as Cold.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { SCHEMA_VERSION, normalizeRow, parseArgs } from "./lib/five-core.mjs";
 
 const ROOT = import.meta.dirname;
 const REPO_ROOT = path.resolve(ROOT, "../..");
-const BLOCKS_BIN = path.join(ROOT, "bin");
-const ZIG_BIN_DIR = path.join(REPO_ROOT, "zig-out/bin");
 
-const argv = process.argv.slice(2);
-const opts = {
-  bundles: [],
-  iterations: 3,
-  warmup: 0,
-  core1: null,
-  cores5: null,
-  outFile: path.join(REPO_ROOT, "bench/diversified/results/five-core.json"),
-};
-
-for (let i = 0; i < argv.length; i++) {
-  const a = argv[i];
-  if (a === "--bundle") opts.bundles.push(path.resolve(argv[++i]));
-  else if (a === "--iterations") opts.iterations = Number(argv[++i]);
-  else if (a === "--warmup") opts.warmup = Number(argv[++i]);
-  else if (a === "--core1") opts.core1 = argv[++i];
-  else if (a === "--cores5") opts.cores5 = argv[++i];
-  else if (a === "--out") opts.outFile = path.resolve(argv[++i]);
-  else throw new Error(`Unknown arg: ${a}`);
-}
+const opts = parseArgs(process.argv.slice(2), { outFile: path.join(REPO_ROOT, "bench/diversified/results/five-core.json") });
+opts.bundles = opts.bundles.map((bundle) => path.resolve(bundle));
+opts.outFile = path.resolve(opts.outFile);
+// Receipted binaries often live outside the checkout; these two flags name their directories.
+const ZIG_BIN_DIR = opts.zigBinDir ? path.resolve(opts.zigBinDir) : path.join(REPO_ROOT, "zig-out/bin");
+const BLOCKS_BIN = opts.blocksBinDir ? path.resolve(opts.blocksBinDir) : path.join(ROOT, "bin");
 
 const isLinux = process.platform === "linux";
 
@@ -136,7 +129,7 @@ function buildConfigs() {
   );
   const revm1c = firstExisting(
     path.join(BLOCKS_BIN, "blocks-revm-native"),
-    path.join(ROOT, "runners/revm/target/release/blocks-revm"),
+    !opts.blocksBinDir && path.join(ROOT, "runners/revm/target/release/blocks-revm"),
   );
 
   const list = [];
@@ -279,7 +272,7 @@ function buildConfigs() {
   return list;
 }
 
-function runConfig(cfg, bundlePath, tmpDir) {
+function runConfig(cfg, bundlePath, bundleMeta, tmpDir) {
   const outJson = path.join(tmpDir, `${cfg.id}.json`);
   const runnerArgs = [
     "--bundle", bundlePath,
@@ -310,34 +303,11 @@ function runConfig(cfg, bundlePath, tmpDir) {
     };
   }
   const raw = JSON.parse(fs.readFileSync(outJson, "utf8"));
-  const cold_ms = raw.cold_total_ms ?? raw.cold_ms;
-  const warm_ms = raw.warm_median_ms ?? raw.warm_ms;
-  const warm_mgas = raw.warm_mgas_per_sec ?? raw.mgas_per_sec;
-  const total_gas = raw.total_gas_used ?? raw.actual_gas_total;
-  const cold_mgas = cold_ms > 0 && total_gas > 0 ? +((total_gas / 1e6) / (cold_ms / 1000)).toFixed(1) : null;
-  const verified = raw.verified_txs ?? raw.exact_matches;
-  const total_txs = raw.total_txs ?? raw.transactions;
-  return {
-    id: cfg.id,
-    label: cfg.label,
-    family: cfg.family,
-    cores: cfg.cores,
-    keccak_cache: cfg.keccak_cache,
-    status: "ok",
-    cold_ms: Number(cold_ms?.toFixed ? cold_ms.toFixed(2) : cold_ms),
-    warm_ms: Number(warm_ms?.toFixed ? warm_ms.toFixed(2) : warm_ms),
-    cold_mgas,
-    warm_mgas: Number(warm_mgas?.toFixed ? warm_mgas.toFixed(1) : warm_mgas),
-    txs_per_sec: Math.round(raw.warm_tx_per_sec ?? raw.txs_per_sec ?? 0),
-    verified_txs: verified,
-    total_txs,
-    total_gas,
-    parity_ok: verified === total_txs && total_txs > 0,
-    wall_sec: wallSec,
-  };
+  return normalizeRow(cfg, raw, bundleMeta, opts, wallSec);
 }
 
 const configs = buildConfigs();
+if (!configs.length) throw new Error("No replay binaries found");
 console.error(`=== 5-Core Async JIT & Best-Effort Block Replay (${configs.length} configs × ${opts.bundles.length} bundles) ===`);
 
 const bundleResults = [];
@@ -350,10 +320,12 @@ for (const bundlePath of opts.bundles) {
   const rows = [];
   try {
     for (const cfg of configs) {
-      const r = runConfig(cfg, bundlePath, tmpDir);
+      const r = runConfig(cfg, bundlePath, bMeta, tmpDir);
       rows.push(r);
       if (r.status === "ok") {
-        console.error(`  [${cfg.cores}c] ${cfg.id.padEnd(32)} warm=${r.warm_mgas} MGas/s (${r.warm_ms}ms) cold=${r.cold_mgas} MGas/s (${r.cold_ms}ms) parity=${r.verified_txs}/${r.total_txs}`);
+        const cold = r.cold_ms === null ? `cold=n/a (${r.cold_unavailable_reason || "no measurable timing"})` : `cold=${r.cold_mgas ?? "n/a"} MGas/s (${r.cold_ms}ms, ${r.cold_source})`;
+        const warm = r.warm_ms === null ? "warm=n/a" : `warm=${r.warm_mgas ?? "n/a"} MGas/s (${r.warm_ms}ms)`;
+        console.error(`  [${cfg.cores}c] ${cfg.id.padEnd(32)} ${warm} ${cold} parity=${r.verified_txs}/${r.expected_txs} gas=${r.total_gas}/${r.expected_gas}`);
       } else {
         console.error(`  [${cfg.cores}c] ${cfg.id.padEnd(32)} FAILED: ${r.reason}`);
       }
@@ -365,8 +337,8 @@ for (const bundlePath of opts.bundles) {
   const evm2_5c = rows.find((r) => r.id === "evm2-llvm-jit-5c-kc" && r.status === "ok");
   for (const r of rows) {
     if (r.status !== "ok") continue;
-    if (revmRow?.warm_mgas) r.vs_revm_warm = +(r.warm_mgas / revmRow.warm_mgas).toFixed(2);
-    if (evm2_5c?.warm_mgas) r.vs_evm2_5c_warm = +(r.warm_mgas / evm2_5c.warm_mgas).toFixed(2);
+    if (revmRow?.warm_mgas && r.warm_mgas) r.vs_revm_warm = +(r.warm_mgas / revmRow.warm_mgas).toFixed(2);
+    if (evm2_5c?.warm_mgas && r.warm_mgas) r.vs_evm2_5c_warm = +(r.warm_mgas / evm2_5c.warm_mgas).toFixed(2);
   }
   bundleResults.push({
     bundle_name: name,
@@ -381,7 +353,7 @@ for (const bundlePath of opts.bundles) {
 }
 
 const out = {
-  schema_version: 1,
+  schema_version: SCHEMA_VERSION,
   generated_at: new Date().toISOString(),
   host: {
     hostname: os.hostname(),
@@ -391,9 +363,17 @@ const out = {
     pin_5c: opts.cores5,
   },
   iterations: opts.iterations,
+  warmup: opts.warmup,
+  cold_contract: "cold_ms is the time of a replay that started with empty caches, named by cold_source; null when no such replay was timed",
   bundles: bundleResults,
 };
 
 fs.mkdirSync(path.dirname(opts.outFile), { recursive: true });
 fs.writeFileSync(opts.outFile, JSON.stringify(out, null, 2) + "\n");
 console.error(`\nWrote 5-core results -> ${opts.outFile}`);
+// A row that failed to run or to match the corpus fails the whole run, after the evidence is written.
+const bad = bundleResults.flatMap((bundle) => bundle.configs.filter((row) => row.status !== "ok").map((row) => `${bundle.bundle_name}/${row.id}: ${row.status}`));
+if (bad.length > 0) {
+  console.error(`5-core: ${bad.length} row(s) not ok: ${bad.join(", ")}`);
+  process.exitCode = 1;
+}

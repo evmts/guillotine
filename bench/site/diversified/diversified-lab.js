@@ -111,14 +111,19 @@
     `).join("");
   }
 
+  // A row has a Cold number only when a cold pass was timed (bench/blocks/lib/five-core.mjs).
+  function coldText(row) {
+    return row.cold_mgas ? `${row.cold_mgas} MGas/s cold` : "no cold pass timed";
+  }
+
   function renderFiveCore(div) {
     const el = document.getElementById("div-five-core-panel");
     const fc = div.five_core;
     if (!el || !fc || !Array.isArray(fc.bundles) || fc.bundles.length === 0) return;
 
     const first = fc.bundles[0];
-    const okRows = (first.configs || []).filter((c) => c.status === "ok");
-    const bestG5c = okRows.filter((c) => c.family === "guillotine" && c.cores === 5).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
+    const okRows = (first.configs || []).filter((c) => c.status === "ok" && c.warm_mgas > 0 && c.warm_ms > 0);
+    const bestG5c = okRows.filter((c) => c.family === "guillotine" && c.cores === 5 && c.keccak_cache).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
     const bestG5cNoKc = okRows.filter((c) => c.family === "guillotine" && c.cores === 5 && !c.keccak_cache).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
     const bestG1c = okRows.filter((c) => c.family === "guillotine" && c.cores === 1).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
     const evm25c = okRows.find((c) => c.id === "evm2-llvm-jit-5c-kc");
@@ -134,10 +139,10 @@
           <span class="mono div-muted" style="font-size:11.5px;">${esc(fc.host?.cpu || "Bare-Metal x86-64")} · Pinned 1c=<code>${esc(fc.host?.pin_1c || "")}</code>, 5c=<code>${esc(fc.host?.pin_5c || "")}</code></span>
         </div>
         <div class="div-kpi-row" style="margin:10px 0 14px;">
-          <div class="div-kpi-box"><span>Guillotine Best 5c (KC ON)</span><strong class="div-win">${bestG5c ? fmtInt(Math.round(bestG5c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5c ? `${bestG5c.cold_mgas} MGas/s cold · ${bestG5c.vs_revm_warm || "—"}× revm` : ""}</small></div>
-          <div class="div-kpi-box"><span>Guillotine Best 5c (KC OFF)</span><strong>${bestG5cNoKc ? fmtInt(Math.round(bestG5cNoKc.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5cNoKc ? `${bestG5cNoKc.cold_mgas} MGas/s cold · pure uncached Keccak` : ""}</small></div>
-          <div class="div-kpi-box"><span>Guillotine Best 1c</span><strong>${bestG1c ? fmtInt(Math.round(bestG1c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG1c ? `${bestG1c.cold_mgas} MGas/s cold · single core` : ""}</small></div>
-          <div class="div-kpi-box"><span>evm2 LLVM 23 JIT (5c, KC ON)</span><strong>${evm25c ? fmtInt(Math.round(evm25c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${evm25c ? `${evm25c.cold_mgas} MGas/s cold · PGO + 4 LLVM workers` : ""}</small></div>
+          <div class="div-kpi-box"><span>Guillotine Best 5c (KC ON)</span><strong class="div-win">${bestG5c ? fmtInt(Math.round(bestG5c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5c ? `${coldText(bestG5c)} · ${bestG5c.vs_revm_warm || "—"}× revm` : ""}</small></div>
+          <div class="div-kpi-box"><span>Guillotine Best 5c (KC OFF)</span><strong>${bestG5cNoKc ? fmtInt(Math.round(bestG5cNoKc.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5cNoKc ? `${coldText(bestG5cNoKc)} · pure uncached Keccak` : ""}</small></div>
+          <div class="div-kpi-box"><span>Guillotine Best 1c</span><strong>${bestG1c ? fmtInt(Math.round(bestG1c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG1c ? `${coldText(bestG1c)} · single core` : ""}</small></div>
+          <div class="div-kpi-box"><span>evm2 LLVM 23 JIT (5c, KC ON)</span><strong>${evm25c ? fmtInt(Math.round(evm25c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${evm25c ? `${coldText(evm25c)} · PGO + 4 LLVM workers` : ""}</small></div>
           <div class="div-kpi-box"><span>revm v43 (1c Baseline)</span><strong>${revm1c ? fmtInt(Math.round(revm1c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${revm1c ? `${revm1c.warm_ms} ms warm · 100% receipt parity` : ""}</small></div>
         </div>
         ${fc.bundles.map((b) => `
@@ -172,10 +177,10 @@
                       <td class="div-desc-cell"><strong>${esc(c.label)}</strong></td>
                       <td>${c.cores}c</td>
                       <td>${c.keccak_cache ? '<span class="div-chip">KC ON</span>' : '<span class="div-muted">OFF</span>'}</td>
-                      <td><strong>${fmtInt(Math.round(c.warm_mgas))}</strong></td>
-                      <td>${c.warm_ms?.toFixed ? c.warm_ms.toFixed(1) : c.warm_ms} ms</td>
+                      <td><strong>${c.warm_mgas ? fmtInt(Math.round(c.warm_mgas)) : "—"}</strong></td>
+                      <td>${c.warm_ms?.toFixed ? c.warm_ms.toFixed(1) + " ms" : "—"}</td>
                       <td>${c.cold_mgas ? fmtInt(Math.round(c.cold_mgas)) : "—"}</td>
-                      <td>${c.cold_ms?.toFixed ? c.cold_ms.toFixed(1) : c.cold_ms} ms</td>
+                      <td>${c.cold_ms?.toFixed ? c.cold_ms.toFixed(1) + " ms" : "—"}</td>
                       <td>${fmtRatio(c.vs_revm_warm)}</td>
                       <td>${fmtRatio(c.vs_evm2_5c_warm)}</td>
                       <td><span class="${c.parity_ok ? "div-badge-ok-sm" : "div-loss"}">${fmtInt(c.verified_txs)}/${fmtInt(c.total_txs)}</span></td>

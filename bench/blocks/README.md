@@ -97,6 +97,20 @@ $ ./zig-out/bin/guillotine-bench-tier3 --iterations 15
 
 A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.
 
+## What `Cold run` means, and when there is none
+
+`Cold run` and `RealWarm` describe one replay that started with a fresh VM and empty caches. The runner names that replay in `--json` as `cold_source`:
+
+| `cold_source` | When | `cold_ms`, `realistic_warm_ms` |
+| --- | --- | --- |
+| `warmup_pass` | `--warmup 1` or more (the default is 1) | the first warmup pass |
+| `first_timed_pass` | `--warmup 0`, one thread | the first timed replay; it is left out of the warm statistics unless it is the only timed replay (`warm_includes_cold_pass`) |
+| `unavailable` | `--warmup 0` with `--threads` above 1 | `null`: the workers are prewarmed before the first timed replay, so no replay of the process started cold |
+
+The JSON also carries `warmup`, `iterations` and `warm_passes`. Before this contract, `--warmup 0` reported the last timed replay, fully warmed, as `Cold run` and `RealWarm`.
+
+`bench-5core.mjs` passes `--warmup 1` by default and writes `cold_source` on every row. A row keeps `cold_ms` only when a cold pass was timed; with `--warmup 0`, a runner that names no cold pass (evm2, revm) gets `cold_ms: null`. Each row's transaction, status, gas and total-gas counters are compared with the bundle's own totals, and a row that differs has status `parity_failed` and no timing. Result files written before `schema_version` 2 have no such evidence: `segregateLegacy` in `lib/five-core.mjs` moves their Cold numbers to `legacy_cold_ms` and the site builder applies it. Tests: `node --test bench/blocks/five-core.test.mjs`.
+
 ## Stream replay over several bundles
 
 Pass `--bundle` more than once to replay a long contiguous range as one cold pass while holding one bundle in memory:
