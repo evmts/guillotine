@@ -26,6 +26,7 @@ export function SegmentedControl({
             key={opt.value}
             type="button"
             className={opt.value === value ? "ui-seg-btn active" : "ui-seg-btn"}
+            aria-pressed={opt.value === value}
             title={opt.tooltip}
             data-tip={opt.tooltip}
             onClick={() => onChange(opt.value)}
@@ -58,6 +59,7 @@ export function PillFilter({
             key={opt.value}
             type="button"
             className={opt.value === value ? "ui-filter-pill active" : "ui-filter-pill"}
+            aria-pressed={opt.value === value}
             title={opt.tooltip}
             data-tip={opt.tooltip}
             onClick={() => onChange(opt.value)}
