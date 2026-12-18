@@ -19,6 +19,8 @@ const baseline_mod = @import("baseline_interpreter.zig");
 const GasConstants = @import("voltaire").GasConstants;
 const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
+const handlers_memory = @import("../instructions/handlers_memory.zig");
+const primitives = @import("voltaire");
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
 /// When `single_block` is true, it runs blocks on their first visit and yields to
@@ -997,6 +999,108 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
+        fn opExtcodesize(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x3B, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x3B, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "cachedCode") and
+                !@hasDecl(FrameType.config.DatabaseType, "evmc_get_code_size"))
+            {
+                const addr = primitives.Address.fromU256(handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                if (ctx.frame.getDatabase().cachedCode(addr.bytes)) |hit| {
+                    const access_cost = ctx.evm.access_address(addr) catch {
+                        @branchHint(.cold);
+                        flush(ctx, sp, gas, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                        return .allocation_error;
+                    };
+                    const surcharge: u64 = if (comptime fork_gas.hasAccessLists(hardfork))
+                        access_cost -| op_table[0x3B].gas
+                    else
+                        0;
+                    const gas_after = if (surcharge == 0)
+                        gas
+                    else
+                        verified_ops.chargeGasChecked(Gas, gas, surcharge) orelse {
+                            @branchHint(.cold);
+                            return @call(
+                                handler_abi.tail_mod,
+                                outlined(exitOog),
+                                .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
+                            );
+                        };
+                    return nextLimbs(ctx, pc + 1, sp, gas_after, hit.bytes.len, 0, 0, 0);
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opExtcodehash(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x3F, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x3F, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "cachedCode") and
+                !@hasDecl(FrameType.config.DatabaseType, "evmc_get_code_hash"))
+            {
+                const addr = primitives.Address.fromU256(handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                if (ctx.frame.getDatabase().cachedCode(addr.bytes)) |hit| {
+                    if (hit.bytes.len != 0) {
+                        const access_cost = ctx.evm.access_address(addr) catch {
+                            @branchHint(.cold);
+                            flush(ctx, sp, gas, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                            return .allocation_error;
+                        };
+                        const surcharge: u64 = if (comptime fork_gas.hasAccessLists(hardfork))
+                            access_cost -| op_table[0x3F].gas
+                        else
+                            0;
+                        const gas_after = if (surcharge == 0)
+                            gas
+                        else
+                            verified_ops.chargeGasChecked(Gas, gas, surcharge) orelse {
+                                @branchHint(.cold);
+                                return @call(
+                                    handler_abi.tail_mod,
+                                    outlined(exitOog),
+                                    .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
+                                );
+                            };
+                        return next(ctx, pc + 1, sp, gas_after, std.mem.readInt(u256, &hit.hash, .big));
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
         fn opReturndatasize(
             ctx: *Context,
             pc: [*]const u8,
@@ -1321,6 +1425,25 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
         }
 
+        fn opMloadGrow(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (Baseline.mloadInline(ctx.frame, &gas, tos)) |val| {
+                return next(ctx, pc + 1, sp, gas, val);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
         fn opMload(
             ctx: *Context,
             pc: [*]const u8,
@@ -1360,7 +1483,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     );
                 }
             }
-            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, outlined(&opMloadGrow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
         fn opMstoreGrow(
@@ -1686,7 +1809,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 } else false;
                 if (!updated_fast) {
                     if (comptime has_warm_slots and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
-                        final_slot_ptr = db.set_storage_hashed_ptr(addr.bytes, slot, hash, value) catch |err| {
+                        final_slot_ptr = (if (read_entry.slot_ptr == null and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
+                            db.set_absent_storage_hashed_ptr(addr.bytes, slot, hash, value)
+                        else
+                            db.set_storage_hashed_ptr(addr.bytes, slot, hash, value)) catch |err| {
                             flush(ctx, new_sp, gas_after, new_sp[0]);
                             return if (err == error.WriteProtection) .write_protection else .allocation_error;
                         };
@@ -2254,9 +2380,38 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
-            if (sp[2] == 0) {
+            const len_word = sp[2];
+            if (len_word == 0) {
                 const new_sp = sp + 3;
                 return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const sl = handler_abi.toLimbs(Word, sp[1]);
+                const ll = handler_abi.toLimbs(Word, len_word);
+                if ((t1 | t2 | t3 | (t0 >> 32) | sl[1] | sl[2] | sl[3] | (sl[0] >> 32) | ll[1] | ll[2] | ll[3]) == 0 and
+                    ll[0] <= handlers_memory.small_copy_max)
+                {
+                    const mem_len: u64 = ctx.frame.memory.flat.len;
+                    const l: usize = @intCast(ll[0]);
+                    if (t0 + ll[0] <= mem_len and sl[0] + ll[0] <= mem_len) {
+                        @branchHint(.likely);
+                        const copy_gas: u64 = ((ll[0] + 31) >> 5) * 3;
+                        const gas_after = verified_ops.chargeGasChecked(Gas, gas, copy_gas) orelse {
+                            @branchHint(.cold);
+                            return @call(
+                                handler_abi.tail_mod,
+                                outlined(exitOog),
+                                .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
+                            );
+                        };
+                        const data = ctx.frame.memory.flat.data;
+                        const d: usize = @intCast(t0);
+                        const s_off: usize = @intCast(sl[0]);
+                        if (d != s_off) handlers_memory.copySmall(data + d, data + s_off, l);
+                        const new_sp = sp + 3;
+                        return next(ctx, pc + 1, new_sp, gas_after, new_sp[0]);
+                    }
+                }
             }
             return @call(handler_abi.tail_mod, outlined(&opMcopySlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
@@ -2746,8 +2901,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     0x38 => &opCodesize,
                     0x39 => &opCodecopy,
                     0x3A => &opGasprice,
+                    0x3B => &opExtcodesize,
                     0x3D => &opReturndatasize,
                     0x3E => &opReturndatacopy,
+                    0x3F => &opExtcodehash,
                     0x41 => &opCoinbase,
                     0x42 => &opTimestamp,
                     0x43 => &opNumber,
@@ -2839,7 +2996,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
 test "TcoTier0 exact 1024 stack boundary, underflow, invalid jump, and OOG match Tier 1" {
     const allocator = std.testing.allocator;
     const testing = std.testing;
-    const primitives = @import("voltaire");
     const Database = @import("../storage/database.zig").Database;
     const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
     const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
@@ -2928,7 +3084,6 @@ test "TcoTier0 exact 1024 stack boundary, underflow, invalid jump, and OOG match
 test "Tier 0 call admission and block continuation match Tier 1 on every call" {
     const allocator = std.testing.allocator;
     const testing = std.testing;
-    const primitives = @import("voltaire");
     const Database = @import("../storage/database.zig").Database;
     const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
     const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
@@ -3014,4 +3169,98 @@ test "Tier 0 call admission and block continuation match Tier 1 on every call" {
     // No block is published while the code's first calls stay in pure Tier 0.
     try testing.expect(published_at != null);
     try testing.expect(published_at.? >= 1 + @as(usize, admit));
+}
+
+test "TcoTier0 fast paths: cold inline JUMPDEST cache, expanding MLOAD, <=64B MCOPY, cold SSTORE, EXTCODESIZE/HASH" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
+
+    const T0Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = true, .enable_fusion = true });
+    const T1Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = false });
+
+    const caller = primitives.Address.fromU256(0x1010);
+    const main_addr = primitives.Address.fromU256(0x2020);
+    const target_addr = primitives.Address.fromU256(0x3030);
+    const empty_addr = primitives.Address.fromU256(0x4040);
+
+    const target_code = [_]u8{ 0x60, 0x2a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    // Exercises:
+    // 1. Expanding MLOAD at 0x60 (grows memory inside inline capacity, reads 0)
+    // 2. MSTORE(0, 0x11223344) + overlapping MCOPY(16, 0, 48) + MLOAD(16)
+    // 3. Cold SSTORE(5, 0xbeef) via set_absent_storage_hashed_ptr + SLOAD(5)
+    // 4. EXTCODESIZE(target) + EXTCODEHASH(target) + EXTCODESIZE(empty) + EXTCODEHASH(empty)
+    // 5. Cold <=8-JUMPDEST inline cache across 3 repeats of a small loop (no bitmap spill!)
+    const main_code = [_]u8{
+        0x60, 0x60, 0x51, // MLOAD(0x60) -> expands to 0x80, reads 0
+        0x63, 0x11, 0x22, 0x33, 0x44, 0x5f, 0x52, // MSTORE(0, 0x11223344)
+        0x60, 0x30, 0x5f, 0x60, 0x10, 0x5e, // MCOPY(16, 0, 48)
+        0x60, 0x10, 0x51, 0x01, // + MLOAD(16)
+        0x61, 0xbe, 0xef, 0x60, 0x05, 0x55, // SSTORE(5, 0xbeef)
+        0x60, 0x05, 0x54, 0x01, // + SLOAD(5)
+        0x61, 0x30, 0x30, 0x3b, 0x01, // + EXTCODESIZE(0x3030) (cached contract)
+        0x61, 0x30, 0x30, 0x3f, 0x18, // ^ EXTCODEHASH(0x3030)
+        0x61, 0x40, 0x40, 0x3b, 0x01, // + EXTCODESIZE(0x4040) (existing EOA, empty code)
+        0x61, 0x40, 0x40, 0x3f, 0x18, // ^ EXTCODEHASH(0x4040)
+        0x61, 0x50, 0x50, 0x3b, 0x01, // + EXTCODESIZE(0x5050) (nonexistent account)
+        0x61, 0x50, 0x50, 0x3f, 0x18, // ^ EXTCODEHASH(0x5050)
+        // Loop 3 times hitting 1 JUMPDEST (cold inline_jd cache)
+        0x60, 0x03, // counter = 3
+        0x5b, // pc=62 (0x3e) JUMPDEST
+        0x60, 0x01, 0x90, 0x03, // counter -= 1
+        0x90, 0x60, 0x07, 0x01, 0x90, // acc += 7
+        0x80, 0x60, 0x3e, 0x57, // if counter != 0 goto pc=62
+        0x50, // pop counter
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // RETURN(0, 32)
+    };
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 10,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 500_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var db0 = Database.init(allocator);
+    defer db0.deinit();
+    var db1 = Database.init(allocator);
+    defer db1.deinit();
+    for ([_]*Database{ &db0, &db1 }) |db| {
+        const mh = try db.set_code(&main_code);
+        const th = try db.set_code(&target_code);
+        try db.set_account(main_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
+        try db.set_account(target_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = th, .storage_root = @splat(0) });
+        try db.set_account(empty_addr.bytes, .{ .balance = 1, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+        try db.set_account(caller.bytes, .{ .balance = 1_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+        db.rememberCode(target_addr.bytes, th, &target_code);
+    }
+
+    var vm0 = try T0Evm.init(allocator, &db0, block_info, tx_ctx, 0, caller);
+    defer vm0.deinit();
+    var vm1 = try T1Evm.init(allocator, &db1, block_info, tx_ctx, 0, caller);
+    defer vm1.deinit();
+
+    for (0..3) |_| {
+        var r0 = vm0.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer r0.deinit(allocator);
+        var r1 = vm1.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer r1.deinit(allocator);
+        try testing.expect(r1.success);
+        try testing.expectEqual(r1.success, r0.success);
+        try testing.expectEqual(r1.gas_left, r0.gas_left);
+        try testing.expectEqualSlices(u8, r1.output, r0.output);
+        try testing.expectEqual(try db1.get_storage(main_addr.bytes, 5), try db0.get_storage(main_addr.bytes, 5));
+    }
 }

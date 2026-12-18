@@ -11,6 +11,7 @@
 //! `Blocks.tier0_admit_calls` times, execution moves into `BlockSchedule`
 //! (`executeWithSchedule`), which publishes hot blocks into Tier 1.
 const std = @import("std");
+const builtin = @import("builtin");
 const invariant = @import("../internal/invariant.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const Opcode = opcode_data.Opcode;
@@ -67,6 +68,7 @@ pub const JumpDests = struct {
     }
 
     const Window = @Vector(32, u8);
+    const HalfWindow = @Vector(16, u8);
     const cover_first: Window = table: {
         var first: [32]u8 = undefined;
         for (&first, 0..) |*byte, j| byte.* = 0x5F + (32 - j);
@@ -77,6 +79,14 @@ pub const JumpDests = struct {
         for (&span, 0..) |*byte, j| byte.* = j;
         break :table span;
     };
+    const cover_first_arr: [32]u8 = cover_first;
+    const cover_span_arr: [32]u8 = cover_span;
+    const cover_first_lo: HalfWindow = cover_first_arr[0..16].*;
+    const cover_first_hi: HalfWindow = cover_first_arr[16..32].*;
+    const cover_span_lo: HalfWindow = cover_span_arr[0..16].*;
+    const cover_span_hi: HalfWindow = cover_span_arr[16..32].*;
+    const lane_id_lo: HalfWindow = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const lane_id_hi: HalfWindow = .{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
 
     /// Returns 0 when `pc` provably starts an instruction; otherwise returns the
     /// distance (>= 1) to the rightmost PUSH byte before `pc` that covers `pc`.
@@ -84,6 +94,19 @@ pub const JumpDests = struct {
     /// instruction, because that same PUSH byte covers every one of them.
     inline fn coverBackstep(code: []const u8, pc: usize) usize {
         if (pc >= 32) {
+            if (comptime builtin.cpu.arch == .aarch64) {
+                // On AArch64 NEON, bitcasting @Vector(32, bool) -> u32 lowers to two
+                // addv/zip/ext/fmov sequences (~16 insns). Masking 1-based lane IDs
+                // and reducing with umax + umaxv finds the rightmost covering byte
+                // directly in ~7 NEON instructions and a single FP->GPR transfer.
+                const w_lo: HalfWindow = code[pc - 32 ..][0..16].*;
+                const w_hi: HalfWindow = code[pc - 16 ..][0..16].*;
+                const zero: HalfWindow = @splat(0);
+                const m_lo = @select(u8, (w_lo -% cover_first_lo) <= cover_span_lo, lane_id_lo, zero);
+                const m_hi = @select(u8, (w_hi -% cover_first_hi) <= cover_span_hi, lane_id_hi, zero);
+                const max_id: u8 = @reduce(.Max, @max(m_lo, m_hi));
+                return if (max_id == 0) 0 else 33 - @as(usize, max_id);
+            }
             const window: Window = code[pc - 32 ..][0..32].*;
             const cover_mask: u32 = @bitCast((window -% cover_first) <= cover_span);
             if (cover_mask == 0) return 0;
@@ -357,6 +380,21 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const start: usize = @intCast(offset);
             @memcpy(buf[0 .. cd.len - start], cd[start..]);
             return memory_mod.loadWordBigEndian(&buf);
+        }
+
+        pub inline fn mloadInline(frame: *FrameType, gas: *Gas, offset: Word) ?Word {
+            if (frame.memory.word_in_bounds(offset)) {
+                @branchHint(.likely);
+                return memory_mod.loadWordBigEndian(frame.memory.word_ptr_unchecked(offset));
+            }
+            if (!verified_ops.checkMemoryBoundsFast(offset, 32, memory_limit)) return null;
+            const off_usize: usize = @truncate(offset);
+            const end = off_usize + 32;
+            const cost = frame.memory.get_expansion_cost(end);
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, cost) orelse return null;
+            if (!frame.memory.growWithinCapacityZeroed(end)) return null;
+            gas.* = gas_after;
+            return memory_mod.loadWordBigEndian(frame.memory.word_ptr_unchecked(offset));
         }
 
         pub inline fn mstoreInline(frame: *FrameType, gas: *Gas, offset: Word, value: Word) bool {
@@ -962,5 +1000,46 @@ test "JumpDests: agrees with a full decode on generated code, in any query order
             try testing.expectEqual(expected[target], set.contains(&code, target));
         }
         try testing.expect(set.scanned <= code.len + 32);
+    }
+}
+
+test "JumpDests: coverBackstep matches scalar reference across all 32 lanes and seeded windows" {
+    const scalarBackstep = struct {
+        fn run(code: []const u8, pc: usize) usize {
+            var d: usize = 1;
+            const limit = @min(pc, 32);
+            while (d <= limit) : (d += 1) {
+                const b = code[pc - d];
+                if (b >= 0x5F + d and b <= 0x7F) return d;
+            }
+            return 0;
+        }
+    }.run;
+
+    var buf: [64]u8 = @splat(0x00);
+    // Single covering PUSH at every distance 1..32, plus boundary bytes 0x5F+d-1 and 0x80.
+    for (1..33) |d| {
+        @memset(&buf, 0x00);
+        buf[40 - d] = @intCast(0x5F + d);
+        try testing.expectEqual(d, JumpDests.coverBackstep(&buf, 40));
+        buf[40 - d] = 0x7F;
+        try testing.expectEqual(d, JumpDests.coverBackstep(&buf, 40));
+        buf[40 - d] = @intCast(0x5F + d - 1);
+        try testing.expectEqual(@as(usize, 0), JumpDests.coverBackstep(&buf, 40));
+        buf[40 - d] = 0x80;
+        try testing.expectEqual(@as(usize, 0), JumpDests.coverBackstep(&buf, 40));
+    }
+    // Multiple covering PUSH bytes: rightmost (smallest distance) must win.
+    @memset(&buf, 0x7F);
+    try testing.expectEqual(@as(usize, 1), JumpDests.coverBackstep(&buf, 40));
+    buf[39] = 0x00;
+    try testing.expectEqual(@as(usize, 2), JumpDests.coverBackstep(&buf, 40));
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0be_0032);
+    const rng = prng.random();
+    for (0..1000) |_| {
+        for (&buf) |*b| b.* = if (rng.boolean()) rng.intRangeAtMost(u8, 0x5E, 0x81) else rng.int(u8);
+        try testing.expectEqual(scalarBackstep(&buf, 40), JumpDests.coverBackstep(&buf, 40));
+        try testing.expectEqual(scalarBackstep(&buf, 17), JumpDests.coverBackstep(&buf, 17));
     }
 }

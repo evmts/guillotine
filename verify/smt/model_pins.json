@@ -142,6 +142,7 @@
   "src/evmc_host_db.zig::flushToHost": "4d8839b7fe8c8b05",
   "src/evmc_host_db.zig::reset": "ee406fe050e7de5a",
   "src/evmc_host_db.zig::u256ToBytes32": "953d96bd9876ab71",
+  "src/frame/baseline_interpreter.zig::coverBackstep": "8745022ba54c40ce",
   "src/frame/block_schedule.zig::insertAssumeCapacity": "6cc8da699f25e765",
   "src/frame/block_schedule.zig::reserveBucket": "f81e8edb36cf791f",
   "src/frame/call_result.zig::alignForwardChecked": "92d42561c7e53c3d",

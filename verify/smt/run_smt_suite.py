@@ -9431,6 +9431,52 @@ and reduces to `numerator >> ctz(d)` / `numerator & (d - 1)`.""",
     )
 )
 
+BASELINE_INTERP = "src/frame/baseline_interpreter.zig"
+
+
+def _cover_backstep_decls() -> str:
+    lines = ["(declare-const win (_ BitVec 256))"]
+    # Byte j (0..31) is code[pc - 32 + j] at distance d = 32 - j.
+    for j in range(32):
+        lo = j * 8
+        hi = lo + 7
+        first = 0x5F + (32 - j)
+        lines.append(f"(define-fun b{j} () (_ BitVec 8) ((_ extract {hi} {lo}) win))")
+        lines.append(f"(define-fun cov_simd{j} () Bool (bvule (bvsub b{j} (_ bv{first} 8)) (_ bv{j} 8)))")
+        lines.append(f"(define-fun cov_ref{j} () Bool (and (bvuge b{j} (_ bv{first} 8)) (bvule b{j} (_ bv127 8))))")
+        lines.append(f"(define-fun id{j} () (_ BitVec 8) (ite cov_simd{j} (_ bv{j + 1} 8) (_ bv0 8)))")
+    # NEON max-reduction over 1-based lane IDs.
+    cur = "id0"
+    for j in range(1, 32):
+        nxt = f"mx{j}"
+        lines.append(f"(define-fun {nxt} () (_ BitVec 8) (ite (bvugt id{j} {cur}) id{j} {cur}))")
+        cur = nxt
+    lines.append(f"(define-fun neon_dist () (_ BitVec 8) (ite (= {cur} (_ bv0 8)) (_ bv0 8) (bvsub (_ bv33 8) {cur})))")
+    # Scalar reference loop: smallest distance d in 1..32 (i.e. largest j = 32 - d) covering pc.
+    ref_expr = "(_ bv0 8)"
+    for j in range(32):
+        d = 32 - j
+        ref_expr = f"(ite cov_ref{j} (_ bv{d} 8) {ref_expr})"
+    lines.append(f"(define-fun ref_dist () (_ BitVec 8) {ref_expr})")
+    return "\n".join(lines)
+
+
+theorem(
+    Theorem(
+        name="jumpdests_cover_backstep_umaxv_equiv",
+        claim="""For ALL 32-byte bytecode windows `win[0..31]` preceding `pc >= 32` in
+`src/frame/baseline_interpreter.zig:JumpDests.coverBackstep`:
+the AArch64 NEON lane-ID max reduction (`max_id = max_{j} (covered(j) ? j+1 : 0)`,
+`dist = max_id == 0 ? 0 : 33 - max_id`) equals the scalar reference loop searching
+distances `d = 1..32` for the rightmost PUSH byte covering `pc`.""",
+        logic="QF_BV",
+        decls=_cover_backstep_decls(),
+        hyps=[],
+        goal="(= neon_dist ref_dist)",
+        sources=src(BASELINE_INTERP, "coverBackstep"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

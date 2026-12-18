@@ -78,6 +78,39 @@ pub fn Handlers(FrameType: type) type {
                 s.set_top_unsafe(@truncate(memory_mod.loadWordBigEndian(word)));
                 return N.next(self, .MLOAD, cursor, s, gas);
             }
+            return @call(handler_abi.tail_mod, N.outlined(&mload_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// MLOAD of a word past the end of memory: charge the expansion, grow, zero-fill, load.
+        /// Mirrors `mstore_grow` so cold/growing reads within the 4 KiB inline buffer or call
+        /// arena stay in `preserve_none` registers without wrapping into `mload_general`.
+        fn mload_grow(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) grown: {
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                const offset = s.peek_unsafe();
+                if (!verified_ops.checkMemoryBoundsFast(offset, word_size, MEMORY_LIMIT)) break :grown;
+                const end: usize = @as(usize, @truncate(offset)) + word_size;
+                const cost = self.memory.get_expansion_cost(end);
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                if (!self.memory.growWithinCapacityZeroed(end)) {
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(offset)) break :grown;
+                }
+                s.set_top_unsafe(@truncate(memory_mod.loadWordBigEndian(self.memory.word_ptr_unchecked(offset))));
+                return N.next(self, .MLOAD, cursor, s, gas_after);
+            }
             return @call(handler_abi.tail_mod, mload_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 

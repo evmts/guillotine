@@ -23,6 +23,7 @@
 //! completes or reports the handler's halt, so no side effect runs twice.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const root = @import("root.zig");
 const fork_gas = @import("../frame/fork_gas.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
@@ -89,7 +90,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             !EvmType.tracing_enabled and
             EvmType.Inspector == void;
 
-        const inline_storage_supported = has_warm_slots and
+        const inline_storage_abi_compat = has_warm_slots and
             @hasField(EvmType.Db, "transient_cache") and
             @hasField(EvmType.Db, "transient_epoch") and
             @hasField(EvmType.Db, "snapshot_epoch") and
@@ -102,8 +103,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             static_gas[0x5C] == 100 and
             static_gas[0x5D] == 100;
 
+        /// Inline storage probes are emitted only by the x86-64 backend (`x86_64_fast.zig`).
+        /// Gating on `x86_64` avoids 128B+ of dead `JitContext` storage setup on AArch64 while
+        /// keeping the comptime ABI check active across all architectures.
+        const inline_storage_supported = builtin.cpu.arch == .x86_64 and inline_storage_abi_compat;
+
         comptime {
-            if (inline_storage_supported) {
+            if (inline_storage_abi_compat) {
                 const TEntry = EvmType.Db.TransientCacheEntry;
                 const TAbi = root.TransientCacheEntryAbi;
                 if (@sizeOf(TEntry) != @sizeOf(TAbi) or
