@@ -49,13 +49,19 @@ comptime {
     if (@sizeOf(HotModulus) != 64) @compileError("HotModulus must fit in one 64-byte cache line");
 }
 
-threadlocal var mod_hot: [cache_ways]HotModulus = @splat(.{});
-threadlocal var mod_shifts: [cache_ways]u8 = @splat(0);
-threadlocal var mod_cold: [cache_ways]ColdModulus = @splat(.{});
-threadlocal var mod_cache_clock: u8 = 0;
-/// Second-hit admission candidate: a modulus must miss twice consecutively before
-/// paying `computeMuLo` and evicting an active cache way.
-threadlocal var last_miss_mod: u256 = 0;
+/// Single thread-local struct so every lookup pays at most one `_tlv_get_addr`
+/// call on Darwin/PIC platforms instead of one per way + shifts array.
+const ModCache = struct {
+    hot: [cache_ways]HotModulus = @splat(.{}),
+    shifts: [cache_ways]u8 = @splat(0),
+    clock: u8 = 0,
+    cold: [cache_ways]ColdModulus = @splat(.{}),
+    /// Second-hit admission candidate: a modulus must miss twice consecutively before
+    /// paying `computeMuLo` and evicting an active cache way.
+    last_miss_mod: u256 = 0,
+};
+
+threadlocal var mod_cache: ModCache = .{};
 
 /// Compute `mu_lo = floor(2^512 / M_n) - 2^256` for normalized non-power-of-two
 /// `M_n in (2^255, 2^256)` using 4 exact Knuth-D quotient steps on `2^512 - 2^256 * M_n`.
@@ -158,22 +164,22 @@ fn prepareModulus(modulus: u256) CachedModulus {
 /// Look up `modulus` (must have `v[3] != 0` and be non-power-of-two) in the
 /// 4-entry thread-local hot cache; returns the way index or `null` on a miss.
 /// `modulus == 0` marks an empty slot since every cached 4-limb modulus >= 2^192.
-inline fn findCached(modulus: u256) ?usize {
+inline fn findCached(hot: *const [cache_ways]HotModulus, modulus: u256) ?usize {
     inline for (0..cache_ways) |i| {
-        if (mod_hot[i].modulus == modulus) return i;
+        if (hot[i].modulus == modulus) return i;
     }
     return null;
 }
 
-noinline fn insertCached(modulus: u256) usize {
-    const slot: usize = mod_cache_clock & (cache_ways - 1);
-    mod_cache_clock +%= 1;
+noinline fn insertCached(cache: *ModCache, modulus: u256) usize {
+    const slot: usize = cache.clock & (cache_ways - 1);
+    cache.clock +%= 1;
     const entry = prepareModulus(modulus);
     invariant.assert(entry.valid and (entry.vn[3] >> 63) == 1, "barrett_mulmod: unnormalized");
     invariant.assert(entry.mu_lo >= 1, "barrett_mulmod.insertCached: Barrett mu_lo must be >= 1");
-    mod_hot[slot] = .{ .modulus = entry.modulus, .mu_lo = entry.mu_lo };
-    mod_shifts[slot] = entry.shift;
-    mod_cold[slot] = .{ .vn = entry.vn, .d_inv = entry.d_inv };
+    cache.hot[slot] = .{ .modulus = entry.modulus, .mu_lo = entry.mu_lo };
+    cache.shifts[slot] = entry.shift;
+    cache.cold[slot] = .{ .vn = entry.vn, .d_inv = entry.d_inv };
     return slot;
 }
 
@@ -181,24 +187,24 @@ noinline fn mulmod4LimbsSmallOrPow2(a: u256, b: u256, modulus: u256) u256 {
     return wide_arith.mulmod(a, b, modulus);
 }
 
-noinline fn mulmod4LimbsUnreduced(wide: u512, slot: usize) u256 {
+noinline fn mulmod4LimbsUnreduced(cache: *const ModCache, wide: u512, slot: usize) u256 {
     @branchHint(.cold);
     var product: [8]u64 = undefined;
     inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
-    const cold = &mod_cold[slot];
-    return wide_arith.rem512By4LimbsPrecomp(product, cold.vn, cold.d_inv, @intCast(mod_shifts[slot]));
+    const cold = &cache.cold[slot];
+    return wide_arith.rem512By4LimbsPrecomp(product, cold.vn, cold.d_inv, @intCast(cache.shifts[slot]));
 }
 
-noinline fn mulmod4LimbsMiss(a: u256, b: u256, wide: u512, modulus: u256) u256 {
-    if (modulus == last_miss_mod) {
-        last_miss_mod = 0;
-        const slot = insertCached(modulus);
-        if (a < modulus and b < modulus) {
-            return reduceProductBarrett(wide, mod_hot[slot].modulus, mod_hot[slot].mu_lo, @intCast(mod_shifts[slot]));
+noinline fn mulmod4LimbsMiss(cache: *ModCache, wide: u512, modulus: u256, both_reduced: bool) u256 {
+    if (modulus == cache.last_miss_mod) {
+        cache.last_miss_mod = 0;
+        const slot = insertCached(cache, modulus);
+        if (both_reduced) {
+            return reduceProductBarrett(wide, cache.hot[slot].modulus, cache.hot[slot].mu_lo, @intCast(cache.shifts[slot]));
         }
-        return mulmod4LimbsUnreduced(wide, slot);
+        return mulmod4LimbsUnreduced(cache, wide, slot);
     }
-    last_miss_mod = modulus;
+    cache.last_miss_mod = modulus;
     var product: [8]u64 = undefined;
     inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
     return wide_arith.rem512By4Limbs(product, wide_arith.toLimbs(modulus));
@@ -259,12 +265,27 @@ inline fn sub5Cond(r: *[5]u64, m: [4]u64) void {
     r[4] = if (keep_sub) d4[0] else r[4];
 }
 
+/// Extract `q_hi = floor((wide << s) / 2^256)` directly from the top 5 limbs
+/// `w[3..8]` of `wide`, eliminating LLVM's 512-bit variable shift and 128B stack spill.
+inline fn extractQHi(w: [8]u64, s: u6) [4]u64 {
+    if (s == 0) return .{ w[4], w[5], w[6], w[7] };
+    const rs: u6 = @intCast(64 - @as(u7, s));
+    return .{
+        (w[4] << s) | (w[3] >> rs),
+        (w[5] << s) | (w[4] >> rs),
+        (w[6] << s) | (w[5] >> rs),
+        (w[7] << s) | (w[6] >> rs),
+    };
+}
+
 /// Exact `(a * b) % m` when `a < m` and `b < m`.
 /// Uses normalized Barrett reduction with zero divisions, 5-limb branchless
 /// subtraction (no `u320`/`i512` legalization), and at most 3 conditional subtractions.
 inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
+    var w: [8]u64 = undefined;
+    inline for (0..8) |i| w[i] = @truncate(wide >> (64 * i));
     // X_n = wide << s < M * M_n < 2^512; q_hi = floor(X_n / 2^256).
-    const q_hi: u256 = @truncate((wide << s) >> 256);
+    const q_hi = wide_arith.fromLimbs(extractQHi(w, s));
     const prod_hi: u256 = @truncate((@as(u512, q_hi) * mu_lo) >> 256);
     const q_hat: u256 = q_hi +% prod_hi;
 
@@ -274,8 +295,7 @@ inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
     var r: [5]u64 = undefined;
     var borrow: u1 = 0;
     inline for (0..5) |i| {
-        const w_i: u64 = @truncate(wide >> (64 * i));
-        const d1 = @subWithOverflow(w_i, qm[i]);
+        const d1 = @subWithOverflow(w[i], qm[i]);
         const d2 = @subWithOverflow(d1[0], @as(u64, borrow));
         r[i] = d2[0];
         borrow = d1[1] | d2[1];
@@ -286,25 +306,45 @@ inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
     return wide_arith.fromLimbs(.{ r[0], r[1], r[2], r[3] });
 }
 
+/// Out-of-line core receiving `cache` in a register so macOS/PIC resolves
+/// `_tlv_get_addr` at most once in the caller instead of once per cache way,
+/// and passing `both_reduced` (1 bit) instead of `(a, b)` (64 bytes).
+noinline fn mulmod4LimbsWithCache(cache: *ModCache, wide: u512, modulus: u256, both_reduced: bool) u256 {
+    var slot: usize = cache_ways;
+    inline for (0..cache_ways) |i| {
+        if (cache.hot[i].modulus == modulus) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == cache_ways) {
+        @branchHint(.unlikely);
+        return mulmod4LimbsMiss(cache, wide, modulus, both_reduced);
+    }
+    if (both_reduced) {
+        @branchHint(.likely);
+        return reduceProductBarrett(wide, cache.hot[slot].modulus, cache.hot[slot].mu_lo, @intCast(cache.shifts[slot]));
+    }
+    return mulmod4LimbsUnreduced(cache, wide, slot);
+}
+
+/// Prechecked fast path for callers (`wide_arith.mulmod`) that have already verified
+/// `(modulus >> 192) != 0` and `(modulus & (modulus - 1)) != 0`.
+pub inline fn mulmod4LimbsPrechecked(wide: u512, modulus: u256, both_reduced: bool) u256 {
+    return mulmod4LimbsWithCache(&mod_cache, wide, modulus, both_reduced);
+}
+
 /// Fast path for 4-limb non-power-of-two `mulmod(a, b, modulus)`:
 /// - On cache hit with `a < modulus and b < modulus`: division-free cached Barrett reduction.
 /// - On cache hit with unreduced inputs: Knuth-D using cached `(shift, vn, d_inv)`.
 /// - On first cache miss: one-shot Knuth-D without paying `computeMuLo` or evicting
-///   hot cached primes; promotes into `mod_hot` on the second consecutive hit.
+///   hot cached primes; promotes into `mod_cache` on the second consecutive hit.
 pub fn mulmod4Limbs(a: u256, b: u256, wide: u512, modulus: u256) u256 {
     if ((modulus >> 192) == 0 or (modulus & (modulus - 1)) == 0) {
         @branchHint(.unlikely);
         return mulmod4LimbsSmallOrPow2(a, b, modulus);
     }
-    const slot = findCached(modulus) orelse {
-        @branchHint(.unlikely);
-        return mulmod4LimbsMiss(a, b, wide, modulus);
-    };
-    if (a < modulus and b < modulus) {
-        @branchHint(.likely);
-        return reduceProductBarrett(wide, mod_hot[slot].modulus, mod_hot[slot].mu_lo, @intCast(mod_shifts[slot]));
-    }
-    return mulmod4LimbsUnreduced(wide, slot);
+    return mulmod4LimbsWithCache(&mod_cache, wide, modulus, a < modulus and b < modulus);
 }
 
 test "Barrett mulmod matches Knuth-D on curve primes and boundary moduli" {
@@ -441,11 +481,7 @@ test "4-way cache thrashing across rotating moduli and maxInt(u256) modulus" {
 }
 
 test "second-hit admission gate preserves hot cached primes against one-shot moduli" {
-    mod_hot = @splat(.{});
-    mod_shifts = @splat(0);
-    mod_cold = @splat(.{});
-    mod_cache_clock = 0;
-    last_miss_mod = 0;
+    mod_cache = .{};
 
     const bn254_p: u256 = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47;
     const oneshot: u256 = (@as(u256, 1) << 250) + 1234567;
@@ -453,9 +489,9 @@ test "second-hit admission gate preserves hot cached primes against one-shot mod
 
     // Two consecutive hits admit bn254_p into mod_cache.
     _ = mulmod4Limbs(7, 11, 77, bn254_p);
-    try std.testing.expect(findCached(bn254_p) == null);
+    try std.testing.expect(findCached(&mod_cache.hot, bn254_p) == null);
     _ = mulmod4Limbs(13, 17, 221, bn254_p);
-    try std.testing.expect(findCached(bn254_p) != null);
+    try std.testing.expect(findCached(&mod_cache.hot, bn254_p) != null);
 
     // One-shot modulus must NOT enter mod_cache or evict bn254_p.
     const a: u256 = oneshot - 3;
@@ -465,15 +501,15 @@ test "second-hit admission gate preserves hot cached primes against one-shot mod
     inline for (0..8) |i| prod[i] = @truncate(wide >> (64 * i));
     const expected = wide_arith.rem512By4Limbs(prod, wide_arith.toLimbs(oneshot));
     try std.testing.expectEqual(expected, mulmod4Limbs(a, b, wide, oneshot));
-    try std.testing.expect(findCached(oneshot) == null);
-    try std.testing.expect(findCached(bn254_p) != null);
+    try std.testing.expect(findCached(&mod_cache.hot, oneshot) == null);
+    try std.testing.expect(findCached(&mod_cache.hot, bn254_p) != null);
 
     // Second consecutive hit on a different modulus admits it cleanly.
     _ = mulmod4Limbs(3, 5, 15, repeated);
-    try std.testing.expect(findCached(repeated) == null);
+    try std.testing.expect(findCached(&mod_cache.hot, repeated) == null);
     _ = mulmod4Limbs(3, 5, 15, repeated);
-    try std.testing.expect(findCached(repeated) != null);
-    try std.testing.expect(findCached(bn254_p) != null);
+    try std.testing.expect(findCached(&mod_cache.hot, repeated) != null);
+    try std.testing.expect(findCached(&mod_cache.hot, bn254_p) != null);
 }
 
 test "mul256Low5 and sub5Cond match exact 320-bit arithmetic across edge carry/borrow cases" {
@@ -519,5 +555,28 @@ test "mul256Low5 and sub5Cond match exact 320-bit arithmetic across edge carry/b
         sub5Cond(&limbs, m_limbs);
         try std.testing.expectEqual(@as(u64, 0), limbs[4]);
         try std.testing.expectEqual(@as(u256, @intCast(rem)), wide_arith.fromLimbs(.{ limbs[0], limbs[1], limbs[2], limbs[3] }));
+    }
+}
+
+test "extractQHi matches 512-bit shift across all 64 shift counts and seeded inputs" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_9410_b007);
+    const rng = prng.random();
+    for (0..64) |s_usize| {
+        const s: u6 = @intCast(s_usize);
+        for (0..32) |round| {
+            const wide: u512 = switch (round) {
+                0 => 0,
+                1 => std.math.maxInt(u512),
+                2 => @as(u512, 1) << 255,
+                3 => @as(u512, 1) << 256,
+                4 => (@as(u512, 1) << 511),
+                else => rng.int(u512),
+            };
+            var w: [8]u64 = undefined;
+            inline for (0..8) |i| w[i] = @truncate(wide >> (64 * i));
+            const got = wide_arith.fromLimbs(extractQHi(w, s));
+            const want: u256 = @truncate((wide << s) >> 256);
+            try std.testing.expectEqual(want, got);
+        }
     }
 }

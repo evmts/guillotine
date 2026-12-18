@@ -1099,6 +1099,65 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             return exitCode(.fallback);
         }
 
+        /// Fast hardware-backed KECCAK256 helper for pure-leaf frames (`!prog.uses_host`).
+        /// Handles in-bounds 32B/64B directly via `keccak_fast` and expands within the
+        /// inline leaf buffer via `root.helpers.expand`, returning `.fallback` on >4KiB growth.
+        fn keccak256LeafDirect(ctx: *JitContext) callconv(.c) u32 {
+            const sp = ctx.stack_ptr;
+            const size = sp[1];
+            if (size == 0) {
+                ctx.stack_ptr = sp + 1;
+                sp[1] = keccak_fast.EMPTY_HASH_WORD;
+                return 0;
+            }
+            const off = sp[0];
+            if (comptime !EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_direct_word) {
+                const off_limbs: [4]u64 = @bitCast(off);
+                const size_limbs: [4]u64 = @bitCast(size);
+                if ((size_limbs[1] | size_limbs[2] | size_limbs[3] | off_limbs[1] | off_limbs[2] | off_limbs[3]) == 0) {
+                    const len_u = size_limbs[0];
+                    const off_u = off_limbs[0];
+                    const mem_len: u64 = ctx.memory_len;
+                    if (len_u == 64) {
+                        if (off_u <= mem_len and mem_len - off_u >= 64 and ctx.gas_remaining >= 12) {
+                            if (ctx.memory_ptr) |mem_ptr| {
+                                ctx.gas_remaining -= 12;
+                                ctx.stack_ptr = sp + 1;
+                                return keccak_fast.keccak256DirectWord64(mem_ptr[@intCast(off_u)..][0..64], &sp[1]);
+                            }
+                        }
+                    } else if (len_u == 32) {
+                        if (off_u <= mem_len and mem_len - off_u >= 32 and ctx.gas_remaining >= 6) {
+                            if (ctx.memory_ptr) |mem_ptr| {
+                                ctx.gas_remaining -= 6;
+                                ctx.stack_ptr = sp + 1;
+                                return keccak_fast.keccak256DirectWord32(mem_ptr[@intCast(off_u)..][0..32], &sp[1]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (size > std.math.maxInt(u64)) return exitCode(.out_of_gas);
+            const size_u64: u64 = @intCast(size);
+            const word_gas: u128 = ((@as(u128, size_u64) + 31) >> 5) * 6;
+            if (ctx.gas_remaining < 0 or word_gas > @as(u128, @intCast(ctx.gas_remaining))) {
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(word_gas);
+            const rc = root.helpers.expand(ctx, off, size);
+            if (rc != 0) return rc;
+            const mem_ptr = ctx.memory_ptr orelse return exitCode(.fallback);
+            const off_u: usize = @intCast(off);
+            const len_u: usize = @intCast(size_u64);
+            const slice = mem_ptr[off_u .. off_u + len_u];
+            ctx.stack_ptr = sp + 1;
+            sp[1] = if (comptime EvmType.Frame.config.enable_keccak_cache)
+                keccak_cache.keccak256Word(slice)
+            else
+                keccak_fast.keccak256Word(slice);
+            return 0;
+        }
+
         /// Pure runtime helpers for frameless nested pure-leaf JIT execution (`!prog.uses_host`).
         /// Any memory expansion past the inline stack buffer returns `.fallback` with zero side effects.
         const leaf_helpers: root.RuntimeHelpers = blk: {
@@ -1109,6 +1168,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.smod = &arithmetic.smod;
             table.addmod = &arithmetic.addmod;
             table.mulmod = &arithmetic.mulmod;
+            table.keccak256 = &keccak256LeafDirect;
             table.memory_grow = &fallbackGrow;
             table.memory_free = &keepMemory;
             break :blk table;
@@ -2057,9 +2117,9 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
         }
 
         /// Executes an already-compiled pure-leaf callee (`!prog.uses_host`) directly on a
-        /// 512-byte stack buffer without creating a `Frame`, pinning `JitCache`, or
+        /// 4096-byte stack buffer without creating a `Frame`, pinning `JitCache`, or
         /// checkpointing `access_list`. Returns `null` (with zero side effects) on cache miss,
-        /// non-leaf callees, depth limit, or memory growth past 512 bytes so the caller runs
+        /// non-leaf callees, depth limit, or memory growth past 4096 bytes so the caller runs
         /// the full nested execution path.
         fn tryRunPureLeaf(
             evm: *EvmType,
@@ -2082,7 +2142,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const stack_buf = evm.frame_stacks.acquire() catch return null;
             defer evm.frame_stacks.release();
             const stack_words: [*]align(32) u256 = @ptrCast(stack_buf);
-            var inline_mem: [512]u8 align(32) = undefined;
+            var inline_mem: [4096]u8 align(32) = undefined;
             var child_ctx: JitContext = undefined;
             child_ctx.stack_ptr = stack_words + root.stack_capacity;
             child_ctx.stack_base = stack_words + root.stack_capacity;
@@ -2703,8 +2763,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             ctx.instruction_budget = std.math.maxInt(u64);
             ctx.code_ptr = code.ptr;
             ctx.code_len = code.len;
-            syncReturnDataToCtx(frame.getEvm(), &ctx);
-            initStorageFields(frame, &ctx);
+            if (compiled.env_mask.returndatasize) syncReturnDataToCtx(frame.getEvm(), &ctx);
+            if (comptime inline_storage_supported) {
+                if (compiled.env_mask.storage) initStorageFields(frame, &ctx);
+            }
             if (compiled.env_mask.any()) initEnvFields(compiled.env_mask, frame, &ctx);
             const rc = compiled.entry(&ctx);
             syncMemoryFromCtx(frame, &ctx);
@@ -2947,8 +3009,22 @@ test "evm_bridge: pure-leaf nested STATICCALL/CALL/DELEGATECALL matches referenc
     const leaf_env_code = [_]u8{ 0x33, 0x30, 0x18, 0x34, 0x18, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
     // 0x4444: PUSH1 0xee, PUSH0, MSTORE, PUSH1 32, PUSH0, REVERT
     const leaf_rev_code = [_]u8{ 0x60, 0xee, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xfd };
-    // 0x5555: PUSH1 0x77, PUSH2 0x0400, MSTORE, PUSH1 32, PUSH2 0x0400, RETURN (>512B fallback)
-    const leaf_big_code = [_]u8{ 0x60, 0x77, 0x61, 0x04, 0x00, 0x52, 0x60, 0x20, 0x61, 0x04, 0x00, 0xf3 };
+    // 0x5555: PUSH1 0x77, PUSH2 0x0400, MSTORE, PUSH1 32, PUSH2 0x0400, KECCAK256,
+    //         PUSH2 0x1100, MSTORE, PUSH1 32, PUSH2 0x1100, RETURN (exercises 1KiB keccak + >4KiB fallback)
+    const leaf_big_code = [_]u8{
+        0x60, 0x77, 0x61, 0x04, 0x00, 0x52,
+        0x60, 0x20, 0x61, 0x04, 0x00, 0x20,
+        0x61, 0x11, 0x00, 0x52, 0x60, 0x20,
+        0x61, 0x11, 0x00, 0xf3,
+    };
+    // 0x6666: PUSH1 0x99, PUSH2 0x0400, MSTORE, PUSH1 64, PUSH2 0x0400, KECCAK256,
+    //         PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN (pure-leaf fast path at 1KiB + 64B keccak)
+    const leaf_keccak_addr = primitives.Address.fromU256(0x6666);
+    const leaf_keccak_code = [_]u8{
+        0x60, 0x99, 0x61, 0x04, 0x00, 0x52,
+        0x60, 0x40, 0x61, 0x04, 0x00, 0x20,
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+    };
 
     // Main calls all four twice (call 1 compiles, call 2 hits pure-leaf fast path):
     // STATICCALL(0x2222), DELEGATECALL(0x3333), STATICCALL(0x4444), CALL(0x5555, value=0)
@@ -2980,13 +3056,18 @@ test "evm_bridge: pure-leaf nested STATICCALL/CALL/DELEGATECALL matches referenc
         0x5f, 0x61, 0x44, 0x44,
         0x61, 0xc3, 0x50, 0xfa,
         0x3d, 0x01, 0x5f, 0x51, 0x01, 0x01, // acc += ok + rds + mload(0)
-        // 4) CALL(50000, 0x5555, 0, 0, 0, 0, 32) -> >512B fallback
+        // 4) CALL(50000, 0x5555, 0, 0, 0, 0, 32) -> >4KiB fallback
         0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f,
         0x61, 0x55, 0x55, 0x61, 0xc3, 0x50,
         0xf1, 0x5f, 0x51, 0x01, 0x01,
+        // 5) STATICCALL(50000, 0x6666, 0, 0, 0, 32) -> 1KiB pure-leaf + 64B keccak
+        0x60,
+        0x20, 0x5f, 0x5f, 0x5f, 0x61, 0x66,
+        0x66, 0x61, 0xc3, 0x50, 0xfa, 0x5f,
+        0x51, 0x01, 0x01,
         // return acc
-        0x5f,
-        0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f, 0x52, 0x60,
+        0x20, 0x5f, 0xf3,
     };
 
     var db_jit = Database.init(allocator);
@@ -2999,11 +3080,13 @@ test "evm_bridge: pure-leaf nested STATICCALL/CALL/DELEGATECALL matches referenc
         const h3 = try db.set_code(&leaf_env_code);
         const h4 = try db.set_code(&leaf_rev_code);
         const h5 = try db.set_code(&leaf_big_code);
+        const h6 = try db.set_code(&leaf_keccak_code);
         try db.set_account(main_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
         try db.set_account(leaf_ret_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h2, .storage_root = @splat(0) });
         try db.set_account(leaf_env_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h3, .storage_root = @splat(0) });
         try db.set_account(leaf_rev_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h4, .storage_root = @splat(0) });
         try db.set_account(leaf_big_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h5, .storage_root = @splat(0) });
+        try db.set_account(leaf_keccak_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h6, .storage_root = @splat(0) });
         try db.set_account(caller.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
     }
 

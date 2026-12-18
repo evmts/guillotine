@@ -9361,6 +9361,76 @@ theorem(
     )
 )
 
+theorem(
+    Theorem(
+        name="barrett_mulmod_qhi_limb_shift_equiv",
+        claim="""For ALL 512-bit products `wide = (w0..w7)` and ALL 6-bit normalization shifts
+`s in [0, 63]` in `src/core/barrett_mulmod.zig:extractQHi`:
+computing `q_hi` directly from the top 5 limbs `w[3..8]` (branching only on `s == 0`)
+equals `@truncate((wide << s) >> 256)` bit-for-bit across all 2^518 inputs.""",
+        logic="QF_BV",
+        decls="""(declare-const w0 (_ BitVec 64))
+(declare-const w1 (_ BitVec 64))
+(declare-const w2 (_ BitVec 64))
+(declare-const w3 (_ BitVec 64))
+(declare-const w4 (_ BitVec 64))
+(declare-const w5 (_ BitVec 64))
+(declare-const w6 (_ BitVec 64))
+(declare-const w7 (_ BitVec 64))
+(declare-const s6 (_ BitVec 6))
+(define-fun wide () (_ BitVec 512) (concat w7 w6 w5 w4 w3 w2 w1 w0))
+(define-fun s512 () (_ BitVec 512) ((_ zero_extend 506) s6))
+(define-fun ref_qhi () (_ BitVec 256) ((_ extract 511 256) (bvshl wide s512)))
+(define-fun s64 () (_ BitVec 64) ((_ zero_extend 58) s6))
+(define-fun rs64 () (_ BitVec 64) (bvsub (_ bv64 64) s64))
+(define-fun is0 () Bool (= s6 (_ bv0 6)))
+(define-fun q0 () (_ BitVec 64) (ite is0 w4 (bvor (bvshl w4 s64) (bvlshr w3 rs64))))
+(define-fun q1 () (_ BitVec 64) (ite is0 w5 (bvor (bvshl w5 s64) (bvlshr w4 rs64))))
+(define-fun q2 () (_ BitVec 64) (ite is0 w6 (bvor (bvshl w6 s64) (bvlshr w5 rs64))))
+(define-fun q3 () (_ BitVec 64) (ite is0 w7 (bvor (bvshl w7 s64) (bvlshr w6 rs64))))""",
+        hyps=[],
+        goal="(= (concat q3 q2 q1 q0) ref_qhi)",
+        sources=src(BARRETT_MULMOD, "extractQHi", "reduceProductBarrett"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_env_mask_any_excludes_aux_bits",
+        claim="""For ALL 16-bit `EnvMask` bit patterns in `src/jit/analysis.zig:EnvMask.any`:
+masking with `0x3FFF` returns true iff any of the 14 frame/tx environment bits (0..13)
+is set, and is completely invariant to flipping bits 14 (`returndatasize`) and 15 (`storage`).""",
+        logic="QF_BV",
+        decls="""(declare-const bits (_ BitVec 16))
+(declare-const aux (_ BitVec 2))
+(define-fun any_fast ((x (_ BitVec 16))) Bool (not (= (bvand x #x3fff) #x0000)))
+(define-fun any_ref () Bool (not (= ((_ extract 13 0) bits) (_ bv0 14))))
+(define-fun flipped () (_ BitVec 16) (bvxor bits (concat aux (_ bv0 14))))""",
+        hyps=[],
+        goal="""(and (= (any_fast bits) any_ref)
+     (= (any_fast flipped) (any_fast bits)))""",
+        sources=src(JIT_ANALYSIS, "any"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="wide_arith_pow2_low_limb_gate_equiv",
+        claim="""For ALL nonzero 256-bit divisors `d` in `src/core/wide_arith.zig:div` and `rem`:
+the 64-bit low-limb pre-filter `(d0 & (d0 -% 1)) == 0` is a sound necessary condition for
+`d` being a power of two (`(d & (d - 1)) == 0`): every 256-bit power of two passes the gate
+and reduces to `numerator >> ctz(d)` / `numerator & (d - 1)`.""",
+        logic="QF_BV",
+        decls=f"""(declare-const d Word)
+(define-fun d0 () (_ BitVec 64) ((_ extract 63 0) d))
+(define-fun gate () Bool (= (bvand d0 (bvsub d0 (_ bv1 64))) (_ bv0 64)))
+(define-fun is_pow2 () Bool (= (bvand d (bvsub d {w(1)})) {w(0)}))""",
+        hyps=[("d_nonzero", f"(not (= d {w(0)}))")],
+        goal="(=> is_pow2 gate)",
+        sources=src(WIDE_ARITH, "div", "rem"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

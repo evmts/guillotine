@@ -32,7 +32,7 @@
 ;;   |     const sum = @as(u512, a) + @as(u512, b);
 ;;   |     return @intCast(sum % modulus);
 ;;   | }
-;; --- src/core/wide_arith.zig:295 (addmod)
+;; --- src/core/wide_arith.zig:382 (addmod)
 ;;   | pub inline fn addmod(a: u256, b: u256, modulus: u256) u256 {
 ;;   |     if (verified_ops.addmodOperandsReduced(a, b, modulus)) return verified_ops.addmodReduced(a, b, modulus);
 ;;   |     const sum = @addWithOverflow(a, b);

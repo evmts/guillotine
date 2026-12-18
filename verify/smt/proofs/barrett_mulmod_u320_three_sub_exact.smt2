@@ -11,10 +11,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/core/barrett_mulmod.zig:265 (reduceProductBarrett)
+;; --- src/core/barrett_mulmod.zig:284 (reduceProductBarrett)
 ;;   | inline fn reduceProductBarrett(wide: u512, m: u256, mu_lo: u256, s: u6) u256 {
+;;   |     var w: [8]u64 = undefined;
+;;   |     inline for (0..8) |i| w[i] = @truncate(wide >> (64 * i));
 ;;   |     // X_n = wide << s < M * M_n < 2^512; q_hi = floor(X_n / 2^256).
-;;   |     const q_hi: u256 = @truncate((wide << s) >> 256);
+;;   |     const q_hi = wide_arith.fromLimbs(extractQHi(w, s));
 ;;   |     const prod_hi: u256 = @truncate((@as(u512, q_hi) * mu_lo) >> 256);
 ;;   |     const q_hat: u256 = q_hi +% prod_hi;
 ;;   | 
@@ -24,8 +26,7 @@
 ;;   |     var r: [5]u64 = undefined;
 ;;   |     var borrow: u1 = 0;
 ;;   |     inline for (0..5) |i| {
-;;   |         const w_i: u64 = @truncate(wide >> (64 * i));
-;;   |         const d1 = @subWithOverflow(w_i, qm[i]);
+;;   |         const d1 = @subWithOverflow(w[i], qm[i]);
 ;;   |         const d2 = @subWithOverflow(d1[0], @as(u64, borrow));
 ;;   |         r[i] = d2[0];
 ;;   |         borrow = d1[1] | d2[1];

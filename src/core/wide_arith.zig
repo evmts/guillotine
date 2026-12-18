@@ -362,6 +362,12 @@ pub inline fn fitsU64(x: u256) bool {
 /// `sdiv_wide`) never spill their pinned registers on entry.
 pub inline fn div(numerator: u256, divisor: u256) u256 {
     if (divisor == 0 or numerator < divisor) return 0;
+    const d0: u64 = @truncate(divisor);
+    if ((d0 & (d0 -% 1)) == 0) {
+        if ((divisor & (divisor - 1)) == 0) {
+            return numerator >> @as(u8, @intCast(@ctz(divisor)));
+        }
+    }
     var q: [4]u64 = undefined;
     _ = W.divRemOpts(4, 4, true, false, toLimbs(numerator), toLimbs(divisor), &q);
     return fromLimbs(q);
@@ -373,6 +379,12 @@ pub inline fn div(numerator: u256, divisor: u256) u256 {
 pub inline fn rem(numerator: u256, divisor: u256) u256 {
     if (divisor == 0) return 0;
     if (numerator < divisor) return numerator;
+    const d0: u64 = @truncate(divisor);
+    if ((d0 & (d0 -% 1)) == 0) {
+        if ((divisor & (divisor - 1)) == 0) {
+            return numerator & (divisor - 1);
+        }
+    }
     var q: [4]u64 = undefined;
     return fromLimbs(W.divRemOpts(4, 4, false, true, toLimbs(numerator), toLimbs(divisor), &q));
 }
@@ -553,7 +565,7 @@ pub inline fn mulmod(a: u256, b: u256, modulus: u256) u256 {
     if ((wide >> 256) == 0) return rem(@truncate(wide), modulus);
     const mod_limbs = toLimbs(modulus);
     if (mod_limbs[3] != 0) {
-        return @import("barrett_mulmod.zig").mulmod4Limbs(a, b, wide, modulus);
+        return @import("barrett_mulmod.zig").mulmod4LimbsPrechecked(wide, modulus, a < modulus and b < modulus);
     }
     var product: [8]u64 = undefined;
     inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));

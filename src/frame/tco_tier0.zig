@@ -530,6 +530,20 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             }.run;
         }
 
+        fn opAddmodSlow(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 2, gas, wide_arith.addmod(tos, sp[1], sp[2]));
+        }
+
         fn opAddmod(
             ctx: *Context,
             pc: [*]const u8,
@@ -549,8 +563,32 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
+            const b = sp[1];
+            const m = sp[2];
+            const b_limbs = handler_abi.toLimbs(Word, b);
+            const m_limbs = handler_abi.toLimbs(Word, m);
+            if ((t1 | t2 | t3 | b_limbs[1] | b_limbs[2] | b_limbs[3] | m_limbs[1] | m_limbs[2] | m_limbs[3]) == 0) {
+                return nextLimbs(ctx, pc + 1, sp + 2, gas, wide_arith.addmod64(t0, b_limbs[0], m_limbs[0]), 0, 0, 0);
+            }
             const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-            return next(ctx, pc + 1, sp + 2, gas, wide_arith.addmod(tos, sp[1], sp[2]));
+            if (verified_ops.addmodOperandsReduced(tos, b, m)) {
+                return next(ctx, pc + 1, sp + 2, gas, verified_ops.addmodReduced(tos, b, m));
+            }
+            return @call(handler_abi.tail_mod, outlined(opAddmodSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opMulmodSlow(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 2, gas, wide_arith.mulmod(tos, sp[1], sp[2]));
         }
 
         fn opMulmod(
@@ -572,8 +610,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
-            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-            return next(ctx, pc + 1, sp + 2, gas, wide_arith.mulmod(tos, sp[1], sp[2]));
+            const b_limbs = handler_abi.toLimbs(Word, sp[1]);
+            const m_limbs = handler_abi.toLimbs(Word, sp[2]);
+            if ((t1 | t2 | t3 | b_limbs[1] | b_limbs[2] | b_limbs[3] | m_limbs[1] | m_limbs[2] | m_limbs[3]) == 0) {
+                return nextLimbs(ctx, pc + 1, sp + 2, gas, wide_arith.mulmod64(t0, b_limbs[0], m_limbs[0]), 0, 0, 0);
+            }
+            return @call(handler_abi.tail_mod, outlined(opMulmodSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
         fn opIszero(

@@ -222,19 +222,65 @@ pub fn exponentBytes(exponent: u256) u32 {
     return (256 - @as(u32, @clz(exponent)) + 7) / 8;
 }
 
+/// O(1) exact `base ^ exponent mod 2^256` for high-frequency special cases
+/// (`exponent == 0`, `base == 1`, `base == 2^256 - 1`, even `base` with
+/// `exponent >= 256` or `base == 0`, and power-of-two `base = 2^k`).
+inline fn expSpecialFast(base: u256, exponent: u256) ?u256 {
+    if (exponent == 0) return 1;
+    if (base == 1) return 1;
+    if (base == std.math.maxInt(u256)) {
+        return if ((exponent & 1) == 0) 1 else std.math.maxInt(u256);
+    }
+    if ((base & 1) == 0) {
+        if (exponent >= 256 or base == 0) return 0;
+        if ((base & (base - 1)) == 0) {
+            const bit_shift: u16 = @as(u16, @ctz(base)) * @as(u16, @truncate(exponent));
+            return if (bit_shift >= 256) 0 else @as(u256, 1) << @as(u8, @intCast(bit_shift));
+        }
+    }
+    return null;
+}
+
+/// Right-to-left square-and-multiply over the exponent's 64-bit limbs, skipping the
+/// unused final squaring after the highest set bit.
+fn expBySquaring(base: u256, exponent: u256) u256 {
+    const limbs = [4]u64{
+        @truncate(exponent),
+        @truncate(exponent >> 64),
+        @truncate(exponent >> 128),
+        @truncate(exponent >> 192),
+    };
+    var count: usize = limbs.len;
+    while (count > 0 and limbs[count - 1] == 0) count -= 1;
+    if (count == 0) return 1;
+
+    var result: u256 = 1;
+    var power = base;
+    for (limbs[0 .. count - 1]) |limb| {
+        var bits = limb;
+        for (0..64) |_| {
+            if (bits & 1 == 1) result *%= power;
+            power *%= power;
+            bits >>= 1;
+        }
+    }
+    var bits = limbs[count - 1];
+    for (0..64) |_| {
+        if (bits & 1 == 1) result *%= power;
+        bits >>= 1;
+        if (bits == 0) break;
+        power *%= power;
+    }
+    return result;
+}
+
 /// EXP. `byte_gas` is the fork's gas per exponent byte: 10 before Spurious
 /// Dragon, 50 from it (EIP-160). The static 10 gas is charged by the caller.
 pub fn exp(ctx: *JitContext, byte_gas: u32) callconv(.c) u32 {
     const base = ctx.stack_ptr[0];
     const exponent = ctx.stack_ptr[1];
     if (!chargeGas(ctx, @as(u128, byte_gas) * exponentBytes(exponent))) return oog;
-    var result: u256 = 1;
-    var b = base;
-    var e = exponent;
-    while (e != 0) : (e >>= 1) {
-        if (e & 1 == 1) result *%= b;
-        b *%= b;
-    }
+    const result = expSpecialFast(base, exponent) orelse expBySquaring(base, exponent);
     ctx.stack_ptr += 1;
     ctx.stack_ptr[0] = result;
     return ok;
@@ -408,6 +454,42 @@ test "exp charges the given byte gas and runs out exactly one gas short" {
         try short.push(3);
         try testing.expectEqual(oog, exp(&short.ctx, case.byte_gas));
         try testing.expectEqual(@as(usize, 2), short.stackItems().len);
+    }
+}
+
+test "exp fast paths and limb squaring match reference across edges and seeded fuzz" {
+    const refExp = struct {
+        fn run(base: u256, exponent: u256) u256 {
+            var res: u256 = 1;
+            var b = base;
+            var e = exponent;
+            while (e != 0) : (e >>= 1) {
+                if (e & 1 == 1) res *%= b;
+                b *%= b;
+            }
+            return res;
+        }
+    }.run;
+
+    const max256 = std.math.maxInt(u256);
+    const bases = [_]u256{ 0, 1, 2, 3, 4, 8, 10, 16, 256, 1 << 64, 1 << 128, 1 << 255, max256 - 1, max256 };
+    const exps = [_]u256{ 0, 1, 2, 3, 7, 18, 63, 64, 65, 127, 128, 255, 256, 257, 1 << 64, max256 - 1, max256 };
+    for (bases) |b| {
+        for (exps) |e| {
+            const want = refExp(b, e);
+            const got = expSpecialFast(b, e) orelse expBySquaring(b, e);
+            try testing.expectEqual(want, got);
+            try testing.expectEqual(want, expBySquaring(b, e));
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_e490_0001);
+    const rng = prng.random();
+    for (0..512) |_| {
+        const b = rng.int(u256);
+        const e = rng.int(u256);
+        const want = refExp(b, e);
+        const got = expSpecialFast(b, e) orelse expBySquaring(b, e);
+        try testing.expectEqual(want, got);
     }
 }
 

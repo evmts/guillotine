@@ -111,9 +111,7 @@ pub fn Handlers(FrameType: type) type {
                     if (comptime FrameType.config.enable_keccak_cache) {
                         break :blk @as(WordType, keccak_cache.keccak256Word(data));
                     }
-                    var hash_bytes: [32]u8 = undefined;
-                    keccak_asm.keccak256(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
-                    break :blk @as(WordType, memory_mod.loadWordBigEndian(&hash_bytes));
+                    break :blk @as(WordType, keccak_fast.keccak256Word(data));
                 },
                 64 => blk: {
                     var hash_bytes: [64]u8 = undefined;
@@ -125,11 +123,7 @@ pub fn Handlers(FrameType: type) type {
                     keccak_asm.keccak224(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
                     break :blk @as(WordType, std.mem.readInt(u32, hash_bytes[0..4], .big));
                 },
-                else => blk: {
-                    var hash_bytes: [32]u8 = undefined;
-                    keccak_asm.keccak256(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
-                    break :blk @as(WordType, @truncate(memory_mod.loadWordBigEndian(&hash_bytes)));
-                },
+                else => @as(WordType, @truncate(keccak_fast.keccak256Word(data))),
             };
         }
 
