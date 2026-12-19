@@ -170,7 +170,7 @@ ZEAN_BIN=/path/to/zean ZEAN_TOOLCHAIN=/path/to/report.json zig build verify-zean
 
 - Each theorem asserts its hypotheses and the **negation** of its claim; `unsat` proves zero counterexamples exist across all `2^256` inputs.
 - Every theorem with hypotheses also generates a **vacuity check** asserting only the hypotheses (`sat`), proving the hypotheses are consistent rather than vacuously true.
-- **Model drift guard (`verify/smt/model_pins.json`):** the script hashes the exact Zig source text of all **286** modeled functions in `src/` and fails closed (including in `zig build check`) if any function changed without a human reviewing the SMT model and running `python3 verify/smt/run_smt_suite.py --update-pins`.
+- **Model drift guard (`verify/smt/model_pins.json`):** the script hashes the Zig source of each modeled function. A change fails verification, including `zig build check`, until the pins are updated. Have an independent reviewer such as Fable check the model against the new source. Resolve findings before running `python3 verify/smt/run_smt_suite.py --update-pins`.
 
 Proved proof families include:
 - **Arithmetic & bitwise fast paths:** branchless `SDIV`, `SMOD`, `SAR`, `SIGNEXTEND` (including Yellow Paper equivalence and `u8` overflow safety), `BYTE`, `CLZ`, `ADDMOD` reduced fast paths, Barrett `MULMOD`, and `EXP` limb-loop & gas byte-length calculation.

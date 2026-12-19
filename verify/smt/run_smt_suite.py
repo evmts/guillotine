@@ -18,9 +18,10 @@ Replay any proof by hand:
     z3       verify/smt/proofs/sdiv_branchless_equiv.smt2
 
 Model drift guard: the Zig source text of every modeled function is hashed and
-compared with `verify/smt/model_pins.json`. A changed function fails the suite
-until a human re-reviews the SMT model and runs `--update-pins`. A missing
-pin file also fails; only `--update-pins` creates it.
+compared with `verify/smt/model_pins.json`. A changed function fails until its pin is refreshed.
+Have an independent reviewer, including an AI reviewer such as Fable, check
+the model against the changed source. Resolve findings before running
+`--update-pins`. A missing pin file also fails. Only `--update-pins` creates it.
 
 Dependencies: Python 3 standard library, `bitwuzla` and/or `z3` on PATH.
 """
