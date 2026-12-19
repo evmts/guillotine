@@ -28,12 +28,11 @@
 ;;   |         },
 ;;   |     }
 ;;   | }
-;; --- src/jit/fast_paths.zig:991 (emitMemFastGrow)
+;; --- src/jit/fast_paths.zig:1175 (emitMemFastGrow)
 ;;   | fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     const max_inline_off: u64 = 0x10_0000;
 ;;   |     const fallback = try cg.newLabel();
-;;   |     const zero_loop = try cg.newLabel();
 ;;   |     switch (off_op) {
 ;;   |         .constant => |c| {
 ;;   |             if (c > max_inline_off) return;
@@ -43,35 +42,45 @@
 ;;   |             const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
 ;;   |             if (high != zr) try cg.cbnz(high, fallback);
 ;;   |             try e.mov(T.d, off_limbs[0]);
-;;   |             try e.movImm64(T.a, max_inline_off);
-;;   |             try e.cmp(T.d, T.a);
-;;   |             try cg.bcond(.hi, fallback);
 ;;   |         },
 ;;   |     }
+;;   |     try cg.bl(.mem_grow);
+;;   |     try cg.cbz(T.a, rejoin);
+;;   |     cg.bind(fallback);
+;;   | }
+;; --- src/jit/fast_paths.zig:1113 (emitMemGrowRoutine)
+;;   | fn emitMemGrowRoutine(cg: *Codegen) Error!void {
+;;   |     const e = &cg.e;
+;;   |     const max_inline_off: u64 = 0x10_0000;
+;;   |     const fail = try cg.newLabel();
+;;   |     const zero_loop = try cg.newLabel();
+;;   |     try e.movImm64(T.a, max_inline_off);
+;;   |     try e.cmp(T.d, T.a);
+;;   |     try cg.bcond(.hi, fail);
 ;;   |     // Custom memory_resize hooks must always be notified via the helper.
 ;;   |     try e.ldr(T.a, R.helpers, helperOffset("memory_resize"));
-;;   |     try cg.cbnz(T.a, fallback);
+;;   |     try cg.cbnz(T.a, fail);
 ;;   |     // `nw = (off + 63) >> 5`, `new_len = nw << 5` (word-aligned, >= off + 32).
 ;;   |     try e.addImm(T.b, T.d, 63);
 ;;   |     try e.lsrImm(T.c, T.b, 5);
 ;;   |     try e.lslImm(T.b, T.c, 5);
 ;;   |     try e.ldr(T.a, R.ctx, ctxOffset("memory_cap"));
 ;;   |     try e.cmp(T.b, T.a);
-;;   |     try cg.bcond(.hi, fallback);
+;;   |     try cg.bcond(.hi, fail);
 ;;   |     try e.ldr(T.a, R.ctx, ctxOffset("memory_limit"));
 ;;   |     try e.cmp(T.b, T.a);
-;;   |     try cg.bcond(.hi, fallback);
+;;   |     try cg.bcond(.hi, fail);
 ;;   |     try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
-;;   |     try cg.cbz(T.a, fallback);
+;;   |     try cg.cbz(T.a, fail);
 ;;   |     try e.ldr(T.d, R.ctx, ctxOffset("memory_len"));
 ;;   |     try e.cmp(T.b, T.d);
-;;   |     try cg.bcond(.ls, fallback);
+;;   |     try cg.bcond(.ls, fail);
 ;;   |     // Exact quadratic gas: (3 * nw + ((nw * nw) >> 9)) - memory_cost.
 ;;   |     // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
 ;;   |     // On tight gas (`R.gas < delta`), fall back without mutating gas or memory so
 ;;   |     // the helper restores `rem_gas` and reports exact OOG semantics.
 ;;   |     try e.lsrImm(T.a, T.c, 32);
-;;   |     try cg.cbnz(T.a, fallback);
+;;   |     try cg.cbnz(T.a, fail);
 ;;   |     try e.mul(T.a, T.c, T.c);
 ;;   |     try e.lsrImm(T.a, T.a, 9);
 ;;   |     try e.add(T.a, T.a, T.c);
@@ -80,7 +89,7 @@
 ;;   |     try e.ldr(T.a, R.ctx, ctxOffset("memory_cost"));
 ;;   |     try e.sub(T.a, T.c, T.a);
 ;;   |     try e.cmp(R.gas, T.a);
-;;   |     try cg.bcond(.lt, fallback);
+;;   |     try cg.bcond(.lt, fail);
 ;;   |     try e.sub(R.gas, R.gas, T.a);
 ;;   |     try e.str(T.c, R.ctx, ctxOffset("memory_cost"));
 ;;   |     try e.str(T.b, R.ctx, ctxOffset("memory_len"));
@@ -92,10 +101,13 @@
 ;;   |     try e.stp(zr, zr, T.a, 16, .post);
 ;;   |     try e.cmp(T.a, T.c);
 ;;   |     try cg.bcond(.lo, zero_loop);
-;;   |     try cg.b(rejoin);
-;;   |     cg.bind(fallback);
+;;   |     try e.movz(T.a, 0, 0);
+;;   |     try e.ret();
+;;   |     cg.bind(fail);
+;;   |     try e.movz(T.a, 1, 0);
+;;   |     try e.ret();
 ;;   | }
-;; --- src/jit/x86_64_codegen.zig:1355 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1421 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;

@@ -11,9 +11,8 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:664 (blockChecks)
+;; --- src/jit/codegen.zig:760 (blockChecks)
 ;;   |     fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
-;;   |         const e = &self.e;
 ;;   |         if (self.count_budget) {
 ;;   |             try self.subsConst(R.budget, block.count);
 ;;   |             try self.bcond(.lo, exit_budget);
@@ -21,16 +20,7 @@
 ;;   |         const seg: u64 = block.first_seg_gas;
 ;;   |         try self.chargeGas(seg);
 ;;   |         self.seg_remaining_gas = seg;
-;;   |         if (items > 0) {
-;;   |             try e.sub(T.a, R.base, R.sp);
-;;   |             try self.cmpConst(T.a, items * 32);
-;;   |             try self.bcond(.lo, exit_underflow);
-;;   |         }
-;;   |         if (growth > 0) {
-;;   |             try e.sub(T.a, R.sp, R.limit);
-;;   |             try self.cmpConst(T.a, @as(u64, @intCast(growth)) * 32);
-;;   |             try self.bcond(.lo, exit_overflow);
-;;   |         }
+;;   |         try self.emitStackChecks(items, growth);
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

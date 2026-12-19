@@ -192,6 +192,27 @@ pub fn mul1x4Into(vs: *VStack, out: Limbs, s: Reg, b: Limbs) Error!void {
     try e.adc(out[3], T.b, T.a);
 }
 
+/// Exact 128x128 -> 256-bit product of `a[0..2]` and `b[0..2]` into pre-allocated
+/// `out` (disjoint from `a` and `b`) in 15 instructions (4 mul, 4 umulh, 7 add/adc).
+pub fn mul2x2Into(vs: *VStack, out: Limbs, a: Limbs, b: Limbs) Error!void {
+    const e = vs.e;
+    try e.mul(out[0], a[0], b[0]);
+    try e.umulh(out[1], a[0], b[0]);
+    try e.mul(T.a, a[0], b[1]);
+    try e.umulh(T.b, a[0], b[1]);
+    try e.adds(out[1], out[1], T.a);
+    try e.adc(out[2], T.b, zr);
+    try e.mul(T.a, a[1], b[0]);
+    try e.umulh(T.b, a[1], b[0]);
+    try e.adds(out[1], out[1], T.a);
+    try e.adcs(out[2], out[2], T.b);
+    try e.adc(out[3], zr, zr);
+    try e.mul(T.a, a[1], b[1]);
+    try e.umulh(T.b, a[1], b[1]);
+    try e.adds(out[2], out[2], T.a);
+    try e.adc(out[3], out[3], T.b);
+}
+
 /// Low 256 bits of a * b. Products with a zero limb are skipped, so two
 /// 64-bit operands cost one `mul` and one `umulh`.
 pub fn mul(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {

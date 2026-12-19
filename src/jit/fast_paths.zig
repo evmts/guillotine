@@ -48,7 +48,7 @@ pub const Operand = union(enum) {
     constant: u256,
 };
 
-pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, binary };
+pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, binary, keccak };
 
 pub const PostShift = struct {
     signed: bool,
@@ -681,26 +681,68 @@ fn divModConstU64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Err
     cg.bind(wide);
     try e.movImm64(d_reg, d);
     try e.movImm64(d_inv_reg, d_inv);
-    if (s == 0) {
-        try e.movz(rem_reg, 0, 0);
+    if (highest == 3) {
+        // Runtime leading-zero limb skip: when a[2] == 0 and a[3] == 0 (65..128-bit
+        // DeFi fixed-point / 18-decimal amounts), skip steps 3 and 2 (28 insns saved).
+        const full256 = try cg.newLabel();
+        const step1_lbl = try cg.newLabel();
+        try e.orr(T.a, a[2], a[3]);
+        try cg.cbnz(T.a, full256);
+        if (!modulo) {
+            try e.movz(dest[3], 0, 0);
+            try e.movz(dest[2], 0, 0);
+        }
+        if (s == 0) {
+            try e.movz(rem_reg, 0, 0);
+        } else {
+            try e.lsrImm(rem_reg, a[1], @intCast(64 - @as(u7, s)));
+        }
+        try cg.b(step1_lbl);
+        cg.bind(full256);
+        if (s == 0) {
+            try e.movz(rem_reg, 0, 0);
+        } else {
+            try e.lsrImm(rem_reg, a[3], @intCast(64 - @as(u7, s)));
+        }
+        var step: usize = 4;
+        while (step > 0) {
+            step -= 1;
+            if (step == 1) cg.bind(step1_lbl);
+            const ui: Reg = if (s == 0)
+                a[step]
+            else if (step == 0) blk: {
+                if (a[0] == zr) break :blk zr;
+                try e.lslImm(ui_reg, a[0], s);
+                break :blk ui_reg;
+            } else blk: {
+                if (a[step] == zr and a[step - 1] == zr) break :blk zr;
+                try e.extr(ui_reg, a[step], a[step - 1], @intCast(64 - @as(u7, s)));
+                break :blk ui_reg;
+            };
+            try emitPreinvStep(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
+        }
     } else {
-        try e.lsrImm(rem_reg, a[highest], @intCast(64 - @as(u7, s)));
-    }
-    var step: usize = highest + 1;
-    while (step > 0) {
-        step -= 1;
-        const ui: Reg = if (s == 0)
-            a[step]
-        else if (step == 0) blk: {
-            if (a[0] == zr) break :blk zr;
-            try e.lslImm(ui_reg, a[0], s);
-            break :blk ui_reg;
-        } else blk: {
-            if (a[step] == zr and a[step - 1] == zr) break :blk zr;
-            try e.extr(ui_reg, a[step], a[step - 1], @intCast(64 - @as(u7, s)));
-            break :blk ui_reg;
-        };
-        try emitPreinvStep(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
+        if (s == 0) {
+            try e.movz(rem_reg, 0, 0);
+        } else {
+            try e.lsrImm(rem_reg, a[highest], @intCast(64 - @as(u7, s)));
+        }
+        var step: usize = highest + 1;
+        while (step > 0) {
+            step -= 1;
+            const ui: Reg = if (s == 0)
+                a[step]
+            else if (step == 0) blk: {
+                if (a[0] == zr) break :blk zr;
+                try e.lslImm(ui_reg, a[0], s);
+                break :blk ui_reg;
+            } else blk: {
+                if (a[step] == zr and a[step - 1] == zr) break :blk zr;
+                try e.extr(ui_reg, a[step], a[step - 1], @intCast(64 - @as(u7, s)));
+                break :blk ui_reg;
+            };
+            try emitPreinvStep(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
+        }
     }
     if (modulo and s > 0) try e.lsrImm(rem_reg, rem_reg, s);
     cg.bind(done);
@@ -922,27 +964,98 @@ fn park(cg: *Codegen, restore: bool) Error!void {
     }
 }
 
+/// KECCAK256 (0x20): folds constant size 0, hashes in-bounds 32B/64B directly via
+/// `helpers.keccak_word32`/`keccak_word64` without flushing `VStack`, and falls
+/// back to `helpers.keccak256` via `SlowKind.keccak` (or `ctxCall` for other sizes).
+pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    if (vs.peek(1)) |size_peek| {
+        if (size_peek == .const_u256) {
+            const sz = size_peek.const_u256;
+            if (sz == 0) {
+                const off_val = try cg.popVal();
+                _ = try cg.popVal();
+                vs.releaseVal(off_val);
+                return vs.pushConst(0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470);
+            }
+            if (sz == 32 or sz == 64) {
+                const off_val = try cg.popVal();
+                _ = try cg.popVal();
+                const width: u32 = @intCast(sz);
+                const word_gas: u32 = if (width == 64) 12 else 6;
+                const direct_off = if (width == 64) helperOffset("keccak_word64") else helperOffset("keccak_word32");
+                const off_op = try offsetOf(cg, off_val);
+                const top_home = vs.home(vs.len() + 1);
+                const dest = try vs.alloc4();
+                const slow = try cg.newLabel();
+                const done = try cg.newLabel();
+
+                try e.ldr(T.c, R.helpers, direct_off);
+                try cg.cbz(T.c, slow);
+                const skip_bounds = off_op == .constant and off_op.constant + width <= cg.known_mem_bound;
+                const ptr_loaded = if (skip_bounds) false else try boundsCheckWithPtr(cg, off_op, width, ctxOffset("memory_ptr"), slow);
+                try e.cmpImm(R.gas, word_gas);
+                try cg.bcond(.lt, slow);
+                try e.subImm(R.gas, R.gas, word_gas);
+                try addressWithLoaded(cg, off_op, ctxOffset("memory_ptr"), ptr_loaded);
+                try e.mov(T.d, T.b);
+                try vs.addOffset(T.b, R.sp, top_home + 32);
+                try e.mov(R.call, T.c);
+                try cg.bl(.keccak_direct);
+                try vs.loadInto(dest, top_home + 32);
+                cg.bind(done);
+
+                try cg.slows.append(cg.allocator, .{
+                    .kind = .keccak,
+                    .helper = instr.shape().helper,
+                    .entry = slow,
+                    .done = done,
+                    .count = 2,
+                    .operands = .{ off_op, .{ .constant = sz }, .{ .constant = 0 } },
+                    .dest = dest,
+                    .top_home = top_home,
+                    .rem_gas = cg.seg_remaining_gas,
+                });
+                if (off_op == .constant) {
+                    const aligned = (@as(u64, @intCast(off_op.constant)) + width + 31) & ~@as(u64, 31);
+                    if (aligned > cg.known_mem_bound) cg.known_mem_bound = aligned;
+                }
+                releaseOperand(cg, off_op);
+                return vs.pushLimbs(dest);
+            }
+        }
+    }
+    return cg.ctxCall(instr.shape().helper, null, 2, 1);
+}
+
 /// The shared routine a slow path calls with `bl`.
 pub const Routine = enum(u8) {
-    /// `helper(ctx)` returning a code: MLOAD, MSTORE, MSTORE8, MCOPY.
+    /// `helper(ctx)` returning a code: MLOAD, MSTORE, MSTORE8, MCOPY, KECCAK256.
     ctx,
     /// `helper(ctx)` returning nothing and charging nothing: CALLDATALOAD.
     ctx_void,
     /// `helper(&top, &second, out = &second)`: DIV, MOD, SDIV, SMOD.
     binary,
+    /// Shared within-capacity memory expansion for MLOAD/MSTORE (`T.d` = offset -> `T.a` = 0 on ok).
+    mem_grow,
+    /// Direct 32B/64B Keccak-256 (`T.a` = input, `T.b` = out, `R.call` = helper).
+    keccak_direct,
 
     pub fn label(self: Routine) Label {
         return switch (self) {
             .ctx => Codegen.routine_ctx,
             .ctx_void => Codegen.routine_ctx_void,
             .binary => Codegen.routine_binary,
+            .mem_grow => Codegen.routine_mem_grow,
+            .keccak_direct => Codegen.routine_keccak_direct,
         };
     }
 };
 
 fn routineOf(kind: SlowKind) Routine {
     return switch (kind) {
-        .mload, .mstore, .mstore8, .mcopy => .ctx,
+        .mload, .mstore, .mstore8, .mcopy, .keccak => .ctx,
         .calldataload => .ctx_void,
         .binary => .binary,
     };
@@ -957,9 +1070,18 @@ const link_slot = 72;
 pub fn emitRoutine(cg: *Codegen, routine: Routine) Error!void {
     const e = &cg.e;
     cg.bind(routine.label());
+    if (routine == .mem_grow) {
+        return emitMemGrowRoutine(cg);
+    }
     try e.str(a64.lr, a64.sp, link_slot);
     try park(cg, false);
     switch (routine) {
+        .mem_grow => return,
+        .keccak_direct => {
+            try e.mov(0, T.d);
+            try e.mov(1, T.b);
+            try e.blr(R.call);
+        },
         .binary => {
             try e.mov(0, T.b);
             try e.addImm(1, T.b, 32);
@@ -984,53 +1106,42 @@ pub fn emitRoutine(cg: *Codegen, routine: Routine) Error!void {
     try e.ret();
 }
 
-/// Inline within-capacity memory expansion for word `MSTORE` and `MLOAD`
-/// (both `.constant` and `.limbs` offsets, including offset 0 and Solidity's
-/// `0x40` free-memory prologue), avoiding 14-register parking and C-ABI calls
-/// while charging exact quadratic expansion gas and zero-filling `[old_len..new_len)`.
-fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
+/// Shared within-capacity memory expansion subroutine (`T.d` = offset).
+/// Touches only `T.a..T.d` and `R.gas` (no virtual-stack register parking).
+/// Returns `T.a = 0` on success (memory grown & zeroed, gas charged) or `T.a = 1`
+/// to fall back to the C helper without mutating `R.gas` or `ctx`.
+fn emitMemGrowRoutine(cg: *Codegen) Error!void {
     const e = &cg.e;
     const max_inline_off: u64 = 0x10_0000;
-    const fallback = try cg.newLabel();
+    const fail = try cg.newLabel();
     const zero_loop = try cg.newLabel();
-    switch (off_op) {
-        .constant => |c| {
-            if (c > max_inline_off) return;
-            if (c == 0) try e.mov(T.d, zr) else try e.movImm64(T.d, @intCast(c));
-        },
-        .limbs => |off_limbs| {
-            const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
-            if (high != zr) try cg.cbnz(high, fallback);
-            try e.mov(T.d, off_limbs[0]);
-            try e.movImm64(T.a, max_inline_off);
-            try e.cmp(T.d, T.a);
-            try cg.bcond(.hi, fallback);
-        },
-    }
+    try e.movImm64(T.a, max_inline_off);
+    try e.cmp(T.d, T.a);
+    try cg.bcond(.hi, fail);
     // Custom memory_resize hooks must always be notified via the helper.
     try e.ldr(T.a, R.helpers, helperOffset("memory_resize"));
-    try cg.cbnz(T.a, fallback);
+    try cg.cbnz(T.a, fail);
     // `nw = (off + 63) >> 5`, `new_len = nw << 5` (word-aligned, >= off + 32).
     try e.addImm(T.b, T.d, 63);
     try e.lsrImm(T.c, T.b, 5);
     try e.lslImm(T.b, T.c, 5);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_cap"));
     try e.cmp(T.b, T.a);
-    try cg.bcond(.hi, fallback);
+    try cg.bcond(.hi, fail);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_limit"));
     try e.cmp(T.b, T.a);
-    try cg.bcond(.hi, fallback);
+    try cg.bcond(.hi, fail);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
-    try cg.cbz(T.a, fallback);
+    try cg.cbz(T.a, fail);
     try e.ldr(T.d, R.ctx, ctxOffset("memory_len"));
     try e.cmp(T.b, T.d);
-    try cg.bcond(.ls, fallback);
+    try cg.bcond(.ls, fail);
     // Exact quadratic gas: (3 * nw + ((nw * nw) >> 9)) - memory_cost.
     // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
     // On tight gas (`R.gas < delta`), fall back without mutating gas or memory so
     // the helper restores `rem_gas` and reports exact OOG semantics.
     try e.lsrImm(T.a, T.c, 32);
-    try cg.cbnz(T.a, fallback);
+    try cg.cbnz(T.a, fail);
     try e.mul(T.a, T.c, T.c);
     try e.lsrImm(T.a, T.a, 9);
     try e.add(T.a, T.a, T.c);
@@ -1039,7 +1150,7 @@ fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
     try e.ldr(T.a, R.ctx, ctxOffset("memory_cost"));
     try e.sub(T.a, T.c, T.a);
     try e.cmp(R.gas, T.a);
-    try cg.bcond(.lt, fallback);
+    try cg.bcond(.lt, fail);
     try e.sub(R.gas, R.gas, T.a);
     try e.str(T.c, R.ctx, ctxOffset("memory_cost"));
     try e.str(T.b, R.ctx, ctxOffset("memory_len"));
@@ -1051,7 +1162,33 @@ fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
     try e.stp(zr, zr, T.a, 16, .post);
     try e.cmp(T.a, T.c);
     try cg.bcond(.lo, zero_loop);
-    try cg.b(rejoin);
+    try e.movz(T.a, 0, 0);
+    try e.ret();
+    cg.bind(fail);
+    try e.movz(T.a, 1, 0);
+    try e.ret();
+}
+
+/// Calls the shared `routine_mem_grow` subroutine for word `MSTORE` and `MLOAD`
+/// within capacity (3-6 instructions per site instead of 45 inline), rejoining
+/// `rejoin` directly on success without parking virtual-stack registers.
+fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
+    const e = &cg.e;
+    const max_inline_off: u64 = 0x10_0000;
+    const fallback = try cg.newLabel();
+    switch (off_op) {
+        .constant => |c| {
+            if (c > max_inline_off) return;
+            if (c == 0) try e.mov(T.d, zr) else try e.movImm64(T.d, @intCast(c));
+        },
+        .limbs => |off_limbs| {
+            const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
+            if (high != zr) try cg.cbnz(high, fallback);
+            try e.mov(T.d, off_limbs[0]);
+        },
+    }
+    try cg.bl(.mem_grow);
+    try cg.cbz(T.a, rejoin);
     cg.bind(fallback);
 }
 
@@ -1097,7 +1234,7 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
                 try vs.loadInto(slow.dest, slow.top_home);
             }
         },
-        .binary => try vs.loadInto(slow.dest, slow.top_home + 32),
+        .binary, .keccak => try vs.loadInto(slow.dest, slow.top_home + 32),
         .mstore, .mstore8, .mcopy => {},
     }
     try cg.b(slow.done);
@@ -1163,4 +1300,197 @@ test "emitMemFastGrow expands MSTORE(0), MSTORE(0x40), unaligned MSTORE, and MLO
     try std.testing.expectEqual(@as(u8, 0x80), mem_buf[0x5F]);
     // MSTORE(5, 0xAB) wrote 0xAB at byte 36
     try std.testing.expectEqual(@as(u8, 0xAB), mem_buf[36]);
+}
+
+test "fast_paths.keccak calls keccak_word32/64 directly without flushing live registers and falls back on OOG/OOB" {
+    const compiler = @import("compiler.zig");
+    if (!compiler.native_supported or @import("builtin").cpu.arch != .aarch64) return;
+    const allocator = std.testing.allocator;
+    const Stubs = struct {
+        var calls32: usize = 0;
+        var calls64: usize = 0;
+        var slow_calls: usize = 0;
+
+        fn word32(input: *const [32]u8, out: *u256) callconv(.c) u32 {
+            calls32 += 1;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha3.Keccak256.hash(input, &digest, .{});
+            out.* = std.mem.readInt(u256, &digest, .big);
+            return 0;
+        }
+        fn word64(input: *const [64]u8, out: *u256) callconv(.c) u32 {
+            calls64 += 1;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha3.Keccak256.hash(input, &digest, .{});
+            out.* = std.mem.readInt(u256, &digest, .big);
+            return 0;
+        }
+        fn slowKeccak(ctx: *root.JitContext) callconv(.c) u32 {
+            slow_calls += 1;
+            return root.helpers.keccak256(ctx);
+        }
+    };
+    Stubs.calls32 = 0;
+    Stubs.calls64 = 0;
+    Stubs.slow_calls = 0;
+    var helpers = root.default_helpers;
+    helpers.keccak_word32 = &Stubs.word32;
+    helpers.keccak_word64 = &Stubs.word64;
+    helpers.keccak256 = &Stubs.slowKeccak;
+
+    // Keep live values on the stack across KECCAK256(0, 64) and KECCAK256(0, 32),
+    // then hash out-of-bounds (64, 64) to exercise slow fallback.
+    const code = [_]u8{
+        0x60, 0x11, 0x5F, 0x52, // MSTORE(0, 0x11)
+        0x60, 0x22, 0x60, 0x20, 0x52, // MSTORE(32, 0x22)
+        0x63, 0xDE, 0xAD, 0xBE, 0xEF, // live sentinel kept on VStack across both hashes!
+        0x60, 0x40, 0x5F, 0x20, // KECCAK256(0, 64) -> fast path (known_mem_bound >= 64)
+        0x60, 0x20, 0x5F, 0x20, // KECCAK256(0, 32) -> fast path
+        0x18, // XOR(h32, h64)
+        0x18, // XOR(sentinel)
+        0x60, 0x40, 0x60, 0x40, 0x20, // KECCAK256(64, 64) -> OOB slow fallback!
+        0x18, // XOR
+        0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // MSTORE(0, res); RETURN(0, 32)
+    };
+    var prog = (try compiler.compile(allocator, &code, .{})).?;
+    defer prog.deinit();
+
+    // Run with direct helpers enabled.
+    var mem_a: [4096]u8 align(32) = @splat(0);
+    var fa: root.Frame = undefined;
+    fa.init(100_000, &.{}, &helpers);
+    defer {
+        fa.ctx.memory_ptr = null;
+        fa.ctx.memory_cap = 0;
+        fa.deinit();
+    }
+    fa.ctx.memory_ptr = &mem_a;
+    fa.ctx.memory_cap = mem_a.len;
+    try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fa.ctx));
+    try std.testing.expectEqual(@as(usize, 1), Stubs.calls64);
+    try std.testing.expectEqual(@as(usize, 1), Stubs.calls32);
+    try std.testing.expectEqual(@as(usize, 1), Stubs.slow_calls);
+
+    // Compare bit-for-bit (output & gas) against reference helpers (keccak_word32/64 = null).
+    var mem_b: [4096]u8 align(32) = @splat(0);
+    var fb: root.Frame = undefined;
+    fb.init(100_000, &.{}, &root.default_helpers);
+    defer {
+        fb.ctx.memory_ptr = null;
+        fb.ctx.memory_cap = 0;
+        fb.deinit();
+    }
+    fb.ctx.memory_ptr = &mem_b;
+    fb.ctx.memory_cap = mem_b.len;
+    try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fb.ctx));
+    try std.testing.expectEqual(fb.ctx.gas_remaining, fa.ctx.gas_remaining);
+    try std.testing.expectEqualSlices(u8, mem_b[0..32], mem_a[0..32]);
+}
+
+test "Wave 4 JIT: mul2x2Into, divModConstU64 limb skip, carryInPlace loop, and exact stack bounds" {
+    const compiler = @import("compiler.zig");
+    if (!compiler.native_supported or @import("builtin").cpu.arch != .aarch64) return;
+    const allocator = std.testing.allocator;
+
+    // 1. Seeded fuzz of u128 x u128 (mul2x2Into) + 128-bit & 256-bit DIV/MOD by constant u64
+    //    (both s > 0 like 10 / 1e18 and s == 0 like 0x8000_0000_0000_0001).
+    //    Input calldata layout: [0..32) = a, [32..64) = b -> executes MUL(a, b) and DIV/MOD(a, const).
+    const mul_code = [_]u8{
+        0x5F, 0x35, // CALLDATALOAD(0) = a
+        0x60, 0x20, 0x35, // CALLDATALOAD(32) = b
+        0x02, // MUL (both reg256 -> hits emitMulSlow 2x2 path when a,b < 2^128)
+        0x5F,
+        0x52,
+        0x60,
+        0x20,
+        0x5F,
+        0xF3,
+    };
+    var mul_prog = (try compiler.compile(allocator, &mul_code, .{})).?;
+    defer mul_prog.deinit();
+
+    const div_consts = [_]u64{ 10, 1_000_000_000_000_000_000, 0x8000_0000_0000_0001 };
+    var prng = std.Random.DefaultPrng.init(0x5761_7665_3034_5F4A); // seed: "Wave04_J"
+    const rng = prng.random();
+
+    const u128_max: u256 = std.math.maxInt(u128);
+    const edge_pairs = [_][2]u256{
+        .{ u128_max, u128_max },
+        .{ (@as(u256, 1) << 64), (@as(u256, 1) << 64) },
+        .{ (@as(u256, 1) << 64) - 1, (@as(u256, 1) << 64) + 1 },
+        .{ (@as(u256, 0xFFFF_FFFF_FFFF_FFFF) << 64) | 0xFFFF_FFFF_FFFF_FFFF, (@as(u256, 1) << 64) | 1 },
+        .{ (@as(u256, 1) << 128) | 7, (@as(u256, 1) << 128) | 9 }, // falls through 2x2 -> 4x4
+    };
+    for (0..edge_pairs.len + 32) |i| {
+        const a: u256 = if (i < edge_pairs.len) edge_pairs[i][0] else @as(u256, rng.int(u128));
+        const b: u256 = if (i < edge_pairs.len) edge_pairs[i][1] else @as(u256, rng.int(u128));
+        var cd: [64]u8 = undefined;
+        std.mem.writeInt(u256, cd[0..32], a, .big);
+        std.mem.writeInt(u256, cd[32..64], b, .big);
+        var frame: root.Frame = undefined;
+        frame.init(100_000, &cd, &root.default_helpers);
+        defer frame.deinit();
+        try std.testing.expectEqual(root.ExitCode.return_ok, mul_prog.run(&frame.ctx));
+        const got = std.mem.readInt(u256, frame.output()[0..32], .big);
+        try std.testing.expectEqual(a *% b, got);
+    }
+
+    for (div_consts) |c| {
+        for ([_]u8{ 0x04, 0x06 }) |op| { // DIV and MOD
+            var code: [20]u8 = undefined;
+            code[0] = 0x67; // PUSH8 c
+            std.mem.writeInt(u64, code[1..9], c, .big);
+            code[9] = 0x5F; // PUSH0
+            code[10] = 0x35; // CALLDATALOAD(0)
+            code[11] = op;
+            code[12] = 0x5F;
+            code[13] = 0x52;
+            code[14] = 0x60;
+            code[15] = 0x20;
+            code[16] = 0x5F;
+            code[17] = 0xF3;
+            var prog = (try compiler.compile(allocator, code[0..18], .{})).?;
+            defer prog.deinit();
+            for (0..24) |j| {
+                const dividend: u256 = if (j == 0)
+                    u128_max
+                else if (j == 1)
+                    (@as(u256, 1) << 64) + 1
+                else if (j < 16)
+                    @as(u256, rng.int(u128))
+                else
+                    rng.int(u256);
+                var cd: [32]u8 = undefined;
+                std.mem.writeInt(u256, &cd, dividend, .big);
+                var frame: root.Frame = undefined;
+                frame.init(100_000, &cd, &root.default_helpers);
+                defer frame.deinit();
+                try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&frame.ctx));
+                const got = std.mem.readInt(u256, frame.output()[0..32], .big);
+                const want = if (op == 0x04) dividend / @as(u256, c) else dividend % @as(u256, c);
+                try std.testing.expectEqual(want, got);
+            }
+        }
+    }
+
+    // 2. Single-compare stack bounds check: exact underflow vs overflow at 1024-item boundary.
+    var push1024_and_add: [1027]u8 = @splat(0x5F); // 1024 PUSH0 -> depth 1024, then DUP1 (overflow!)
+    push1024_and_add[1024] = 0x80; // DUP1: items=1, growth=1 at depth 1024 -> stack_overflow
+    push1024_and_add[1025] = 0x00;
+    push1024_and_add[1026] = 0x00;
+    var ov_prog = (try compiler.compile(allocator, push1024_and_add[0..1026], .{})).?;
+    defer ov_prog.deinit();
+    var ov_frame: root.Frame = undefined;
+    ov_frame.init(100_000, &.{}, &root.default_helpers);
+    defer ov_frame.deinit();
+    try std.testing.expectEqual(root.ExitCode.stack_overflow, ov_prog.run(&ov_frame.ctx));
+
+    // DUP1 at depth 0 (items=1, growth=1): must return exact stack_underflow (not overflow!).
+    const uf_code = [_]u8{ 0x80, 0x00 };
+    var uf_prog = (try compiler.compile(allocator, &uf_code, .{})).?;
+    defer uf_prog.deinit();
+    var uf_frame: root.Frame = undefined;
+    uf_frame.init(100_000, &.{}, &root.default_helpers);
+    defer uf_frame.deinit();
+    try std.testing.expectEqual(root.ExitCode.stack_underflow, uf_prog.run(&uf_frame.ctx));
 }

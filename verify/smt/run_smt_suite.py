@@ -4597,7 +4597,7 @@ theorem(
      (= old_cost (spec_cost ow))
      (>= new_cost old_cost)
      (= (- new_cost old_cost) (- (spec_cost nw) (spec_cost ow))))""",
-        sources=src(JIT_FAST_PATHS, "boundsCheck", "emitMemFastGrow") + src(JIT_X86_CODEGEN, "emitMemFastGrow"),
+        sources=src(JIT_FAST_PATHS, "boundsCheck", "emitMemFastGrow", "emitMemGrowRoutine") + src(JIT_X86_CODEGEN, "emitMemFastGrow"),
     )
 )
 
@@ -9474,6 +9474,136 @@ distances `d = 1..32` for the rightmost PUSH byte covering `pc`.""",
         hyps=[],
         goal="(= neon_dist ref_dist)",
         sources=src(BASELINE_INTERP, "coverBackstep"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_single_compare_stack_bounds_equiv",
+        claim="""For ALL valid EVM stack states (`base - limit == 32768`, `limit <= sp <= base`,
+`(sp - limit) % 32 == 0`) and ALL block requirements `items, growth in [0, 2048]`:
+the single-compare stack check in `src/jit/codegen.zig:emitStackChecks` and
+`src/jit/x86_64_codegen.zig:emitStackChecks` (using `used = base - sp`,
+`d = used -% items*32`, `d > (1024 - items - growth)*32` -> sign-bit disambiguation
+`d <s 0 ? underflow : overflow`) yields the EXACT same outcome `{ok=0, underflow=1, overflow=2}`
+as the two-check reference (`used < items*32 => underflow`, else `sp - limit < growth*32 => overflow`, else `ok`).""",
+        logic="QF_BV",
+        decls="""(declare-const limit (_ BitVec 64))
+(declare-const base (_ BitVec 64))
+(declare-const sp (_ BitVec 64))
+(declare-const items (_ BitVec 64))
+(declare-const growth (_ BitVec 64))
+(define-fun cap () (_ BitVec 64) #x0000000000000400)
+(define-fun used () (_ BitVec 64) (bvsub base sp))
+(define-fun avail () (_ BitVec 64) (bvsub sp limit))
+(define-fun i_bytes () (_ BitVec 64) (bvmul items #x0000000000000020))
+(define-fun g_bytes () (_ BitVec 64) (bvmul growth #x0000000000000020))
+(define-fun ref_res () (_ BitVec 2)
+  (ite (and (bvugt items #x0000000000000000) (bvult used i_bytes))
+    #b01
+    (ite (and (bvugt growth #x0000000000000000) (bvult avail g_bytes))
+      #b10
+      #b00)))
+(define-fun d () (_ BitVec 64) (bvsub used i_bytes))
+(define-fun rem_bytes () (_ BitVec 64) (bvmul (bvsub (bvsub cap items) growth) #x0000000000000020))
+(define-fun opt_res () (_ BitVec 2)
+  (ite (and (= items #x0000000000000000) (= growth #x0000000000000000))
+    #b00
+    (ite (and (bvugt items #x0000000000000000) (bvugt growth #x0000000000000000))
+      (ite (bvugt (bvadd items growth) cap)
+        (ite (bvule items cap)
+          (ite (bvult used i_bytes) #b01 #b10)
+          #b01)
+        (ite (bvugt d rem_bytes)
+          (ite (bvslt d #x0000000000000000) #b01 #b10)
+          #b00))
+      (ite (bvugt items #x0000000000000000)
+        (ite (bvugt items cap) #b01 (ite (bvult used i_bytes) #b01 #b00))
+        (ite (bvugt growth cap) #b10 (ite (bvugt used (bvmul (bvsub cap growth) #x0000000000000020)) #b10 #b00))))))""",
+        hyps=[
+            ("limit + 32768 == base without wrap", "(and (bvule limit #xffffffffffff7fff) (= base (bvadd limit #x0000000000008000)))"),
+            ("sp in [limit, base] and 32-byte aligned", "(and (bvule limit sp) (bvule sp base) (= ((_ extract 4 0) (bvsub sp limit)) #b00000))"),
+            ("items, growth <= 2048", "(and (bvule items #x0000000000000800) (bvule growth #x0000000000000800))"),
+        ],
+        goal="(= opt_res ref_res)",
+        sources=src(JIT_CODEGEN, "emitStackChecks", "blockChecks") + src(JIT_X86_CODEGEN, "emitStackChecks"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_arm64_mul2x2_equiv",
+        claim="""For ALL 128-bit unsigned integers `a = a0 + 2^64*a1` and `b = b0 + 2^64*b1`:
+the 15-instruction limb multiply chain in `src/jit/lower.zig:mul2x2Into` computes the
+EXACT 256-bit product `a * b` with zero carry loss across all four 64-bit limbs
+(and `o3 < 2^64`, so the final `adc` never overflows).""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const a0 Int)
+(declare-const a1 Int)
+(declare-const b0 Int)
+(declare-const b1 Int)
+(define-fun B () Int {_U64_MOD})
+(define-fun p00 () Int (* a0 b0))
+(define-fun p01 () Int (* a0 b1))
+(define-fun p10 () Int (* a1 b0))
+(define-fun p11 () Int (* a1 b1))
+(define-fun o0 () Int (mod p00 B))
+; step 1: adds o1_1, hi(p00), lo(p01); adc o2_1, hi(p01), 0
+(define-fun s1 () Int (+ (div p00 B) (mod p01 B)))
+(define-fun o1_1 () Int (mod s1 B))
+(define-fun c1 () Int (div s1 B))
+(define-fun o2_1 () Int (+ (div p01 B) c1))
+; step 2: adds o1, o1_1, lo(p10); adcs o2_2, o2_1, hi(p10); adc o3_1, 0, 0
+(define-fun s2a () Int (+ o1_1 (mod p10 B)))
+(define-fun o1 () Int (mod s2a B))
+(define-fun c2a () Int (div s2a B))
+(define-fun s2b () Int (+ (+ o2_1 (div p10 B)) c2a))
+(define-fun o2_2 () Int (mod s2b B))
+(define-fun o3_1 () Int (div s2b B))
+; step 3: adds o2, o2_2, lo(p11); adc o3, o3_1, hi(p11)
+(define-fun s3a () Int (+ o2_2 (mod p11 B)))
+(define-fun o2 () Int (mod s3a B))
+(define-fun c3a () Int (div s3a B))
+(define-fun o3 () Int (+ (+ o3_1 (div p11 B)) c3a))
+(define-fun out_val () Int (+ o0 (* B (+ o1 (* B (+ o2 (* B o3)))))))
+(define-fun ref_val () Int (* (+ a0 (* B a1)) (+ b0 (* B b1))))""",
+        hyps=[
+            ("a0, a1, b0, b1 are u64", f"(and (<= 0 a0) (< a0 {_U64_MOD}) (<= 0 a1) (< a1 {_U64_MOD}) (<= 0 b0) (< b0 {_U64_MOD}) (<= 0 b1) (< b1 {_U64_MOD}))"),
+        ],
+        goal="(and (< o2_1 B) (< o3 B) (= out_val ref_val))",
+        sources=src(JIT_LOWER, "mul2x2Into"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_arm64_divmod_const_u64_limb_skip_equiv",
+        claim="""For ALL 128-bit dividends `a = a0 + 2^64*a1` (`a[2] == 0, a[3] == 0`) and
+ALL non-power-of-two `u64` divisors `c >= 3` with normalization shift `s = clz(c) <= 62`
+and `d = c << s >= 2^63`:
+the shifted top word `rem1 = (s == 0) ? 0 : (a1 >> (64 - s))` satisfies `rem1 < d`,
+so running Möller-Granlund steps 3 and 2 on `a[3]=a[2]=0` produces `q3 = 0, q2 = 0, rem = rem1`
+identically to the runtime limb-skip fast path in `src/jit/fast_paths.zig:divModConstU64`.""",
+        logic="QF_BV",
+        decls="""(declare-const a1 (_ BitVec 64))
+(declare-const c (_ BitVec 64))
+(declare-const s (_ BitVec 64))
+(define-fun d () (_ BitVec 64) (bvshl c s))
+(define-fun rem1 () (_ BitVec 64)
+  (ite (= s #x0000000000000000)
+    #x0000000000000000
+    (bvlshr a1 (bvsub #x0000000000000040 s))))
+; Exact 128-bit division step 2 on (rem=0, ui=rem1) by d:
+(define-fun num2 () (_ BitVec 128) ((_ zero_extend 64) rem1))
+(define-fun d128 () (_ BitVec 128) ((_ zero_extend 64) d))
+(define-fun q2 () (_ BitVec 128) (bvudiv num2 d128))
+(define-fun r2 () (_ BitVec 128) (bvurem num2 d128))""",
+        hyps=[
+            ("c >= 3 and s <= 62 normalizes d into [2^63, 2^64)", "(and (bvuge c #x0000000000000003) (bvule s #x000000000000003e) (= ((_ extract 63 63) d) #b1))"),
+        ],
+        goal="(and (bvult rem1 d) (= q2 (_ bv0 128)) (= r2 num2))",
+        sources=src(JIT_FAST_PATHS, "divModConstU64"),
     )
 )
 

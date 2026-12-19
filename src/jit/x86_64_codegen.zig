@@ -288,7 +288,8 @@ pub const Codegen = struct {
     pub const routine_binary: Label = 12;
     pub const routine_mul4x4: Label = 13;
     pub const routine_jtab_hash: Label = 14;
-    const fixed_labels = 15;
+    pub const exit_stack_bounds: Label = 15;
+    const fixed_labels = 16;
     const jtab_hash_mult: u32 = 0x9E3779B1;
     const jtab_empty_pc: u32 = std.math.maxInt(u32);
     const routine_count = @typeInfo(Routine).@"enum".field_names.len;
@@ -426,6 +427,12 @@ pub const Codegen = struct {
             .{ .label = exit_invalid_opcode, .code = .invalid_opcode },
             .{ .label = exit_budget, .code = .fallback },
         };
+        if ((self.used_exits & (@as(u16, 1) << @intCast(exit_stack_bounds))) != 0) {
+            self.bind(exit_stack_bounds);
+            try e.testRR(.rax, .rax);
+            try self.jcc(.s, exit_underflow);
+            try self.jmp(exit_overflow);
+        }
         var any_stub = false;
         for (stubs) |stub| {
             if ((self.used_exits & (@as(u16, 1) << @intCast(stub.label))) == 0) continue;
@@ -672,8 +679,48 @@ pub const Codegen = struct {
         return block.is_dest and !falls_in and (block.min_stack > 0 or block.max_growth > 0);
     }
 
-    fn emitBlock(self: *Codegen, index: usize) Error!void {
+    /// Emits underflow (`items`) and overflow (`growth`) checks using the invariant
+    /// `stack_base - stack_limit == root.stack_capacity * 32`, eliminating
+    /// `[R.ctx + stack_limit]` loads and collapsing combined checks into one branch.
+    fn emitStackChecks(self: *Codegen, items: u64, growth: i64) Error!void {
         const e = &self.e;
+        const g: u64 = if (growth > 0) @intCast(growth) else 0;
+        if (items == 0 and g == 0) return;
+        if (items > 0 and g > 0) {
+            if (items + g > root.stack_capacity) {
+                if (items <= root.stack_capacity) {
+                    try e.load(.rax, R.ctx, ctxOffset("stack_base"));
+                    try e.aluRR(.sub, .rax, R.sp);
+                    try self.aluConst(.cmp, .rax, items * 32);
+                    try self.jcc(.b, exit_underflow);
+                } else {
+                    return self.jmp(exit_underflow);
+                }
+                return self.jmp(exit_overflow);
+            }
+            try e.load(.rax, R.ctx, ctxOffset("stack_base"));
+            try e.aluRR(.sub, .rax, R.sp);
+            try self.aluConst(.sub, .rax, items * 32);
+            try self.aluConst(.cmp, .rax, (root.stack_capacity - items - g) * 32);
+            try self.jcc(.a, exit_stack_bounds);
+            return;
+        }
+        if (items > 0) {
+            if (items > root.stack_capacity) return self.jmp(exit_underflow);
+            try e.load(.rax, R.ctx, ctxOffset("stack_base"));
+            try e.aluRR(.sub, .rax, R.sp);
+            try self.aluConst(.cmp, .rax, items * 32);
+            try self.jcc(.b, exit_underflow);
+            return;
+        }
+        if (g > root.stack_capacity) return self.jmp(exit_overflow);
+        try e.load(.rax, R.ctx, ctxOffset("stack_base"));
+        try e.aluRR(.sub, .rax, R.sp);
+        try self.aluConst(.cmp, .rax, (root.stack_capacity - g) * 32);
+        try self.jcc(.a, exit_overflow);
+    }
+
+    fn emitBlock(self: *Codegen, index: usize) Error!void {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
         self.cur_block_idx = index;
@@ -728,18 +775,7 @@ pub const Codegen = struct {
             }
             try self.chargeGas(seg_gas);
             self.seg_remaining_gas = seg_gas;
-            if (block.min_stack > 0) {
-                try e.load(.rax, R.ctx, ctxOffset("stack_base"));
-                try e.aluRR(.sub, .rax, R.sp);
-                try self.aluConst(.cmp, .rax, @as(u64, block.min_stack) * 32);
-                try self.jcc(.b, exit_underflow);
-            }
-            if (block.max_growth > 0) {
-                try e.movRR(.rax, R.sp);
-                try e.aluRM(.sub, .rax, R.ctx, ctxOffset("stack_limit"));
-                try self.aluConst(.cmp, .rax, @as(u64, block.max_growth) * 32);
-                try self.jcc(.b, exit_overflow);
-            }
+            try self.emitStackChecks(block.min_stack, block.max_growth);
             try self.st.begin(block.min_stack, block.max_growth);
             self.st.applyEntryConsts(self.an.blockEntryConsts(index), 0);
         } else {
@@ -753,26 +789,22 @@ pub const Codegen = struct {
             try self.chargeGas(seg_gas);
             self.seg_remaining_gas = seg_gas;
             const cur_len = self.st.slots.items.len;
-            if (block.min_stack > cur_len) {
-                const extra = block.min_stack - cur_len;
+            const extra: usize = if (block.min_stack > cur_len) block.min_stack - cur_len else 0;
+            const check_items: u64 = if (extra > 0) blk: {
                 const need_below_sp: u64 = (@as(u64, self.st.synced) + @as(u64, extra)) * 32;
                 const have_below_sp: i64 = @as(i64, self.st.max_disp) + 32;
-                if (@as(i64, @intCast(need_below_sp)) > have_below_sp) {
-                    try e.load(.rax, R.ctx, ctxOffset("stack_base"));
-                    try e.aluRR(.sub, .rax, R.sp);
-                    try self.aluConst(.cmp, .rax, need_below_sp);
-                    try self.jcc(.b, exit_underflow);
-                }
-                try self.st.extend(extra);
-            }
-            const above: i64 = @as(i64, @intCast(self.st.slots.items.len)) - @as(i64, @intCast(self.st.synced));
+                break :blk if (@as(i64, @intCast(need_below_sp)) > have_below_sp)
+                    @as(u64, self.st.synced) + @as(u64, extra)
+                else
+                    0;
+            } else 0;
+            const above: i64 = @as(i64, @intCast(cur_len)) - @as(i64, @intCast(self.st.synced));
             const need_above: i64 = above + @as(i64, block.max_growth);
             const checked_above: i64 = @divExact(-@as(i64, self.st.min_disp), 32);
-            if (need_above > checked_above) {
-                try e.movRR(.rax, R.sp);
-                try e.aluRM(.sub, .rax, R.ctx, ctxOffset("stack_limit"));
-                try self.aluConst(.cmp, .rax, @as(u64, @intCast(need_above)) * 32);
-                try self.jcc(.b, exit_overflow);
+            const check_growth: i64 = if (need_above > checked_above) need_above else 0;
+            try self.emitStackChecks(check_items, check_growth);
+            if (extra > 0) try self.st.extend(extra);
+            if (check_growth > 0) {
                 self.st.min_disp = -@as(i32, @intCast(need_above)) * 32;
             }
         }
@@ -1712,18 +1744,7 @@ pub const Codegen = struct {
                 try self.jcc(.b, exit_budget);
             }
             try self.chargeGas(stub.seg_gas);
-            if (block.min_stack > 0) {
-                try e.load(.rax, R.ctx, ctxOffset("stack_base"));
-                try e.aluRR(.sub, .rax, R.sp);
-                try self.aluConst(.cmp, .rax, @as(u64, block.min_stack) * 32);
-                try self.jcc(.b, exit_underflow);
-            }
-            if (block.max_growth > 0) {
-                try e.movRR(.rax, R.sp);
-                try e.aluRM(.sub, .rax, R.ctx, ctxOffset("stack_limit"));
-                try self.aluConst(.cmp, .rax, @as(u64, block.max_growth) * 32);
-                try self.jcc(.b, exit_overflow);
-            }
+            try self.emitStackChecks(block.min_stack, block.max_growth);
             for (0..stub.carry) |pos| {
                 const regs = try lower.carryRegs(pos);
                 const base_d: i32 = @intCast(pos * 32);

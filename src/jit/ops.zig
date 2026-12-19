@@ -255,11 +255,12 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
 }
 
 /// Out-of-line cold stub for wide MUL(reg256, reg256): handles 1x4, 4x1,
-/// and full 4x4 without bloating hot loop bodies.
+/// 2x2 (u128 x u128), and full 4x4 without bloating hot loop bodies.
 pub fn emitMulSlow(cg: *Codegen, m: codegen.MulSlow) Error!void {
     const e = &cg.e;
     cg.bind(m.entry);
     const try_b_narrow = try cg.newLabel();
+    const try_2x2 = try cg.newLabel();
     const full = try cg.newLabel();
     // 1x4 when a fits in u64.
     try e.orr(vstack.T.a, m.a[1], m.a[2]);
@@ -271,8 +272,16 @@ pub fn emitMulSlow(cg: *Codegen, m: codegen.MulSlow) Error!void {
     cg.bind(try_b_narrow);
     try e.orr(vstack.T.b, m.b[1], m.b[2]);
     try e.orr(vstack.T.b, vstack.T.b, m.b[3]);
-    try cg.cbnz(vstack.T.b, full);
+    try cg.cbnz(vstack.T.b, try_2x2);
     try lower.mul1x4Into(&cg.vs, m.out, m.b[0], m.a);
+    try cg.b(m.done);
+    // 2x2 when both operands fit in u128 (DeFi Q96/Q128 & 18-decimal amounts).
+    cg.bind(try_2x2);
+    try e.orr(vstack.T.a, m.a[2], m.a[3]);
+    try e.orr(vstack.T.b, m.b[2], m.b[3]);
+    try e.orr(vstack.T.a, vstack.T.a, vstack.T.b);
+    try cg.cbnz(vstack.T.a, full);
+    try lower.mul2x2Into(&cg.vs, m.out, m.a, m.b);
     try cg.b(m.done);
     // Full 4x4 fallback.
     cg.bind(full);

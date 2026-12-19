@@ -1175,6 +1175,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.addmod = &arithmetic.addmod;
             table.mulmod = &arithmetic.mulmod;
             table.keccak256 = &keccak256LeafDirect;
+            if (!EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_direct_word) {
+                table.keccak_word32 = &keccak_fast.keccak256DirectWord32;
+                table.keccak_word64 = &keccak_fast.keccak256DirectWord64;
+            }
             table.memory_grow = &fallbackGrow;
             table.memory_free = &keepMemory;
             break :blk table;
@@ -1221,6 +1225,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.mstore8 = &mstore8Direct;
             table.mcopy = &mcopyDirect;
             table.keccak256 = &keccak256Direct;
+            if (!EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_direct_word) {
+                table.keccak_word32 = &keccak_fast.keccak256DirectWord32;
+                table.keccak_word64 = &keccak_fast.keccak256DirectWord64;
+            }
             table.ret = &ret;
             table.memory_grow = &refuseGrow;
             table.memory_free = &keepMemory;

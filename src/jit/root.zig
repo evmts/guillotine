@@ -235,6 +235,9 @@ pub const RetFn = *const fn (ctx: *JitContext, is_revert: u32) callconv(.c) u32;
 /// Makes `memory_cap >= new_len`, preserving the first `memory_len` bytes.
 /// Returns 0 or an exceptional exit or fallback code.
 pub const GrowFn = *const fn (ctx: *JitContext, new_len: usize) callconv(.c) u32;
+/// Direct fixed-width Keccak-256 helper writing the big-endian word into `out` and returning 0.
+pub const KeccakWord32Fn = *const fn (input: *const [32]u8, out: *u256) callconv(.c) u32;
+pub const KeccakWord64Fn = *const fn (input: *const [64]u8, out: *u256) callconv(.c) u32;
 
 pub const RuntimeHelpers = extern struct {
     div: BinaryFn,
@@ -263,6 +266,10 @@ pub const RuntimeHelpers = extern struct {
     /// Optional host-owned resize, called for every expansion. Must update
     /// memory_ptr, memory_cap and memory_len, and zero the newly active bytes.
     memory_resize: ?GrowFn = null,
+    /// Optional direct 32-byte and 64-byte Keccak-256 helpers used by inline
+    /// register-preserving fast paths when the keccak cache is disabled.
+    keccak_word32: ?KeccakWord32Fn = null,
+    keccak_word64: ?KeccakWord64Fn = null,
     /// Trampolines of the stateful opcodes; see `host_trampolines.zig`. Each
     /// has the signature of `CtxFn`.
     host: host_trampolines.HostHelpers = .{},

@@ -34,8 +34,10 @@
 //!   leaves their home slots stale. Every other way into the header loads
 //!   them from memory first.
 //!
-//! x14..x17 are scratch for instruction selection (`T`); x19..x25 hold run
-//! state (`R`).
+//! x14..x17 are scratch for instruction selection (`T`); x19..x22, x24 and
+//! (when instruction budgeting is enabled) x25 hold run state (`R`). x23 is
+//! reclaimed into the callee-saved allocatable pool by deriving stack bounds
+//! from `R.base - R.sp` and `root.stack_capacity`.
 
 const std = @import("std");
 const a64 = @import("arm64_emitter.zig");
@@ -55,7 +57,6 @@ pub const R = struct {
     pub const sp: Reg = 20;
     pub const gas: Reg = 21;
     pub const base: Reg = 22;
-    pub const limit: Reg = 23;
     pub const helpers: Reg = 24;
     pub const budget: Reg = 25;
     pub const call: Reg = a64.ip0;
@@ -74,11 +75,11 @@ pub const T = struct {
 /// routine parks them in the native frame around its helper call.
 pub const parked_count = 14;
 /// Allocatable registers a C call preserves; the prologue saves them.
-pub const preserved = [_]Reg{ 26, 27, 28 };
+pub const preserved = [_]Reg{ 23, 26, 27, 28 };
 /// Number of allocatable registers.
 pub const alloc_count = parked_count + preserved.len;
 /// Bit `r` is set when register `r` is allocatable.
-pub const alloc_mask: u32 = (1 << parked_count) - 1 | 1 << 26 | 1 << 27 | 1 << 28;
+pub const alloc_mask: u32 = (1 << parked_count) - 1 | 1 << 23 | 1 << 26 | 1 << 27 | 1 << 28;
 
 /// The four 64-bit limbs of a value, least significant first. `zr` is a limb
 /// known to be zero.
@@ -602,6 +603,32 @@ pub const VStack = struct {
 
     fn edgeHome(depth: i32, index: usize) i32 {
         return 32 * (depth - 1 - @as(i32, @intCast(index)));
+    }
+
+    /// True when `emitEdge(..., carry)` would emit zero instructions: `R.sp` is
+    /// already at the target top (`depth == items.len`), every entry below the
+    /// top `carry` items is already `synced`, and each top `carry` item already
+    /// sits in its exact `carryRegs(position)`.
+    pub fn carryInPlace(self: *const VStack, carry: usize) bool {
+        const items = self.items.items;
+        if (carry == 0 or carry > items.len) return false;
+        if (self.depth != @as(i32, @intCast(items.len))) return false;
+        const stored = items.len - carry;
+        for (items[0..stored]) |entry| {
+            if (!entry.synced) return false;
+        }
+        for (0..carry) |position| {
+            const want = carryRegs(position);
+            switch (items[items.len - 1 - position].val) {
+                .reg256 => |limbs| {
+                    for (want, limbs) |dest, reg| {
+                        if (reg != dest) return false;
+                    }
+                },
+                else => return false,
+            }
+        }
+        return true;
     }
 
     /// The register-to-register part of an edge: a parallel move of the limbs
