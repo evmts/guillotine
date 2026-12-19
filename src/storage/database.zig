@@ -122,9 +122,19 @@ pub const Database = struct {
     /// Only base-layer code enters these slots. An overlay write invalidates its
     /// address too, so discarding an overlay never exposes an overlay-owned slice.
     pub const CachedCode = struct { address: [20]u8, hash: [32]u8, bytes: []const u8 };
-    /// 2-way set-associative hot code cache (128 sets x 2 ways = 256 entries, same
-    /// 20 KiB footprint as direct-mapped 256 while eliminating pairwise conflict misses).
-    hot_code: [128][2]?CachedCode = @splat(.{ null, null }),
+    /// 2-entry epoch-guarded base-layer `Account` pointer cache entry (typically
+    /// holds block coinbase + current tx sender across debit, transfer, and fee refund).
+    const HotAccount = struct {
+        address: [20]u8 = @splat(0),
+        ptr: ?*Account = null,
+        epoch: u64 = 0,
+    };
+
+    /// 2-way set-associative hot code cache (512 sets x 2 ways = 1,024 entries,
+    /// ~80 KiB L2-resident, indexed with a vanity-safe address mix).
+    hot_code: [512][2]?CachedCode = @splat(.{ null, null }),
+    hot_accounts: [2]HotAccount = @splat(.{}),
+    accounts_epoch: u64 = 1,
 
     accounts: std.HashMap([20]u8, Account, ArrayHashContext, std.hash_map.default_max_load_percentage),
     /// Persistent storage with its per-address index. Write it through `set_storage`.
@@ -332,17 +342,54 @@ pub const Database = struct {
 
     const StorageKeyContext = slot_store.SlotKeyContext;
 
-    /// Initialize a new database
-    fn codeIndex(address: [20]u8) u8 {
-        return address[0] ^ address[9] ^ address[19];
-    }
-
-    inline fn codeSetIndex(address: [20]u8) u7 {
-        return @truncate(codeIndex(address));
+    /// Vanity-safe 9-bit set index skipping leading zero bytes (`addr[0..3]`)
+    /// common on CREATE2/vanity mainnet routers (Seaport, Permit2, Universal Router).
+    inline fn codeSetIndex(address: [20]u8) u9 {
+        const w1 = std.mem.readInt(u64, address[8..16], .little);
+        const w2: u64 = std.mem.readInt(u32, address[16..20], .little);
+        const mixed = w1 ^ (w1 >> 32) ^ w2;
+        return @truncate(mixed ^ (mixed >> 9));
     }
 
     inline fn invalidateHotCode(self: *Database, address: [20]u8) void {
-        self.hot_code[codeSetIndex(address)] = .{ null, null };
+        const set = &self.hot_code[codeSetIndex(address)];
+        if (set[0]) |w0| {
+            if (slot_key.bytesEqual(20, &w0.address, &address)) {
+                set[0] = set[1];
+                set[1] = null;
+                return;
+            }
+        }
+        if (set[1]) |w1| {
+            if (slot_key.bytesEqual(20, &w1.address, &address)) {
+                set[1] = null;
+            }
+        }
+    }
+
+    inline fn bumpAccountsEpoch(self: *Database) void {
+        self.accounts_epoch = if (self.accounts_epoch == std.math.maxInt(u64)) 1 else self.accounts_epoch + 1;
+    }
+
+    inline fn lookupHotAccountPtr(self: *const Database, address: [20]u8) ?*Account {
+        const ep = self.accounts_epoch;
+        if (self.hot_accounts[0].epoch == ep and slot_key.bytesEqual(20, &self.hot_accounts[0].address, &address)) {
+            return self.hot_accounts[0].ptr;
+        }
+        if (self.hot_accounts[1].epoch == ep and slot_key.bytesEqual(20, &self.hot_accounts[1].address, &address)) {
+            return self.hot_accounts[1].ptr;
+        }
+        return null;
+    }
+
+    inline fn rememberHotAccount(self: *Database, address: [20]u8, ptr: *Account) void {
+        const ep = self.accounts_epoch;
+        if (self.hot_accounts[0].epoch == ep and slot_key.bytesEqual(20, &self.hot_accounts[0].address, &address)) {
+            self.hot_accounts[0].ptr = ptr;
+            return;
+        }
+        self.hot_accounts[1] = self.hot_accounts[0];
+        self.hot_accounts[0] = .{ .address = address, .ptr = ptr, .epoch = ep };
     }
 
     pub fn cachedCode(self: *const Database, address: [20]u8) ?CachedCode {
@@ -984,19 +1031,31 @@ pub const Database = struct {
     /// Undo one recorded write. Never allocates and cannot fail.
     fn applyUndo(self: *Database, record: undo.Record) void {
         switch (record) {
-            .account => |change| self.invalidateHotCode(change.address),
-            .code => |change| if (change.layer == .base) {
-                self.hot_code = @splat(.{ null, null });
-            },
-            else => {},
-        }
-        switch (record) {
             .account => |e| switch (e.layer) {
                 .base => switch (e.previous) {
-                    .absent, .deleted => _ = self.accounts.remove(e.address),
-                    .present => |account| restoreEntry(&self.accounts, e.address, @as(?Account, account)),
+                    .absent, .deleted => {
+                        self.invalidateHotCode(e.address);
+                        self.bumpAccountsEpoch();
+                        _ = self.accounts.remove(e.address);
+                    },
+                    .present => |account| {
+                        if (self.accounts.getPtr(e.address)) |cur| {
+                            if (!std.mem.eql(u8, &cur.code_hash, &account.code_hash) or
+                                !std.meta.eql(cur.delegated_address, account.delegated_address))
+                            {
+                                self.invalidateHotCode(e.address);
+                            }
+                            cur.* = account;
+                        } else {
+                            self.invalidateHotCode(e.address);
+                            const cap = self.accounts.capacity();
+                            restoreEntry(&self.accounts, e.address, @as(?Account, account));
+                            if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
+                        }
+                    },
                 },
                 .overlay => {
+                    self.invalidateHotCode(e.address);
                     if (!self.overlay_single_spilled) {
                         switch (e.previous) {
                             .absent => self.overlay_single_active = false,
@@ -1030,9 +1089,12 @@ pub const Database = struct {
                     .overlay => self.restoreTransientOverlay(e.key, e.previous),
                 }
             },
-            .code => |e| switch (e.layer) {
-                .base => if (self.code_storage.fetchRemove(e.hash)) |removed| code_pad.free(self.code_pool.allocator(), removed.value),
-                .overlay => if (self.overlay_code.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
+            .code => |e| {
+                if (e.layer == .base) self.hot_code = @splat(.{ null, null });
+                switch (e.layer) {
+                    .base => if (self.code_storage.fetchRemove(e.hash)) |removed| code_pad.free(self.code_pool.allocator(), removed.value),
+                    .overlay => if (self.overlay_code.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
+                }
             },
         }
     }
@@ -1040,7 +1102,7 @@ pub const Database = struct {
     // Account operations
 
     /// Get account data for the given address
-    pub inline fn get_account(self: *Database, address: [20]u8) Error!?Account {
+    pub fn get_account(self: *Database, address: [20]u8) Error!?Account {
         return self.find_account(address);
     }
 
@@ -1053,6 +1115,7 @@ pub const Database = struct {
                 return maybe_acc; // null means deleted in the view
             }
         }
+        if (self.lookupHotAccountPtr(address)) |ptr| return ptr.*;
         return self.accounts.get(address);
     }
 
@@ -1099,7 +1162,19 @@ pub const Database = struct {
             return self.writeOverlayAccount(address, account);
         }
         try self.reserveUndo(.account);
+        if (self.lookupHotAccountPtr(address)) |ptr| {
+            if (!std.mem.eql(u8, &ptr.code_hash, &account.code_hash) or
+                !std.meta.eql(ptr.delegated_address, account.delegated_address))
+            {
+                self.invalidateHotCode(address);
+            }
+            self.recordAccountUndo(.base, address, .{ .present = ptr.* });
+            ptr.* = account;
+            return;
+        }
+        const cap = self.accounts.capacity();
         const slot = try self.accounts.getOrPut(address);
+        if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
         const previous: PreviousAccount = if (slot.found_existing) .{ .present = slot.value_ptr.* } else .absent;
         if (!slot.found_existing or
             !std.mem.eql(u8, &slot.value_ptr.code_hash, &account.code_hash) or
@@ -1109,6 +1184,7 @@ pub const Database = struct {
         }
         self.recordAccountUndo(.base, address, previous);
         slot.value_ptr.* = account;
+        self.rememberHotAccount(address, slot.value_ptr);
     }
 
     /// Credit `delta` wei to `address` in place without re-normalizing code/delegation
@@ -1124,11 +1200,20 @@ pub const Database = struct {
             return true;
         }
         try self.reserveUndo(.account);
+        if (self.lookupHotAccountPtr(address)) |ptr| {
+            const next_bal = std.math.add(u256, ptr.balance, delta) catch return false;
+            self.recordAccountUndo(.base, address, .{ .present = ptr.* });
+            ptr.balance = next_bal;
+            return true;
+        }
+        const cap = self.accounts.capacity();
         const slot = try self.accounts.getOrPut(address);
+        if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
         if (slot.found_existing) {
             const next_bal = std.math.add(u256, slot.value_ptr.balance, delta) catch return false;
             self.recordAccountUndo(.base, address, .{ .present = slot.value_ptr.* });
             slot.value_ptr.balance = next_bal;
+            self.rememberHotAccount(address, slot.value_ptr);
             return true;
         }
         self.notePrecompileAccount(address);
@@ -1136,6 +1221,7 @@ pub const Database = struct {
         var acc = Account.zero();
         acc.balance = delta;
         slot.value_ptr.* = acc;
+        self.rememberHotAccount(address, slot.value_ptr);
         return true;
     }
 
@@ -1151,11 +1237,20 @@ pub const Database = struct {
             return self.writeOverlayAccount(address, acc);
         }
         try self.reserveUndo(.account);
+        if (self.lookupHotAccountPtr(address)) |ptr| {
+            self.recordAccountUndo(.base, address, .{ .present = ptr.* });
+            ptr.balance -|= debit;
+            ptr.nonce = next_nonce;
+            return;
+        }
+        const cap = self.accounts.capacity();
         const slot = try self.accounts.getOrPut(address);
+        if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
         if (slot.found_existing) {
             self.recordAccountUndo(.base, address, .{ .present = slot.value_ptr.* });
             slot.value_ptr.balance -|= debit;
             slot.value_ptr.nonce = next_nonce;
+            self.rememberHotAccount(address, slot.value_ptr);
             return;
         }
         self.notePrecompileAccount(address);
@@ -1163,6 +1258,7 @@ pub const Database = struct {
         var acc = Account.zero();
         acc.nonce = next_nonce;
         slot.value_ptr.* = acc;
+        self.rememberHotAccount(address, slot.value_ptr);
     }
 
     /// Single-pass atomic state update for a plain 21,000-gas EOA-to-EOA transfer
@@ -1187,12 +1283,12 @@ pub const Database = struct {
         const same_from_cb = slot_key.bytesEqual(20, &from, &coinbase);
         const same_to_cb = slot_key.bytesEqual(20, &to, &coinbase);
 
-        var fp_opt = self.accounts.getPtr(from);
-        var tp_opt = if (same_from_to) fp_opt else self.accounts.getPtr(to);
+        var fp_opt = self.lookupHotAccountPtr(from) orelse self.accounts.getPtr(from);
+        var tp_opt = if (same_from_to) fp_opt else (self.lookupHotAccountPtr(to) orelse self.accounts.getPtr(to));
         if (tp_opt) |tp| {
             if (tp.has_code()) return false;
         }
-        var cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else self.accounts.getPtr(coinbase);
+        var cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else (self.lookupHotAccountPtr(coinbase) orelse self.accounts.getPtr(coinbase));
 
         const from_bal = if (fp_opt) |fp| fp.balance else 0;
         const total_debit = gas_plus_blob_fee + (if (same_from_to) @as(u256, 0) else value);
@@ -1225,7 +1321,9 @@ pub const Database = struct {
             @as(u32, @intFromBool(touch_cb_write and cp_opt == null));
         if (new_entries > 0) {
             // Only grow when inserting absent accounts; re-fetch interior pointers after potential rehash.
+            const cap = self.accounts.capacity();
             try self.accounts.ensureUnusedCapacity(new_entries);
+            if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
             fp_opt = self.accounts.getPtr(from);
             tp_opt = if (same_from_to) fp_opt else self.accounts.getPtr(to);
             cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else self.accounts.getPtr(coinbase);
@@ -1259,12 +1357,14 @@ pub const Database = struct {
         if (touch_cb_write) {
             if (cp_opt) |cp| {
                 cp.balance = cb_after;
+                self.rememberHotAccount(coinbase, cp);
             } else {
                 self.notePrecompileAccount(coinbase);
                 const ce = self.accounts.getOrPutAssumeCapacity(coinbase);
                 var acc = Account.zero();
                 acc.balance = cb_after;
                 ce.value_ptr.* = acc;
+                self.rememberHotAccount(coinbase, ce.value_ptr);
             }
         }
 
@@ -1288,6 +1388,7 @@ pub const Database = struct {
         const existing = self.accounts.get(address) orelse return;
         try self.reserveUndo(.account);
         self.recordAccountUndo(.base, address, .{ .present = existing });
+        self.bumpAccountsEpoch();
         _ = self.accounts.remove(address);
     }
 
@@ -5193,4 +5294,116 @@ test "Database Wave 7: ABA-free snapshot_epoch, storage-only revert epoch, and o
     const ov_ptr = try db.set_absent_storage_hashed_ptr(addr, 1, h1, 300);
     try testing.expectEqual(@as(u256, 300), ov_ptr.*);
     try testing.expectEqual(@as(u256, 300), db.read_storage_hashed(addr, 1, h1));
+}
+
+test "Database Wave 8: hot_code 2-way invalidation and hot_accounts epoch fuzz" {
+    // 1. Way-specific hot_code invalidation & balance-only undo preservation.
+    {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+
+        // Find two distinct addresses that map to the exact same 9-bit hot_code set.
+        const a0: [20]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        const set_idx = Database.codeSetIndex(a0);
+        var a1 = a0;
+        a1[0] = 0xAA; // differs only in upper [0..8] so codeSetIndex(a1) == set_idx
+        try testing.expectEqual(set_idx, Database.codeSetIndex(a1));
+
+        const c0 = [_]u8{ 0x60, 0x01, 0x00 };
+        const c1 = [_]u8{ 0x60, 0x02, 0x00 };
+        const h0 = try db.set_code(&c0);
+        const h1 = try db.set_code(&c1);
+        try db.set_account(a0, .{ .balance = 10, .nonce = 1, .code_hash = h0, .storage_root = EMPTY_STORAGE_ROOT });
+        try db.set_account(a1, .{ .balance = 20, .nonce = 1, .code_hash = h1, .storage_root = EMPTY_STORAGE_ROOT });
+        db.rememberCode(a0, h0, &c0);
+        db.rememberCode(a1, h1, &c1);
+        try testing.expect(db.cachedCode(a0) != null);
+        try testing.expect(db.cachedCode(a1) != null);
+
+        // Balance-only mutation & revert must preserve both hot_code entries.
+        const snap = try db.create_snapshot();
+        try testing.expect(try db.credit_balance(a0, 50));
+        try db.revert_to_snapshot(snap);
+        try testing.expect(db.cachedCode(a0) != null);
+        try testing.expect(db.cachedCode(a1) != null);
+
+        // Deleting a0 invalidates ONLY a0 while preserving a1 in the same 2-way set.
+        try db.delete_account(a0);
+        try testing.expect(db.cachedCode(a0) == null);
+        const hit1 = db.cachedCode(a1) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, &.{ 0x60, 0x02, 0x00 }, hit1.bytes);
+    }
+
+    // 2. Seeded differential fuzz of hot_accounts across rehashes, credit/debit, delete, revert & overlay.
+    {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+
+        const N = 64;
+        var addrs: [N][20]u8 = undefined;
+        var ref_present: [N]bool = @splat(false);
+        var ref_bal: [N]u256 = @splat(0);
+        var ref_nonce: [N]u64 = @splat(0);
+        for (&addrs, 0..) |*a, i| {
+            @memset(a, 0);
+            a[19] = @intCast(i + 1);
+            a[12] = @intCast((i * 37) & 0xFF);
+        }
+
+        var prng = std.Random.DefaultPrng.init(0x5761_7665_385F_4442);
+        const rng = prng.random();
+        for (0..512) |step| {
+            const idx = rng.uintLessThan(usize, N);
+            const op = rng.uintLessThan(u8, 6);
+            switch (op) {
+                0 => {
+                    const delta: u256 = rng.int(u32);
+                    try testing.expect(try db.credit_balance(addrs[idx], delta));
+                    ref_present[idx] = true;
+                    ref_bal[idx] += delta;
+                },
+                1 => {
+                    const debit: u256 = @min(ref_bal[idx], rng.int(u32));
+                    const next_n = ref_nonce[idx] + 1;
+                    try db.debit_and_bump_nonce(addrs[idx], debit, next_n);
+                    ref_present[idx] = true;
+                    ref_bal[idx] -= debit;
+                    ref_nonce[idx] = next_n;
+                },
+                2 => {
+                    try db.delete_account(addrs[idx]);
+                    ref_present[idx] = false;
+                    ref_bal[idx] = 0;
+                    ref_nonce[idx] = 0;
+                },
+                3 => {
+                    // Snapshot, mutate, and revert; verify hot_accounts reflects pre-snapshot state.
+                    const snap = try db.create_snapshot();
+                    try testing.expect(try db.credit_balance(addrs[idx], 777));
+                    try db.revert_to_snapshot(snap);
+                },
+                4 => {
+                    // Force map growth with ephemeral unique accounts to exercise bumpAccountsEpoch.
+                    var extra: [20]u8 = @splat(0);
+                    std.mem.writeInt(u64, extra[0..8], step + 1000, .little);
+                    try db.set_account(extra, .{ .balance = 1, .nonce = 1, .code_hash = ZERO_CODE_HASH, .storage_root = EMPTY_STORAGE_ROOT });
+                },
+                else => {
+                    try db.begin_ephemeral_view();
+                    try testing.expect(try db.credit_balance(addrs[idx], 999));
+                    const ov_acc = (try db.get_account(addrs[idx])).?;
+                    try testing.expectEqual(ref_bal[idx] + 999, ov_acc.balance);
+                    db.discard_ephemeral_view();
+                },
+            }
+            const got = try db.get_account(addrs[idx]);
+            if (ref_present[idx]) {
+                try testing.expect(got != null);
+                try testing.expectEqual(ref_bal[idx], got.?.balance);
+                try testing.expectEqual(ref_nonce[idx], got.?.nonce);
+            } else {
+                try testing.expect(got == null);
+            }
+        }
+    }
 }

@@ -220,6 +220,9 @@ pub fn computeGasSchedule(eips: eips_mod.Eips, tx: Transaction) struct { intrins
 }
 
 fn prewarmTransaction(comptime EvmType: type, vm: *EvmType, eips: eips_mod.Eips, tx: Transaction) !void {
+    if (tx.access_list.len == 0 and comptime @hasDecl(EvmType, "prewarmTransactionFast")) {
+        if (vm.prewarmTransactionFast(tx.from, tx.to, vm.block_info.coinbase)) return;
+    }
     try vm.warmPrecompiles();
     try eips.pre_warm_transaction_addresses(&vm.access_list, tx.from, tx.to, vm.block_info.coinbase);
     for (tx.access_list) |entry| {
@@ -341,28 +344,40 @@ fn executeTxInternal(
     }
     const next_nonce = std.math.add(u64, sender.nonce, 1) catch return error.NonceOverflow;
 
-    const blob_gas: u256 = @as(u256, tx.blob_hashes.len) * 131_072;
-    const blob_fee: u256 = std.math.mul(u256, blob_gas, @as(u256, vm.block_info.blob_base_fee)) catch
-        return error.InsufficientBalance;
+    var blob_fee: u256 = 0;
+    var max_blob_fee: u256 = 0;
     if (tx.max_fee_per_blob_gas) |cap| {
         if (cap < vm.block_info.blob_base_fee) return error.MaxFeePerBlobGasBelowBlobBaseFee;
     }
-    // The sender must cover the blobs at the cap, and is charged at the base fee.
-    const max_blob_fee: u256 = if (tx.max_fee_per_blob_gas) |cap|
-        (std.math.mul(u256, blob_gas, cap) catch return error.InsufficientBalance)
-    else
-        blob_fee;
+    if (tx.blob_hashes.len != 0) {
+        const blob_gas: u256 = @as(u256, tx.blob_hashes.len) * 131_072;
+        blob_fee = std.math.mul(u256, blob_gas, @as(u256, vm.block_info.blob_base_fee)) catch
+            return error.InsufficientBalance;
+        // The sender must cover the blobs at the cap, and is charged at the base fee.
+        max_blob_fee = if (tx.max_fee_per_blob_gas) |cap|
+            (std.math.mul(u256, blob_gas, cap) catch return error.InsufficientBalance)
+        else
+            blob_fee;
+    }
     const max_price = tx.max_fee_per_gas orelse effective_price;
-    const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), max_price) catch
-        return error.InsufficientBalance;
-    const max_gas_and_blob = std.math.add(u256, max_gas_cost, max_blob_fee) catch
-        return error.InsufficientBalance;
-    const max_upfront = std.math.add(u256, max_gas_and_blob, tx.value) catch
-        return error.InsufficientBalance;
     const actual_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch
         return error.InsufficientBalance;
-    const actual_upfront = std.math.add(u256, actual_gas_cost, blob_fee) catch
-        return error.InsufficientBalance;
+    const max_gas_cost = if (max_price == effective_price)
+        actual_gas_cost
+    else
+        std.math.mul(u256, @as(u256, tx.gas_limit), max_price) catch return error.InsufficientBalance;
+    const max_gas_and_blob = if (max_blob_fee == 0)
+        max_gas_cost
+    else
+        std.math.add(u256, max_gas_cost, max_blob_fee) catch return error.InsufficientBalance;
+    const max_upfront = if (tx.value == 0)
+        max_gas_and_blob
+    else
+        std.math.add(u256, max_gas_and_blob, tx.value) catch return error.InsufficientBalance;
+    const actual_upfront = if (blob_fee == 0)
+        actual_gas_cost
+    else
+        std.math.add(u256, actual_gas_cost, blob_fee) catch return error.InsufficientBalance;
     if (!tx.disable_balance_check and sender.balance < max_upfront) return error.InsufficientBalance;
 
     // Fast path for plain 21,000-gas EOA-to-EOA transfers: single-pass in-place
@@ -462,16 +477,22 @@ fn executeTxInternal(
         prewarmTransaction(EvmType, vm, eips, tx) catch return error.HostFailure;
         auth_refund = try processAuthorizations(EvmType, allocator, vm, eips, tx);
         if (tx.to) |to| {
-            const to_acc = db.get_account(to.bytes) catch return error.HostFailure;
-            if (to_acc) |acc| {
-                if (acc.delegated_address) |target| {
-                    vm.access_list.pre_warm_addresses(&[_]Address{target}) catch return error.HostFailure;
-                }
-                if (tx.value == 0 and acc.is_empty()) {
+            const cached_non_delegated = if (comptime @hasDecl(EvmType.Db, "cachedCode"))
+                db.cachedCode(to.bytes) != null
+            else
+                false;
+            if (!cached_non_delegated) {
+                const to_acc = db.get_account(to.bytes) catch return error.HostFailure;
+                if (to_acc) |acc| {
+                    if (acc.delegated_address) |target| {
+                        vm.access_list.pre_warm_addresses(&[_]Address{target}) catch return error.HostFailure;
+                    }
+                    if (tx.value == 0 and acc.is_empty()) {
+                        vm.touchAddress(to) catch return error.HostFailure;
+                    }
+                } else if (tx.value == 0) {
                     vm.touchAddress(to) catch return error.HostFailure;
                 }
-            } else if (tx.value == 0) {
-                vm.touchAddress(to) catch return error.HostFailure;
             }
         }
         break :message runInnerMessage(EvmType, vm, tx, exec_gas);

@@ -81,6 +81,9 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
         /// Buffers `[0..in_use]` belong to live frames; the rest are free.
         buffers: std.ArrayList(*Slot),
         in_use: usize,
+        /// Set on any pool mutation; cleared once `trim()` observes all retained
+        /// buffers settled so transactions staying in 4 KiB `InlineBacking` skip `trim()`.
+        needs_trim: bool = false,
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{ .allocator = allocator, .buffers = .empty, .in_use = 0 };
@@ -136,6 +139,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
             owned.list.items.len = 0;
             slot.* = .{ .reservation = owned, .dirty = touched, .recent = touched };
             self.buffers.appendAssumeCapacity(slot);
+            self.needs_trim = true;
             invariant.assert(self.buffers.items.len - self.in_use <= max_retained_buffers, "adopt: free > max");
         }
 
@@ -151,6 +155,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
             }
             const slot = self.buffers.items[self.in_use];
             self.in_use += 1;
+            self.needs_trim = true;
             slot.reservation.list.items.len = 0;
             invariant.assert(self.in_use <= self.buffers.items.len, "FrameMemoryPool.acquire: in_use exceeds buffers");
             invariant.assert(slot.reservation.reserved == reserve, "FrameMemoryPool.acquire: reserve mismatch");
@@ -179,6 +184,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
                 buffer.items.len = 0;
                 slot.dirty = @max(slot.dirty, touched);
                 slot.recent = @max(slot.recent, touched);
+                self.needs_trim = true;
                 if (last_in_use > 0 and touched > nested_retain_limit) {
                     self.destroyAt(last_in_use);
                 } else if (self.buffers.items.len - self.in_use > max_retained_buffers) {
@@ -206,6 +212,8 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
         /// touched.
         pub fn trim(self: *Self) void {
             invariant.assert(self.in_use <= self.buffers.items.len, "FrameMemoryPool.trim: in_use exceeds buffers");
+            if (!self.needs_trim) return;
+            var still_needs_trim = self.in_use != 0;
             var index = self.buffers.items.len;
             while (index > self.in_use) {
                 index -= 1;
@@ -219,14 +227,19 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
                 const held = slot.held();
                 if (held <= trim_threshold) continue;
                 const keep = std.mem.alignForward(usize, @max(used, nested_retain_limit), std.heap.pageSize());
-                if (held <= keep) continue;
+                if (held <= keep) {
+                    if (used > 0) still_needs_trim = true;
+                    continue;
+                }
                 if (!slot.reservation.decommit(keep)) {
                     log.debug("Frame memory pool: unmapping a {d}-byte buffer it could not shrink", .{held});
                     self.destroyAt(index);
                     continue;
                 }
                 slot.dirty = @min(slot.dirty, keep);
+                if (slot.held() > trim_threshold) still_needs_trim = true;
             }
+            self.needs_trim = still_needs_trim;
         }
     };
 }
@@ -522,4 +535,32 @@ test "a call chain of 1,025 frames reserves address space without committing it"
     // 4096 pages of each 16 MiB reservation.
     const faults = std.posix.getrusage(std.posix.rusage.SELF).minflt - faults_before;
     try std.testing.expect(faults < depth * 32);
+}
+
+test "FrameMemoryPool Wave 8: needs_trim skips settled pool and reclaims after grace tx" {
+    const Pool = FrameMemoryPool(0xFFFFFF);
+    if (!Pool.enabled) return;
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+
+    // Fresh pool has needs_trim == false.
+    try std.testing.expect(!pool.needs_trim);
+    pool.trim();
+    try std.testing.expect(!pool.needs_trim);
+
+    // Grow past trim_threshold: release sets needs_trim, first trim keeps pages for grace tx.
+    const big = Pool.trim_threshold * 2;
+    const buf = try pool.acquire();
+    try Reservation.commit(buf, big);
+    buf.items.len = big;
+    try std.testing.expect(pool.release(buf));
+    try std.testing.expect(pool.needs_trim);
+
+    pool.trim();
+    // Grace tx retains pages so needs_trim stays true for the follow-up trim.
+    try std.testing.expect(pool.needs_trim);
+
+    // Second trim with zero recent use decommits/reclaims and clears needs_trim.
+    pool.trim();
+    try std.testing.expect(!pool.needs_trim);
 }

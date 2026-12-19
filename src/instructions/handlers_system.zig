@@ -94,8 +94,9 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// The address a delegated EOA (EIP-7702) runs the code of, or null, plus
-        /// whether `addr` is provably an empty non-precompile account.
-        fn resolveTarget(self: *FrameType, addr: Address) Error!struct { delegate: ?Address, empty: bool } {
+        /// whether `addr` is provably an empty non-precompile account and whether it
+        /// is EIP-161 dead (`null` if unknown via EVMC-only path).
+        fn resolveTarget(self: *FrameType, addr: Address) Error!struct { delegate: ?Address, empty: bool, dead: ?bool } {
             const db = self.getEvm().database;
             if (comptime @hasDecl(@TypeOf(db.*), "evmc_get_code_size")) {
                 if (db.evmc_get_code_size(addr.bytes)) |code_len| {
@@ -104,27 +105,28 @@ pub fn Handlers(FrameType: type) type {
                         if (db.evmc_copy_code(addr.bytes, 0, &buf).? == 23 and
                             buf[0] == 0xef and buf[1] == 0x01 and buf[2] == 0x00)
                         {
-                            return .{ .delegate = .{ .bytes = buf[3..23].* }, .empty = false };
+                            return .{ .delegate = .{ .bytes = buf[3..23].* }, .empty = false, .dead = false };
                         }
                     }
-                    return .{ .delegate = null, .empty = false };
+                    return .{ .delegate = null, .empty = false, .dead = null };
                 }
             }
             // Base-layer cached code only stores non-delegated deployed contracts and is
-            // invalidated on any account mutation, so a hit proves there is no delegation.
+            // invalidated on any account mutation, so a hit proves there is no delegation
+            // and the account is non-empty (has deployed code).
             if (comptime @hasDecl(@TypeOf(db.*), "cachedCode")) {
-                if (db.cachedCode(addr.bytes) != null) return .{ .delegate = null, .empty = false };
+                if (db.cachedCode(addr.bytes) != null) return .{ .delegate = null, .empty = false, .dead = false };
             }
             const account = db.get_account(addr.bytes) catch return Error.AllocationError;
             const existing = account orelse {
                 const empty = !isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr);
-                return .{ .delegate = null, .empty = empty };
+                return .{ .delegate = null, .empty = empty, .dead = true };
             };
             if (existing.get_effective_code_address()) |delegate| {
-                return .{ .delegate = delegate, .empty = false };
+                return .{ .delegate = delegate, .empty = false, .dead = existing.is_empty() };
             }
             const empty = !existing.has_code() and (!isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr));
-            return .{ .delegate = null, .empty = empty };
+            return .{ .delegate = null, .empty = empty, .dead = existing.is_empty() };
         }
 
         inline fn computeCallExtraGas(
@@ -142,6 +144,7 @@ pub fn Handlers(FrameType: type) type {
             };
             var extra_gas: u64 = access_cost -| fork_gas.warm_access_cost;
             var target_kind: TargetResolution = .other;
+            var resolved_dead: ?bool = null;
 
             if (comptime hardfork.isAtLeast(.PRAGUE)) {
                 const resolved = resolveTarget(self, addr) catch |err| {
@@ -149,6 +152,7 @@ pub fn Handlers(FrameType: type) type {
                     self.afterComplete(opcode);
                     return err;
                 };
+                resolved_dead = resolved.dead;
                 if (resolved.delegate) |delegate| {
                     extra_gas +|= evm.access_address(delegate) catch {
                         @branchHint(.cold);
@@ -165,6 +169,7 @@ pub fn Handlers(FrameType: type) type {
             if (comptime kind == .call) {
                 const charge_new_account = if (comptime fork_gas.newAccountNeedsValue(hardfork)) blk: {
                     if (value == 0) break :blk false;
+                    if (resolved_dead) |dead| break :blk dead;
                     break :blk isDeadAccount(self, addr) catch |err| {
                         @branchHint(.cold);
                         self.afterComplete(opcode);
@@ -554,7 +559,7 @@ pub fn Handlers(FrameType: type) type {
                     .{ self, next, sp + 6, rem_gas, @as(u64, @intFromBool(outcome.success)), 0, 0, 0 },
                 );
             }
-            return @call(handler_abi.tail_mod, call_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(call_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// CALLCODE opcode (0xf2) - Message-call with alternative account's code but current context.
@@ -709,7 +714,7 @@ pub fn Handlers(FrameType: type) type {
             }
             return @call(
                 handler_abi.tail_mod,
-                delegatecall_general_handler,
+                N.outlined(delegatecall_general_handler),
                 .{ self, cursor, sp, gas, t0, t1, t2, t3 },
             );
         }
@@ -818,7 +823,7 @@ pub fn Handlers(FrameType: type) type {
                     .{ self, next, sp + 5, rem_gas, @as(u64, @intFromBool(outcome.success)), 0, 0, 0 },
                 );
             }
-            return @call(handler_abi.tail_mod, staticcall_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(staticcall_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// CREATE and CREATE2 (execution-specs `vm/instructions/system.py`).
@@ -1072,7 +1077,7 @@ pub fn Handlers(FrameType: type) type {
             t3: u64,
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             if (haltFast(self, sp, gas, t0, t1, t2, t3, .@"return")) |code| return code;
-            return @call(handler_abi.tail_mod, return_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(return_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// REVERT opcode (0xfd) - Halt execution reverting state changes.
@@ -1088,7 +1093,7 @@ pub fn Handlers(FrameType: type) type {
             t3: u64,
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             if (haltFast(self, sp, gas, t0, t1, t2, t3, .revert)) |code| return code;
-            return @call(handler_abi.tail_mod, revert_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(revert_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// SELFDESTRUCT opcode (0xff) - Halt execution and mark account for later deletion.

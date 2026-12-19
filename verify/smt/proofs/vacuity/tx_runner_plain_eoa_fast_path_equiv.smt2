@@ -13,7 +13,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:1164 (apply_plain_eoa_tx)
+;; --- src/storage/database.zig:1268 (apply_plain_eoa_tx)
 ;;   |     pub fn apply_plain_eoa_tx(
 ;;   |         self: *Database,
 ;;   |         from: [20]u8,
@@ -32,12 +32,12 @@
 ;;   |         const same_from_cb = slot_key.bytesEqual(20, &from, &coinbase);
 ;;   |         const same_to_cb = slot_key.bytesEqual(20, &to, &coinbase);
 ;;   | 
-;;   |         var fp_opt = self.accounts.getPtr(from);
-;;   |         var tp_opt = if (same_from_to) fp_opt else self.accounts.getPtr(to);
+;;   |         var fp_opt = self.lookupHotAccountPtr(from) orelse self.accounts.getPtr(from);
+;;   |         var tp_opt = if (same_from_to) fp_opt else (self.lookupHotAccountPtr(to) orelse self.accounts.getPtr(to));
 ;;   |         if (tp_opt) |tp| {
 ;;   |             if (tp.has_code()) return false;
 ;;   |         }
-;;   |         var cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else self.accounts.getPtr(coinbase);
+;;   |         var cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else (self.lookupHotAccountPtr(coinbase) orelse self.accounts.getPtr(coinbase));
 ;;   | 
 ;;   |         const from_bal = if (fp_opt) |fp| fp.balance else 0;
 ;;   |         const total_debit = gas_plus_blob_fee + (if (same_from_to) @as(u256, 0) else value);
@@ -70,7 +70,9 @@
 ;;   |             @as(u32, @intFromBool(touch_cb_write and cp_opt == null));
 ;;   |         if (new_entries > 0) {
 ;;   |             // Only grow when inserting absent accounts; re-fetch interior pointers after potential rehash.
+;;   |             const cap = self.accounts.capacity();
 ;;   |             try self.accounts.ensureUnusedCapacity(new_entries);
+;;   |             if (self.accounts.capacity() != cap) self.bumpAccountsEpoch();
 ;;   |             fp_opt = self.accounts.getPtr(from);
 ;;   |             tp_opt = if (same_from_to) fp_opt else self.accounts.getPtr(to);
 ;;   |             cp_opt = if (same_from_cb) fp_opt else if (same_to_cb) tp_opt else self.accounts.getPtr(coinbase);
@@ -104,12 +106,14 @@
 ;;   |         if (touch_cb_write) {
 ;;   |             if (cp_opt) |cp| {
 ;;   |                 cp.balance = cb_after;
+;;   |                 self.rememberHotAccount(coinbase, cp);
 ;;   |             } else {
 ;;   |                 self.notePrecompileAccount(coinbase);
 ;;   |                 const ce = self.accounts.getOrPutAssumeCapacity(coinbase);
 ;;   |                 var acc = Account.zero();
 ;;   |                 acc.balance = cb_after;
 ;;   |                 ce.value_ptr.* = acc;
+;;   |                 self.rememberHotAccount(coinbase, ce.value_ptr);
 ;;   |             }
 ;;   |         }
 ;;   | 

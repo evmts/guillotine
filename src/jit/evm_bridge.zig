@@ -33,6 +33,7 @@ const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
 const slot_key = @import("../storage/slot_key.zig");
+const address_utils = @import("../instructions/address_utils.zig");
 const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 const primitives = @import("voltaire");
@@ -2198,11 +2199,16 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             if (mask.slotnum) ctx.slotnum = block_info.slot_number;
         }
 
+        const PureLeafResult = union(enum) {
+            done: EvmType.NestedCallOutcome,
+            stateful: *const root.Program,
+            miss,
+        };
+
         /// Executes an already-compiled pure-leaf callee (`!prog.uses_host`) directly on a
         /// 4096-byte stack buffer without creating a `Frame`, pinning `JitCache`, or
-        /// checkpointing `access_list`. Returns `null` (with zero side effects) on cache miss,
-        /// non-leaf callees, depth limit, or memory growth past 4096 bytes so the caller runs
-        /// the full nested execution path.
+        /// checkpointing `access_list`. Returns `.stateful` (carrying the compiled program
+        /// pointer to skip a duplicate `JitCache` lookup) or `.miss` with zero side effects.
         fn tryRunPureLeaf(
             evm: *EvmType,
             caller: primitives.Address,
@@ -2213,15 +2219,18 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             input: []const u8,
             forwarded: u64,
             out_buf: []u8,
-        ) ?EvmType.NestedCallOutcome {
-            if (comptime !supported or EvmType.jit_audit_enabled) return null;
-            if (evm.depth >= EvmType.max_call_depth_const or code_bytes.len == 0) return null;
-            const gas_i64 = std.math.cast(i64, forwarded) orelse return null;
-            const cache = if (evm.jit_bridge.cache) |*c| c else return null;
-            const prog = cache.lookupCompiledFast(&code_hash, code_bytes) orelse return null;
-            if (prog.uses_host or prog.replay_exceptional_halts) return null;
+        ) PureLeafResult {
+            if (comptime !supported or EvmType.jit_audit_enabled) return .miss;
+            if (evm.depth >= EvmType.max_call_depth_const or code_bytes.len == 0) return .miss;
+            const gas_i64 = std.math.cast(i64, forwarded) orelse return .miss;
+            const bridge = evm.activeJit() orelse return .miss;
+            const cache = if (bridge.cache) |*c| c else return .miss;
+            const prog = cache.lookupCompiledFast(&code_hash, code_bytes) orelse return .miss;
+            if (prog.uses_host or prog.replay_exceptional_halts) {
+                return .{ .stateful = prog };
+            }
 
-            const stack_buf = evm.frame_stacks.acquire() catch return null;
+            const stack_buf = evm.frame_stacks.acquire() catch return .miss;
             defer evm.frame_stacks.release();
             const stack_words: [*]align(32) u256 = @ptrCast(stack_buf);
             var inline_mem: [4096]u8 align(32) = undefined;
@@ -2250,27 +2259,35 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             if (prog.env_mask.any()) initEnvFieldsDirect(prog.env_mask, caller, to, value, evm, &child_ctx);
 
             const rc = prog.entry(&child_ctx);
-            if (rc == exitCode(.fallback)) return null;
-            evm.jit_bridge.stats.native_frames += 1;
+            if (rc == exitCode(.fallback)) return .miss;
+            bridge.stats.native_frames += 1;
 
             if (rc == exitCode(.return_ok) or rc == exitCode(.revert)) {
                 const off = child_ctx.output_offset;
                 const len = child_ctx.output_len;
-                if (off > inline_mem.len or len > inline_mem.len - off) return null;
+                if (off > inline_mem.len or len > inline_mem.len - off) return .miss;
                 const ret_slice = inline_mem[off .. off + len];
-                evm.set_return_data(ret_slice) catch return null;
+                if (len == 0) {
+                    evm.return_data = &.{};
+                } else if (len <= evm.inline_return.len) {
+                    const dst = (evm.simulation_return orelse &evm.inline_return)[0..len];
+                    @memcpy(dst, ret_slice);
+                    evm.return_data = dst;
+                } else {
+                    evm.set_return_data(ret_slice) catch return .miss;
+                }
                 const copy_len = @min(len, out_buf.len);
                 if (copy_len > 0) @memcpy(out_buf[0..copy_len], ret_slice[0..copy_len]);
-                return .{
+                return .{ .done = .{
                     .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)),
                     .success = rc == exitCode(.return_ok),
-                };
+                } };
             }
             evm.clear_return_data();
             if (rc == exitCode(.stop)) {
-                return .{ .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)), .success = true };
+                return .{ .done = .{ .gas_left = @intCast(@max(child_ctx.gas_remaining, 0)), .success = true } };
             }
-            return .{ .gas_left = 0, .success = false };
+            return .{ .done = .{ .gas_left = 0, .success = false } };
         }
 
         inline fn isZeroHighAddressBytes(addr: primitives.Address) bool {
@@ -2304,9 +2321,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const out_off = sp[4];
                 const out_size = sp[5];
                 const fm = prepareFastCallMemoryJit(ctx, in_off, in_size, out_off, out_size) orelse break :fast;
-                const addr_int: u160 = @truncate(sp[1]);
-                var addr: primitives.Address = undefined;
-                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const addr = address_utils.fromWord(u256, sp[1]);
                 if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
@@ -2352,7 +2367,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = tryRunPureLeaf(
+                const outcome = switch (tryRunPureLeaf(
                     evm,
                     frame.contract_address,
                     addr,
@@ -2362,15 +2377,29 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                     in_buf,
                     forwarded,
                     out_buf,
-                ) orelse evm.executeNestedStaticCode(
-                    frame.contract_address,
-                    addr,
-                    hit.hash,
-                    hit.bytes,
-                    in_buf,
-                    forwarded,
-                    out_buf,
-                );
+                )) {
+                    .done => |done| done,
+                    .stateful => |prog| evm.executeNestedStaticCodeWithProg(
+                        frame.contract_address,
+                        addr,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        prog,
+                    ),
+                    .miss => evm.executeNestedStaticCodeWithProg(
+                        frame.contract_address,
+                        addr,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        null,
+                    ),
+                };
                 syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[5] = @intFromBool(outcome.success);
@@ -2399,9 +2428,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const out_off = sp[5];
                 const out_size = sp[6];
                 const fm = prepareFastCallMemoryJit(ctx, in_off, in_size, out_off, out_size) orelse break :fast;
-                const addr_int: u160 = @truncate(sp[1]);
-                var addr: primitives.Address = undefined;
-                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const addr = address_utils.fromWord(u256, sp[1]);
                 if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
@@ -2447,7 +2474,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = tryRunPureLeaf(
+                const outcome = switch (tryRunPureLeaf(
                     evm,
                     frame.contract_address,
                     addr,
@@ -2457,15 +2484,29 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                     in_buf,
                     forwarded,
                     out_buf,
-                ) orelse evm.executeNestedCallCode(
-                    frame.contract_address,
-                    addr,
-                    hit.hash,
-                    hit.bytes,
-                    in_buf,
-                    forwarded,
-                    out_buf,
-                );
+                )) {
+                    .done => |done| done,
+                    .stateful => |prog| evm.executeNestedCallCodeWithProg(
+                        frame.contract_address,
+                        addr,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        prog,
+                    ),
+                    .miss => evm.executeNestedCallCodeWithProg(
+                        frame.contract_address,
+                        addr,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        null,
+                    ),
+                };
                 syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[6] = @intFromBool(outcome.success);
@@ -2493,9 +2534,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const out_off = sp[4];
                 const out_size = sp[5];
                 const fm = prepareFastCallMemoryJit(ctx, in_off, in_size, out_off, out_size) orelse break :fast;
-                const addr_int: u160 = @truncate(sp[1]);
-                var addr: primitives.Address = undefined;
-                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const addr = address_utils.fromWord(u256, sp[1]);
                 if (isZeroHighAddressBytes(addr)) {
                     if (comptime @hasDecl(EvmType, "isFastBuiltinPrecompile")) {
                         if (evm.depth < EvmType.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
@@ -2541,7 +2580,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
                 const in_buf: []const u8 = if (fm.in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..fm.in_end];
                 const out_buf: []u8 = if (fm.out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..fm.out_end];
-                const outcome = tryRunPureLeaf(
+                const outcome = switch (tryRunPureLeaf(
                     evm,
                     frame.caller,
                     frame.contract_address,
@@ -2551,17 +2590,33 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                     in_buf,
                     forwarded,
                     out_buf,
-                ) orelse evm.executeNestedDelegateCode(
-                    frame.caller,
-                    frame.contract_address,
-                    addr,
-                    frame.value,
-                    hit.hash,
-                    hit.bytes,
-                    in_buf,
-                    forwarded,
-                    out_buf,
-                );
+                )) {
+                    .done => |done| done,
+                    .stateful => |prog| evm.executeNestedDelegateCodeWithProg(
+                        frame.caller,
+                        frame.contract_address,
+                        addr,
+                        frame.value,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        prog,
+                    ),
+                    .miss => evm.executeNestedDelegateCodeWithProg(
+                        frame.caller,
+                        frame.contract_address,
+                        addr,
+                        frame.value,
+                        hit.hash,
+                        hit.bytes,
+                        in_buf,
+                        forwarded,
+                        out_buf,
+                        null,
+                    ),
+                };
                 syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[5] = @intFromBool(outcome.success);
@@ -2707,6 +2762,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
         }
 
         /// Releases a program pin acquired by `acquireProgram`.
+        pub inline fn pinAndHit(self: *Self, compiled: *const root.Program) void {
+            if (self.cache) |*cache| cache.pinAndHit(compiled);
+        }
+
         pub fn unpin(self: *Self, compiled: *const root.Program) void {
             if (self.cache) |*cache| cache.unpin(compiled);
         }

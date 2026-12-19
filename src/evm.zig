@@ -371,6 +371,10 @@ pub fn Evm(config: EvmConfig) type {
             @import("jit/evm_bridge.zig").JitBridge(Self, config.tier_policy)
         else
             void;
+        pub const PreloadedJitProgram = if (config.enable_jit)
+            ?*const @import("jit/root.zig").Program
+        else
+            ?*const anyopaque;
         pub const jit_audit_enabled = config.enable_jit_audit;
         const jit_audit_mod = @import("jit/audit.zig");
         const jit_cache_mod = @import("jit/jit_cache.zig");
@@ -1014,7 +1018,9 @@ pub fn Evm(config: EvmConfig) type {
             /// `FrameMemoryPool.trim()`: pages a transaction actually used stay resident for
             /// a matching follow-up transaction and are returned after the next smaller one.
             inline fn trim(self: *FrameStackPool) void {
-                if (self.chunks.items.len == 0 and self.stacks.items.len == 0) {
+                if (self.in_use == 0 and self.stacks.items.len <= max_retained and
+                    self.chunks.items.len <= (self.stacks.items.len + chunk_len - 1) / chunk_len)
+                {
                     self.recent_peak = 0;
                     return;
                 }
@@ -2224,36 +2230,47 @@ pub fn Evm(config: EvmConfig) type {
             try self.access_list.pre_warm_addresses(warm_precompiles);
         }
 
-        inline fn prewarmTransactionAccessList(self: *Self, params: CallParams) ?CallResult {
+        pub inline fn prewarmTransactionFast(
+            self: *Self,
+            from: primitives.Address,
+            to: ?primitives.Address,
+            coinbase: primitives.Address,
+        ) bool {
             if (comptime fast_access_list) {
-                if (self.context.access_list.len == 0 and
-                    !self.access_list.inline_state.spilled and
+                if (!self.access_list.inline_state.spilled and
                     self.access_list.inline_state.len == 0)
                 {
                     var count: u8 = 1;
-                    self.access_list.inline_state.addrs[0] = self.origin;
-                    const to = params.get_to();
+                    self.access_list.inline_state.addrs[0] = from;
                     if (to) |target| {
-                        if (!target.equals(self.origin)) {
+                        if (!target.equals(from)) {
                             self.access_list.inline_state.addrs[count] = target;
                             count += 1;
                         }
                         self.access_list.last_warm_addr = target;
                         self.access_list.last_warm_index = 0;
                     } else {
-                        self.access_list.last_warm_addr = self.origin;
+                        self.access_list.last_warm_addr = from;
                         self.access_list.last_warm_index = 0;
                     }
                     if (comptime config.eips.is_eip_active(3651)) {
-                        const cb = self.block_info.coinbase;
-                        if (!cb.equals(self.origin) and (to == null or !cb.equals(to.?))) {
-                            self.access_list.inline_state.addrs[count] = cb;
+                        if (!coinbase.equals(from) and (to == null or !coinbase.equals(to.?))) {
+                            self.access_list.inline_state.addrs[count] = coinbase;
                             count += 1;
                         }
                     }
                     self.access_list.inline_state.len = count;
-                    return null;
+                    return true;
                 }
+            }
+            return false;
+        }
+
+        inline fn prewarmTransactionAccessList(self: *Self, params: CallParams) ?CallResult {
+            if (self.context.access_list.len == 0 and
+                self.prewarmTransactionFast(self.origin, params.get_to(), self.block_info.coinbase))
+            {
+                return null;
             }
             return self.prewarmTransactionAccessListSlow(params);
         }
@@ -2509,14 +2526,22 @@ pub fn Evm(config: EvmConfig) type {
             };
 
             const charged: u256 = if (config.disable_balance_checks) @min(origin_before.balance, upfront_cost[0]) else upfront_cost[0];
-            var origin_account = origin_before;
-            origin_account.nonce += 1;
-            origin_account.balance -= charged;
-            self.database.set_account(self.origin.bytes, origin_account) catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to buy gas for the transaction: {s}", .{@errorName(err)});
-                return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
-            };
+            if (comptime @hasDecl(Db, "debit_and_bump_nonce")) {
+                self.database.debit_and_bump_nonce(self.origin.bytes, charged, origin_before.nonce + 1) catch |err| {
+                    @branchHint(.cold);
+                    log.warn("Failed to buy gas for the transaction: {s}", .{@errorName(err)});
+                    return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
+                };
+            } else {
+                var origin_account = origin_before;
+                origin_account.nonce += 1;
+                origin_account.balance -= charged;
+                self.database.set_account(self.origin.bytes, origin_account) catch |err| {
+                    @branchHint(.cold);
+                    log.warn("Failed to buy gas for the transaction: {s}", .{@errorName(err)});
+                    return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
+                };
+            }
             self.tx_sender_nonce_incremented = true;
 
             // EIP-7702: apply the authorization list after the sender nonce increment
@@ -2567,23 +2592,36 @@ pub fn Evm(config: EvmConfig) type {
             const unused_gas: u256 = gas_limit -| gas_consumed;
             const refund: u256 = @min(unused_gas * self.gas_price, preflight.charged);
             if (refund > 0) {
-                var origin_account = self.database.get_account(self.origin.bytes) catch |err| {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                } orelse Account.zero();
-                const refunded = @addWithOverflow(origin_account.balance, refund);
-                if (refunded[1] != 0) {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                if (comptime @hasDecl(Db, "credit_balance")) {
+                    const credited = self.database.credit_balance(self.origin.bytes, refund) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
+                    if (!credited) {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                    }
+                } else {
+                    var origin_account = self.database.get_account(self.origin.bytes) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    } orelse Account.zero();
+                    const refunded = @addWithOverflow(origin_account.balance, refund);
+                    if (refunded[1] != 0) {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                    }
+                    origin_account.balance = refunded[0];
+                    self.database.set_account(self.origin.bytes, origin_account) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
                 }
-                origin_account.balance = refunded[0];
-                self.database.set_account(self.origin.bytes, origin_account) catch |err| {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                };
             }
 
             const reward_per_gas: u256 = if (config.eips.eip_1559_is_enabled())
@@ -2596,23 +2634,36 @@ pub fn Evm(config: EvmConfig) type {
             // Spurious Dragon a zero payment writes nothing, and the coinbase is
             // touched instead: it is deleted below if it is empty.
             if (coinbase_reward > 0 or comptime !eip161_active) {
-                var coinbase = self.database.get_account(self.block_info.coinbase.bytes) catch |err| {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                } orelse Account.zero();
-                const rewarded = @addWithOverflow(coinbase.balance, coinbase_reward);
-                if (rewarded[1] != 0) {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                if (comptime @hasDecl(Db, "credit_balance")) {
+                    const credited = self.database.credit_balance(self.block_info.coinbase.bytes, coinbase_reward) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
+                    if (!credited) {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                    }
+                } else {
+                    var coinbase = self.database.get_account(self.block_info.coinbase.bytes) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    } orelse Account.zero();
+                    const rewarded = @addWithOverflow(coinbase.balance, coinbase_reward);
+                    if (rewarded[1] != 0) {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
+                    }
+                    coinbase.balance = rewarded[0];
+                    self.database.set_account(self.block_info.coinbase.bytes, coinbase) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
                 }
-                coinbase.balance = rewarded[0];
-                self.database.set_account(self.block_info.coinbase.bytes, coinbase) catch |err| {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                };
                 // The fee recipient changed state, so the state dump must list it.
                 self.touchAddress(self.block_info.coinbase) catch |err| {
                     @branchHint(.cold);
@@ -3564,6 +3615,20 @@ pub fn Evm(config: EvmConfig) type {
             return CallResult.succeeded_empty(gas);
         }
 
+        /// Revert inner-call snapshots before returning to `inner_call` only when an
+        /// inspector may observe reverted state inside `onCallExit`. Otherwise `inner_call`
+        /// performs the single authoritative journal/database revert on `!result.success`.
+        inline fn revertInnerCallForInspector(
+            self: *Self,
+            snapshot_id: Journal.SnapshotIdType,
+            db_snapshot_id: anytype,
+        ) !void {
+            if (comptime config.InspectorType != void) {
+                self.journal.revert_to_snapshot(snapshot_id);
+                try self.database.revert_to_snapshot(db_snapshot_id);
+            }
+        }
+
         /// Execute CALL operation (inlined from call_handler)
         fn executeCall(self: *Self, params: struct {
             caller: primitives.Address,
@@ -3580,8 +3645,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.transferWithBalanceChecks(params.caller, params.to, params.value, snapshot_id) catch |err| {
                     log.debug("Call value transfer failed: {}", .{err});
                     self.noteHostFailure(err);
-                    self.journal.revert_to_snapshot(snapshot_id);
-                    try self.database.revert_to_snapshot(db_snapshot_id);
+                    try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                     // execution-specs: a call the sender cannot fund never starts, so the
                     // gas it was given returns to the caller.
                     return CallResult.failed(if (err == error.InsufficientBalance) params.gas else 0);
@@ -3611,8 +3675,7 @@ pub fn Evm(config: EvmConfig) type {
             ) catch |err| {
                 self.tracer.onCallPreflight("CALL", @errorName(err));
                 self.noteHostFailure(err);
-                self.journal.revert_to_snapshot(snapshot_id);
-                try self.database.revert_to_snapshot(db_snapshot_id);
+                try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                 return CallResult.failed(0);
             };
             self.tracer.onCallPreflight("CALL", @tagName(preflight));
@@ -3624,8 +3687,7 @@ pub fn Evm(config: EvmConfig) type {
                     try self.touchForPruning(params.to);
                     // A failed precompile call undoes its value transfer, like any failed call.
                     if (!result.success) {
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                     }
                     return result;
                 },
@@ -3652,14 +3714,12 @@ pub fn Evm(config: EvmConfig) type {
                     ) catch |err| {
                         log.debug("EXECUTE_CALL: execute_frame failed with error: {}", .{err});
                         self.noteHostFailure(err);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                         return CallResult.failed(0);
                     };
 
                     if (!result.success) {
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                     }
                     return result;
                 },
@@ -3682,14 +3742,12 @@ pub fn Evm(config: EvmConfig) type {
                     const caller_account = self.database.get_account(params.caller.bytes) catch |err| {
                         @branchHint(.cold);
                         self.noteHostFailure(err);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                         return CallResult.failed(0);
                     };
                     if (caller_account == null or caller_account.?.balance < params.value) {
                         @branchHint(.cold);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                         // A CALLCODE the sender cannot fund never starts: its gas returns.
                         return CallResult.failed(params.gas);
                     }
@@ -3718,8 +3776,7 @@ pub fn Evm(config: EvmConfig) type {
                 snapshot_id,
             )) |result| {
                 if (!result.success) {
-                    self.journal.revert_to_snapshot(snapshot_id);
-                    try self.database.revert_to_snapshot(db_snapshot_id);
+                    try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                 }
                 return result;
             }
@@ -3742,15 +3799,13 @@ pub fn Evm(config: EvmConfig) type {
             ) catch |err| {
                 @branchHint(.unlikely);
                 self.noteHostFailure(err);
-                self.journal.revert_to_snapshot(snapshot_id);
-                try self.database.revert_to_snapshot(db_snapshot_id);
+                try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                 return CallResult.failed(0);
             };
 
             if (!result.success) {
                 @branchHint(.unlikely);
-                self.journal.revert_to_snapshot(snapshot_id);
-                try self.database.revert_to_snapshot(db_snapshot_id);
+                try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
             }
             return result;
         }
@@ -3779,8 +3834,7 @@ pub fn Evm(config: EvmConfig) type {
                 @branchHint(.cold);
                 log.debug("Delegatecall preflight failed: {}", .{err});
                 self.noteHostFailure(err);
-                self.journal.revert_to_snapshot(snapshot_id);
-                try self.database.revert_to_snapshot(db_snapshot_id);
+                try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                 return CallResult.failed(0);
             };
 
@@ -3788,8 +3842,7 @@ pub fn Evm(config: EvmConfig) type {
                 .precompile_result => |result| {
                     // A failed precompile call is a failed call: its snapshots revert.
                     if (!result.success) {
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                     }
                     return result;
                 },
@@ -3813,15 +3866,13 @@ pub fn Evm(config: EvmConfig) type {
                     ) catch |err| {
                         @branchHint(.cold);
                         self.noteHostFailure(err);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                         return CallResult.failed(0);
                     };
 
                     if (!result.success) {
                         @branchHint(.unlikely);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
+                        try self.revertInnerCallForInspector(snapshot_id, db_snapshot_id);
                     }
                     return result;
                 },
@@ -4846,11 +4897,17 @@ pub fn Evm(config: EvmConfig) type {
             /// caches on the backing allocator's thread-local freelists (zero mmap per tx).
             const use_slab_pool: bool = cold_tier0_enabled and max_entries >= 1024;
 
+            /// Direct-mapped code-hash hint table length (power of two).
+            const hint_len: usize = if (max_entries >= 1024) 2048 else 256;
+            inline fn hintIndex(hash: [32]u8) usize {
+                return std.mem.readInt(u16, hash[0..2], .little) & (hint_len - 1);
+            }
+
             /// Hints never own a pointer. Eviction clears the authoritative slot,
             /// and slot reuse must match the full hash before a frame can pin it.
             /// Lazily initialized on first cache admission so cold `Evm` construction
-            /// skips writing 512 bytes of hints.
-            hints: [256]Hint = undefined,
+            /// skips writing the hint table.
+            hints: [hint_len]Hint = undefined,
             hints_initialized: bool = false,
 
             /// Single-contract fast filter + lazily-initialized direct-mapped table for
@@ -5275,7 +5332,7 @@ pub fn Evm(config: EvmConfig) type {
                     };
                     if (entry) |hit| {
                         _ = address;
-                        self.activeDispatch().hints[hash[0]] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                        self.activeDispatch().hints[DispatchCache.hintIndex(hash)] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
                         return .{ .blocks = &hit.blocks, .cached_entry = @ptrCast(hit), .local_owned = false };
                     }
                 }
@@ -5494,7 +5551,7 @@ pub fn Evm(config: EvmConfig) type {
             timed: bool = false,
         };
 
-        inline fn activeJit(self: *Self) ?*JitBridge {
+        pub inline fn activeJit(self: *Self) ?*JitBridge {
             if (comptime !config.enable_jit) return null;
             if (comptime config.borrow_jit_bridge) return self.borrowed_jit;
             return &self.jit_bridge;
@@ -5746,7 +5803,7 @@ pub fn Evm(config: EvmConfig) type {
                     if (!fits_pc) break :cached null;
                 }
                 const hash = code.hash orelse break :cached null;
-                const index = hash[0];
+                const index = DispatchCache.hintIndex(hash);
                 if (self.activeDispatch().hints_initialized) {
                     const hint = self.activeDispatch().hints[index];
                     if (hint != DispatchCache.no_hint) {
@@ -5937,7 +5994,7 @@ pub fn Evm(config: EvmConfig) type {
         ) ?*DispatchCache.Entry {
             const dispatch = self.activeDispatch();
             if (!dispatch.hints_initialized) return null;
-            const index = code_hash[0];
+            const index = DispatchCache.hintIndex(code_hash);
             const hint = dispatch.hints[index];
             if (hint != DispatchCache.no_hint) {
                 if (dispatch.slots[hint]) |entry| {
@@ -6058,7 +6115,7 @@ pub fn Evm(config: EvmConfig) type {
         /// `call_arena` output allocation, and duplicate `cachedCode` lookups. Cold
         /// (unpublished) callees fall back to `inner_call` without duplicating Tier 0
         /// or JIT admission checks.
-        pub noinline fn executeNestedStaticCode(
+        pub inline fn executeNestedStaticCode(
             self: *Self,
             caller: primitives.Address,
             to: primitives.Address,
@@ -6067,6 +6124,20 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             out_buf: []u8,
+        ) NestedCallOutcome {
+            return self.executeNestedStaticCodeWithProg(caller, to, code_hash, code_bytes, input, gas, out_buf, null);
+        }
+
+        pub noinline fn executeNestedStaticCodeWithProg(
+            self: *Self,
+            caller: primitives.Address,
+            to: primitives.Address,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+            input: []const u8,
+            gas: u64,
+            out_buf: []u8,
+            preloaded_prog: PreloadedJitProgram,
         ) NestedCallOutcome {
             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                 @branchHint(.cold);
@@ -6091,10 +6162,16 @@ pub fn Evm(config: EvmConfig) type {
             var jit_work: JitWorkFrame = if (comptime config.enable_jit) self.beginJitWorkBeforeLookup() else .{};
             defer if (comptime config.enable_jit) self.abortJitWork(&jit_work);
             const jit_bridge_opt = self.activeJit();
-            const jit_prog = if (comptime config.enable_jit)
-                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
-            else
-                null;
+            const jit_prog = if (comptime config.enable_jit) blk: {
+                if (jit_bridge_opt) |bridge| {
+                    if (preloaded_prog) |prog| {
+                        bridge.pinAndHit(prog);
+                        break :blk prog;
+                    }
+                    break :blk bridge.acquireProgram(self.allocator, code_bytes, code_hash);
+                }
+                break :blk null;
+            } else null;
             const my_compile_event: jit_audit_mod.CompileEvent = if (comptime config.enable_jit and config.enable_jit_audit)
                 (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
             else
@@ -6322,6 +6399,7 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             out_buf: []u8,
+            preloaded_prog: PreloadedJitProgram,
         ) NestedCallOutcome {
             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                 @branchHint(.cold);
@@ -6346,10 +6424,16 @@ pub fn Evm(config: EvmConfig) type {
             var jit_work: JitWorkFrame = if (comptime config.enable_jit) self.beginJitWorkBeforeLookup() else .{};
             defer if (comptime config.enable_jit) self.abortJitWork(&jit_work);
             const jit_bridge_opt = self.activeJit();
-            const jit_prog = if (comptime config.enable_jit)
-                (if (jit_bridge_opt) |bridge| bridge.acquireProgram(self.allocator, code_bytes, code_hash) else null)
-            else
-                null;
+            const jit_prog = if (comptime config.enable_jit) blk: {
+                if (jit_bridge_opt) |bridge| {
+                    if (preloaded_prog) |prog| {
+                        bridge.pinAndHit(prog);
+                        break :blk prog;
+                    }
+                    break :blk bridge.acquireProgram(self.allocator, code_bytes, code_hash);
+                }
+                break :blk null;
+            } else null;
             const my_compile_event: jit_audit_mod.CompileEvent = if (comptime config.enable_jit and config.enable_jit_audit)
                 (if (jit_bridge_opt) |bridge| bridge.last_compile_event else .{})
             else
@@ -6611,7 +6695,7 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Fast nested zero-value CALL execution for warm non-precompile deployed code.
-        pub noinline fn executeNestedCallCode(
+        pub inline fn executeNestedCallCode(
             self: *Self,
             caller: primitives.Address,
             to: primitives.Address,
@@ -6621,11 +6705,25 @@ pub fn Evm(config: EvmConfig) type {
             gas: u64,
             out_buf: []u8,
         ) NestedCallOutcome {
-            return self.executeNestedMutableCode(.call, caller, to, to, 0, code_hash, code_bytes, input, gas, out_buf);
+            return self.executeNestedCallCodeWithProg(caller, to, code_hash, code_bytes, input, gas, out_buf, null);
+        }
+
+        pub noinline fn executeNestedCallCodeWithProg(
+            self: *Self,
+            caller: primitives.Address,
+            to: primitives.Address,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+            input: []const u8,
+            gas: u64,
+            out_buf: []u8,
+            preloaded_prog: PreloadedJitProgram,
+        ) NestedCallOutcome {
+            return self.executeNestedMutableCode(.call, caller, to, to, 0, code_hash, code_bytes, input, gas, out_buf, preloaded_prog);
         }
 
         /// Fast nested DELEGATECALL execution for warm non-precompile deployed code.
-        pub noinline fn executeNestedDelegateCode(
+        pub inline fn executeNestedDelegateCode(
             self: *Self,
             caller: primitives.Address,
             context_address: primitives.Address,
@@ -6636,6 +6734,33 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             out_buf: []u8,
+        ) NestedCallOutcome {
+            return self.executeNestedDelegateCodeWithProg(
+                caller,
+                context_address,
+                to,
+                value,
+                code_hash,
+                code_bytes,
+                input,
+                gas,
+                out_buf,
+                null,
+            );
+        }
+
+        pub noinline fn executeNestedDelegateCodeWithProg(
+            self: *Self,
+            caller: primitives.Address,
+            context_address: primitives.Address,
+            to: primitives.Address,
+            value: u256,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+            input: []const u8,
+            gas: u64,
+            out_buf: []u8,
+            preloaded_prog: PreloadedJitProgram,
         ) NestedCallOutcome {
             return self.executeNestedMutableCode(
                 .delegatecall,
@@ -6648,6 +6773,7 @@ pub fn Evm(config: EvmConfig) type {
                 input,
                 gas,
                 out_buf,
+                preloaded_prog,
             );
         }
 

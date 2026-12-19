@@ -4768,31 +4768,34 @@ theorem(
         name="database_cache_index_and_epoch_nonzero",
         claim="""For ALL (address, key, epoch):
 1) Database.transientCacheIndex (16-entry low/high XOR hash) is strictly < 16;
-2) Database.codeIndex is strictly < 256;
-3) Database.bumpTransientEpoch(e) and Database.bumpStorageEpoch(e) are always >= 1
+2) Database.codeSetIndex (512-set vanity-safe [8..16]/[16..20] mix) is strictly < 512;
+3) Database.bumpTransientEpoch(e), bumpStorageEpoch(e), and bumpAccountsEpoch(e) are always >= 1
    (never return the 0 sentinel), and strictly increase when e < maxInt(u64).""",
         logic="QF_BV",
         decls="""(declare-const key Word)
-(declare-const addr0 (_ BitVec 8))
-(declare-const addr9 (_ BitVec 8))
 (declare-const addr19 (_ BitVec 8))
+(declare-const w1 (_ BitVec 64))
+(declare-const w2_32 (_ BitVec 32))
 (declare-const epoch (_ BitVec 64))
 (define-fun k0 () (_ BitVec 64) ((_ extract 63 0) key))
 (define-fun k3 () (_ BitVec 64) ((_ extract 255 192) key))
 (define-fun t_idx () (_ BitVec 64)
   (bvand (bvxor (bvxor k0 k3) ((_ zero_extend 56) addr19))
          #x000000000000000f))
-(define-fun c_idx () (_ BitVec 8) (bvxor (bvxor addr0 addr9) addr19))
+(define-fun c_mixed () (_ BitVec 64)
+  (bvxor (bvxor w1 (bvlshr w1 #x0000000000000020)) ((_ zero_extend 32) w2_32)))
+(define-fun c_idx () (_ BitVec 9)
+  ((_ extract 8 0) (bvxor c_mixed (bvlshr c_mixed #x0000000000000009))))
 (define-fun next_epoch () (_ BitVec 64)
   (ite (= epoch #xffffffffffffffff)
     #x0000000000000001
     (bvadd epoch #x0000000000000001)))""",
         hyps=[],
         goal="""(and (bvult t_idx #x0000000000000010)
-     (bvult ((_ zero_extend 56) c_idx) #x0000000000000100)
+     (bvult ((_ zero_extend 55) c_idx) #x0000000000000200)
      (bvuge next_epoch #x0000000000000001)
      (=> (bvult epoch #xffffffffffffffff) (bvugt next_epoch epoch)))""",
-        sources=src(DATABASE, "transientCacheIndex", "codeIndex", "bumpTransientEpoch", "bumpStorageEpoch"),
+        sources=src(DATABASE, "transientCacheIndex", "codeSetIndex", "bumpTransientEpoch", "bumpStorageEpoch", "bumpAccountsEpoch"),
     )
 )
 
@@ -10044,6 +10047,103 @@ theorem(
         sources=src(DATABASE, "create_snapshot", "commit_to_depth", "revert_to_depth", "try_update_slot_fast")
         + src(JOURNAL_FILE, "forgetOriginalStorageFrom", "get_original_storage_hashed")
         + src(ACCESS_LIST_FILE, "revert"),
+    )
+)
+
+JIT_CACHE_FILE = "src/jit/jit_cache.zig"
+EVM_FILE = "src/evm.zig"
+FRAME_MEMORY_POOL_FILE = "src/memory/frame_memory_pool.zig"
+
+theorem(
+    Theorem(
+        name="address_utils_fromWord_limb_layout_exact",
+        claim="""For ALL 256-bit words `v` in `src/instructions/address_utils.zig:fromWord`:
+writing `[0..8] = (v >> 96)[63:0]`, `[8..16] = (v >> 32)[63:0]`, `[16..20] = v[31:0]`
+in big-endian order produces the exact 160-bit big-endian address `v[159:0]`
+(matching `bytesEqual`/`codeSetIndex` load boundaries and ignoring bits `[255:160]`).""",
+        logic="QF_BV",
+        decls="""(declare-const v Word)
+(define-fun hi64 () (_ BitVec 64) ((_ extract 63 0) (bvlshr v #x0000000000000000000000000000000000000000000000000000000000000060)))
+(define-fun mid64 () (_ BitVec 64) ((_ extract 63 0) (bvlshr v #x0000000000000000000000000000000000000000000000000000000000000020)))
+(define-fun lo32 () (_ BitVec 32) ((_ extract 31 0) v))
+(define-fun packed () (_ BitVec 160) (concat hi64 mid64 lo32))
+(define-fun spec () (_ BitVec 160) ((_ extract 159 0) v))""",
+        hyps=[],
+        goal="(= packed spec)",
+        sources=src(ADDRESS_UTILS, "fromWord"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="database_hot_code_way_invalidation_exact",
+        claim="""For ALL 2-way `Database.hot_code` set states `(v0, a0, v1, a1)` with distinct live addresses
+and any target address `addr`:
+`invalidateHotCode` removes every matching entry in the set, preserves any distinct surviving
+entry, and never leaves a duplicate or stale match for `addr`.""",
+        logic="QF_BV",
+        decls="""(declare-const v0 Bool)
+(declare-const v1 Bool)
+(declare-const a0 (_ BitVec 160))
+(declare-const a1 (_ BitVec 160))
+(declare-const addr (_ BitVec 160))
+(define-fun hit0 () Bool (and v0 (= a0 addr)))
+(define-fun hit1 () Bool (and (not hit0) v1 (= a1 addr)))
+(define-fun v0_out () Bool (ite hit0 v1 v0))
+(define-fun a0_out () (_ BitVec 160) (ite hit0 a1 a0))
+(define-fun v1_out () Bool (ite (or hit0 hit1) false v1))
+(define-fun a1_out () (_ BitVec 160) a1)""",
+        hyps=[
+            ("distinct addresses when both ways are live", "(=> (and v0 v1) (not (= a0 a1)))"),
+        ],
+        goal="""(and
+     (not (and v0_out (= a0_out addr)))
+     (not (and v1_out (= a1_out addr)))
+     (=> (and v0 (not (= a0 addr))) (or (and v0_out (= a0_out a0)) (and v1_out (= a1_out a0))))
+     (=> (and v1 (not (= a1 addr))) (or (and v0_out (= a0_out a1)) (and v1_out (= a1_out a1)))))""",
+        sources=src(DATABASE, "invalidateHotCode", "lookupHotAccountPtr", "rememberHotAccount"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="frame_stack_pool_trim_and_cache_indices",
+        claim="""1) `FrameStackPool.trim`: when `in_use == 0`, `stacks_len <= max_retained`, and
+   `chunks_len <= (stacks_len + chunk_len - 1) / chunk_len`, `trimSlow` leaves both
+   `stacks_len` and `chunks_len` unchanged and resets `recent_peak = 0`.
+2) `DispatchCache.hintIndex` is strictly < 2048 (and < 256 for small caches);
+   `JitCache.recentIndex` is strictly < 512.""",
+        logic="QF_BV",
+        decls="""(declare-const stacks_len (_ BitVec 32))
+(declare-const chunks_len (_ BitVec 32))
+(declare-const recent_peak (_ BitVec 32))
+(declare-const h0 (_ BitVec 8))
+(declare-const h1 (_ BitVec 8))
+(define-fun max_retained () (_ BitVec 32) #x00000008)
+(define-fun chunk_len () (_ BitVec 32) #x00000008)
+(define-fun keep () (_ BitVec 32) (ite (bvugt recent_peak max_retained) recent_peak max_retained))
+(define-fun stacks_after () (_ BitVec 32) (ite (bvugt stacks_len keep) keep stacks_len))
+(define-fun used_chunks () (_ BitVec 32) (bvudiv (bvadd stacks_after #x00000007) chunk_len))
+(define-fun chunks_after () (_ BitVec 32) (ite (bvugt chunks_len used_chunks) used_chunks chunks_len))
+(define-fun u16_le () (_ BitVec 16) (concat h1 h0))
+(define-fun hint_big () (_ BitVec 16) (bvand u16_le #x07ff))
+(define-fun hint_small () (_ BitVec 16) (bvand u16_le #x00ff))
+(define-fun recent_idx () (_ BitVec 16)
+  (bvor ((_ zero_extend 8) h0)
+        (bvshl ((_ zero_extend 8) (bvand h1 #x01)) #x0008)))""",
+        hyps=[
+            ("no u32 wrap", "(bvule stacks_len #x00010000)"),
+            ("trim fast-path guard: stacks <= max_retained", "(bvule stacks_len max_retained)"),
+            ("trim fast-path guard: chunks <= ceil(stacks / chunk_len)", "(bvule chunks_len (bvudiv (bvadd stacks_len #x00000007) chunk_len))"),
+        ],
+        goal="""(and (= stacks_after stacks_len)
+     (= chunks_after chunks_len)
+     (bvult hint_big #x0800)
+     (bvult hint_small #x0100)
+     (bvult recent_idx #x0200))""",
+        sources=src(EVM_FILE, "trim", "hintIndex")
+        + src(JIT_CACHE_FILE, "recentIndex")
+        + src(FRAME_MEMORY_POOL_FILE, "trim"),
     )
 )
 

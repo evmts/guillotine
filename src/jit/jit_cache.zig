@@ -246,6 +246,11 @@ comptime {
 const HotSet = [hot_ways]HotSlot;
 /// Number of unpinned entries sampled from the LRU tail during frequency-gated eviction.
 const evict_sample_len: usize = 8;
+const recent_len: usize = 512;
+
+inline fn recentIndex(hash: *const [32]u8) usize {
+    return @as(usize, hash[0]) | (@as(usize, hash[1] & 1) << 8);
+}
 
 pub fn Cache(comptime Backend: type) type {
     return struct {
@@ -275,9 +280,9 @@ pub fn Cache(comptime Backend: type) type {
         /// Precomputed options bits and opcode kind table for `config.options`.
         default_options_bits: u64,
         default_kinds: analysis.KindTable,
-        /// 64-entry direct-mapped fast-hit table indexed by `hash[0] & 63` to
+        /// 512-entry direct-mapped fast-hit table indexed by 9 bits of `hash` to
         /// bypass open-addressed probing on repeated and ping-ponging calls.
-        recent: [64]RecentSlot = @splat(.{}),
+        recent: [recent_len]RecentSlot = @splat(.{}),
         /// Temporary buffers of one compilation. Reset, with its memory kept,
         /// after each one, so later compilations allocate nothing.
         scratch: std.heap.ArenaAllocator,
@@ -596,7 +601,7 @@ pub fn Cache(comptime Backend: type) type {
 
         fn promote(self: *Self, number: u32, tag: u64) void {
             self.promoteRecencyOnly(number);
-            const rec = &self.recent[self.entries[number].hash[0] & 63];
+            const rec = &self.recent[recentIndex(&self.entries[number].hash)];
             if (rec.is_alias or rec.idx != number or rec.tag != tag) {
                 rec.* = .{ .tag = tag, .idx = number, .is_alias = false };
             }
@@ -837,7 +842,7 @@ pub fn Cache(comptime Backend: type) type {
             invariant.assert(victim.pins == 0, "JitCache evictEntry: evicting pinned entry");
             const htag = victim.hot_tag;
             const decayed = victim.hits >> 1;
-            const rslot = victim.hash[0] & 63;
+            const rslot = recentIndex(&victim.hash);
             if (!self.recent[rslot].is_alias and self.recent[rslot].idx == number) self.recent[rslot] = .{};
             self.entry_gens[number] +%= 1;
             if (self.entry_gens[number] == 0) self.entry_gens[number] = 1;
@@ -929,6 +934,13 @@ pub fn Cache(comptime Backend: type) type {
             entry.pins +|= 1;
         }
 
+        pub inline fn pinAndHit(self: *Self, program: *const Backend.Program) void {
+            _ = self;
+            const entry: *Entry = @fieldParentPtr("program", @constCast(program));
+            entry.pins +|= 1;
+            entry.hits +|= entry.work_per_hit;
+        }
+
         pub fn unpin(self: *Self, program: *const Backend.Program) void {
             _ = self;
             const entry: *Entry = @fieldParentPtr("program", @constCast(program));
@@ -938,7 +950,7 @@ pub fn Cache(comptime Backend: type) type {
 
         fn findCompiled(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?u32 {
             if (self.compiled_count == 0) return null;
-            const rec = self.recent[hash[0] & 63];
+            const rec = self.recent[recentIndex(hash)];
             if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
                 if (entry.live and entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) {
@@ -960,7 +972,7 @@ pub fn Cache(comptime Backend: type) type {
             if (self.compiled_count == 0) return null;
             const tpl = if (self.templates) |*t| t else return null;
             if (!tpl.mayHaveAlias(tag)) return null;
-            const rec = self.recent[hash[0] & 63];
+            const rec = self.recent[recentIndex(hash)];
             if (rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const a = &tpl.aliases[rec.idx];
                 if (a.entry_idx != none and a.entry_idx < self.count and
@@ -1002,7 +1014,7 @@ pub fn Cache(comptime Backend: type) type {
             }
             if (self.compiled_count == 0) return null;
             const tag = makeTag(hash, self.default_options_bits);
-            const rec = self.recent[hash[0] & 63];
+            const rec = self.recent[recentIndex(hash)];
             if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
                 if (entry.live and entry.options_bits == self.default_options_bits and
@@ -1072,7 +1084,7 @@ pub fn Cache(comptime Backend: type) type {
             }
             const tag = makeTag(hash, options_bits);
             if (self.compiled_count != 0) {
-                const rec = self.recent[hash[0] & 63];
+                const rec = self.recent[recentIndex(hash)];
                 if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                     const entry = &self.entries[rec.idx];
                     if (entry.live and entry.options_bits == options_bits and hashEq32(&entry.hash, hash)) {
@@ -1089,7 +1101,7 @@ pub fn Cache(comptime Backend: type) type {
                 if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
                     @branchHint(.likely);
                     self.promoteRecencyOnly(hit.entry_idx);
-                    const rec_alias = &self.recent[hash[0] & 63];
+                    const rec_alias = &self.recent[recentIndex(hash)];
                     if (!rec_alias.is_alias or rec_alias.idx != hit.alias_idx or rec_alias.tag != tag) {
                         rec_alias.* = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
                     }
@@ -1482,7 +1494,7 @@ pub fn Cache(comptime Backend: type) type {
             self.insertSlot(tag, idx);
             self.linkNewest(idx);
             if (!is_template) {
-                self.recent[hash[0] & 63] = .{ .tag = tag, .idx = idx, .is_alias = false };
+                self.recent[recentIndex(&hash)] = .{ .tag = tag, .idx = idx, .is_alias = false };
             }
             self.compiled_count += 1;
             self.compiles += 1;
@@ -1557,7 +1569,7 @@ pub fn Cache(comptime Backend: type) type {
                         b.family_idx,
                         self.entry_gens,
                     )) |aidx| {
-                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                        self.recent[recentIndex(hash)] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.promoteRecencyOnly(b.entry_idx);
                     const entry = &self.entries[b.entry_idx];
@@ -1650,7 +1662,7 @@ pub fn Cache(comptime Backend: type) type {
                         w.family_idx,
                         self.entry_gens,
                     )) |aidx| {
-                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                        self.recent[recentIndex(hash)] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.promoteRecencyOnly(w.entry_idx);
                     entry.hits +|= entry.work_per_hit;
@@ -1761,7 +1773,7 @@ pub fn Cache(comptime Backend: type) type {
                         r.family_idx,
                         self.entry_gens,
                     )) |aidx| {
-                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                        self.recent[recentIndex(hash)] = .{ .tag = tag, .idx = aidx, .is_alias = true };
                     }
                     self.template_compiles += 1;
                     return &self.entries[idx].program;
@@ -1788,7 +1800,7 @@ pub fn Cache(comptime Backend: type) type {
                     }
                     if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
                         self.promoteRecencyOnly(hit.entry_idx);
-                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                        self.recent[recentIndex(hash)] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
                         const entry = &self.entries[hit.entry_idx];
                         entry.hits +|= entry.work_per_hit;
                         return &entry.program;

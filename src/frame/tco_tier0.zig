@@ -20,6 +20,7 @@ const GasConstants = @import("voltaire").GasConstants;
 const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 const handlers_memory = @import("../instructions/handlers_memory.zig");
+const address_utils = @import("../instructions/address_utils.zig");
 const primitives = @import("voltaire");
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
@@ -1021,7 +1022,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (comptime @hasDecl(FrameType.config.DatabaseType, "cachedCode") and
                 !@hasDecl(FrameType.config.DatabaseType, "evmc_get_code_size"))
             {
-                const addr = primitives.Address.fromU256(handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                const addr = address_utils.fromWord(Word, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                 if (ctx.frame.getDatabase().cachedCode(addr.bytes)) |hit| {
                     const access_cost = ctx.evm.access_address(addr) catch {
                         @branchHint(.cold);
@@ -1071,7 +1072,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (comptime @hasDecl(FrameType.config.DatabaseType, "cachedCode") and
                 !@hasDecl(FrameType.config.DatabaseType, "evmc_get_code_hash"))
             {
-                const addr = primitives.Address.fromU256(handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                const addr = address_utils.fromWord(Word, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                 if (ctx.frame.getDatabase().cachedCode(addr.bytes)) |hit| {
                     if (hit.bytes.len != 0) {
                         const access_cost = ctx.evm.access_address(addr) catch {
@@ -1094,7 +1095,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                                     .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
                                 );
                             };
-                        return next(ctx, pc + 1, sp, gas_after, std.mem.readInt(u256, &hit.hash, .big));
+                        return next(ctx, pc + 1, sp, gas_after, memory_mod.loadWordBigEndian(&hit.hash));
                     }
                 }
             }
