@@ -365,14 +365,80 @@ fn executeTxInternal(
         return error.InsufficientBalance;
     if (!tx.disable_balance_check and sender.balance < max_upfront) return error.InsufficientBalance;
 
+    // Fast path for plain 21,000-gas EOA-to-EOA transfers: single-pass in-place
+    // balance/nonce update with zero snapshots and zero undo log entries.
+    if (comptime eips.is_eip_active(161) and
+        !EvmType.tracing_enabled and
+        EvmType.Inspector == void and
+        @hasDecl(EvmType.Db, "apply_plain_eoa_tx"))
+    {
+        if (tx.to) |to| {
+            if (tx.input.len == 0 and
+                tx.access_list.len == 0 and
+                tx.authorizations.len == 0 and
+                !tx.disable_balance_check and
+                schedule.intrinsic == schedule.floor and
+                vm.depth == 0 and
+                vm.runtime_precompile_overrides.len == 0 and
+                vm.stateful_precompile_dispatcher == null and
+                vm.consensus_touched.items.len == 0 and
+                !EvmType.hasComptimePrecompileOverride(to) and
+                !EvmType.isBuiltinPrecompileActive(to))
+            {
+                const gas_used = schedule.intrinsic;
+                const gas_fee = @as(u256, gas_used) * effective_price;
+                const tip: u256 = if (eips.eip_1559_is_enabled())
+                    effective_price -| @as(u256, vm.block_info.base_fee)
+                else
+                    effective_price;
+                const coinbase_fee = @as(u256, gas_used) * tip;
+                if (db.apply_plain_eoa_tx(
+                    tx.from.bytes,
+                    to.bytes,
+                    vm.block_info.coinbase.bytes,
+                    gas_fee + blob_fee,
+                    tx.value,
+                    next_nonce,
+                    coinbase_fee,
+                ) catch return error.HostFailure) {
+                    configureVmContext(EvmType, vm, tx, effective_price);
+                    vm.state_gas_reservoir = 0;
+                    vm.state_gas_from_gas_left = 0;
+                    vm.touchAddress(tx.from) catch return error.HostFailure;
+                    vm.touchAddress(to) catch return error.HostFailure;
+                    if (coinbase_fee > 0) vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
+                    return TxResult{
+                        .success = true,
+                        .gas_used = gas_used,
+                        .gas_left = tx.gas_limit - gas_used,
+                        .effective_gas_price = effective_price,
+                        .refund = 0,
+                        .output = &.{},
+                        .created_address = null,
+                        .logs = &.{},
+                        .trace = null,
+                    };
+                }
+            }
+        }
+    }
+
     const depth = db.snapshot_depth();
     _ = db.create_snapshot() catch return error.HostFailure;
     errdefer db.revert_to_depth(depth);
     const mark = vm.statefulSnapshot() catch return error.HostFailure;
     errdefer vm.statefulRevert(mark);
-    if (!tx.disable_balance_check) sender.balance -= actual_upfront;
-    sender.nonce = next_nonce;
-    db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+    if (comptime @hasDecl(EvmType.Db, "debit_and_bump_nonce")) {
+        db.debit_and_bump_nonce(
+            tx.from.bytes,
+            if (tx.disable_balance_check) 0 else actual_upfront,
+            next_nonce,
+        ) catch return error.HostFailure;
+    } else {
+        if (!tx.disable_balance_check) sender.balance -= actual_upfront;
+        sender.nonce = next_nonce;
+        db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+    }
     vm.touchAddress(tx.from) catch return error.HostFailure;
 
     configureVmContext(EvmType, vm, tx, effective_price);
@@ -529,22 +595,31 @@ fn settlePostExecution(
 
     if (!tx.disable_balance_check) {
         if (effective_price > 0 and tx.gas_limit > gas_used) {
-            var payer_acc = (db.get_account(payer.bytes) catch return error.HostFailure) orelse Account.zero();
-            payer_acc.balance = std.math.add(
-                u256,
-                payer_acc.balance,
-                @as(u256, tx.gas_limit - gas_used) * effective_price,
-            ) catch return error.HostFailure;
-            db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
+            const refund_wei = @as(u256, tx.gas_limit - gas_used) * effective_price;
+            if (comptime @hasDecl(EvmType.Db, "credit_balance")) {
+                if (!(db.credit_balance(payer.bytes, refund_wei) catch return error.HostFailure)) {
+                    return error.HostFailure;
+                }
+            } else {
+                var payer_acc = (db.get_account(payer.bytes) catch return error.HostFailure) orelse Account.zero();
+                payer_acc.balance = std.math.add(u256, payer_acc.balance, refund_wei) catch return error.HostFailure;
+                db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
+            }
         }
 
         const tip: u256 = if (eips.eip_1559_is_enabled()) effective_price -| @as(u256, vm.block_info.base_fee) else effective_price;
         if ((tip > 0 and gas_used > 0) or !eips.is_eip_active(161)) {
-            var cb = (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) orelse
-                Account.zero();
             const fee = @as(u256, gas_used) * tip;
-            cb.balance = std.math.add(u256, cb.balance, fee) catch return error.HostFailure;
-            db.set_account(vm.block_info.coinbase.bytes, cb) catch return error.HostFailure;
+            if (comptime @hasDecl(EvmType.Db, "credit_balance")) {
+                if (!(db.credit_balance(vm.block_info.coinbase.bytes, fee) catch return error.HostFailure)) {
+                    return error.HostFailure;
+                }
+            } else {
+                var cb = (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) orelse
+                    Account.zero();
+                cb.balance = std.math.add(u256, cb.balance, fee) catch return error.HostFailure;
+                db.set_account(vm.block_info.coinbase.bytes, cb) catch return error.HostFailure;
+            }
             vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
         }
     }

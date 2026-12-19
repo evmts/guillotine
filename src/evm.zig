@@ -858,6 +858,13 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// True when `address` is an active built-in precompile for this chain/fork.
+        pub inline fn hasComptimePrecompileOverride(address: primitives.Address) bool {
+            inline for (config.precompile_overrides) |override| {
+                if (address.equals(override.address)) return true;
+            }
+            return false;
+        }
+
         pub inline fn isBuiltinPrecompileActive(address: primitives.Address) bool {
             if (isDisabledPrecompile(address)) return false;
             const hi = std.mem.readInt(u128, address.bytes[0..16], .big) |
@@ -5973,6 +5980,79 @@ pub fn Evm(config: EvmConfig) type {
             return .{ .gas_left = res.gas_left, .success = res.success };
         }
 
+        /// Execute a cached `DispatchCache.Entry` inside a nested call frame across
+        /// both published Tier 1 schedules (`entry.blocks.start != null`) and cold
+        /// Tier 0 schedules (`entry.blocks.start == null`), avoiding fallback through
+        /// `inner_call` -> `performCallPreflight` -> `execute_frame` on calls 2..64.
+        inline fn runNestedTier0OrTier1(
+            self: *Self,
+            frame: *Frame,
+            code_bytes: []const u8,
+            entry: *DispatchCache.Entry,
+        ) handler_abi.ExitCode {
+            const db_has_sentinel = @hasDecl(Db, "code_has_stop_sentinel") and Db.code_has_stop_sentinel;
+            const arena_allocator = self.getCallArenaAllocator();
+            if (entry.blocks.start) |head| {
+                @branchHint(.likely);
+                frame.database = @ptrCast(self.database);
+                frame.code = code_bytes;
+                frame.blocks = @ptrCast(&entry.blocks);
+                const code_exit = handler_abi.enter(Frame, frame, head);
+                if (entry.blocks.takeExit()) |left| {
+                    @branchHint(.cold);
+                    switch (Baseline.executeFromWithSentinel(
+                        frame,
+                        code_bytes,
+                        &entry.blocks,
+                        &self.block_scratch,
+                        arena_allocator,
+                        left,
+                        db_has_sentinel,
+                    )) {
+                        .exit => |exit| return exit,
+                        .fault => |err| {
+                            self.noteHostFailure(err);
+                            return .allocation_error;
+                        },
+                    }
+                }
+                return code_exit;
+            }
+            if (comptime DispatchCache.tier1_admit_calls > 0) {
+                if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
+                    entry.tier0_calls += 1;
+                    switch (Baseline.executeColdWithSchedule(
+                        frame,
+                        code_bytes,
+                        &entry.blocks,
+                        &self.block_scratch,
+                        arena_allocator,
+                        db_has_sentinel,
+                    )) {
+                        .exit => |exit| return exit,
+                        .fault => |err| {
+                            self.noteHostFailure(err);
+                            return .allocation_error;
+                        },
+                    }
+                }
+            }
+            switch (Baseline.executeWithSentinel(
+                frame,
+                code_bytes,
+                &entry.blocks,
+                &self.block_scratch,
+                arena_allocator,
+                db_has_sentinel,
+            )) {
+                .exit => |exit| return exit,
+                .fault => |err| {
+                    self.noteHostFailure(err);
+                    return .allocation_error;
+                },
+            }
+        }
+
         /// Fast nested STATICCALL execution for warm non-precompile deployed code when
         /// `canSkipStaticSnapshot()` holds. Avoids `CallParams`/`CallResult` marshalling,
         /// `call_arena` output allocation, and duplicate `cachedCode` lookups. Cold
@@ -6034,18 +6114,6 @@ pub fn Evm(config: EvmConfig) type {
                     }
                     return self.nestedStaticFallback(caller, to, input, gas, out_buf, true);
                 };
-                if (comptime cold_tier0_enabled) {
-                    if (entry.blocks.start == null) {
-                        @branchHint(.cold);
-                        self.activeDispatch().release(entry);
-                        if (comptime config.enable_jit) self.abortJitWork(&jit_work);
-                        if (comptime config.enable_jit_audit) {
-                            if (self.jit_audit) |rec| rec.abortFrame(audit_tok);
-                            audit_closed = true;
-                        }
-                        return self.nestedStaticFallback(caller, to, input, gas, out_buf, true);
-                    }
-                }
                 break :blk entry;
             } else null;
             defer if (cached) |entry| self.activeDispatch().release(entry);
@@ -6097,28 +6165,7 @@ pub fn Evm(config: EvmConfig) type {
                 }
                 const entry = cached.?;
                 if (comptime cold_tier0_enabled) {
-                    frame.database = @ptrCast(self.database);
-                    frame.code = code_bytes;
-                    frame.blocks = @ptrCast(&entry.blocks);
-                    const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                    if (entry.blocks.takeExit()) |left| {
-                        @branchHint(.cold);
-                        switch (Baseline.executeFrom(
-                            &frame,
-                            code_bytes,
-                            &entry.blocks,
-                            &self.block_scratch,
-                            self.getCallArenaAllocator(),
-                            left,
-                        )) {
-                            .exit => |exit| break :exec exit,
-                            .fault => |err| {
-                                self.noteHostFailure(err);
-                                break :exec .allocation_error;
-                            },
-                        }
-                    }
-                    break :exec code_exit;
+                    break :exec self.runNestedTier0OrTier1(&frame, code_bytes, entry);
                 }
                 const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
                 break :exec handler_abi.exitFromError(Frame.Error, st);
@@ -6322,27 +6369,6 @@ pub fn Evm(config: EvmConfig) type {
                     }
                     return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, true);
                 };
-                if (comptime cold_tier0_enabled) {
-                    if (entry.blocks.start == null) {
-                        @branchHint(.cold);
-                        self.activeDispatch().release(entry);
-                        if (comptime config.enable_jit) self.abortJitWork(&jit_work);
-                        if (comptime config.enable_jit_audit) {
-                            if (self.jit_audit) |rec| rec.abortFrame(audit_tok);
-                            audit_closed = true;
-                        }
-                        return self.nestedMutableFallback(
-                            kind,
-                            caller,
-                            exec_addr,
-                            code_addr,
-                            input,
-                            gas,
-                            out_buf,
-                            true,
-                        );
-                    }
-                }
                 break :blk entry;
             } else null;
             defer if (cached) |entry| self.activeDispatch().release(entry);
@@ -6401,28 +6427,7 @@ pub fn Evm(config: EvmConfig) type {
                     }
                     const entry = cached.?;
                     if (comptime cold_tier0_enabled) {
-                        frame.database = @ptrCast(self.database);
-                        frame.code = code_bytes;
-                        frame.blocks = @ptrCast(&entry.blocks);
-                        const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                        if (entry.blocks.takeExit()) |left| {
-                            @branchHint(.cold);
-                            switch (Baseline.executeFrom(
-                                &frame,
-                                code_bytes,
-                                &entry.blocks,
-                                &self.block_scratch,
-                                self.getCallArenaAllocator(),
-                                left,
-                            )) {
-                                .exit => |exit| break :exec exit,
-                                .fault => |err| {
-                                    self.noteHostFailure(err);
-                                    break :exec .allocation_error;
-                                },
-                            }
-                        }
-                        break :exec code_exit;
+                        break :exec self.runNestedTier0OrTier1(&frame, code_bytes, entry);
                     }
                     const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
                     break :exec handler_abi.exitFromError(Frame.Error, st);
@@ -6529,28 +6534,7 @@ pub fn Evm(config: EvmConfig) type {
                 }
                 const entry = cached.?;
                 if (comptime cold_tier0_enabled) {
-                    frame.database = @ptrCast(self.database);
-                    frame.code = code_bytes;
-                    frame.blocks = @ptrCast(&entry.blocks);
-                    const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                    if (entry.blocks.takeExit()) |left| {
-                        @branchHint(.cold);
-                        switch (Baseline.executeFrom(
-                            &frame,
-                            code_bytes,
-                            &entry.blocks,
-                            &self.block_scratch,
-                            self.getCallArenaAllocator(),
-                            left,
-                        )) {
-                            .exit => |exit| break :exec exit,
-                            .fault => |err| {
-                                self.noteHostFailure(err);
-                                break :exec .allocation_error;
-                            },
-                        }
-                    }
-                    break :exec code_exit;
+                    break :exec self.runNestedTier0OrTier1(&frame, code_bytes, entry);
                 }
                 const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
                 break :exec handler_abi.exitFromError(Frame.Error, st);

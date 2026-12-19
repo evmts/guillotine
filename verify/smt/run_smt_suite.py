@@ -9607,6 +9607,76 @@ identically to the runtime limb-skip fast path in `src/jit/fast_paths.zig:divMod
     )
 )
 
+theorem(
+    Theorem(
+        name="tx_runner_plain_eoa_fast_path_equiv",
+        claim="""For ALL address aliasing patterns among (from, to, coinbase), ALL non-negative
+256-bit pre-balances, upfront gas cost >= gas_fee + blob_fee, transfer `value`, and
+`coinbase_fee <= gas_fee`:
+the single-pass balance/pruning transition in `src/storage/database.zig:apply_plain_eoa_tx`
+(with `tx.from` having `next_nonce >= 1` and `to` having no code) produces the EXACT same
+post-balances and EIP-161 empty-account pruning decisions for every address as the
+sequential reference (upfront debit -> value debit/credit -> unused-gas refund ->
+coinbase tip -> EIP-161 empty-account pruning).""",
+        logic="QF_LIA",
+        solver="z3",
+        decls=f"""(declare-const same_ft Bool)
+(declare-const same_fc Bool)
+(declare-const same_tc Bool)
+; Pre-state balances for distinct address slots A=from, B=to (when !same_ft), C=coinbase (when !same_fc && !same_tc)
+(declare-const bal_a Int)
+(declare-const bal_b Int)
+(declare-const bal_c Int)
+(declare-const b_empty_pre Bool)
+(declare-const c_empty_pre Bool)
+(declare-const upfront_gas Int)
+(declare-const gas_fee Int)
+(declare-const blob_fee Int)
+(declare-const value Int)
+(declare-const cb_fee Int)
+(define-fun U256MAX () Int {_U256_MAX})
+(define-fun refund_gas () Int (- upfront_gas gas_fee))
+
+; Sequential reference execution over distinct slots (A, B, C):
+; Step 1: debit upfront_gas + blob_fee from A
+(define-fun r1_a () Int (- bal_a (+ upfront_gas blob_fee)))
+; Step 2: transfer value A -> to
+(define-fun r2_a () Int (ite same_ft r1_a (- r1_a value)))
+(define-fun r2_b () Int (ite same_ft bal_b (+ bal_b value)))
+; Step 3: refund unused gas to A
+(define-fun r3_a () Int (+ r2_a refund_gas))
+; Step 4: credit cb_fee to coinbase
+(define-fun ref_a () Int (ite same_fc (+ r3_a cb_fee) r3_a))
+(define-fun ref_b () Int (ite (and (not same_ft) same_tc) (+ r2_b cb_fee) r2_b))
+(define-fun ref_c () Int (ite (and (not same_fc) (not same_tc)) (+ bal_c cb_fee) bal_c))
+; EIP-161 pruning: A has next_nonce >= 1 (never empty); B pruned iff !same_ft && b_empty_pre && value==0 && !(same_tc && cb_fee>0);
+; C pruned iff !same_fc && !same_tc && c_empty_pre && cb_fee==0.
+(define-fun ref_del_b () Bool (and (not same_ft) b_empty_pre (= ref_b 0)))
+(define-fun ref_del_c () Bool (and (not same_fc) (not same_tc) c_empty_pre (= ref_c 0)))
+
+; Single-pass apply_plain_eoa_tx:
+(define-fun total_debit () Int (+ (+ gas_fee blob_fee) (ite same_ft 0 value)))
+(define-fun opt_a () Int (+ (- bal_a total_debit) (ite (and same_fc (> cb_fee 0)) cb_fee 0)))
+(define-fun touch_to_write () Bool (and (not same_ft) (or (> value 0) (and same_tc (> cb_fee 0)))))
+(define-fun opt_b () Int
+  (ite touch_to_write
+    (+ (+ bal_b (ite (> value 0) value 0)) (ite (and same_tc (> cb_fee 0)) cb_fee 0))
+    bal_b))
+(define-fun touch_cb_write () Bool (and (not same_fc) (not same_tc) (> cb_fee 0)))
+(define-fun opt_c () Int (ite touch_cb_write (+ bal_c cb_fee) bal_c))
+(define-fun opt_del_b () Bool (and (not same_ft) (not touch_to_write) b_empty_pre))
+(define-fun opt_del_c () Bool (and (not same_fc) (not same_tc) (not touch_cb_write) c_empty_pre))""",
+        hyps=[
+            ("aliasing transitivity", "(and (=> (and same_ft same_fc) same_tc) (=> (and same_ft same_tc) same_fc) (=> (and same_fc same_tc) same_ft))"),
+            ("non-negative fees, upfront >= gas_fee >= cb_fee, sender covers upfront + blob + value", "(and (<= 0 gas_fee) (<= gas_fee upfront_gas) (<= 0 cb_fee) (<= cb_fee gas_fee) (<= 0 blob_fee) (<= 0 value) (<= (+ (+ upfront_gas blob_fee) value) bal_a))"),
+            ("pre-balances in [0, U256MAX] and empty accounts have zero balance", "(and (<= 0 bal_a) (<= bal_a U256MAX) (<= 0 bal_b) (<= bal_b U256MAX) (<= 0 bal_c) (<= bal_c U256MAX) (=> b_empty_pre (= bal_b 0)) (=> c_empty_pre (= bal_c 0)))"),
+            ("post-balances do not overflow u256", "(and (<= opt_a U256MAX) (<= opt_b U256MAX) (<= opt_c U256MAX))"),
+        ],
+        goal="(and (= opt_a ref_a) (= opt_b ref_b) (= opt_c ref_c) (= opt_del_b ref_del_b) (= opt_del_c ref_del_c))",
+        sources=src(DATABASE, "apply_plain_eoa_tx"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

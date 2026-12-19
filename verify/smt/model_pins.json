@@ -395,6 +395,7 @@
   "src/provider/transport/http_simple.zig::appendBounded": "b6af1e5abfc6f6c8",
   "src/provider/transport/http_simple.zig::computeBackoffMs": "e57894bdc6a88cc3",
   "src/storage/created_contracts.zig::revert": "6399f64e50527349",
+  "src/storage/database.zig::apply_plain_eoa_tx": "2222dd521ba59fc1",
   "src/storage/database.zig::bumpStorageEpoch": "9aab831d63b27e25",
   "src/storage/database.zig::bumpTransientEpoch": "3de81af53eefcfff",
   "src/storage/database.zig::clear_transient_storage": "9a7bdcb3920985e7",
