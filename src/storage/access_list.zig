@@ -448,15 +448,14 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// merges a child frame's accessed addresses and storage keys into its parent
         /// only when the child succeeds.
         pub fn revert(self: *Self, mark: Checkpoint) void {
-            self.version +%= 1;
-            self.last_warm_index = no_last_warm;
-            self.last_slot_index = .{ no_last_warm, no_last_warm };
             if (comptime inline_fast) {
                 if (!self.inline_state.spilled) {
                     if (mark.addresses < self.inline_state.len) {
                         self.inline_state.len = @intCast(mark.addresses);
+                        self.last_warm_index = no_last_warm;
                     }
                 } else if (self.addresses.count() > mark.addresses) {
+                    self.last_warm_index = no_last_warm;
                     const drop = self.addresses.count() - mark.addresses;
                     if (drop * 2 <= self.addresses.count()) {
                         for (0..drop) |_| _ = self.addresses.pop();
@@ -467,8 +466,12 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                 if (!self.inline_state.slot_spilled) {
                     if (mark.storage_slots < self.inline_state.slot_len) {
                         self.inline_state.slot_len = @intCast(mark.storage_slots);
+                        self.version +%= 1;
+                        self.last_slot_index = .{ no_last_warm, no_last_warm };
                     }
                 } else if (self.storage_slots.count() > mark.storage_slots) {
+                    self.version +%= 1;
+                    self.last_slot_index = .{ no_last_warm, no_last_warm };
                     const drop = self.storage_slots.count() - mark.storage_slots;
                     if (drop * 2 <= self.storage_slots.count()) {
                         for (0..drop) |_| _ = self.storage_slots.pop();
@@ -479,9 +482,12 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                 return;
             }
             if (self.addresses.count() > mark.addresses) {
+                self.last_warm_index = no_last_warm;
                 self.addresses.shrinkRetainingCapacity(mark.addresses);
             }
             if (self.storage_slots.count() > mark.storage_slots) {
+                self.version +%= 1;
+                self.last_slot_index = .{ no_last_warm, no_last_warm };
                 self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
             }
         }

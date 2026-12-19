@@ -9898,6 +9898,155 @@ theorem(
     )
 )
 
+SLOT_KEY_FILE = "src/storage/slot_key.zig"
+JOURNAL_FILE = "src/storage/journal.zig"
+ACCESS_LIST_FILE = "src/storage/access_list.zig"
+HANDLERS_STORAGE_FILE = "src/instructions/handlers_storage.zig"
+EVM_BRIDGE_FILE = "src/jit/evm_bridge.zig"
+
+theorem(
+    Theorem(
+        name="sstore_warm_inplace_equiv",
+        claim="""For ALL 256-bit `(original, current, new)` satisfying the warm in-place guard
+`(current == new) \/ ((current == 0) == (new == 0))` and ALL hardfork regimes
+(`legacy`, `istanbul`, `berlin_to_osaka`, `amsterdam`):
+`fork_gas.sstoreCostWarmInplace(hardfork, original, current, new)` equals
+`fork_gas.sstoreCostCold(hardfork, original, current, new, is_cold = false, cold_cost)`
+across `(gas, refund, state_gas, state_gas_refund)`, AND always satisfies
+`refund >= 0`, `state_gas == 0`, `state_gas_refund == 0`.""",
+        logic="QF_BV",
+        decls="""(declare-const original Word)
+(declare-const current Word)
+(declare-const new_val Word)
+(declare-const regime (_ BitVec 2))
+(define-fun Z () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun is_legacy () Bool (= regime #b00))
+(define-fun is_istanbul () Bool (= regime #b01))
+(define-fun is_berlin () Bool (or (= regime #b10) (= regime #b11)))
+(define-fun is_amsterdam () Bool (= regime #b11))
+(define-fun noop_gas () (_ BitVec 64) (ite is_berlin #x0000000000000064 #x0000000000000320))
+(define-fun reset_gas () (_ BitVec 64) (ite is_berlin #x0000000000000b54 #x0000000000001388))
+(define-fun set_gas () (_ BitVec 64) #x0000000000004e20)
+(define-fun clear_ref () (_ BitVec 64) (ite is_berlin #x00000000000012c0 #x0000000000003a98))
+(define-fun ams_state () (_ BitVec 64) #x0000000000003a98)
+; Full reference sstoreCostCold(..., is_cold = false):
+(define-fun ref_gas () (_ BitVec 64)
+  (ite is_legacy
+    (ite (and (= current Z) (not (= new_val Z))) set_gas #x0000000000001388)
+    (ite (= current new_val) noop_gas
+      (ite (= original current)
+        (ite (= original Z) (ite is_amsterdam reset_gas set_gas) reset_gas)
+        noop_gas))))
+(define-fun ref_dirty_clr () (_ BitVec 64)
+  (ite (not (= original Z))
+    (ite (= current Z) (bvneg clear_ref)
+      (ite (= new_val Z) clear_ref #x0000000000000000))
+    #x0000000000000000))
+(define-fun ref_dirty_rest () (_ BitVec 64)
+  (ite (= original new_val)
+    (ite (= original Z)
+      (ite is_amsterdam (bvsub reset_gas noop_gas) (bvsub set_gas noop_gas))
+      (bvsub reset_gas noop_gas))
+    #x0000000000000000))
+(define-fun ref_refund () (_ BitVec 64)
+  (ite is_legacy
+    (ite (and (not (= current Z)) (= new_val Z)) #x0000000000003a98 #x0000000000000000)
+    (ite (= current new_val) #x0000000000000000
+      (ite (= original current)
+        (ite (and (not (= original Z)) (= new_val Z)) clear_ref #x0000000000000000)
+        (bvadd ref_dirty_clr ref_dirty_rest)))))
+(define-fun ref_state_gas () (_ BitVec 64)
+  (ite (and (not is_legacy) (not (= current new_val)) (= original current) (= original Z) is_amsterdam)
+    ams_state #x0000000000000000))
+(define-fun ref_state_ref () (_ BitVec 64)
+  (ite (and (not is_legacy) (not (= current new_val)) (not (= original current)) (= original new_val) (= original Z) is_amsterdam)
+    ams_state #x0000000000000000))
+; Optimized inline sstoreCostWarmInplace:
+(define-fun opt_gas () (_ BitVec 64)
+  (ite is_legacy #x0000000000001388
+    (ite (= current new_val) noop_gas
+      (ite (= original current) reset_gas noop_gas))))
+(define-fun opt_refund () (_ BitVec 64)
+  (ite is_legacy #x0000000000000000
+    (ite (= current new_val) #x0000000000000000
+      (ite (= original current) #x0000000000000000
+        (ite (= original new_val) (bvsub reset_gas noop_gas) #x0000000000000000)))))""",
+        hyps=[
+            ("warm in-place precondition: noop or same non-zero-ness", "(or (= current new_val) (= (= current Z) (= new_val Z)))"),
+        ],
+        goal="""(and
+     (= opt_gas ref_gas)
+     (= opt_refund ref_refund)
+     (= ref_state_gas #x0000000000000000)
+     (= ref_state_ref #x0000000000000000)
+     (bvsge opt_refund #x0000000000000000))""",
+        sources=src(FORK_GAS, "sstoreCostWarmInplace")
+        + src(HANDLERS_STORAGE_FILE, "sstore")
+        + src(TCO_TIER0, "opSstore")
+        + src(EVM_BRIDGE_FILE, "sstoreDirect"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="slot_key_bytes_equal_20_nonoverlap_equiv",
+        claim="""For ALL 20-byte addresses `a, b` in `src/storage/slot_key.zig:bytesEqual`:
+the non-overlapping word-comparison `(a[0..8]^b[0..8]) | (a[8..16]^b[8..16]) | (a[16..20]^b[16..20]) == 0`
+is identically equivalent to exact 160-bit bytewise equality `a == b`.""",
+        logic="QF_BV",
+        decls="""(declare-const a (_ BitVec 160))
+(declare-const b (_ BitVec 160))
+(define-fun w0 () (_ BitVec 64) (bvxor ((_ extract 63 0) a) ((_ extract 63 0) b)))
+(define-fun w1 () (_ BitVec 64) (bvxor ((_ extract 127 64) a) ((_ extract 127 64) b)))
+(define-fun w2 () (_ BitVec 64) ((_ zero_extend 32) (bvxor ((_ extract 159 128) a) ((_ extract 159 128) b))))
+(define-fun fast_eq () Bool (= (bvor (bvor w0 w1) w2) #x0000000000000000))""",
+        hyps=[],
+        goal="(= fast_eq (= a b))",
+        sources=src(SLOT_KEY_FILE, "bytesEqual"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="database_snapshot_epoch_aba_free",
+        claim="""For `Database` snapshot epochs (`create_snapshot`, `commit_to_depth`, `revert_to_depth`,
+`try_update_slot_fast`) with monotonic allocator `next_snapshot_epoch` and per-snapshot `prev_epoch`:
+(1) When a child frame starts at `u_child >= u_parent` with fresh `ep_child > ep_parent`:
+    - If it commits with zero net writes (`u_end == u_child`), restoring `ep_parent` preserves the invariant
+      that any slot stamped `ep_parent` still has an undo record at index `>= u_parent` and no child slot
+      was stamped `ep_parent`;
+    - If it commits with writes (`u_end > u_child`), keeping `ep_child` preserves that every slot stamped
+      `ep_child` has its undo record at index `>= u_child >= u_parent`;
+(2) On any non-empty `revert_to_depth`, allocating `ep_rev = next_snapshot_epoch + 1` guarantees
+    `ep_rev != ep_parent` and `ep_rev != ep_child` (ABA-free before 2^64 wrap).""",
+        logic="QF_LIA",
+        decls="""(declare-const u_parent Int)
+(declare-const u_child Int)
+(declare-const u_end Int)
+(declare-const idx_parent Int)
+(declare-const idx_child Int)
+(declare-const ep_parent Int)
+(declare-const next_ep0 Int)
+(define-fun ep_child () Int (+ next_ep0 1))
+(define-fun ep_after_commit () Int (ite (= u_end u_child) ep_parent ep_child))
+(define-fun ep_after_revert () Int (+ ep_child 1))""",
+        hyps=[
+            ("non-negative monotonic undo lengths", "(and (<= 0 u_parent) (<= u_parent u_child) (<= u_child u_end))"),
+            ("monotonic positive epoch allocator", "(and (<= 1 ep_parent) (<= ep_parent next_ep0))"),
+            ("parent slot undo index is live for parent", "(and (<= u_parent idx_parent) (< idx_parent u_child))"),
+            ("child slot undo index is live for child", "(=> (< u_child u_end) (and (<= u_child idx_child) (< idx_child u_end)))"),
+        ],
+        goal="""(and
+     (=> (= u_end u_child) (and (= ep_after_commit ep_parent) (<= u_parent idx_parent) (< idx_parent u_end)))
+     (=> (< u_child u_end) (and (= ep_after_commit ep_child) (<= u_parent idx_child) (< idx_child u_end)))
+     (not (= ep_after_revert ep_parent))
+     (not (= ep_after_revert ep_child)))""",
+        sources=src(DATABASE, "create_snapshot", "commit_to_depth", "revert_to_depth", "try_update_slot_fast")
+        + src(JOURNAL_FILE, "forgetOriginalStorageFrom", "get_original_storage_hashed")
+        + src(ACCESS_LIST_FILE, "revert"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

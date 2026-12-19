@@ -89,6 +89,27 @@ pub inline fn sstoreCostFor(hardfork: Hardfork, args: SstoreArgs) SstoreCost {
     return sstoreCostCold(hardfork, args.original, args.current, args.new, args.is_cold, args.cold_cost);
 }
 
+/// Inline leaf gas/refund calculation for warm in-place SSTORE fast paths where
+/// `is_cold == false` and `(current == new) or ((current == 0) == (new == 0))`
+/// (so whenever `current != new`, both `current != 0` and `new != 0`, meaning
+/// `state_gas == 0`, `state_gas_refund == 0`, and `refund >= 0`).
+pub inline fn sstoreCostWarmInplace(
+    comptime hardfork: Hardfork,
+    original: u256,
+    current: u256,
+    new: u256,
+) SstoreCost {
+    if (comptime sstoreScheme(hardfork) == .legacy) {
+        return .{ .gas = sstore_reset_gas, .refund = 0 };
+    }
+    const noop_gas = comptime sstoreNoopGas(hardfork);
+    const reset_gas: u64 = comptime if (hardfork.isAtLeast(.BERLIN)) sstore_reset_gas - cold_sload_cost else sstore_reset_gas;
+    if (current == new) return .{ .gas = noop_gas, .refund = 0 };
+    if (original == current) return .{ .gas = reset_gas, .refund = 0 };
+    const refund: i64 = if (original == new) @as(i64, @intCast(reset_gas - noop_gas)) else 0;
+    return .{ .gas = noop_gas, .refund = refund };
+}
+
 /// Gas and refund of one SSTORE.
 ///
 /// `original` is the slot value at the start of the transaction, `current` the value

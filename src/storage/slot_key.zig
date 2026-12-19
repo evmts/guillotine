@@ -23,16 +23,26 @@ pub fn wordAlignment(comptime Word: type) comptime_int {
 }
 
 /// True when the `size` bytes at `left` and `right` are the same. Compares
-/// machine words and branches once; `size` must be at least eight.
+/// non-overlapping machine words and branches once; `size` must be at least eight.
+/// Using non-overlapping trailing loads (`u64 + u64 + u32` for 20-byte addresses)
+/// avoids store-to-load forwarding stalls when callers pass stack-assembled keys.
 pub inline fn bytesEqual(comptime size: usize, left: *const [size]u8, right: *const [size]u8) bool {
     var difference: u64 = 0;
     comptime var offset = 0;
     inline while (offset + 8 <= size) : (offset += 8) {
         difference |= readWord(size, left, offset) ^ readWord(size, right, offset);
     }
-    // The last word overlaps the one before it when `size` is not a multiple
-    // of eight; comparing a byte twice changes nothing.
-    if (size % 8 != 0) difference |= readWord(size, left, size - 8) ^ readWord(size, right, size - 8);
+    if (comptime offset + 4 <= size) {
+        difference |= @as(u64, std.mem.readInt(u32, left[offset..][0..4], .little) ^ std.mem.readInt(u32, right[offset..][0..4], .little));
+        offset += 4;
+    }
+    if (comptime offset + 2 <= size) {
+        difference |= @as(u64, std.mem.readInt(u16, left[offset..][0..2], .little) ^ std.mem.readInt(u16, right[offset..][0..2], .little));
+        offset += 2;
+    }
+    if (comptime offset < size) {
+        difference |= @as(u64, left[offset] ^ right[offset]);
+    }
     return difference == 0;
 }
 

@@ -233,12 +233,12 @@ pub fn Handlers(FrameType: type) type {
                                 if (can_inplace) {
                                     @branchHint(.likely);
                                     s.drop_unsafe(2);
-                                    const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                        .original = entry.originalU256(),
-                                        .current = current_value,
-                                        .new = value,
-                                        .is_cold = false,
-                                    });
+                                    const cost = fork_gas.sstoreCostWarmInplace(
+                                        hardfork,
+                                        entry.originalU256(),
+                                        current_value,
+                                        value,
+                                    );
                                     const gas_after = if (comptime FrameType.gas_checks_disabled)
                                         gas
                                     else
@@ -251,13 +251,6 @@ pub fn Handlers(FrameType: type) type {
                                     }
                                     if (cost.refund > 0) {
                                         evm.gas_refund_counter += @intCast(cost.refund);
-                                    } else if (cost.refund < 0) {
-                                        const taken_back: u64 = @intCast(-cost.refund);
-                                        if (taken_back > evm.gas_refund_counter) {
-                                            @branchHint(.cold);
-                                            return N.exit(self, .SSTORE, s, gas_after, .gas_overflow);
-                                        }
-                                        evm.gas_refund_counter -= taken_back;
                                     }
                                     return N.next(self, .SSTORE, cursor, s, gas_after);
                                 }
@@ -347,7 +340,7 @@ pub fn Handlers(FrameType: type) type {
                                     slot_ptr.* = value;
                                     break :blk true;
                                 } else blk: {
-                                    const ok = database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+                                    const ok = database.try_update_slot_fast(contract_addr.bytes, slot, hash, slot_ptr, current_value, value);
                                     if (ok) entry.undo_snapshot_ver = snap_ep;
                                     break :blk ok;
                                 };
@@ -440,26 +433,26 @@ pub fn Handlers(FrameType: type) type {
                 @branchHint(.cold);
                 return N.exit(self, .SSTORE, s, gas_after, .write_protection);
             }
-            if (original_opt == null) {
-                evm.record_storage_change_hashed(contract_addr, slot, hash, original_value) catch {
-                    @branchHint(.cold);
-                    return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
-                };
-            }
             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
             var final_writable: bool = read_entry.writable;
             if (value != current_value) {
+                if (original_opt == null) {
+                    evm.record_storage_change_hashed(contract_addr, slot, hash, original_value) catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
+                    };
+                }
                 const updated_fast = if (comptime has_fast_slot_update) blk: {
                     if (read_entry.writable) {
                         if (read_entry.slot_ptr) |slot_ptr| {
-                            break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+                            break :blk database.try_update_slot_fast(contract_addr.bytes, slot, hash, slot_ptr, current_value, value);
                         }
                     }
                     break :blk false;
                 } else false;
                 if (!updated_fast) {
                     if (comptime has_fast_slot_update and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
-                        final_slot_ptr = (if (read_entry.slot_ptr == null and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
+                        final_slot_ptr = (if (!read_entry.writable and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
                             database.set_absent_storage_hashed_ptr(contract_addr.bytes, slot, hash, value)
                         else
                             database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value)) catch |err| {
@@ -494,7 +487,7 @@ pub fn Handlers(FrameType: type) type {
                         final_slot_ptr,
                         contract_addr.bytes,
                         true,
-                        true,
+                        original_opt != null or value != current_value,
                         final_writable,
                     );
                 }

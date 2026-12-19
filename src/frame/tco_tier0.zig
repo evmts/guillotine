@@ -1752,6 +1752,88 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             const addr = ctx.frame.contract_address;
             const db = ctx.frame.getDatabase();
             const hash = slot_hash.hash(addr.bytes, slot);
+            if (comptime has_warm_slots) {
+                const evm = ctx.evm;
+                if (evm.warm_slots) |ws| {
+                    if (evm.warm_slots_db_ptr == @intFromPtr(db)) {
+                        const entry = &ws[FrameType.Evm.warmSlotIndex(addr.bytes, slot)];
+                        if (entry.has_original and
+                            entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+                            entry.db_epoch == db.storage_epoch and entry.slotU256() == slot and
+                            slot_key.bytesEqual(20, &entry.address, &addr.bytes))
+                        {
+                            const current: u256 = if (entry.slotPtr()) |p| p.* else 0;
+                            const cost = fork_gas.sstoreCostFor(hardfork, .{
+                                .original = entry.originalU256(),
+                                .current = current,
+                                .new = value,
+                                .is_cold = false,
+                            });
+                            var gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
+                                flush(ctx, new_sp, 0, new_sp[0]);
+                                return .out_of_gas;
+                            };
+                            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                                if (cost.state_gas > 0 and !evm.chargeStateGasSigned(Gas, cost.state_gas, &gas_after)) {
+                                    flush(ctx, new_sp, 0, new_sp[0]);
+                                    return .out_of_gas;
+                                }
+                            }
+                            if (evm.is_static_context()) {
+                                flush(ctx, new_sp, gas_after, new_sp[0]);
+                                return .write_protection;
+                            }
+                            if (value != current) {
+                                if (!entry.original_recorded) {
+                                    evm.record_storage_change_hashed(addr, slot, hash, entry.originalU256()) catch {
+                                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                                        return .allocation_error;
+                                    };
+                                    entry.original_recorded = true;
+                                }
+                                const snap_ep = db.snapshot_epoch;
+                                const fast_ok = if (entry.writable) blk: {
+                                    if (entry.slotPtr()) |slot_ptr| {
+                                        if (entry.undo_snapshot_ver == snap_ep and (current == 0) == (value == 0)) {
+                                            @branchHint(.likely);
+                                            slot_ptr.* = value;
+                                            break :blk true;
+                                        }
+                                        const ok = db.try_update_slot_fast(addr.bytes, slot, hash, slot_ptr, current, value);
+                                        if (ok) entry.undo_snapshot_ver = snap_ep;
+                                        break :blk ok;
+                                    }
+                                    break :blk false;
+                                } else false;
+                                if (!fast_ok) {
+                                    const new_ptr = db.set_storage_hashed_ptr(addr.bytes, slot, hash, value) catch |err| {
+                                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                                        return if (err == error.WriteProtection) .write_protection else .allocation_error;
+                                    };
+                                    entry.db_epoch = db.storage_epoch;
+                                    entry.undo_snapshot_ver = snap_ep;
+                                    entry.setSlotPtr(new_ptr);
+                                    entry.writable = true;
+                                }
+                            }
+                            if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                                if (cost.state_gas_refund > 0) evm.refundStateGasSigned(Gas, cost.state_gas_refund, &gas_after);
+                            }
+                            if (cost.refund > 0) {
+                                evm.add_gas_refund(@intCast(cost.refund));
+                            } else if (cost.refund < 0) {
+                                const taken: u64 = @intCast(-cost.refund);
+                                if (taken > evm.gas_refund_counter) {
+                                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                                    return .gas_overflow;
+                                }
+                                evm.gas_refund_counter -= taken;
+                            }
+                            return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
+                        }
+                    }
+                }
+            }
             const read_entry = if (comptime has_warm_slots)
                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
             else blk: {
@@ -1790,26 +1872,26 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 flush(ctx, new_sp, gas_after, new_sp[0]);
                 return .write_protection;
             }
-            if (original_opt == null) {
-                ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
-                    flush(ctx, new_sp, gas_after, new_sp[0]);
-                    return .allocation_error;
-                };
-            }
             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
             var final_writable: bool = read_entry.writable;
             if (value != current) {
+                if (original_opt == null) {
+                    ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                        return .allocation_error;
+                    };
+                }
                 const updated_fast = if (comptime has_warm_slots) blk: {
                     if (read_entry.writable) {
                         if (read_entry.slot_ptr) |slot_ptr| {
-                            break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                            break :blk db.try_update_slot_fast(addr.bytes, slot, hash, slot_ptr, current, value);
                         }
                     }
                     break :blk false;
                 } else false;
                 if (!updated_fast) {
                     if (comptime has_warm_slots and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
-                        final_slot_ptr = (if (read_entry.slot_ptr == null and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
+                        final_slot_ptr = (if (!read_entry.writable and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
                             db.set_absent_storage_hashed_ptr(addr.bytes, slot, hash, value)
                         else
                             db.set_storage_hashed_ptr(addr.bytes, slot, hash, value)) catch |err| {
@@ -1844,7 +1926,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         final_slot_ptr,
                         addr.bytes,
                         true,
-                        true,
+                        original_opt != null or value != current,
                         final_writable,
                     );
                 }
@@ -1971,12 +2053,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                                 if (can_inplace) {
                                     @branchHint(.likely);
                                     const new_sp = sp + 2;
-                                    const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                        .original = entry.originalU256(),
-                                        .current = current_value,
-                                        .new = value,
-                                        .is_cold = false,
-                                    });
+                                    const cost = fork_gas.sstoreCostWarmInplace(
+                                        hardfork,
+                                        entry.originalU256(),
+                                        current_value,
+                                        value,
+                                    );
                                     const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
                                         @branchHint(.cold);
                                         flush(ctx, new_sp, 0, new_sp[0]);
@@ -1987,14 +2069,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                                     }
                                     if (cost.refund > 0) {
                                         evm.gas_refund_counter += @intCast(cost.refund);
-                                    } else if (cost.refund < 0) {
-                                        const taken: u64 = @intCast(-cost.refund);
-                                        if (taken > evm.gas_refund_counter) {
-                                            @branchHint(.cold);
-                                            flush(ctx, new_sp, gas_after, new_sp[0]);
-                                            return .gas_overflow;
-                                        }
-                                        evm.gas_refund_counter -= taken;
                                     }
                                     return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
                                 }

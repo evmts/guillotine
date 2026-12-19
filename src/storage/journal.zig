@@ -33,12 +33,21 @@ pub fn Journal(comptime config: JournalConfig) type {
         prefix_max: std.ArrayList(SnapshotIdType),
         /// First recorded value of each storage slot since the last `clear`, with the
         /// index of the entry that recorded it. Answers `get_original_storage` in O(1).
+        /// Transactions touching <= 8 distinct storage slots stay entirely in the inline
+        /// SoA arrays below (zero hash-map probe, allocation, or metadata clear).
         original_storage: std.HashMapUnmanaged(
             SlotKey,
             OriginalValue,
             SlotKeyContext,
             std.hash_map.default_max_load_percentage,
         ),
+        orig_hashes: [orig_inline_cap]u64 = undefined,
+        orig_keys: [orig_inline_cap]WordType = undefined,
+        orig_addrs: [orig_inline_cap]Address = undefined,
+        orig_vals: [orig_inline_cap]WordType = undefined,
+        orig_entry_idx: [orig_inline_cap]u32 = undefined,
+        orig_len: u8 = 0,
+        orig_spilled: bool = false,
         /// True once `original_storage` has gained an entry since it was last
         /// cleared. `clear` runs for every transaction; clearing a hash map rewrites
         /// its metadata, so a transaction that wrote no storage skips it.
@@ -46,6 +55,8 @@ pub fn Journal(comptime config: JournalConfig) type {
         next_snapshot_id: SnapshotIdType,
         version: u64 = 1,
         allocator: std.mem.Allocator,
+
+        const orig_inline_cap: usize = 8;
 
         /// The padding-free slot key shared with the slot stores (`slot_key.zig`).
         const SlotKey = slot_key.SlotKeyOf(WordType);
@@ -129,14 +140,16 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// the tail of the list and the cost is the number of entries removed. Entries
         /// recorded out of that order are found by a full scan.
         pub fn revert_to_snapshot(self: *Self, snapshot_id: SnapshotIdType) void {
-            self.version +%= 1;
             var new_len = self.entries.items.len;
             while (new_len > 0 and self.entries.items[new_len - 1].snapshot_id >= snapshot_id) new_len -= 1;
 
             const tail_is_everything = self.prefixMaxIsCurrent() and
                 (new_len == 0 or self.prefix_max.items[new_len - 1] < snapshot_id);
             if (tail_is_everything) {
-                self.forgetOriginalStorageFrom(new_len);
+                if (new_len == self.entries.items.len) return;
+                if (self.forgetOriginalStorageFrom(new_len)) {
+                    self.version +%= 1;
+                }
                 self.entries.shrinkRetainingCapacity(new_len);
                 self.prefix_max.shrinkRetainingCapacity(new_len);
                 invariant.assert(self.prefix_max.items.len == self.entries.items.len, "Journal.revert: prefix desync");
@@ -144,6 +157,7 @@ pub fn Journal(comptime config: JournalConfig) type {
             }
 
             // An entry to remove sits below one that stays: filter the whole list.
+            self.version +%= 1;
             const was_current = self.prefixMaxIsCurrent();
             var write_idx: usize = 0;
             for (self.entries.items) |entry| {
@@ -157,17 +171,46 @@ pub fn Journal(comptime config: JournalConfig) type {
         }
 
         /// Drop the original-storage records made by entries at `new_len` and above.
-        fn forgetOriginalStorageFrom(self: *Self, new_len: usize) void {
+        /// Returns true if any storage_change entry was present in the dropped tail.
+        fn forgetOriginalStorageFrom(self: *Self, new_len: usize) bool {
             invariant.assert(new_len <= self.entries.items.len, "Journal.forgetOriginalStorageFrom: new_len > len");
-            if (!self.original_storage_dirty) return;
+            if (!self.orig_spilled) {
+                if (self.orig_len == 0) return false;
+                if (new_len == 0) {
+                    self.orig_len = 0;
+                    self.original_storage_dirty = false;
+                    return true;
+                }
+                // `orig_entry_idx[0..orig_len]` is strictly increasing (entries are only
+                // appended in increasing index order), so reverting `entries[new_len..]`
+                // simply pops from the tail of the inline array in O(dropped).
+                const before = self.orig_len;
+                while (self.orig_len > 0 and self.orig_entry_idx[self.orig_len - 1] >= new_len) {
+                    self.orig_len -= 1;
+                }
+                if (self.orig_len == 0) self.original_storage_dirty = false;
+                if (self.orig_len != before) return true;
+                // A second write to an already-recorded slot can still sit in the dropped tail
+                // without removing the original record; check whether any dropped entry was a
+                // storage_change so callers know whether storage state rolled back.
+                for (self.entries.items[new_len..]) |entry| {
+                    if (entry.data == .storage_change) return true;
+                }
+                return false;
+            }
+            if (!self.original_storage_dirty) return false;
             if (new_len == 0) {
                 self.original_storage.clearRetainingCapacity();
                 self.original_storage_dirty = false;
-                return;
+                self.orig_spilled = false;
+                self.orig_len = 0;
+                return true;
             }
+            var saw_storage = false;
             for (self.entries.items[new_len..]) |entry| {
                 switch (entry.data) {
                     .storage_change => |sc| {
+                        saw_storage = true;
                         const key = SlotKey.init(sc.address.bytes, sc.key);
                         const kv = self.original_storage.getEntry(key) orelse continue;
                         if (kv.value_ptr.entry_index >= new_len) self.original_storage.removeByPtr(kv.key_ptr);
@@ -175,6 +218,7 @@ pub fn Journal(comptime config: JournalConfig) type {
                     else => {},
                 }
             }
+            return saw_storage;
         }
 
         /// Recompute `prefix_max` and `original_storage` after a filter moved entries.
@@ -183,7 +227,13 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// Otherwise the indexes are emptied and lookups scan `entries`.
         fn rebuildIndexes(self: *Self, was_current: bool) void {
             self.prefix_max.clearRetainingCapacity();
-            self.original_storage.clearRetainingCapacity();
+            const was_spilled = self.orig_spilled;
+            self.orig_len = 0;
+            self.orig_spilled = false;
+            if (self.original_storage_dirty or self.original_storage.count() != 0) {
+                self.original_storage.clearRetainingCapacity();
+                self.original_storage_dirty = false;
+            }
             if (!was_current) return;
             var highest: SnapshotIdType = 0;
             for (self.entries.items, 0..) |entry, index| {
@@ -191,10 +241,58 @@ pub fn Journal(comptime config: JournalConfig) type {
                 self.prefix_max.appendAssumeCapacity(highest);
                 switch (entry.data) {
                     .storage_change => |sc| {
-                        const slot = self.original_storage.getOrPutAssumeCapacity(SlotKey.init(sc.address.bytes, sc.key));
-                        if (!slot.found_existing) {
-                            self.original_storage_dirty = true;
-                            slot.value_ptr.* = .{ .value = sc.original_value, .entry_index = @intCast(index) };
+                        const hash = slot_hash.hash(sc.address.bytes, sc.key);
+                        if (!self.orig_spilled) {
+                            var found = false;
+                            for (self.orig_hashes[0..self.orig_len], 0..) |h, i| {
+                                if (h == hash and self.orig_keys[i] == sc.key and std.mem.eql(u8, &self.orig_addrs[i].bytes, &sc.address.bytes)) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                if (self.orig_len < orig_inline_cap) {
+                                    const pos = self.orig_len;
+                                    self.orig_hashes[pos] = hash;
+                                    self.orig_keys[pos] = sc.key;
+                                    self.orig_addrs[pos] = sc.address;
+                                    self.orig_vals[pos] = sc.original_value;
+                                    self.orig_entry_idx[pos] = @intCast(index);
+                                    self.orig_len = pos + 1;
+                                    self.original_storage_dirty = true;
+                                } else {
+                                    invariant.assert(was_spilled, "rebuildIndexes: unexpected spill");
+                                    for (0..orig_inline_cap) |i| {
+                                        const ikey = SlotKey.init(self.orig_addrs[i].bytes, self.orig_keys[i]);
+                                        const islot = self.original_storage.getOrPutAssumeCapacityAdapted(
+                                            ikey,
+                                            PrehashedSlotKey{ .value = self.orig_hashes[i] },
+                                        );
+                                        islot.key_ptr.* = ikey;
+                                        islot.value_ptr.* = .{ .value = self.orig_vals[i], .entry_index = self.orig_entry_idx[i] };
+                                    }
+                                    self.orig_spilled = true;
+                                    self.original_storage_dirty = true;
+                                    const skey = SlotKey.init(sc.address.bytes, sc.key);
+                                    const slot = self.original_storage.getOrPutAssumeCapacityAdapted(
+                                        skey,
+                                        PrehashedSlotKey{ .value = hash },
+                                    );
+                                    slot.key_ptr.* = skey;
+                                    slot.value_ptr.* = .{ .value = sc.original_value, .entry_index = @intCast(index) };
+                                }
+                            }
+                        } else {
+                            const skey = SlotKey.init(sc.address.bytes, sc.key);
+                            const slot = self.original_storage.getOrPutAssumeCapacityAdapted(
+                                skey,
+                                PrehashedSlotKey{ .value = hash },
+                            );
+                            if (!slot.found_existing) {
+                                self.original_storage_dirty = true;
+                                slot.key_ptr.* = skey;
+                                slot.value_ptr.* = .{ .value = sc.original_value, .entry_index = @intCast(index) };
+                            }
                         }
                     },
                     else => {},
@@ -239,6 +337,36 @@ pub fn Journal(comptime config: JournalConfig) type {
             );
         }
 
+        noinline fn spillOriginalStorage(
+            self: *Self,
+            storage_key: SlotKey,
+            hash: u64,
+            original_value: WordType,
+            entry_index: u32,
+        ) !void {
+            invariant.assert(!self.orig_spilled, "Journal.spillOriginalStorage: already spilled");
+            invariant.assert(self.orig_len == orig_inline_cap, "Journal.spillOriginalStorage: len != cap");
+            try self.original_storage.ensureUnusedCapacity(self.allocator, orig_inline_cap + 1);
+            for (0..orig_inline_cap) |i| {
+                const ikey = SlotKey.init(self.orig_addrs[i].bytes, self.orig_keys[i]);
+                const islot = self.original_storage.getOrPutAssumeCapacityAdapted(
+                    ikey,
+                    PrehashedSlotKey{ .value = self.orig_hashes[i] },
+                );
+                islot.key_ptr.* = ikey;
+                islot.value_ptr.* = .{ .value = self.orig_vals[i], .entry_index = self.orig_entry_idx[i] };
+            }
+            const slot = self.original_storage.getOrPutAssumeCapacityAdapted(
+                storage_key,
+                PrehashedSlotKey{ .value = hash },
+            );
+            slot.key_ptr.* = storage_key;
+            slot.value_ptr.* = .{ .value = original_value, .entry_index = entry_index };
+            self.orig_spilled = true;
+            self.orig_len = 0;
+            self.original_storage_dirty = true;
+        }
+
         /// `record_storage_change` for a caller that already has the slot's `slot_hash`.
         pub fn record_storage_change_hashed(
             self: *Self,
@@ -252,17 +380,41 @@ pub fn Journal(comptime config: JournalConfig) type {
             try self.prefix_max.ensureUnusedCapacity(self.allocator, 1);
             // Checked before the index changes, so a failure leaves no half-made entry.
             const entry_index = std.math.cast(u32, self.entries.items.len) orelse return error.OutOfMemory;
-            const storage_key = SlotKey.init(address.bytes, key);
-            const slot = try self.original_storage.getOrPutContextAdapted(
-                self.allocator,
-                storage_key,
-                PrehashedSlotKey{ .value = hash },
-                SlotKeyContext{},
-            );
-            if (!slot.found_existing) {
-                self.original_storage_dirty = true;
-                slot.key_ptr.* = storage_key;
-                slot.value_ptr.* = .{ .value = original_value, .entry_index = entry_index };
+            if (!self.orig_spilled) {
+                const count: usize = self.orig_len;
+                var found = false;
+                for (self.orig_hashes[0..count], 0..) |h, i| {
+                    if (h == hash and self.orig_keys[i] == key and std.mem.eql(u8, &self.orig_addrs[i].bytes, &address.bytes)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (count < orig_inline_cap) {
+                        self.orig_hashes[count] = hash;
+                        self.orig_keys[count] = key;
+                        self.orig_addrs[count] = address;
+                        self.orig_vals[count] = original_value;
+                        self.orig_entry_idx[count] = entry_index;
+                        self.orig_len = @intCast(count + 1);
+                        self.original_storage_dirty = true;
+                    } else {
+                        try self.spillOriginalStorage(SlotKey.init(address.bytes, key), hash, original_value, entry_index);
+                    }
+                }
+            } else {
+                const storage_key = SlotKey.init(address.bytes, key);
+                const slot = try self.original_storage.getOrPutContextAdapted(
+                    self.allocator,
+                    storage_key,
+                    PrehashedSlotKey{ .value = hash },
+                    SlotKeyContext{},
+                );
+                if (!slot.found_existing) {
+                    self.original_storage_dirty = true;
+                    slot.key_ptr.* = storage_key;
+                    slot.value_ptr.* = .{ .value = original_value, .entry_index = entry_index };
+                }
             }
             self.appendAssumeCapacity(Entry.storage_change(snapshot_id, address, key, original_value));
         }
@@ -323,12 +475,20 @@ pub fn Journal(comptime config: JournalConfig) type {
         pub fn clear(self: *Self) void {
             self.entries.clearRetainingCapacity();
             self.prefix_max.clearRetainingCapacity();
-            if (self.original_storage_dirty or self.original_storage.count() != 0) {
+            self.orig_len = 0;
+            self.original_storage_dirty = false;
+            if (self.orig_spilled or self.original_storage.count() != 0) {
                 self.original_storage.clearRetainingCapacity();
-                self.original_storage_dirty = false;
+                self.orig_spilled = false;
             }
             self.next_snapshot_id = 0;
             self.version +%= 1;
+        }
+
+        /// Number of distinct storage slots currently indexed in original_storage
+        /// (inline buffer before spill, HashMap after spill).
+        pub fn originalStorageCount(self: *const Self) usize {
+            return if (self.orig_spilled) self.original_storage.count() else self.orig_len;
         }
 
         /// Get original storage value from journal: the value the slot held before the
@@ -340,6 +500,16 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// `get_original_storage` for a caller that already has the slot's `slot_hash`.
         pub fn get_original_storage_hashed(self: *const Self, address: Address, slot: WordType, hash: u64) ?WordType {
             if (self.prefixMaxIsCurrent()) {
+                if (!self.orig_spilled) {
+                    const count: usize = self.orig_len;
+                    if (count == 0) return null;
+                    for (self.orig_hashes[0..count], 0..) |h, i| {
+                        if (h == hash and self.orig_keys[i] == slot and std.mem.eql(u8, &self.orig_addrs[i].bytes, &address.bytes)) {
+                            return self.orig_vals[i];
+                        }
+                    }
+                    return null;
+                }
                 const lookup_key = SlotKey.init(address.bytes, slot);
                 const original = self.original_storage.getAdapted(
                     lookup_key,
@@ -1363,7 +1533,8 @@ test "Journal - a storage record that runs out of memory changes nothing" {
     const testing = std.testing;
     const addr: Address = .{ .bytes = @as([20]u8, @splat(0x2c)) };
 
-    // An empty journal allocates its entry list, its prefix maxima and its index.
+    // An empty journal allocates its entry list and its prefix maxima (the first 8
+    // distinct original-storage slots live inline with zero heap allocation).
     var failures: usize = 0;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -1380,13 +1551,14 @@ test "Journal - a storage record that runs out of memory changes nothing" {
         failures += 1;
         try testing.expectEqual(@as(usize, 0), journal.entry_count());
         try testing.expectEqual(@as(usize, 0), journal.prefix_max.items.len);
-        try testing.expectEqual(@as(usize, 0), journal.original_storage.count());
+        try testing.expectEqual(@as(usize, 0), journal.originalStorageCount());
+        try testing.expectEqual(false, journal.original_storage_dirty);
         try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 1));
     }
-    try testing.expectEqual(@as(usize, 3), failures);
+    try testing.expectEqual(@as(usize, 2), failures);
 
-    // The same at every later growth point: a failed record keeps the index and
-    // the entries exactly as they were, and reverting never allocates.
+    // The same at every later growth point (including inline->HashMap spill at slot 8):
+    // a failed record keeps the index and the entries exactly as they were, and reverting never allocates.
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     var journal = DefaultJournal.initEmpty(failing.allocator());
     defer journal.deinit();
@@ -1404,7 +1576,7 @@ test "Journal - a storage record that runs out of memory changes nothing" {
         failed += 1;
         try testing.expectEqual(recorded, journal.entry_count());
         try testing.expectEqual(recorded, journal.prefix_max.items.len);
-        try testing.expectEqual(recorded, journal.original_storage.count());
+        try testing.expectEqual(recorded, journal.originalStorageCount());
         try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, recorded));
         failing.fail_index = std.math.maxInt(usize);
         try journal.record_storage_change(frame, addr, recorded, recorded + 1);
@@ -1418,5 +1590,52 @@ test "Journal - a storage record that runs out of memory changes nothing" {
     journal.revert_to_snapshot(frame);
     try testing.expectEqual(allocations, failing.allocations);
     try testing.expectEqual(@as(usize, 0), journal.entry_count());
-    try testing.expectEqual(@as(usize, 0), journal.original_storage.count());
+    try testing.expectEqual(@as(usize, 0), journal.originalStorageCount());
+    try testing.expectEqual(false, journal.original_storage_dirty);
+}
+
+test "Journal Wave 7: inline-8 original_storage, dirty flag, spill, and precision version bumps" {
+    const testing = std.testing;
+    const addr: Address = .{ .bytes = @as([20]u8, @splat(0x77)) };
+
+    var journal = try DefaultJournal.init(testing.allocator);
+    defer journal.deinit();
+
+    const s0 = try journal.create_snapshot();
+    try testing.expect(!journal.original_storage_dirty);
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 0));
+
+    // Non-storage revert must NOT bump journal.version.
+    const s1 = try journal.create_snapshot();
+    try journal.record_balance_change(s1, addr, 1234);
+    const v_before_bal_rev = journal.version;
+    journal.revert_to_snapshot(s1);
+    try testing.expectEqual(v_before_bal_rev, journal.version);
+    try testing.expect(!journal.original_storage_dirty);
+
+    // Inline slots 0..7 stay unspilled and maintain original_storage_dirty = true.
+    for (0..8) |i| {
+        try journal.record_storage_change(s0, addr, i, i + 100);
+    }
+    try testing.expect(journal.original_storage_dirty);
+    try testing.expect(!journal.orig_spilled);
+    try testing.expectEqual(@as(usize, 8), journal.originalStorageCount());
+
+    // Storage revert in child bumps version and pops only child slots.
+    const s2 = try journal.create_snapshot();
+    try journal.record_storage_change(s2, addr, 100, 999);
+    try testing.expect(journal.orig_spilled);
+    const v_before_st_rev = journal.version;
+    journal.revert_to_snapshot(s2);
+    try testing.expect(journal.version != v_before_st_rev);
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 100));
+    for (0..8) |i| {
+        try testing.expectEqual(@as(?u256, i + 100), journal.get_original_storage(addr, i));
+    }
+
+    // Reverting s0 clears dirty flag and unspills.
+    journal.revert_to_snapshot(s0);
+    try testing.expect(!journal.original_storage_dirty);
+    try testing.expect(!journal.orig_spilled);
+    try testing.expectEqual(@as(usize, 0), journal.originalStorageCount());
 }

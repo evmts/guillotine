@@ -822,6 +822,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const slot = sp[0];
             const value = sp[1];
             const addr = frame.contract_address;
+            var warm_hit: ?*EvmType.WarmSlotEntry = null;
             if (comptime has_warm_slots) {
                 if (evm.warm_slots) |ws| {
                     const db = frame.getDatabase();
@@ -841,12 +842,12 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                                     (current == 0) == (value == 0));
                             if (can_inplace) {
                                 @branchHint(.likely);
-                                const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                    .original = entry.originalU256(),
-                                    .current = current,
-                                    .new = value,
-                                    .is_cold = false,
-                                });
+                                const cost = fork_gas.sstoreCostWarmInplace(
+                                    hardfork,
+                                    entry.originalU256(),
+                                    current,
+                                    value,
+                                );
                                 if (!hasGas(ctx.gas_remaining, cost.gas)) {
                                     @branchHint(.cold);
                                     state.exit = .out_of_gas;
@@ -854,15 +855,16 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                                 }
                                 ctx.gas_remaining -= @intCast(cost.gas);
                                 if (value != current) slot_ptr.?.* = value;
-                                if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
+                                if (cost.refund > 0) evm.gas_refund_counter += @intCast(cost.refund);
                                 ctx.stack_ptr = sp + 2;
                                 return 0;
                             }
+                            warm_hit = entry;
                         }
                     }
                 }
             }
-            return sstoreMiss(ctx, state, addr, slot, value);
+            return sstoreMiss(ctx, state, addr, slot, value, warm_hit);
         }
 
         noinline fn sstoreMiss(
@@ -871,11 +873,77 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             addr: primitives.Address,
             slot: u256,
             value: u256,
+            warm_hit: ?*EvmType.WarmSlotEntry,
         ) u32 {
             const frame = state.frame;
             const evm = frame.getEvm();
             const db = frame.getDatabase();
             const hash = slot_hash.hash(addr.bytes, slot);
+            if (comptime has_warm_slots) {
+                if (warm_hit) |entry| {
+                    const current: u256 = if (entry.slotPtr()) |p| p.* else 0;
+                    const cost = fork_gas.sstoreCostFor(hardfork, .{
+                        .original = entry.originalU256(),
+                        .current = current,
+                        .new = value,
+                        .is_cold = false,
+                    });
+                    if (!hasGas(ctx.gas_remaining, cost.gas)) {
+                        @branchHint(.cold);
+                        state.exit = .out_of_gas;
+                        return exitCode(.out_of_gas);
+                    }
+                    ctx.gas_remaining -= @intCast(cost.gas);
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                        if (cost.state_gas > 0 and !evm.chargeStateGasSigned(i64, cost.state_gas, &ctx.gas_remaining)) {
+                            @branchHint(.cold);
+                            state.exit = .out_of_gas;
+                            return exitCode(.out_of_gas);
+                        }
+                    }
+                    if (value != current) {
+                        if (!entry.original_recorded) {
+                            evm.record_storage_change_hashed(addr, slot, hash, entry.originalU256()) catch {
+                                @branchHint(.cold);
+                                state.exit = .allocation_error;
+                                return haltCode(.allocation_error);
+                            };
+                            entry.original_recorded = true;
+                        }
+                        const snap_ep = db.snapshot_epoch;
+                        const fast_ok = if (entry.writable) blk: {
+                            if (entry.slotPtr()) |slot_ptr| {
+                                if (entry.undo_snapshot_ver == snap_ep and (current == 0) == (value == 0)) {
+                                    @branchHint(.likely);
+                                    slot_ptr.* = value;
+                                    break :blk true;
+                                }
+                                const ok = db.try_update_slot_fast(addr.bytes, slot, hash, slot_ptr, current, value);
+                                if (ok) entry.undo_snapshot_ver = snap_ep;
+                                break :blk ok;
+                            }
+                            break :blk false;
+                        } else false;
+                        if (!fast_ok) {
+                            const new_ptr = db.set_storage_hashed_ptr(addr.bytes, slot, hash, value) catch |err| {
+                                @branchHint(.cold);
+                                state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
+                                return haltCode(state.exit.?);
+                            };
+                            entry.db_epoch = db.storage_epoch;
+                            entry.undo_snapshot_ver = snap_ep;
+                            entry.setSlotPtr(new_ptr);
+                            entry.writable = true;
+                        }
+                    }
+                    if (comptime hardfork.isAtLeast(.AMSTERDAM)) {
+                        if (cost.state_gas_refund > 0) evm.refundStateGasSigned(i64, cost.state_gas_refund, &ctx.gas_remaining);
+                    }
+                    if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
+                    ctx.stack_ptr = ctx.stack_ptr + 2;
+                    return 0;
+                }
+            }
             const read_entry = if (comptime has_fast_slot_update)
                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
             else if (comptime read_can_fail)
@@ -918,27 +986,27 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                     return exitCode(.out_of_gas);
                 }
             }
-            if (original_opt == null) {
-                evm.record_storage_change_hashed(addr, slot, hash, original) catch {
-                    @branchHint(.cold);
-                    state.exit = .allocation_error;
-                    return haltCode(.allocation_error);
-                };
-            }
             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
             var final_writable: bool = read_entry.writable;
             if (value != current) {
+                if (original_opt == null) {
+                    evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                        @branchHint(.cold);
+                        state.exit = .allocation_error;
+                        return haltCode(.allocation_error);
+                    };
+                }
                 const updated_fast = if (comptime has_fast_slot_update) blk: {
                     if (read_entry.writable) {
                         if (read_entry.slot_ptr) |slot_ptr| {
-                            break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                            break :blk db.try_update_slot_fast(addr.bytes, slot, hash, slot_ptr, current, value);
                         }
                     }
                     break :blk false;
                 } else false;
                 if (!updated_fast) {
                     if (comptime has_fast_slot_update and @hasDecl(EvmType.Db, "set_storage_hashed_ptr")) {
-                        final_slot_ptr = (if (read_entry.slot_ptr == null and comptime @hasDecl(EvmType.Db, "set_absent_storage_hashed_ptr"))
+                        final_slot_ptr = (if (!read_entry.writable and comptime @hasDecl(EvmType.Db, "set_absent_storage_hashed_ptr"))
                             db.set_absent_storage_hashed_ptr(addr.bytes, slot, hash, value)
                         else
                             db.set_storage_hashed_ptr(addr.bytes, slot, hash, value)) catch |err| {
@@ -968,7 +1036,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         addr,
                         slot,
                         true,
-                        true,
+                        original_opt != null or value != current,
                         final_writable,
                         if (value != current) db.snapshot_epoch else 0,
                         original,
