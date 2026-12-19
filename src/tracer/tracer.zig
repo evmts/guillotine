@@ -205,6 +205,13 @@ fn opcodeNeedsFinish(comptime opcode: UnifiedOpcode) bool {
         .PUSH_ADD_DUP1_INLINE,
         .DUP_ADD,
         .DUP_AND,
+        .DUP_ADD_REPEAT,
+        .DUP_MUL_REPEAT,
+        .DUP_SUB_REPEAT,
+        .DUP_AND_REPEAT,
+        .DUP_OR_REPEAT,
+        .DUP_XOR_REPEAT,
+        .DUP_SWAP1_SUB_REPEAT,
         .ISZERO_ISZERO,
         .PUSH_ADD_LIMBS2,
         .PUSH_ADD_LIMBS3,
@@ -760,7 +767,7 @@ pub const Tracer = struct {
                 // Nested frames run inside the top-level CALL/CREATE step of the sidecar, so only
                 // top-level instructions advance it.
                 if (frame.getEvm().depth == 1) {
-                    minimal_evm_sync.executeMinimalEvmForOpcode(self, evm, opcode);
+                    minimal_evm_sync.executeMinimalEvmForOpcode(self, evm, opcode, cursor);
                     self.reportStateReadErrors();
                 }
             }
@@ -1144,15 +1151,19 @@ pub const Tracer = struct {
                 after[n] = before[0];
                 return after;
             },
-            0x01, 0x03, 0x10, 0x11, 0x14 => { // ADD, SUB, LT, GT, EQ: top (op) second
+            0x01, 0x02, 0x03, 0x10, 0x11, 0x14, 0x16, 0x17, 0x18 => { // ADD, MUL, SUB, LT, GT, EQ, AND, OR, XOR
                 if (before.len < 2) return error.FusedStackUnderflow;
                 const after = try self.allocStepStack(before.len - 1);
                 after[0] = switch (op) {
                     0x01 => before[0] +% before[1],
+                    0x02 => before[0] *% before[1],
                     0x03 => before[0] -% before[1],
                     0x10 => @intFromBool(before[0] < before[1]),
                     0x11 => @intFromBool(before[0] > before[1]),
-                    else => @intFromBool(before[0] == before[1]),
+                    0x14 => @intFromBool(before[0] == before[1]),
+                    0x16 => before[0] & before[1],
+                    0x17 => before[0] | before[1],
+                    else => before[0] ^ before[1],
                 };
                 @memcpy(after[1..], before[2..]);
                 return after;
@@ -1169,10 +1180,16 @@ pub const Tracer = struct {
         comptime opcode: UnifiedOpcode,
         cursor: [*]const @TypeOf(frame.*).Dispatch.Item,
     ) void {
-        const covered = comptime minimal_evm_sync.instructionsCovered(opcode);
         const enters_block = comptime (opcode == .JUMPDEST or opcode == .BLOCK_BEGIN);
         const needs_finish = comptime opcodeNeedsFinish(opcode);
         const block_gas: u64 = if (enters_block) cursor[1].jump_dest.gas else 0;
+        if (comptime minimal_evm_sync.isVariableLength(opcode)) {
+            const covered = minimal_evm_sync.instructionsCoveredAt(opcode, cursor);
+            self.recordFusedSteps(frame, covered, enters_block, block_gas, comptime @tagName(opcode), needs_finish);
+            return;
+        }
+        const covered = comptime minimal_evm_sync.instructionsCovered(opcode);
+        if (comptime covered > max_fixed_steps) @compileError("fixed fusion exceeds tracer scratch capacity");
         if (covered == 0) {
             self.recordBlockBegin(frame, block_gas);
         } else if (covered == 1) {
@@ -1292,11 +1309,15 @@ pub const Tracer = struct {
         fc.prepaid = (prepaid_before + block_gas) -| static;
     }
 
+    // Each instruction can grow the stack by one word. Repeated DUP runs
+    // alternate pushes and pops, so only fixed fusions can need more than one.
+    const max_fixed_steps = 6;
+
     /// Shared capture path for multi-instruction fused handlers (`covered >= 2`).
     fn recordFusedSteps(
         self: *Tracer,
         frame: anytype,
-        covered: u8,
+        covered: u32,
         enters_block: bool,
         block_gas: u64,
         opcode_name: []const u8,
@@ -1330,13 +1351,14 @@ pub const Tracer = struct {
 
         const live_stack = frame.stack.get_slice();
         if (!self.reserveCapture(first_step_idx, stepBytes(live_stack.len))) return;
-        self.steps.ensureUnusedCapacity(self.allocator, covered) catch |err| {
+        const initial_reserve: usize = @min(@as(usize, covered), 16);
+        self.steps.ensureUnusedCapacity(self.allocator, initial_reserve) catch |err| {
             log.warn("Tracer: step at pc={d} not captured: {}", .{ fc.pc, err });
             self.markTruncated(.out_of_memory);
             return;
         };
 
-        const prefix_pad: usize = covered - 1;
+        const prefix_pad: usize = @min(@as(usize, covered - 1), max_fixed_steps);
         const buf = self.allocStepStack(live_stack.len + prefix_pad) catch |err| {
             log.warn("Tracer: step at pc={d} not captured: {}", .{ fc.pc, err });
             self.markTruncated(.out_of_memory);
@@ -1353,7 +1375,7 @@ pub const Tracer = struct {
         var written: u32 = 0;
         const mem_size = frame.memory.size();
 
-        var k: u8 = 0;
+        var k: u32 = 0;
         while (k < covered and pc < bytecode.len) : (k += 1) {
             const op = bytecode[pc];
             const width: usize = OPCODE_PUSH_WIDTH[op];
@@ -1388,6 +1410,19 @@ pub const Tracer = struct {
                     fc.pending_count = written;
                 }
                 return;
+            }
+            if (self.steps.items.len == self.steps.capacity) {
+                self.steps.ensureUnusedCapacity(self.allocator, @min(@as(usize, covered - k), 64)) catch |err| {
+                    log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
+                    self.markTruncated(.out_of_memory);
+                    if (needs_finish and written > 0) {
+                        fc.pending_first = first_step_idx;
+                        fc.pending_gas_before = gas_before;
+                        fc.pending_static_total = static_total;
+                        fc.pending_count = written;
+                    }
+                    return;
+                };
             }
 
             self.steps.appendAssumeCapacity(.{
