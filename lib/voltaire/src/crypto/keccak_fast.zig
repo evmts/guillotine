@@ -127,7 +127,15 @@ fn emitArm64Parity(buf: *AsmBuf, reg: [25]u8, free: [5]u8) void {
     }
 }
 
-fn emitArm64RoundBody(buf: *AsmBuf, reg: *[25]u8, free: *[5]u8, round: usize, zero_from: usize) void {
+fn emitArm64RoundBody(
+    buf: *AsmBuf,
+    reg: *[25]u8,
+    free: *[5]u8,
+    round: usize,
+    zero_from: usize,
+    rc_reg: []const u8,
+    comptime row0_only: bool,
+) void {
     // Dual-interleave rax1 across v30/v31 so column X+1's D is ready before column X finishes.
     const d_regs = [5]u8{ 30, 31, 30, 31, 30 };
     buf.str("rax1 v30.2d, ");
@@ -140,11 +148,51 @@ fn emitArm64RoundBody(buf: *AsmBuf, reg: *[25]u8, free: *[5]u8, round: usize, ze
             buf.vreg(free[(x + 5) % 5], ".2d, ");
             buf.vreg(free[(x + 2) % 5], ".2d\n");
         } else {
-            buf.str("ldr d31, [%[rc], #");
+            buf.str("ldr d31, [");
+            buf.str(rc_reg);
+            buf.str(", #");
             buf.num(round * 8);
             buf.str("]\n");
         }
-        emitArm64Col(buf, reg.*, x, d_regs[x], zero_from);
+        if (comptime row0_only) {
+            // Only row y = 0 (lanes 0..3) is read after round 23; PI_SRC[0..4] = {0, 6, 12, 18, 24}.
+            const idx = 6 * x;
+            const r = reg[idx];
+            if (RHO[idx] == 0) {
+                buf.str("eor ");
+                buf.vreg(r, ".16b, ");
+                buf.vreg(r, ".16b, ");
+                buf.vreg(d_regs[x], ".16b\n");
+            } else {
+                buf.str("xar ");
+                buf.vreg(r, ".2d, ");
+                buf.vreg(r, ".2d, ");
+                buf.vreg(d_regs[x], ".2d, #");
+                buf.num(64 - @as(usize, RHO[idx]));
+                buf.str("\n");
+            }
+        } else {
+            emitArm64Col(buf, reg.*, x, d_regs[x], zero_from);
+        }
+    }
+    if (comptime row0_only) {
+        const src = [5]u8{
+            reg[PI_SRC[0]], reg[PI_SRC[1]], reg[PI_SRC[2]],
+            reg[PI_SRC[3]], reg[PI_SRC[4]],
+        };
+        const dst = free.*;
+        for (0..4) |x| {
+            buf.str("bcax ");
+            buf.vreg(dst[x], ".16b, ");
+            buf.vreg(src[x], ".16b, ");
+            buf.vreg(src[(x + 2) % 5], ".16b, ");
+            buf.vreg(src[(x + 1) % 5], ".16b\n");
+            reg[x] = dst[x];
+        }
+        buf.str("eor ");
+        buf.vreg(dst[0], ".16b, ");
+        buf.vreg(dst[0], ".16b, v31.16b\n");
+        return;
     }
     var next_reg: [25]u8 = undefined;
     var dst = free.*;
@@ -174,7 +222,12 @@ fn emitArm64RoundBody(buf: *AsmBuf, reg: *[25]u8, free: *[5]u8, round: usize, ze
     if (round < 23) emitArm64Parity(buf, reg.*, free.*);
 }
 
-fn emitArm64AllRounds(buf: *AsmBuf, zero_from: usize) [25]u8 {
+const Arm64RegState = struct {
+    reg: [25]u8,
+    free: [5]u8,
+};
+
+fn emitArm64Round0(buf: *AsmBuf, zero_from: usize, rc_reg: []const u8) Arm64RegState {
     var reg: [25]u8 = undefined;
     for (0..25) |i| reg[i] = @intCast(i);
     var free = [5]u8{ 25, 26, 27, 28, 29 };
@@ -187,9 +240,37 @@ fn emitArm64AllRounds(buf: *AsmBuf, zero_from: usize) [25]u8 {
     } else {
         emitArm64Parity(buf, reg, free);
     }
-    emitArm64RoundBody(buf, &reg, &free, 0, zero_from);
-    for (1..24) |r| emitArm64RoundBody(buf, &reg, &free, r, 25);
-    return reg;
+    emitArm64RoundBody(buf, &reg, &free, 0, zero_from, rc_reg, false);
+    return .{ .reg = reg, .free = free };
+}
+
+/// Shared register state after round 0 (identical regardless of `zero_from`) and
+/// after round 22, plus the single shared rounds 1..22 assembly body (~5.8 KiB total
+/// instead of 5 duplicated 6.5 KiB unrolled kernels).
+const arm64_tail_build = blk: {
+    @setEvalBranchQuota(500_000);
+    var dummy: AsmBuf = .{};
+    var st = emitArm64Round0(&dummy, 25, "x8");
+    var buf: AsmBuf = .{};
+    buf.str("hint #34\n");
+    for (1..23) |r| emitArm64RoundBody(&buf, &st.reg, &st.free, r, 25, "x8", false);
+    buf.str("ret\n");
+    const code = buf.data[0..buf.len].*;
+    break :blk .{ .code = code, .after_r22 = st };
+};
+
+fn keccakArm64Rounds1To22Impl() callconv(.naked) void {
+    asm volatile (&arm64_tail_build.code);
+}
+
+fn emitArm64AllRoundsViaTail(buf: *AsmBuf, zero_from: usize, comptime row0_only: bool) [25]u8 {
+    _ = emitArm64Round0(buf, zero_from, "x8");
+    // Preserve LR in x12 (explicitly clobbered) across `blr` so leaf callers never lose x30
+    // even when LLVM omits a frame pointer under ReleaseFast.
+    buf.str("mov x12, x30\nblr %[tail]\nmov x30, x12\n");
+    var st = arm64_tail_build.after_r22;
+    emitArm64RoundBody(buf, &st.reg, &st.free, 23, 25, "x8", row0_only);
+    return st.reg;
 }
 
 const arm64_permute_asm: []const u8 = blk: {
@@ -205,7 +286,7 @@ const arm64_permute_asm: []const u8 = blk: {
         buf.str("]\n");
     }
     buf.str("ldr d24, [%[st], #192]\n");
-    const reg = emitArm64AllRounds(&buf, 25);
+    const reg = emitArm64AllRoundsViaTail(&buf, 25, false);
     for (0..12) |k| {
         buf.str("stp ");
         buf.dreg(reg[2 * k]);
@@ -222,7 +303,7 @@ const arm64_permute_asm: []const u8 = blk: {
     break :blk &out;
 };
 
-fn buildArm64FixedAsm(comptime words: usize) []const u8 {
+fn buildArm64DirectBytesAsm(comptime words: usize) []const u8 {
     @setEvalBranchQuota(500_000);
     var buf: AsmBuf = .{};
     for (0..words / 2) |k| {
@@ -237,17 +318,21 @@ fn buildArm64FixedAsm(comptime words: usize) []const u8 {
     buf.str("fmov ");
     buf.dreg(@intCast(words));
     buf.str(", %[pad_lo]\nfmov d16, %[pad_hi]\nmovi v24.16b, #0\n");
-    const reg = emitArm64AllRounds(&buf, words);
-    const out_names = [4][]const u8{ "%[o0]", "%[o1]", "%[o2]", "%[o3]" };
-    for (0..4) |i| {
-        buf.str("fmov ");
-        buf.str(out_names[i]);
-        buf.str(", ");
-        buf.dreg(reg[i]);
-        buf.str("\n");
-    }
+    const reg = emitArm64AllRoundsViaTail(&buf, words, true);
+    buf.str("zip1 v30.2d, ");
+    buf.vreg(reg[0], ".2d, ");
+    buf.vreg(reg[1], ".2d\nzip1 v31.2d, ");
+    buf.vreg(reg[2], ".2d, ");
+    buf.vreg(reg[3], ".2d\nstp q30, q31, [%[out]]\n");
     const out = buf.data[0..buf.len].*;
     return &out;
+}
+
+fn emitArm64AllRoundsUnrolled(buf: *AsmBuf, zero_from: usize, rc_reg: []const u8, comptime row0_only: bool) [25]u8 {
+    var st = emitArm64Round0(buf, zero_from, rc_reg);
+    for (1..23) |r| emitArm64RoundBody(buf, &st.reg, &st.free, r, 25, rc_reg, false);
+    emitArm64RoundBody(buf, &st.reg, &st.free, 23, 25, rc_reg, row0_only);
+    return st.reg;
 }
 
 fn buildArm64DirectWordAsm(comptime words: usize) []const u8 {
@@ -265,7 +350,10 @@ fn buildArm64DirectWordAsm(comptime words: usize) []const u8 {
     buf.str("fmov ");
     buf.dreg(@intCast(words));
     buf.str(", %[pad_lo]\nfmov d16, %[pad_hi]\nmovi v24.16b, #0\n");
-    const reg = emitArm64AllRounds(&buf, words);
+    // Unrolled hot 32B/64B word paths (zero indirect blr overhead) + truncated
+    // 16-insn round 23 (-41 dead SHA3 ops) + 64-bit GPR stores (`stp x`) to avoid
+    // Apple Silicon 128b-SIMD -> 64b-GPR store-forwarding stalls.
+    const reg = emitArm64AllRoundsUnrolled(&buf, words, "%[rc]", true);
     buf.str("fmov x9, ");
     buf.dreg(reg[3]);
     buf.str("\nfmov x10, ");
@@ -280,8 +368,8 @@ fn buildArm64DirectWordAsm(comptime words: usize) []const u8 {
     return &out;
 }
 
-const arm64_hash32_asm = buildArm64FixedAsm(4);
-const arm64_hash64_asm = buildArm64FixedAsm(8);
+const arm64_bytes32_asm = buildArm64DirectBytesAsm(4);
+const arm64_bytes64_asm = buildArm64DirectBytesAsm(8);
 const arm64_word32_asm = buildArm64DirectWordAsm(4);
 const arm64_word64_asm = buildArm64DirectWordAsm(8);
 
@@ -351,11 +439,15 @@ pub noinline fn keccak256Arm64Word64(input: *const [64]u8, out: *u256) callconv(
 }
 
 noinline fn permuteArm64Sha3(state: *[25]u64) void {
+    const tail: *const fn () callconv(.naked) void = &keccakArm64Rounds1To22Impl;
     asm volatile (arm64_permute_asm
         :
         : [st] "r" (state),
-          [rc] "r" (&RC),
+          [rc] "{x8}" (&RC),
+          [tail] "r" (tail),
         : .{
+          .x12 = true,
+          .x30 = true,
           .v0 = true,
           .v1 = true,
           .v2 = true,
@@ -392,22 +484,20 @@ noinline fn permuteArm64Sha3(state: *[25]u64) void {
         });
 }
 
-noinline fn keccak256Arm64Fixed(comptime words: usize, input: *const [words * 8]u8) [4]u64 {
-    const code = comptime if (words == 4) arm64_hash32_asm else arm64_hash64_asm;
-    var o0: u64 = undefined;
-    var o1: u64 = undefined;
-    var o2: u64 = undefined;
-    var o3: u64 = undefined;
+noinline fn keccak256Arm64DirectBytes(comptime words: usize, input: *const [words * 8]u8, out: *[32]u8) void {
+    const code = comptime if (words == 4) arm64_bytes32_asm else arm64_bytes64_asm;
+    const tail: *const fn () callconv(.naked) void = &keccakArm64Rounds1To22Impl;
     asm volatile (code
-        : [o0] "=r" (o0),
-          [o1] "=r" (o1),
-          [o2] "=r" (o2),
-          [o3] "=r" (o3),
+        :
         : [in] "r" (input),
-          [rc] "r" (&RC),
+          [out] "r" (out),
+          [rc] "{x8}" (&RC),
+          [tail] "r" (tail),
           [pad_lo] "r" (@as(u64, 0x01)),
           [pad_hi] "r" (@as(u64, 0x8000_0000_0000_0000)),
         : .{
+          .x12 = true,
+          .x30 = true,
           .v0 = true,
           .v1 = true,
           .v2 = true,
@@ -442,7 +532,6 @@ noinline fn keccak256Arm64Fixed(comptime words: usize, input: *const [words * 8]
           .v31 = true,
           .memory = true,
         });
-    return .{ o0, o1, o2, o3 };
 }
 
 /// Source lane index `((x + 3*y) % 5) + 5*x` that lands at output `(x, y)` after Pi.
@@ -562,11 +651,28 @@ inline fn scalarFixedHashImpl(comptime words: usize, input: *const [words * 8]u8
     }
     c = scalarRoundRowByRow(&tmp, &a, c_next, RC[1]);
     var r: usize = 2;
-    while (r < 24) : (r += 2) {
+    while (r < 22) : (r += 2) {
         c = scalarRoundRowByRow(&a, &tmp, c, RC[r]);
         c = scalarRoundRowByRow(&tmp, &a, c, RC[r + 1]);
     }
-    return .{ a[0], a[1], a[2], a[3] };
+    c = scalarRoundRowByRow(&a, &tmp, c, RC[22]);
+    // Round 23: only row y = 0 (lanes 0..3) is read; PI_SRC[0..4] = {0, 6, 12, 18, 24}.
+    var d_last: [5]u64 = undefined;
+    inline for (0..5) |x| {
+        d_last[x] = c[(x + 4) % 5] ^ std.math.rotl(u64, c[(x + 1) % 5], 1);
+    }
+    var b_last: [5]u64 = undefined;
+    inline for (0..5) |x| {
+        const src = PI_SRC[x];
+        b_last[x] = std.math.rotl(u64, tmp[src] ^ d_last[PI_SRC_X[x]], RHO[src]);
+    }
+    var out4: [4]u64 = undefined;
+    inline for (0..4) |x| {
+        var v = b_last[x] ^ (~b_last[(x + 1) % 5] & b_last[(x + 2) % 5]);
+        if (comptime x == 0) v ^= RC[23];
+        out4[x] = v;
+    }
+    return out4;
 }
 
 noinline fn scalarFixedHash(comptime words: usize, input: *const [words * 8]u8) [4]u64 {
@@ -743,11 +849,15 @@ pub inline fn keccak256Word(data: []const u8) u256 {
     if (comptime has_arm64_sha3) {
         if (data.len == 32) {
             @branchHint(.likely);
-            return words4ToWord(keccak256Arm64Fixed(4, data[0..32]));
+            var out: u256 = undefined;
+            _ = keccak256Arm64Word32(data[0..32], &out);
+            return out;
         }
         if (data.len == 64) {
             @branchHint(.likely);
-            return words4ToWord(keccak256Arm64Fixed(8, data[0..64]));
+            var out: u256 = undefined;
+            _ = keccak256Arm64Word64(data[0..64], &out);
+            return out;
         }
     } else if (comptime builtin.mode != .small) {
         if (data.len == 32) {
@@ -772,12 +882,12 @@ pub fn keccak256Bytes(data: []const u8, out: *[32]u8) void {
     if (comptime has_arm64_sha3) {
         if (data.len == 32) {
             @branchHint(.likely);
-            words4ToBytes(keccak256Arm64Fixed(4, data[0..32]), out);
+            keccak256Arm64DirectBytes(4, data[0..32], out);
             return;
         }
         if (data.len == 64) {
             @branchHint(.likely);
-            words4ToBytes(keccak256Arm64Fixed(8, data[0..64]), out);
+            keccak256Arm64DirectBytes(8, data[0..64], out);
             return;
         }
     } else if (comptime builtin.mode != .small) {

@@ -420,15 +420,40 @@ fn writeG1(point: *const G1, output: []u8) !void {
     std.mem.writeInt(u256, output[32..64], affine.y.toStandardRepresentation(), .big);
 }
 
-/// EIP-196: BN254 Addition
+/// EIP-196: BN254 Addition (direct affine: 2M+1S+1I instead of 15M+1I via Jacobian+toAffine).
 /// Input: 128 bytes (two G1 points, 64 bytes each: x || y)
 /// Output: 64 bytes (resulting G1 point: x || y)
 pub fn bn254Add(input: *const [128]u8, output: []u8) !void {
     if (output.len < 64) return error.InvalidOutput;
     const p1 = try readG1(input[0..64]);
     const p2 = try readG1(input[64..128]);
-    const result = p1.add(&p2);
-    try writeG1(&result, output);
+    if (p1.isInfinity()) {
+        try writeG1(&p2, output);
+        return;
+    }
+    if (p2.isInfinity()) {
+        try writeG1(&p1, output);
+        return;
+    }
+    const lambda: FpMont = if (p1.x.equal(&p2.x)) blk: {
+        if (!p1.y.equal(&p2.y) or p1.y.value == 0) {
+            @memset(output[0..64], 0);
+            return;
+        }
+        // Affine doubling: lambda = 3*x1^2 / (2*y1)
+        const x1_sq = p1.x.square();
+        const num = x1_sq.double().add(&x1_sq);
+        const den_inv = try p1.y.double().inv();
+        break :blk num.mul(&den_inv);
+    } else blk: {
+        // Distinct x: lambda = (y2 - y1) / (x2 - x1)
+        const dx_inv = try p2.x.sub(&p1.x).inv();
+        break :blk p2.y.sub(&p1.y).mul(&dx_inv);
+    };
+    const x3 = lambda.square().sub(&p1.x).sub(&p2.x);
+    const y3 = lambda.mul(&p1.x.sub(&x3)).sub(&p1.y);
+    std.mem.writeInt(u256, output[0..32], x3.toStandardRepresentation(), .big);
+    std.mem.writeInt(u256, output[32..64], y3.toStandardRepresentation(), .big);
 }
 
 /// EIP-196: BN254 Scalar Multiplication
@@ -1024,4 +1049,99 @@ test "BN254 EIP-197 ECPAIRING - bilinearity check" {
 
     const result = try bn254Pairing(&input);
     try std.testing.expect(result); // Product should equal 1
+}
+
+test "BN254 Wave 6 seeded differential: FpMont.square, Fp2Mont, Karabina, direct affine bn254Add" {
+    var prng = std.Random.DefaultPrng.init(0x57617665_36424e32);
+    const rand = prng.random();
+
+    // 1. FpMont.square vs FpMont.mul(&a, &a) on boundary + 128 seeded values
+    const fp_edges = [_]u256{ 0, 1, 2, FP_MOD - 1, FP_MOD - 2, FP_MOD / 2, (FP_MOD / 2) + 1 };
+    for (fp_edges) |raw| {
+        const a = FpMont.init(raw);
+        try std.testing.expect(a.square().equal(&a.mul(&a)));
+    }
+    for (0..128) |_| {
+        const raw = rand.int(u256) % FP_MOD;
+        const a = try FpMont.initCanonical(raw);
+        try std.testing.expectEqual(raw, a.toStandardRepresentation());
+        try std.testing.expect(a.square().equal(&a.mul(&a)));
+    }
+    try std.testing.expectError(error.InvalidFieldElement, FpMont.initCanonical(FP_MOD));
+
+    // 2. Fp2Mont.mul and Fp2Mont.square vs naive schoolbook FpMont arithmetic
+    for (0..128) |_| {
+        const a = Fp2Mont.initFromInt(rand.int(u256) % FP_MOD, rand.int(u256) % FP_MOD);
+        const b = Fp2Mont.initFromInt(rand.int(u256) % FP_MOD, rand.int(u256) % FP_MOD);
+        const ref_mul = Fp2Mont{
+            .u0 = a.u0.mul(&b.u0).sub(&a.u1.mul(&b.u1)),
+            .u1 = a.u0.mul(&b.u1).add(&a.u1.mul(&b.u0)),
+        };
+        try std.testing.expect(a.mul(&b).equal(&ref_mul));
+
+        const ref_sqr = Fp2Mont{
+            .u0 = a.u0.mul(&a.u0).sub(&a.u1.mul(&a.u1)),
+            .u1 = a.u0.mul(&a.u1).double(),
+        };
+        try std.testing.expect(a.square().equal(&ref_sqr));
+    }
+
+    // 3. Fp12Mont.squareCyclotomicTimes (Karabina compressed path + degenerate k2==0 fallback)
+    const counts = [_]usize{ 1, 4, 5, 6, 7, 8, 10, 12 };
+    for (counts) |cnt| {
+        var one_elem = Fp12Mont.ONE;
+        one_elem.squareCyclotomicTimes(cnt);
+        try std.testing.expect(one_elem.equal(&Fp12Mont.ONE));
+    }
+    for (0..8) |idx| {
+        const s1 = Fr.init(@as(u256, idx + 2) * 1337 + 1);
+        const s2 = Fr.init(@as(u256, idx + 3) * 7919 + 5);
+        const p = try G1.GENERATOR.mul(&s1);
+        const q = G2.GENERATOR.mul(&s2);
+        const f = try pairing_mod.millerLoop(&p, &q);
+        const cyc = try pairing_mod.finalExponentiationEasyPart(&f);
+        for (counts) |cnt| {
+            var got = cyc;
+            got.squareCyclotomicTimes(cnt);
+            var ref = cyc;
+            for (0..cnt) |_| ref = ref.square();
+            try std.testing.expect(got.equal(&ref));
+        }
+    }
+
+    // 4. Direct affine bn254Add vs Jacobian G1.add().toAffine() (distinct, double, inverse, infinity)
+    const gen = try G1.GENERATOR.toAffine();
+    const cases = [_]struct { a: u256, b: u256 }{
+        .{ .a = 0, .b = 0 },
+        .{ .a = 0, .b = 1 },
+        .{ .a = 1, .b = 0 },
+        .{ .a = 1, .b = 1 },
+        .{ .a = 7, .b = 7 },
+        .{ .a = 1, .b = FR_MOD - 1 },
+        .{ .a = 19, .b = FR_MOD - 19 },
+        .{ .a = 13, .b = 29 },
+        .{ .a = 1000003, .b = 9999991 },
+    };
+    for (cases) |tc| {
+        const pa = if (tc.a == 0) G1.INFINITY else try (try G1.GENERATOR.mulByInt(tc.a)).toAffine();
+        const pb = if (tc.b == 0) G1.INFINITY else try (try G1.GENERATOR.mulByInt(tc.b)).toAffine();
+        var input: [128]u8 = @splat(0);
+        if (!pa.isInfinity()) {
+            std.mem.writeInt(u256, input[0..32], pa.x.toStandardRepresentation(), .big);
+            std.mem.writeInt(u256, input[32..64], pa.y.toStandardRepresentation(), .big);
+        }
+        if (!pb.isInfinity()) {
+            std.mem.writeInt(u256, input[64..96], pb.x.toStandardRepresentation(), .big);
+            std.mem.writeInt(u256, input[96..128], pb.y.toStandardRepresentation(), .big);
+        }
+        var out: [64]u8 = undefined;
+        try bn254Add(&input, &out);
+
+        const ref = try pa.add(&pb).toAffine();
+        const exp_x: u256 = if (ref.isInfinity()) 0 else ref.x.toStandardRepresentation();
+        const exp_y: u256 = if (ref.isInfinity()) 0 else ref.y.toStandardRepresentation();
+        try std.testing.expectEqual(exp_x, std.mem.readInt(u256, out[0..32], .big));
+        try std.testing.expectEqual(exp_y, std.mem.readInt(u256, out[32..64], .big));
+    }
+    _ = gen;
 }

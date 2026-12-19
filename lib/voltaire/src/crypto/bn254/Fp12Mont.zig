@@ -363,8 +363,59 @@ pub fn powParamT(self: *const Fp12Mont) Fp12Mont {
 }
 
 /// Applies `squareCyclotomic` `count` times in place.
+/// For runs of length >= 5, uses Karabina compressed cyclotomic squaring
+/// (ePrint 2010/542, Theorem 3.1): tracks only `(b, c)` at 2 Fp4 squarings
+/// per step instead of 3 (-33% Fp2 squarings) and recovers `a = (w0.v0, w1.v1)`
+/// once at the end via a single `Fp2Mont.inv`. Falls back to uncompressed
+/// Granger-Scott if `k2 == 0` (e.g., subfield or identity elements).
 pub fn squareCyclotomicTimes(self: *Fp12Mont, count: usize) void {
-    for (0..count) |_| self.* = self.squareCyclotomic();
+    if (count < 5) {
+        for (0..count) |_| self.* = self.squareCyclotomic();
+        return;
+    }
+    var b = Fp4Mont{
+        .y0 = self.w1.v0,
+        .y1 = self.w0.v2,
+    };
+    var c = Fp4Mont{
+        .y0 = self.w0.v1,
+        .y1 = self.w1.v2,
+    };
+    for (0..count) |_| {
+        const b_sq = b.square();
+        const c_sq_y = c.square().mulByY();
+        const next_b = c_sq_y.add(&b.conj()).double().add(&c_sq_y);
+        const next_c = b_sq.sub(&c.conj()).double().add(&b_sq);
+        b = next_b;
+        c = next_c;
+    }
+    const k2 = b.y0;
+    const k3 = b.y1;
+    const k4 = c.y0;
+    const k5 = c.y1;
+    if (k2.equal(&Fp2Mont.ZERO)) {
+        for (0..count) |_| self.* = self.squareCyclotomic();
+        return;
+    }
+    // Karabina Theorem 3.1 (k2 != 0):
+    //   k1 = (k5^2 * xi + 3*k4^2 - 2*k3) / (4*k2)
+    //   k0 = (2*k1^2 + k2*k5 - 3*k3*k4) * xi + 1
+    const k4_sq = k4.square();
+    const three_k4_sq = k4_sq.double().add(&k4_sq);
+    const num = k5.square().mulByXi().add(&three_k4_sq).sub(&k3.double());
+    const den = k2.double().double();
+    const den_inv = den.inv() catch {
+        for (0..count) |_| self.* = self.squareCyclotomic();
+        return;
+    };
+    const k1 = num.mul(&den_inv);
+    const k3_k4 = k3.mul(&k4);
+    const three_k3_k4 = k3_k4.double().add(&k3_k4);
+    const k0 = k1.square().double().add(&k2.mul(&k5)).sub(&three_k3_k4).mulByXi().add(&Fp2Mont.ONE);
+    self.* = .{
+        .w0 = .{ .v0 = k0, .v1 = k4, .v2 = k3 },
+        .w1 = .{ .v0 = k2, .v1 = k1, .v2 = k5 },
+    };
 }
 
 pub fn powParamTAssign(self: *Fp12Mont) void {

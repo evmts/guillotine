@@ -57,6 +57,10 @@ const has_x86_adx = builtin.cpu.arch == .x86_64 and
 const has_x86_adx_sysv = has_x86_adx and
     (builtin.os.tag == .linux or builtin.os.tag == .macos);
 
+const has_arm64_asm = builtin.cpu.arch == .aarch64 and
+    builtin.cpu.arch.endian() == .little and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos);
+
 /// Error set for modular exponentiation operations
 pub const ModExpError = error{
     DivisionByZero,
@@ -440,9 +444,112 @@ fn montMul4X86AdxImpl() callconv(.naked) void {
     asm volatile (mont_mul4_x86_adx_asm);
 }
 
+fn mont4ReduceArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mul x14, " ++ t0 ++ ", x23\n" ++
+        "mul x16, x14, x19\n" ++
+        "umulh x17, x14, x19\n" ++
+        "adds xzr, " ++ t0 ++ ", x16\n" ++
+        "mul x16, x14, x20\n" ++
+        "umulh x1, x14, x20\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "mul x16, x14, x21\n" ++
+        "umulh x15, x14, x21\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "mul x16, x14, x22\n" ++
+        "umulh x13, x14, x22\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", xzr\n" ++
+        "adc x24, x24, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x13\n" ++
+        "adc x24, x24, xzr\n";
+}
+
+fn mont4StepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "ldr x14, [x2, #" ++ b_off ++ "]\n" ++
+        "mul x16, x4, x14\n" ++
+        "umulh x17, x4, x14\n" ++
+        "adds " ++ t0 ++ ", " ++ t0 ++ ", x16\n" ++
+        "mul x16, x5, x14\n" ++
+        "umulh x1, x5, x14\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "mul x16, x6, x14\n" ++
+        "umulh x15, x6, x14\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "mul x16, x7, x14\n" ++
+        "umulh x13, x7, x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adcs " ++ t4 ++ ", x24, xzr\n" ++
+        "adc x24, xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x13\n" ++
+        "adc x24, x24, xzr\n" ++
+        mont4ReduceArm64(t0, t1, t2, t3, t4);
+}
+
+/// Arbitrary odd 4-limb CIOS Montgomery multiplication on AArch64 with pinned modulus & inv.
+/// (x0=out, x1=lhs, x2=rhs, x3=mod, x4=inv)
+const mont_mul4_arm64_asm =
+    \\hint #34
+    \\stp x19, x20, [sp, #-48]!
+    \\stp x21, x22, [sp, #16]
+    \\stp x23, x24, [sp, #32]
+    \\mov x23, x4
+    \\mov x24, xzr
+    \\ldp x19, x20, [x3]
+    \\ldp x21, x22, [x3, #16]
+    \\ldp x4, x5, [x1]
+    \\ldp x6, x7, [x1, #16]
+    \\ldr x14, [x2]
+    \\mul x8, x4, x14
+    \\umulh x9, x4, x14
+    \\mul x16, x5, x14
+    \\umulh x10, x5, x14
+    \\adds x9, x9, x16
+    \\mul x16, x6, x14
+    \\umulh x11, x6, x14
+    \\adcs x10, x10, x16
+    \\mul x16, x7, x14
+    \\umulh x12, x7, x14
+    \\adcs x11, x11, x16
+    \\adc x12, x12, xzr
+++ "\n" ++ mont4ReduceArm64("x8", "x9", "x10", "x11", "x12") ++
+    mont4StepArm64("8", "x9", "x10", "x11", "x12", "x8") ++
+    mont4StepArm64("16", "x10", "x11", "x12", "x8", "x9") ++
+    mont4StepArm64("24", "x11", "x12", "x8", "x9", "x10") ++
+    \\subs x13, x12, x19
+    \\sbcs x14, x8, x20
+    \\sbcs x15, x9, x21
+    \\sbcs x16, x10, x22
+    \\sbcs xzr, x24, xzr
+    \\csel x12, x13, x12, cs
+    \\csel x8, x14, x8, cs
+    \\csel x9, x15, x9, cs
+    \\csel x10, x16, x10, cs
+    \\stp x12, x8, [x0]
+    \\stp x9, x10, [x0, #16]
+    \\ldp x23, x24, [sp, #32]
+    \\ldp x21, x22, [sp, #16]
+    \\ldp x19, x20, [sp], #48
+    \\ret
+;
+
+fn montMul4Arm64Impl() callconv(.naked) void {
+    asm volatile (mont_mul4_arm64_asm);
+}
+
 const MontMul4Fn = *const fn (*[4]u64, *const [4]u64, *const [4]u64, *const [4]u64, u64) callconv(.c) void;
 
 inline fn montMul4(lhs: [4]u64, rhs: [4]u64, modulus: [4]u64, inv: u64) [4]u64 {
+    if (!@inComptime() and comptime has_arm64_asm) {
+        var out: [4]u64 = undefined;
+        @as(MontMul4Fn, @ptrCast(&montMul4Arm64Impl))(&out, &lhs, &rhs, &modulus, inv);
+        return out;
+    }
     if (!@inComptime() and comptime has_x86_adx_sysv) {
         var out: [4]u64 = undefined;
         @as(MontMul4Fn, @ptrCast(&montMul4X86AdxImpl))(&out, &lhs, &rhs, &modulus, inv);
@@ -1103,6 +1210,16 @@ pub fn unaudited_calculateAdjustedExponentLength(exp_len: usize, exp_bytes: []co
 
 /// Public API wrapper for ModExp precompile
 pub const ModExp = struct {
+    /// ⚠️ UNAUDITED - NOT SECURITY AUDITED ⚠️
+    /// Performs modular exponentiation directly into caller-owned `output`
+    /// (`output.len >= modulus.len`), avoiding an intermediate allocation + copy.
+    pub fn modexpInto(allocator: std.mem.Allocator, base: []const u8, exp: []const u8, modulus: []const u8, output: []u8) ModExpError!void {
+        if (modulus.len == 0 or unaudited_isZero(modulus)) {
+            return ModExpError.DivisionByZero;
+        }
+        try unauditedModexp(allocator, base, exp, modulus, output);
+    }
+
     /// ⚠️ UNAUDITED - NOT SECURITY AUDITED ⚠️
     /// Performs modular exponentiation and returns allocated result
     /// WARNING: Custom crypto implementation not audited

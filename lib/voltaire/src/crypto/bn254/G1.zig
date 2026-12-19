@@ -55,7 +55,7 @@ pub fn toAffine(self: *const G1) !G1 {
     // z should not be zero since we checked isInfinity above
     // If inv() fails, return error instead of panicking
     const z_inv = try self.z.inv();
-    const z_inv_sq = z_inv.mul(&z_inv);
+    const z_inv_sq = z_inv.square();
     const z_inv_cubed = z_inv_sq.mul(&z_inv);
 
     return G1{
@@ -69,13 +69,13 @@ pub fn isOnCurve(self: *const G1) bool {
     if (self.isInfinity()) return true;
 
     // BN254 Jacobian equation: Y² = X³ + 3Z⁶
-    const y_squared = self.y.mul(&self.y);
-    const x_cubed = self.x.mul(&self.x).mul(&self.x);
+    const y_squared = self.y.square();
+    const x_cubed = self.x.square().mul(&self.x);
     if (self.z.value == FpMont.ONE.value) {
         return y_squared.equal(&x_cubed.add(&THREE_MONT));
     }
-    const z_squared = self.z.mul(&self.z);
-    const z_sixth = z_squared.mul(&z_squared).mul(&z_squared);
+    const z_squared = self.z.square();
+    const z_sixth = z_squared.square().mul(&z_squared);
     const three_z_sixth = z_sixth.double().add(&z_sixth);
     const rhs = x_cubed.add(&three_z_sixth);
 
@@ -132,14 +132,14 @@ pub fn subAssign(self: *G1, other: *const G1) void {
 pub fn double(self: *const G1) G1 {
     if (self.z.value == 0 or self.y.value == 0) return INFINITY;
 
-    const x_sq = self.x.mul(&self.x);
-    const y_sq = self.y.mul(&self.y);
-    const y_fourth = y_sq.mul(&y_sq);
+    const x_sq = self.x.square();
+    const y_sq = self.y.square();
+    const y_fourth = y_sq.square();
 
     const s = self.x.mul(&y_sq).double().double();
     const m = x_sq.double().add(&x_sq);
 
-    const x_result = m.mul(&m).sub(&s.double());
+    const x_result = m.square().sub(&s.double());
     const eight_y_fourth = y_fourth.double().double().double();
     const y_result = m.mul(&s.sub(&x_result)).sub(&eight_y_fourth);
     const z_result = self.y.mul(&self.z).double();
@@ -155,7 +155,7 @@ pub fn doubleAssign(self: *G1) void {
 fn addXY(self: *const G1, ax: FpMont, ay: FpMont) G1 {
     if (self.z.value == 0) return .{ .x = ax, .y = ay, .z = FpMont.ONE };
 
-    const zz = self.z.mul(&self.z);
+    const zz = self.z.square();
     const x2 = ax.mul(&zz);
     const s2 = ay.mul(&self.z).mul(&zz);
     const h = x2.sub(&self.x);
@@ -164,10 +164,10 @@ fn addXY(self: *const G1, ax: FpMont, ay: FpMont) G1 {
         return if (r.value == 0) self.double() else INFINITY;
     }
 
-    const hh = h.mul(&h);
+    const hh = h.square();
     const hhh = h.mul(&hh);
     const v = self.x.mul(&hh);
-    const nx = r.mul(&r).sub(&hhh).sub(&v.double());
+    const nx = r.square().sub(&hhh).sub(&v.double());
     const ny = r.mul(&v.sub(&nx)).sub(&self.y.mul(&hhh));
     const nz = self.z.mul(&h);
     return .{ .x = nx, .y = ny, .z = nz };
@@ -280,13 +280,13 @@ fn buildOddMultiplesGlobalZ(px: FpMont, py: FpMont, table: *[g1_table_len]Affine
     if (py.value == 0) return null;
     // Standard 3M+4S doubling from affine (px, py, 1) has Z_0 = 2*py;
     // P rescaled to Z_0 is literally (s, eight_y4) with zero extra muls!
-    const x_sq = px.mul(&px);
-    const y_sq = py.mul(&py);
-    const y_fourth = y_sq.mul(&y_sq);
+    const x_sq = px.square();
+    const y_sq = py.square();
+    const y_fourth = y_sq.square();
     const s = px.mul(&y_sq).double().double();
     const eight_y4 = y_fourth.double().double().double();
     const m = x_sq.double().add(&x_sq);
-    const dx = m.mul(&m).sub(&s.double());
+    const dx = m.square().sub(&s.double());
     const dy = m.mul(&s.sub(&dx)).sub(&eight_y4);
     const z0 = py.double();
 
@@ -294,16 +294,16 @@ fn buildOddMultiplesGlobalZ(px: FpMont, py: FpMont, table: *[g1_table_len]Affine
     var acc = G1{ .x = s, .y = eight_y4, .z = FpMont.ONE };
     var zr: [g1_table_len]FpMont = undefined;
     for (1..g1_table_len) |idx| {
-        const zz = acc.z.mul(&acc.z);
+        const zz = acc.z.square();
         const x2 = dx.mul(&zz);
         const s2 = dy.mul(&acc.z).mul(&zz);
         const h = x2.sub(&acc.x);
         if (h.value == 0) return null;
         const r = s2.sub(&acc.y);
-        const hh = h.mul(&h);
+        const hh = h.square();
         const hhh = h.mul(&hh);
         const v = acc.x.mul(&hh);
-        const nx = r.mul(&r).sub(&hhh).sub(&v.double());
+        const nx = r.square().sub(&hhh).sub(&v.double());
         const ny = r.mul(&v.sub(&nx)).sub(&acc.y.mul(&hhh));
         acc = .{ .x = nx, .y = ny, .z = acc.z.mul(&h) };
         table[idx] = .{ .x = nx, .y = ny };
@@ -315,7 +315,7 @@ fn buildOddMultiplesGlobalZ(px: FpMont, py: FpMont, table: *[g1_table_len]Affine
     while (idx > 0) {
         idx -= 1;
         zs = zs.mul(&zr[idx + 1]);
-        const zs2 = zs.mul(&zs);
+        const zs2 = zs.square();
         const zs3 = zs2.mul(&zs);
         table[idx] = .{ .x = table[idx].x.mul(&zs2), .y = table[idx].y.mul(&zs3) };
     }

@@ -12,15 +12,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:808 (mulBody)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:1154 (mulBody)
 ;;   | inline fn mulBody(self: *const FpMont, other: *const FpMont) FpMont {
 ;;   |     if (!@inComptime()) {
 ;;   |         if (comptime use_arm64_asm) {
-;;   |             const a = toLimbs(self.value);
-;;   |             const b = toLimbs(other.value);
 ;;   |             var out: Limbs = undefined;
-;;   |             fpMontMulArm64(&out, &a, &b);
-;;   |             return FpMont{ .value = fromLimbs(out) };
+;;   |             fpMontMulArm64(&out, @ptrCast(&self.value), @ptrCast(&other.value));
+;;   |             return FpMont{ .value = @bitCast(out) };
 ;;   |         }
 ;;   |         if (comptime use_x86_adx_asm) {
 ;;   |             var out: Limbs = undefined;
@@ -70,15 +68,14 @@
 ;;   |         .value = if (reduced[1] == 0) reduced[0] else c,
 ;;   |     };
 ;;   | }
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:919 (redcWideBody)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:1263 (redcWideBody)
 ;;   | inline fn redcWideBody(wide: u512) u256 {
 ;;   |     if (!@inComptime()) {
 ;;   |         if (comptime use_arm64_asm) {
-;;   |             var limbs8: [8]u64 = undefined;
-;;   |             inline for (0..8) |i| limbs8[i] = @truncate(wide >> (64 * i));
+;;   |             const limbs8: [8]u64 = @bitCast(wide);
 ;;   |             var out: Limbs = undefined;
 ;;   |             fpMontRedcWideArm64(&out, &limbs8);
-;;   |             return fromLimbs(out);
+;;   |             return @bitCast(out);
 ;;   |         }
 ;;   |         if (comptime use_x86_adx_asm) {
 ;;   |             const limbs8: [8]u64 = @bitCast(wide);

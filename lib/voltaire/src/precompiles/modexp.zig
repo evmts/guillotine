@@ -24,16 +24,38 @@ fn readPaddedU256(input: []const u8, start: usize) u256 {
     return std.mem.readInt(u256, &word, .big);
 }
 
-fn readPaddedSegment(allocator: std.mem.Allocator, input: []const u8, start: usize, len: usize) ![]u8 {
-    const segment = try allocator.alloc(u8, len);
-    @memset(segment, 0);
+const PaddedSegment = struct {
+    slice: []const u8,
+    owned: ?[]u8 = null,
 
-    if (start < input.len) {
-        const copy_len = @min(len, input.len - start);
-        @memcpy(segment[0..copy_len], input[start .. start + copy_len]);
+    fn deinit(self: PaddedSegment, allocator: std.mem.Allocator) void {
+        if (self.owned) |buf| allocator.free(buf);
     }
+};
 
-    return segment;
+fn readPaddedSegmentView(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    start: usize,
+    len: usize,
+    stack_buf: *[MAX_INPUT_LENGTH_OSAKA]u8,
+) !PaddedSegment {
+    if (len == 0) return .{ .slice = &.{}, .owned = null };
+    if (start <= input.len and len <= input.len - start) {
+        return .{ .slice = input[start .. start + len], .owned = null };
+    }
+    if (len <= stack_buf.len) {
+        const dest = stack_buf[0..len];
+        const copy_len = if (start < input.len) @min(len, input.len - start) else 0;
+        if (copy_len != 0) @memcpy(dest[0..copy_len], input[start .. start + copy_len]);
+        @memset(dest[copy_len..], 0);
+        return .{ .slice = dest, .owned = null };
+    }
+    const segment = try allocator.alloc(u8, len);
+    const copy_len = if (start < input.len) @min(len, input.len - start) else 0;
+    if (copy_len != 0) @memcpy(segment[0..copy_len], input[start .. start + copy_len]);
+    @memset(segment[copy_len..], 0);
+    return .{ .slice = segment, .owned = segment };
 }
 
 fn isZero(bytes: []const u8) bool {
@@ -121,10 +143,11 @@ pub fn execute(
         };
     }
 
-    const modulus = try readPaddedSegment(allocator, input, mod_start, mod_len_usize);
-    defer allocator.free(modulus);
+    var mod_stack: [MAX_INPUT_LENGTH_OSAKA]u8 = undefined;
+    const modulus_seg = try readPaddedSegmentView(allocator, input, mod_start, mod_len_usize, &mod_stack);
+    defer modulus_seg.deinit(allocator);
 
-    if (isZero(modulus)) {
+    if (isZero(modulus_seg.slice)) {
         const output = try allocator.alloc(u8, mod_len_usize);
         @memset(output, 0);
         return PrecompileResult{
@@ -134,13 +157,18 @@ pub fn execute(
     }
 
     // Extract base and exponent only after zero-output cases have returned.
-    const base = try readPaddedSegment(allocator, input, base_start, base_len_usize);
-    defer allocator.free(base);
-    const exponent = try readPaddedSegment(allocator, input, exp_start, exp_len_usize);
-    defer allocator.free(exponent);
+    var base_stack: [MAX_INPUT_LENGTH_OSAKA]u8 = undefined;
+    const base_seg = try readPaddedSegmentView(allocator, input, base_start, base_len_usize, &base_stack);
+    defer base_seg.deinit(allocator);
+    var exp_stack: [MAX_INPUT_LENGTH_OSAKA]u8 = undefined;
+    const exp_seg = try readPaddedSegmentView(allocator, input, exp_start, exp_len_usize, &exp_stack);
+    defer exp_seg.deinit(allocator);
 
-    // Perform modular exponentiation
-    const result = ModExp.modexp(allocator, base, exponent, modulus) catch |err| switch (err) {
+    const output = try allocator.alloc(u8, mod_len_usize);
+    errdefer allocator.free(output);
+
+    // Perform modular exponentiation directly into output (zero intermediate copy).
+    ModExp.modexpInto(allocator, base_seg.slice, exp_seg.slice, modulus_seg.slice, output) catch |err| switch (err) {
         error.DivisionByZero => return error.InvalidInput,
         error.InvalidInput => return error.InvalidInput,
         error.InvalidBase => return error.InvalidInput,
@@ -151,18 +179,6 @@ pub fn execute(
         error.NoSpaceLeft => return error.OutOfMemory,
         error.UnsupportedPrecompile => return error.UnsupportedPrecompile,
     };
-    defer allocator.free(result);
-
-    // Pad output to mod_len
-    const output = try allocator.alloc(u8, mod_len_usize);
-    @memset(output, 0);
-
-    if (result.len <= mod_len_usize) {
-        const offset = mod_len_usize - result.len;
-        @memcpy(output[offset..], result);
-    } else {
-        @memcpy(output, result[result.len - mod_len_usize ..]);
-    }
 
     return PrecompileResult{
         .output = output,

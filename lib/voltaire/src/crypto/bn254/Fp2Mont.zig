@@ -101,6 +101,20 @@ noinline fn mulSmall(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
 }
 
 inline fn mulBody(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and comptime FpMont.use_arm64_fp2_asm) {
+        var out: [2][4]u64 = undefined;
+        FpMont.fp2MulArm64(
+            &out,
+            @ptrCast(&self.u0.value),
+            @ptrCast(&self.u1.value),
+            @ptrCast(&other.u0.value),
+            @ptrCast(&other.u1.value),
+        );
+        return Fp2Mont{
+            .u0 = .{ .value = @bitCast(out[0]) },
+            .u1 = .{ .value = @bitCast(out[1]) },
+        };
+    }
     if (!@inComptime() and comptime FpMont.use_x86_adx_asm) {
         var out: [2][4]u64 = undefined;
         FpMont.fp2MulX86Adx(
@@ -205,6 +219,18 @@ noinline fn squareSmall(self: *const Fp2Mont) Fp2Mont {
 }
 
 inline fn squareBody(self: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and comptime FpMont.use_arm64_fp2_asm) {
+        var out: [2][4]u64 = undefined;
+        FpMont.fp2SqrArm64(
+            &out,
+            @ptrCast(&self.u0.value),
+            @ptrCast(&self.u1.value),
+        );
+        return Fp2Mont{
+            .u0 = .{ .value = @bitCast(out[0]) },
+            .u1 = .{ .value = @bitCast(out[1]) },
+        };
+    }
     if (!@inComptime() and comptime FpMont.use_x86_adx_asm) {
         var out: [2][4]u64 = undefined;
         FpMont.fp2SqrX86Adx(
@@ -249,8 +275,8 @@ pub fn powAssign(self: *Fp2Mont, exponent: u256) void {
 /// Norm: N(a0 + a1*u) = a0² + a1² (since u² = -1, norm becomes a0² - (a1*u)² = a0² + a1²)
 pub fn norm(self: *const Fp2Mont) FpMont {
     // a = a0 + a1*u
-    const a0_squared = self.u0.mul(&self.u0);
-    const a1_squared = self.u1.mul(&self.u1);
+    const a0_squared = self.u0.square();
+    const a1_squared = self.u1.square();
     return a0_squared.add(&a1_squared); // a0² + a1²
 }
 

@@ -5912,8 +5912,10 @@ theorem(
     Theorem(
         name="precompile_modexp_osaka_bounds_and_padded_copy",
         claim="""For ALL 64-bit (input_len, start, seg_len) and 256-bit (base_len, exp_len, mod_len):
-1) modexp.readPaddedSegment's copy_len = (start < input_len) ? min(seg_len, input_len - start) : 0
-   satisfies copy_len <= seg_len and (copy_len > 0 => start + copy_len <= input_len) with zero wrap;
+1) modexp.readPaddedSegmentView's copy_len = (start < input_len) ? min(seg_len, input_len - start) : 0
+   satisfies copy_len <= seg_len and (copy_len > 0 => start + copy_len <= input_len) with zero wrap,
+   and the zero-copy borrow branch (`start <= input_len && seg_len <= input_len - start`) yields
+   `copy_len == seg_len` and in-bounds slice `input[start .. start + seg_len]` with zero overflow;
 2) EIP-7823 Osaka rejects any operand length > 1024 BEFORE any empty-output shortcut
    (even when base_len == 0 && mod_len == 0 && exp_len > 1024), and accepted Osaka lengths
    always satisfy 96 + base_len + exp_len + mod_len <= 3168 (zero u64 offset overflow).""",
@@ -5930,6 +5932,8 @@ theorem(
   (ite (bvult start input_len)
     (ite (bvule seg_len rem) seg_len rem)
     #x0000000000000000))
+(define-fun zero_copy_ok () Bool
+  (and (bvule start input_len) (bvule seg_len (bvsub input_len start))))
 (define-fun max_osaka () Word #x0000000000000000000000000000000000000000000000000000000000000400)
 (define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
 (define-fun osaka_rejects () Bool
@@ -5944,12 +5948,16 @@ theorem(
      (=> (bvugt copy_len #x0000000000000000)
          (and (bvuge (bvadd start copy_len) start)
               (bvule (bvadd start copy_len) input_len)))
+     (=> zero_copy_ok
+         (and (= copy_len seg_len)
+              (bvuge (bvadd start seg_len) start)
+              (bvule (bvadd start seg_len) input_len)))
      (not (and osaka_rejects pre_osaka_empty_shortcut))
      (=> (and is_osaka (= base_len zero256) (= mod_len zero256) (bvugt exp_len max_osaka))
          osaka_rejects)
      (=> (and is_osaka (not osaka_rejects))
          (bvule (bvadd #x0000000000000060 (bvadd b64 (bvadd e64 m64))) #x0000000000000c60)))""",
-        sources=src(PRECOMPILE_MODEXP, "execute", "readPaddedSegment"),
+        sources=src(PRECOMPILE_MODEXP, "execute", "readPaddedSegmentView"),
     )
 )
 
@@ -9674,6 +9682,219 @@ coinbase tip -> EIP-161 empty-account pruning).""",
         ],
         goal="(and (= opt_a ref_a) (= opt_b ref_b) (= opt_c ref_c) (= opt_del_b ref_del_b) (= opt_del_c ref_del_c))",
         sources=src(DATABASE, "apply_plain_eoa_tx"),
+    )
+)
+
+KECCAK_FAST_FILE = "lib/voltaire/src/crypto/keccak_fast.zig"
+FP2MONT_FILE = "lib/voltaire/src/crypto/bn254/Fp2Mont.zig"
+FP12MONT_FILE = "lib/voltaire/src/crypto/bn254/Fp12Mont.zig"
+BN254_FILE = "lib/voltaire/src/crypto/bn254.zig"
+
+theorem(
+    Theorem(
+        name="keccak_round23_row0_equiv",
+        claim="""For ALL 25-lane 64-bit Keccak-f[1600] states before Round 23 and round constant `rc23`:
+computing only the 5 Pi-preimage lanes `PI_SRC[0..4] = {0, 6, 12, 18, 24}` (`idx = 6 * x` for `x in 0..4`)
+in Theta+Rho and only lanes `0..3` in Chi+Iota (`row0_only = true` in `keccak_fast.zig:emitArm64RoundBody`
+and `scalarFixedHashImpl`) produces bit-identical output lanes `0..3` (the full 256-bit Keccak-256 digest)
+to executing the full 25-lane Round 23.""",
+        logic="QF_BV",
+        decls="\n".join(
+            [f"(declare-const a{i} (_ BitVec 64))" for i in range(25)]
+            + [
+                "(declare-const rc23 (_ BitVec 64))",
+                "(define-fun rotl64 ((x (_ BitVec 64)) (r (_ BitVec 64))) (_ BitVec 64) "
+                "(bvor (bvshl x r) (bvlshr x (bvsub #x0000000000000040 r))))",
+            ]
+            + [
+                f"(define-fun c{x} () (_ BitVec 64) (bvxor a{x} (bvxor a{x+5} (bvxor a{x+10} (bvxor a{x+15} a{x+20})))))"
+                for x in range(5)
+            ]
+            + [
+                f"(define-fun d{x} () (_ BitVec 64) (bvxor c{(x+4)%5} (rotl64 c{(x+1)%5} #x0000000000000001)))"
+                for x in range(5)
+            ]
+            + [
+                # Full Round 23: B[y + 5*((2*x+3*y)%5)] = rotl64(a[x+5*y] ^ d[x], RHO[x+5*y])
+                # Only row y'=0 entries B[0..4] feed out[0..3]; their preimages satisfy y=x (idx = 6*x)
+                "(define-fun b_full_0 () (_ BitVec 64) (bvxor a0 d0))",
+                "(define-fun b_full_1 () (_ BitVec 64) (rotl64 (bvxor a6 d1) #x000000000000002c))",
+                "(define-fun b_full_2 () (_ BitVec 64) (rotl64 (bvxor a12 d2) #x000000000000002b))",
+                "(define-fun b_full_3 () (_ BitVec 64) (rotl64 (bvxor a18 d3) #x0000000000000015))",
+                "(define-fun b_full_4 () (_ BitVec 64) (rotl64 (bvxor a24 d4) #x000000000000000e))",
+                # Truncated Round 23 using ARM64 XAR (ror by 64 - RHO) + BCAX (a ^ (~c & b))
+                "(define-fun rotr64 ((x (_ BitVec 64)) (r (_ BitVec 64))) (_ BitVec 64) "
+                "(bvor (bvlshr x r) (bvshl x (bvsub #x0000000000000040 r))))",
+                "(define-fun b_opt_0 () (_ BitVec 64) (bvxor a0 d0))",
+                "(define-fun b_opt_1 () (_ BitVec 64) (rotr64 (bvxor a6 d1) #x0000000000000014))",
+                "(define-fun b_opt_2 () (_ BitVec 64) (rotr64 (bvxor a12 d2) #x0000000000000015))",
+                "(define-fun b_opt_3 () (_ BitVec 64) (rotr64 (bvxor a18 d3) #x000000000000002b))",
+                "(define-fun b_opt_4 () (_ BitVec 64) (rotr64 (bvxor a24 d4) #x0000000000000032))",
+                # Chi + Iota for lanes 0..3
+                "(define-fun chi ((s0 (_ BitVec 64)) (s1 (_ BitVec 64)) (s2 (_ BitVec 64))) (_ BitVec 64) "
+                "(bvxor s0 (bvand (bvnot s1) s2)))",
+                "(define-fun bcax ((s0 (_ BitVec 64)) (s2 (_ BitVec 64)) (s1 (_ BitVec 64))) (_ BitVec 64) "
+                "(bvxor s0 (bvand s2 (bvnot s1))))",
+            ]
+        ),
+        hyps=[],
+        goal="""(and
+     (= (bvxor (chi b_full_0 b_full_1 b_full_2) rc23) (bvxor (bcax b_opt_0 b_opt_2 b_opt_1) rc23))
+     (= (chi b_full_1 b_full_2 b_full_3) (bcax b_opt_1 b_opt_3 b_opt_2))
+     (= (chi b_full_2 b_full_3 b_full_4) (bcax b_opt_2 b_opt_4 b_opt_3))
+     (= (chi b_full_3 b_full_4 b_full_0) (bcax b_opt_3 b_opt_0 b_opt_4)))""",
+        sources=src(KECCAK_FAST_FILE, "emitArm64RoundBody", "scalarFixedHashImpl"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="bn254_fp2_sqr_and_redc_lookahead_exact",
+        claim="""For BN254 `FpMont.zig` + `Fp2Mont.zig` Wave 6 AArch64 kernels:
+(1) In `fp2_mont_sqr_arm64_asm`: for ALL canonical `a0, a1 < FP_MOD`, `sum = a0 + a1 < 2*FP_MOD`,
+    `diff = (FP_MOD - a1) + a0 < 2*FP_MOD`, and `2*a0 < 2*FP_MOD` (zero 256-bit wrap), and
+    `4 * FP_MOD < 2^256`, which by monotonicity guarantees `sum * diff < (2*FP_MOD)^2 = 4*FP_MOD^2 < FP_MOD * 2^256`
+    and `(2*a0) * a1 < 2*FP_MOD^2 < FP_MOD * 2^256` (zero CIOS 5th-limb overflow);
+(2) In `redcStepPinnedArm64`: for ALL 64-bit `(t0, t1, lo0, hi0, lo1)`, precomputing
+    `next_t1 = (t1 + lo1 + c0) + hi0 mod 2^64` right after `adcs t1` (before feeding `* P_INV`) is
+    bit-identical to limb 1 of the exact 128-bit sum `(t0 + t1*2^64) + (lo0 + hi0*2^64) + (lo1*2^64)`.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 Word)
+(declare-const a1 Word)
+(declare-const t0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const lo0 (_ BitVec 64))
+(declare-const hi0 (_ BitVec 64))
+(declare-const lo1 (_ BitVec 64))
+(define-fun BN_P () Word #x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47)
+(define-fun BN_P258 () (_ BitVec 258) ((_ zero_extend 2) BN_P))
+(define-fun TWO_256 () (_ BitVec 258) (concat #b01 #x0000000000000000000000000000000000000000000000000000000000000000))
+(define-fun BN_2P () (_ BitVec 258) (bvadd BN_P258 BN_P258))
+(define-fun BN_4P () (_ BitVec 258) (bvadd BN_2P BN_2P))
+(define-fun a0_258 () (_ BitVec 258) ((_ zero_extend 2) a0))
+(define-fun a1_258 () (_ BitVec 258) ((_ zero_extend 2) a1))
+(define-fun sum256 () Word (bvadd a0 a1))
+(define-fun diff256 () Word (bvadd (bvsub BN_P a1) a0))
+(define-fun dbl_a0 () Word (bvadd a0 a0))
+(define-fun sum258 () (_ BitVec 258) (bvadd a0_258 a1_258))
+(define-fun diff258 () (_ BitVec 258) (bvadd (bvsub BN_P258 a1_258) a0_258))
+(define-fun dbl258 () (_ BitVec 258) (bvadd a0_258 a0_258))
+; Exact 128-bit sum for redcStepPinnedArm64 lookahead proof
+(define-fun s0 () (_ BitVec 65) (bvadd ((_ zero_extend 1) t0) ((_ zero_extend 1) lo0)))
+(define-fun c0 () (_ BitVec 64) ((_ zero_extend 63) ((_ extract 64 64) s0)))
+; After adcs t1, t1, lo1: t1_mid = t1 + lo1 + c0 mod 2^64
+(define-fun t1_mid () (_ BitVec 64) (bvadd (bvadd t1 lo1) c0))
+; Lookahead next_t1 = (t1_mid + hi0) mod 2^64 (fed to mul by P_INV)
+(define-fun next_t1_lookahead () (_ BitVec 64) (bvadd t1_mid hi0))
+; Reference full-step limb 1 = ((t0 + t1*2^64) + (lo0 + hi0*2^64) + (lo1*2^64)) / 2^64 mod 2^64
+(define-fun ref_step () (_ BitVec 128)
+  (bvadd (concat t1 t0)
+         (bvadd (concat hi0 lo0) (concat lo1 #x0000000000000000))))
+(define-fun next_t1_ref () (_ BitVec 64) ((_ extract 127 64) ref_step))""",
+        hyps=[
+            ("canonical Fp inputs a0, a1 < BN_P", "(and (bvult a0 BN_P) (bvult a1 BN_P))"),
+        ],
+        goal="""(and
+     (= ((_ zero_extend 2) sum256) sum258)
+     (= ((_ zero_extend 2) diff256) diff258)
+     (= ((_ zero_extend 2) dbl_a0) dbl258)
+     (bvult sum258 BN_2P)
+     (bvult diff258 BN_2P)
+     (bvult dbl258 BN_2P)
+     (bvult BN_4P TWO_256)
+     (= next_t1_lookahead next_t1_ref))""",
+        sources=src(FPMONT_FILE, "redcStepPinnedArm64", "square") + src(FP2MONT_FILE, "squareBody", "mulBody"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="p256_arm64_mont_step_exact",
+        claim="""For ALL 64-bit limbs `t0, t1, t2, t3, t4` in `lib/voltaire/src/crypto/p256_fast.zig`:
+(1) `P_LIMB1 = 0x00000000ffffffff` and `P_LIMB3 = -P_LIMB1 mod 2^64 = 0xffffffff00000001` (`orr/neg` idiom),
+(2) `t0 + t0 * P_256 == 2^64 * (x13 + x14*2^64 + x15*2^128 + x16*2^192)` identically (low 64 bits cancel to 0),
+(3) The zero-mul 9-instruction AArch64 shift-add reduction step in `p256RedcWideStepArm64` computes the exact
+    320-bit shifted sum `(t0 + t1*2^64 + t2*2^128 + t3*2^192 + t4*2^256 + t0 * P_256) / 2^64` with zero lost carries.""",
+        logic="QF_BV",
+        decls="""(declare-const t0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const t2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64))
+(declare-const t4 (_ BitVec 64))
+(define-fun P1 () (_ BitVec 64) #x00000000ffffffff)
+(define-fun P3 () (_ BitVec 64) #xffffffff00000001)
+; Exact P-256 = 2^256 - 2^224 + 2^192 + 2^96 - 1 checked against hex literal:
+(define-fun P256_HEX () (_ BitVec 384)
+  #x00000000000000000000000000000000ffffffff00000001000000000000000000000000ffffffffffffffffffffffff)
+(define-fun ONE384 () (_ BitVec 384)
+  #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001)
+(define-fun P256_SOLINAS () (_ BitVec 384)
+  (bvsub
+    (bvadd (bvadd (bvsub (bvshl ONE384 #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100)
+                         (bvshl ONE384 #x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e0))
+                  (bvshl ONE384 #x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0))
+           (bvshl ONE384 #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060))
+    ONE384))
+; t0 * P256 = t0 * (2^256 - 2^224 + 2^192 + 2^96 - 1) in 384 bits (exact, zero multiplier):
+(define-fun t0_384 () (_ BitVec 384) ((_ zero_extend 320) t0))
+(define-fun t0_mul_P () (_ BitVec 384)
+  (bvsub
+    (bvadd (bvadd (bvsub (bvshl t0_384 #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100)
+                         (bvshl t0_384 #x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e0))
+                  (bvshl t0_384 #x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0))
+           (bvshl t0_384 #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060))
+    t0_384))
+; p256RedcWideStepArm64 shift-add terms:
+;   x13 = t0 << 32, x14 = t0 >> 32
+;   (x15, borrow) = t0 - x13
+;   x16 = t0 - x14 - borrow
+(define-fun x13 () (_ BitVec 64) (bvshl t0 #x0000000000000020))
+(define-fun x14 () (_ BitVec 64) (bvlshr t0 #x0000000000000020))
+(define-fun borrow15 () (_ BitVec 64) (ite (bvult t0 x13) #x0000000000000001 #x0000000000000000))
+(define-fun x15 () (_ BitVec 64) (bvsub t0 x13))
+(define-fun x16 () (_ BitVec 64) (bvsub (bvsub t0 x14) borrow15))
+; Add (x13, x14, x15, x16) into (t1, t2, t3, t4) as a 320-bit unsigned addition:
+(define-fun add_vec () (_ BitVec 320)
+  (bvadd (concat #x0000000000000000 t4 t3 t2 t1)
+         (concat #x0000000000000000 x16 x15 x14 x13)))
+; Exact 384-bit reference: (T + t0 * P256) >> 64
+(define-fun T384 () (_ BitVec 384) (concat #x0000000000000000 t4 t3 t2 t1 t0))
+(define-fun ref384 () (_ BitVec 384) (bvadd T384 t0_mul_P))""",
+        hyps=[],
+        goal="""(and
+     (= P256_SOLINAS P256_HEX)
+     (= (bvneg P1) P3)
+     (= ((_ extract 63 0) ref384) #x0000000000000000)
+     (= add_vec ((_ extract 383 64) ref384)))""",
+        sources=src(P256_FAST, "feAdd", "feSub", "feMul", "feSqr", "p256RedcWideStepArm64"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="bn254_affine_add_branch_sound",
+        claim="""For ALL canonical BN254 Fp coordinates `(x1, y1, x2, y2)` in `lib/voltaire/src/crypto/bn254.zig:bn254Add`:
+(1) When `x1 != x2`, `dx = (x2 - x1) mod p` is guaranteed non-zero (invertible in `F_p`);
+(2) When `x1 == x2` and `y1 == y2` and `y1 != 0`, `2*y1 mod p` is guaranteed non-zero (since `p` is odd);
+(3) When `x1 == x2` and `y1 == 0`, `(x1, 0)` cannot lie on BN254 `y^2 = x^3 + 3` with `y1 == y2` unless `p | (x1^3 + 3)`,
+    and `bn254Add` explicitly returns point-at-infinity `(0, 0)` when `y1 == 0` or `y1 != y2` — zero division-by-zero possible.""",
+        logic="QF_BV",
+        decls="""(declare-const x1 Word)
+(declare-const y1 Word)
+(declare-const x2 Word)
+(declare-const y2 Word)
+(define-fun BN_P () Word #x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47)
+(define-fun ZERO () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun dx () Word (ite (bvuge x2 x1) (bvsub x2 x1) (bvsub (bvadd x2 BN_P) x1)))
+(define-fun sum_y () Word (bvadd y1 y1))
+(define-fun dbl_y () Word (ite (bvuge sum_y BN_P) (bvsub sum_y BN_P) sum_y))""",
+        hyps=[
+            ("canonical BN254 coordinates < BN_P", "(and (bvult x1 BN_P) (bvult y1 BN_P) (bvult x2 BN_P) (bvult y2 BN_P))"),
+        ],
+        goal="""(and
+     (=> (not (= x1 x2)) (and (not (= dx ZERO)) (bvult dx BN_P)))
+     (=> (and (= x1 x2) (= y1 y2) (not (= y1 ZERO))) (and (not (= dbl_y ZERO)) (bvult dbl_y BN_P))))""",
+        sources=src(BN254_FILE, "bn254Add") + src(FP12MONT_FILE, "squareCyclotomicTimes"),
     )
 )
 

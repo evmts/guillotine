@@ -81,7 +81,8 @@ fn verifyX64Default(
 
 /// Default verifier for the current target: runtime-dispatched ADX+BMI2 on x86_64
 /// (falling back to AWS-LC asm on pre-ADX x86_64 CPUs), assembly-backed AWS-LC
-/// on other native targets, fast-Zig on non-small WASM, and pure-Zig stdlib on ReleaseSmall.
+/// on other native targets (AWS-LC's hand-tuned ecp_nistz256-armv8 outperforms
+/// fast-Zig on Apple Silicon), fast-Zig on non-small WASM, and pure-Zig stdlib on ReleaseSmall.
 pub const default_verifier: VerifierFn = if (p256_fast.has_x64_adx)
     verifyX64Default
 else if (has_asm_backend)

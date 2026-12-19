@@ -11,9 +11,9 @@ pub const use_x86_adx_asm = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHasAll(builtin.cpu.features, .{ .adx, .bmi2 });
 
 comptime {
-    if (use_x86_adx_asm) {
+    if (use_x86_adx_asm or use_arm64_asm) {
         if (@sizeOf(u256) != 32 or @alignOf(u256) < @alignOf([4]u64) or builtin.cpu.arch.endian() != .little) {
-            @compileError("x86 ADX BN254 kernels require 32-byte little-endian u256 aligned to >= 8 bytes");
+            @compileError("BN254 asm kernels require 32-byte little-endian u256 aligned to >= 8 bytes");
         }
     }
 }
@@ -49,7 +49,8 @@ pub fn init(value: u256) FpMont {
 /// this never reduces and returns `error.InvalidFieldElement` for `value >= p`.
 pub fn initCanonical(value: u256) error{InvalidFieldElement}!FpMont {
     if (value >= curve_parameters.FP_MOD) return error.InvalidFieldElement;
-    return FpMont.init(value);
+    if (value == 0) return ZERO;
+    return (FpMont{ .value = value }).mul(&FpMont{ .value = curve_parameters.MONTGOMERY_R2_MOD_P });
 }
 
 pub fn toStandardRepresentation(self: *const FpMont) u256 {
@@ -60,6 +61,9 @@ pub fn toStandardRepresentation(self: *const FpMont) u256 {
 /// Reference: https://en.wikipedia.org/wiki/Montgomery_modular_multiplication
 /// This is used to convert from Montgomery to standard representation
 pub fn redc(T: u256) u256 {
+    if (!@inComptime() and comptime (use_arm64_asm or use_x86_adx_asm)) {
+        return redcWide(@as(u512, T));
+    }
     const a = T *% curve_parameters.MONTGOMERY_MINUS_P_INV_MOD_R;
 
     const u = T + (@as(u512, a) * @as(u512, FP_MOD));
@@ -173,24 +177,19 @@ const MONT_CONSTS: [5]u64 = .{
     MINUS_P_INV_MOD_LIMB,
 };
 
-fn ciosReduceArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
-    return "ldr x14, [x3, #32]\n" ++
-        "mul x14, " ++ t0 ++ ", x14\n" ++
-        "ldr x13, [x3]\n" ++
-        "mul x16, x14, x13\n" ++
-        "umulh x17, x14, x13\n" ++
+fn ciosReducePinnedArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "mul x14, " ++ t0 ++ ", x23\n" ++
+        "mul x16, x14, x19\n" ++
+        "umulh x17, x14, x19\n" ++
         "adds xzr, " ++ t0 ++ ", x16\n" ++
-        "ldr x13, [x3, #8]\n" ++
-        "mul x16, x14, x13\n" ++
-        "umulh x1, x14, x13\n" ++
+        "mul x16, x14, x20\n" ++
+        "umulh x1, x14, x20\n" ++
         "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
-        "ldr x13, [x3, #16]\n" ++
-        "mul x16, x14, x13\n" ++
-        "umulh x15, x14, x13\n" ++
+        "mul x16, x14, x21\n" ++
+        "umulh x15, x14, x21\n" ++
         "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
-        "ldr x13, [x3, #24]\n" ++
-        "mul x16, x14, x13\n" ++
-        "umulh x13, x14, x13\n" ++
+        "mul x16, x14, x22\n" ++
+        "umulh x13, x14, x22\n" ++
         "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
         "adc " ++ t4 ++ ", " ++ t4 ++ ", xzr\n" ++
         "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
@@ -199,7 +198,7 @@ fn ciosReduceArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2
         "adc " ++ t4 ++ ", " ++ t4 ++ ", x13\n";
 }
 
-fn ciosStepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+fn ciosStepPinnedArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
     return "ldr x14, [x2, #" ++ b_off ++ "]\n" ++
         "mul x16, x4, x14\n" ++
         "umulh x17, x4, x14\n" ++
@@ -218,13 +217,218 @@ fn ciosStepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t
         "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
         "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
         "adc " ++ t4 ++ ", " ++ t4 ++ ", x13\n" ++
-        ciosReduceArm64(t0, t1, t2, t3, t4);
+        ciosReducePinnedArm64(t0, t1, t2, t3, t4);
+}
+
+fn ciosCorePinnedArm64(comptime off0: []const u8, comptime off1: []const u8) []const u8 {
+    return "ldr x14, [x2]\n" ++
+        "mul x8, x4, x14\n" ++
+        "umulh x9, x4, x14\n" ++
+        "mul x16, x5, x14\n" ++
+        "umulh x10, x5, x14\n" ++
+        "adds x9, x9, x16\n" ++
+        "mul x16, x6, x14\n" ++
+        "umulh x11, x6, x14\n" ++
+        "adcs x10, x10, x16\n" ++
+        "mul x16, x7, x14\n" ++
+        "umulh x12, x7, x14\n" ++
+        "adcs x11, x11, x16\n" ++
+        "adc x12, x12, xzr\n" ++
+        ciosReducePinnedArm64("x8", "x9", "x10", "x11", "x12") ++
+        ciosStepPinnedArm64("8", "x9", "x10", "x11", "x12", "x8") ++
+        ciosStepPinnedArm64("16", "x10", "x11", "x12", "x8", "x9") ++
+        ciosStepPinnedArm64("24", "x11", "x12", "x8", "x9", "x10") ++
+        "subs x13, x12, x19\n" ++
+        "sbcs x14, x8, x20\n" ++
+        "sbcs x15, x9, x21\n" ++
+        "sbcs x16, x10, x22\n" ++
+        "csel x12, x13, x12, cs\n" ++
+        "csel x8, x14, x8, cs\n" ++
+        "csel x9, x15, x9, cs\n" ++
+        "csel x10, x16, x10, cs\n" ++
+        "stp x12, x8, [x0, #" ++ off0 ++ "]\n" ++
+        "stp x9, x10, [x0, #" ++ off1 ++ "]\n";
 }
 
 const fp_mont_mul_arm64_asm =
     \\hint #34
+    \\stp x19, x20, [sp, #-48]!
+    \\stp x21, x22, [sp, #16]
+    \\str x23, [sp, #32]
+    \\ldp x19, x20, [x3]
+    \\ldp x21, x22, [x3, #16]
+    \\ldr x23, [x3, #32]
     \\ldp x4, x5, [x1]
     \\ldp x6, x7, [x1, #16]
+++ "\n" ++ ciosCorePinnedArm64("0", "16") ++
+    \\ldr x23, [sp, #32]
+    \\ldp x21, x22, [sp, #16]
+    \\ldp x19, x20, [sp], #48
+    \\ret
+;
+
+fn redcStepPinnedArm64(
+    comptime m_reg: []const u8,
+    comptime t0: []const u8,
+    comptime t1: []const u8,
+    comptime t2: []const u8,
+    comptime t3: []const u8,
+    comptime t4: []const u8,
+    comptime preload_next_m: bool,
+) []const u8 {
+    // Pipeline `next_m = ((t1 + lo1 + c0) + hi0) * P_INV` into dead `t0` using
+    // non-flag-setting `add` + `mul` right after `adcs t1`, hiding 4 cycles of
+    // flag-serialization latency behind the t2..t4/x3 carry chain!
+    const next_m_code = if (preload_next_m)
+        "add " ++ t0 ++ ", " ++ t1 ++ ", x17\n" ++
+            "mul " ++ t0 ++ ", " ++ t0 ++ ", x2\n"
+    else
+        "";
+    return "mul x14, " ++ m_reg ++ ", x19\n" ++
+        "umulh x17, " ++ m_reg ++ ", x19\n" ++
+        "mul x16, " ++ m_reg ++ ", x20\n" ++
+        "umulh x1, " ++ m_reg ++ ", x20\n" ++
+        "adds xzr, " ++ t0 ++ ", x14\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        next_m_code ++
+        "mul x14, " ++ m_reg ++ ", x21\n" ++
+        "umulh x15, " ++ m_reg ++ ", x21\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x14\n" ++
+        "mul x14, " ++ m_reg ++ ", x22\n" ++
+        "umulh x16, " ++ m_reg ++ ", x22\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x14\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x3\n" ++
+        "adc x3, xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x16\n" ++
+        "adc x3, x3, xzr\n";
+}
+
+fn redcWideCorePinnedArm64(comptime off0: []const u8, comptime off1: []const u8) []const u8 {
+    return "mov x3, xzr\n" ++
+        "mul x12, x4, x2\n" ++
+        redcStepPinnedArm64("x12", "x4", "x5", "x6", "x7", "x8", true) ++
+        redcStepPinnedArm64("x4", "x5", "x6", "x7", "x8", "x9", true) ++
+        redcStepPinnedArm64("x5", "x6", "x7", "x8", "x9", "x10", true) ++
+        redcStepPinnedArm64("x6", "x7", "x8", "x9", "x10", "x11", false) ++
+        "subs x12, x8, x19\n" ++
+        "sbcs x13, x9, x20\n" ++
+        "sbcs x14, x10, x21\n" ++
+        "sbcs x15, x11, x22\n" ++
+        "csel x8, x12, x8, cs\n" ++
+        "csel x9, x13, x9, cs\n" ++
+        "csel x10, x14, x10, cs\n" ++
+        "csel x11, x15, x11, cs\n" ++
+        "stp x8, x9, [x0, #" ++ off0 ++ "]\n" ++
+        "stp x10, x11, [x0, #" ++ off1 ++ "]\n";
+}
+
+const fp_mont_redc_wide_arm64_asm =
+    \\hint #34
+    \\stp x19, x20, [sp, #-32]!
+    \\stp x21, x22, [sp, #16]
+    \\ldp x19, x20, [x2]
+    \\ldp x21, x22, [x2, #16]
+    \\ldr x2, [x2, #32]
+    \\ldp x4, x5, [x1]
+    \\ldp x6, x7, [x1, #16]
+    \\ldp x8, x9, [x1, #32]
+    \\ldp x10, x11, [x1, #48]
+++ "\n" ++ redcWideCorePinnedArm64("0", "16") ++
+    \\ldp x21, x22, [sp, #16]
+    \\ldp x19, x20, [sp], #32
+    \\ret
+;
+
+/// Dedicated 10-mul 4x4 squaring + 16-mul pinned Montgomery reduction in registers (26 muls vs 32).
+const fp_mont_sqr_arm64_asm =
+    \\hint #34
+    \\stp x19, x20, [sp, #-32]!
+    \\stp x21, x22, [sp, #16]
+    \\ldp x19, x20, [x2]
+    \\ldp x21, x22, [x2, #16]
+    \\ldr x2, [x2, #32]
+    \\ldp x12, x13, [x1]
+    \\ldp x14, x15, [x1, #16]
+    // 6 cross products a[i]*a[j] (i < j) -> (x5..x10)
+    \\mul x5, x12, x13
+    \\umulh x6, x12, x13
+    \\mul x16, x12, x14
+    \\umulh x7, x12, x14
+    \\adds x6, x6, x16
+    \\mul x16, x12, x15
+    \\umulh x8, x12, x15
+    \\adcs x7, x7, x16
+    \\adc x8, x8, xzr
+    \\mul x16, x13, x14
+    \\umulh x17, x13, x14
+    \\mul x1, x13, x15
+    \\umulh x9, x13, x15
+    \\adds x7, x7, x16
+    \\adcs x8, x8, x1
+    \\adc x9, x9, xzr
+    \\adds x8, x8, x17
+    \\adc x9, x9, xzr
+    \\mul x16, x14, x15
+    \\umulh x10, x14, x15
+    \\adds x9, x9, x16
+    \\adc x10, x10, xzr
+    // Double cross products << 1 -> (x5..x11)
+    \\lsr x11, x10, #63
+    \\extr x10, x10, x9, #63
+    \\extr x9, x9, x8, #63
+    \\extr x8, x8, x7, #63
+    \\extr x7, x7, x6, #63
+    \\extr x6, x6, x5, #63
+    \\lsl x5, x5, #1
+    // Add diagonal squares a[0]^2..a[3]^2 -> (x4..x11)
+    \\mul x4, x12, x12
+    \\umulh x16, x12, x12
+    \\mul x17, x13, x13
+    \\umulh x1, x13, x13
+    \\adds x5, x5, x16
+    \\adcs x6, x6, x17
+    \\adcs x7, x7, x1
+    \\mul x16, x14, x14
+    \\umulh x17, x14, x14
+    \\mul x1, x15, x15
+    \\umulh x3, x15, x15
+    \\adcs x8, x8, x16
+    \\adcs x9, x9, x17
+    \\adcs x10, x10, x1
+    \\adc x11, x11, x3
+++ "\n" ++ redcWideCorePinnedArm64("0", "16") ++
+    \\ldp x21, x22, [sp, #16]
+    \\ldp x19, x20, [sp], #32
+    \\ret
+;
+
+fn mulWideStepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "ldr x14, [x2, #" ++ b_off ++ "]\n" ++
+        "mul x16, x4, x14\n" ++
+        "umulh x17, x4, x14\n" ++
+        "adds " ++ t0 ++ ", " ++ t0 ++ ", x16\n" ++
+        "str " ++ t0 ++ ", [x0, #" ++ b_off ++ "]\n" ++
+        "mul x16, x5, x14\n" ++
+        "umulh x1, x5, x14\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "mul x16, x6, x14\n" ++
+        "umulh x15, x6, x14\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "mul x16, x7, x14\n" ++
+        "umulh x13, x7, x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adc " ++ t4 ++ ", xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adc " ++ t4 ++ ", " ++ t4 ++ ", x13\n";
+}
+
+/// Computes `x4..x7 * [x2]`: stores low 4 limbs to `[x0, #0..24]`, leaves high 4 limbs in `(x12, x8, x9, x10)`.
+const mul_wide_core_arm64 =
     \\ldr x14, [x2]
     \\mul x8, x4, x14
     \\umulh x9, x4, x14
@@ -238,76 +442,191 @@ const fp_mont_mul_arm64_asm =
     \\umulh x12, x7, x14
     \\adcs x11, x11, x16
     \\adc x12, x12, xzr
-++ "\n" ++ ciosReduceArm64("x8", "x9", "x10", "x11", "x12") ++
-    ciosStepArm64("8", "x9", "x10", "x11", "x12", "x8") ++
-    ciosStepArm64("16", "x10", "x11", "x12", "x8", "x9") ++
-    ciosStepArm64("24", "x11", "x12", "x8", "x9", "x10") ++
-    \\ldp x4, x5, [x3]
-    \\ldp x6, x7, [x3, #16]
-    \\subs x13, x12, x4
-    \\sbcs x14, x8, x5
-    \\sbcs x15, x9, x6
-    \\sbcs x16, x10, x7
-    \\csel x12, x13, x12, cs
-    \\csel x8, x14, x8, cs
-    \\csel x9, x15, x9, cs
-    \\csel x10, x16, x10, cs
-    \\stp x12, x8, [x0]
-    \\stp x9, x10, [x0, #16]
+    \\str x8, [x0]
+++ "\n" ++
+    mulWideStepArm64("8", "x9", "x10", "x11", "x12", "x8") ++
+    mulWideStepArm64("16", "x10", "x11", "x12", "x8", "x9") ++
+    mulWideStepArm64("24", "x11", "x12", "x8", "x9", "x10");
+
+/// Fused AArch64 Fp2 Karatsuba multiplication with lazy reduction and pinned constants:
+/// (x0=out, x1=a0, x2=a1, x3=b0, x4=b1, x5=consts)
+const fp2_mont_mul_arm64_asm =
+    \\hint #34
+    \\sub sp, sp, #288
+    \\stp x19, x20, [sp, #192]
+    \\stp x21, x22, [sp, #208]
+    \\stp x23, x24, [sp, #224]
+    \\stp x25, x26, [sp, #240]
+    \\stp x27, x28, [sp, #256]
+    \\mov x24, x0
+    \\mov x25, x1
+    \\mov x26, x2
+    \\mov x27, x3
+    \\mov x28, x4
+    \\ldp x19, x20, [x5]
+    \\ldp x21, x22, [x5, #16]
+    \\ldr x23, [x5, #32]
+    // v0 = a0 * b0 -> [sp, #0..56]
+    \\ldp x4, x5, [x25]
+    \\ldp x6, x7, [x25, #16]
+    \\mov x2, x27
+    \\mov x0, sp
+++ "\n" ++ mul_wide_core_arm64 ++
+    \\stp x12, x8, [x0, #32]
+    \\stp x9, x10, [x0, #48]
+    // v1 = a1 * b1 -> [sp, #64..120]
+    \\ldp x4, x5, [x26]
+    \\ldp x6, x7, [x26, #16]
+    \\mov x2, x28
+    \\add x0, sp, #64
+++ "\n" ++ mul_wide_core_arm64 ++
+    \\stp x12, x8, [x0, #32]
+    \\stp x9, x10, [x0, #48]
+    // w0 = subWide(v0, v1) -> (x4..x11), then reduce -> out[0]
+    \\ldp x4, x5, [sp]
+    \\ldp x6, x7, [sp, #16]
+    \\ldp x8, x9, [sp, #32]
+    \\ldp x10, x11, [sp, #48]
+    \\ldp x12, x13, [sp, #64]
+    \\ldp x14, x15, [sp, #80]
+    \\subs x4, x4, x12
+    \\sbcs x5, x5, x13
+    \\sbcs x6, x6, x14
+    \\sbcs x7, x7, x15
+    \\ldp x12, x13, [sp, #96]
+    \\ldp x14, x15, [sp, #112]
+    \\sbcs x8, x8, x12
+    \\sbcs x9, x9, x13
+    \\sbcs x10, x10, x14
+    \\sbcs x11, x11, x15
+    \\csetm x12, cc
+    \\and x13, x19, x12
+    \\and x14, x20, x12
+    \\and x15, x21, x12
+    \\and x16, x22, x12
+    \\adds x8, x8, x13
+    \\adcs x9, x9, x14
+    \\adcs x10, x10, x15
+    \\adc x11, x11, x16
+    \\mov x2, x23
+    \\mov x0, x24
+++ "\n" ++ redcWideCorePinnedArm64("0", "16") ++
+    // sb = b0 + b1 (< 2p) -> [sp, #128..152]
+    \\ldp x4, x5, [x27]
+    \\ldp x6, x7, [x27, #16]
+    \\ldp x8, x9, [x28]
+    \\ldp x10, x11, [x28, #16]
+    \\adds x4, x4, x8
+    \\adcs x5, x5, x9
+    \\adcs x6, x6, x10
+    \\adc x7, x7, x11
+    \\stp x4, x5, [sp, #128]
+    \\stp x6, x7, [sp, #144]
+    // sa = a0 + a1 (< 2p) -> x4..x7, v2 = sa * sb (low -> [sp, #160..184], hi -> x12,x8,x9,x10)
+    \\ldp x4, x5, [x25]
+    \\ldp x6, x7, [x25, #16]
+    \\ldp x8, x9, [x26]
+    \\ldp x10, x11, [x26, #16]
+    \\adds x4, x4, x8
+    \\adcs x5, x5, x9
+    \\adcs x6, x6, x10
+    \\adc x7, x7, x11
+    \\add x2, sp, #128
+    \\add x0, sp, #160
+++ "\n" ++ mul_wide_core_arm64 ++
+    // w1 = v2 - v0 - v1 -> (x4..x11), then reduce -> out[1]
+    \\mov x11, x10
+    \\mov x10, x9
+    \\mov x9, x8
+    \\mov x8, x12
+    \\ldp x4, x5, [sp, #160]
+    \\ldp x6, x7, [sp, #176]
+    \\ldp x12, x13, [sp]
+    \\ldp x14, x15, [sp, #16]
+    \\subs x4, x4, x12
+    \\sbcs x5, x5, x13
+    \\sbcs x6, x6, x14
+    \\sbcs x7, x7, x15
+    \\ldp x12, x13, [sp, #32]
+    \\ldp x14, x15, [sp, #48]
+    \\sbcs x8, x8, x12
+    \\sbcs x9, x9, x13
+    \\sbcs x10, x10, x14
+    \\sbc x11, x11, x15
+    \\ldp x12, x13, [sp, #64]
+    \\ldp x14, x15, [sp, #80]
+    \\subs x4, x4, x12
+    \\sbcs x5, x5, x13
+    \\sbcs x6, x6, x14
+    \\sbcs x7, x7, x15
+    \\ldp x12, x13, [sp, #96]
+    \\ldp x14, x15, [sp, #112]
+    \\sbcs x8, x8, x12
+    \\sbcs x9, x9, x13
+    \\sbcs x10, x10, x14
+    \\sbc x11, x11, x15
+    \\mov x2, x23
+    \\mov x0, x24
+++ "\n" ++ redcWideCorePinnedArm64("32", "48") ++
+    \\ldp x27, x28, [sp, #256]
+    \\ldp x25, x26, [sp, #240]
+    \\ldp x23, x24, [sp, #224]
+    \\ldp x21, x22, [sp, #208]
+    \\ldp x19, x20, [sp, #192]
+    \\add sp, sp, #288
     \\ret
 ;
 
-fn redcStepArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
-    return "ldr x12, [x2, #32]\n" ++
-        "mul x12, " ++ t0 ++ ", x12\n" ++
-        "ldr x13, [x2]\n" ++
-        "mul x14, x12, x13\n" ++
-        "umulh x17, x12, x13\n" ++
-        "adds xzr, " ++ t0 ++ ", x14\n" ++
-        "ldr x13, [x2, #8]\n" ++
-        "mul x14, x12, x13\n" ++
-        "umulh x1, x12, x13\n" ++
-        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x14\n" ++
-        "ldr x13, [x2, #16]\n" ++
-        "mul x14, x12, x13\n" ++
-        "umulh x15, x12, x13\n" ++
-        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x14\n" ++
-        "ldr x13, [x2, #24]\n" ++
-        "mul x14, x12, x13\n" ++
-        "umulh x16, x12, x13\n" ++
-        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x14\n" ++
-        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x3\n" ++
-        "adc x3, xzr, xzr\n" ++
-        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
-        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
-        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
-        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x16\n" ++
-        "adc x3, x3, xzr\n";
-}
-
-const fp_mont_redc_wide_arm64_asm =
+/// Fused AArch64 Fp2 squaring via 2x pinned 4-limb CIOS (no 512-bit buffer):
+/// out[0] = CIOS(a0 + a1, a0 + p - a1), out[1] = CIOS(2*a0, a1).
+/// (x0=out, x1=a0, x2=a1, x3=consts)
+const fp2_mont_sqr_arm64_asm =
     \\hint #34
-    \\ldp x4, x5, [x1]
-    \\ldp x6, x7, [x1, #16]
-    \\ldp x8, x9, [x1, #32]
-    \\ldp x10, x11, [x1, #48]
-    \\mov x3, xzr
-++ "\n" ++ redcStepArm64("x4", "x5", "x6", "x7", "x8") ++
-    redcStepArm64("x5", "x6", "x7", "x8", "x9") ++
-    redcStepArm64("x6", "x7", "x8", "x9", "x10") ++
-    redcStepArm64("x7", "x8", "x9", "x10", "x11") ++
-    \\ldp x4, x5, [x2]
-    \\ldp x6, x7, [x2, #16]
-    \\subs x12, x8, x4
-    \\sbcs x13, x9, x5
-    \\sbcs x14, x10, x6
-    \\sbcs x15, x11, x7
-    \\csel x8, x12, x8, cs
-    \\csel x9, x13, x9, cs
-    \\csel x10, x14, x10, cs
-    \\csel x11, x15, x11, cs
-    \\stp x8, x9, [x0]
-    \\stp x10, x11, [x0, #16]
+    \\sub sp, sp, #112
+    \\stp x19, x20, [sp, #32]
+    \\stp x21, x22, [sp, #48]
+    \\stp x23, x24, [sp, #64]
+    \\stp x25, x26, [sp, #80]
+    \\stp x27, x28, [sp, #96]
+    \\ldp x19, x20, [x3]
+    \\ldp x21, x22, [x3, #16]
+    \\ldr x23, [x3, #32]
+    \\mov x28, x2
+    \\ldp x24, x25, [x1]
+    \\ldp x26, x27, [x1, #16]
+    \\ldp x8, x9, [x2]
+    \\ldp x10, x11, [x2, #16]
+    // sum = a0 + a1 (< 2p) -> x4..x7
+    \\adds x4, x24, x8
+    \\adcs x5, x25, x9
+    \\adcs x6, x26, x10
+    \\adc x7, x27, x11
+    // diff = (p - a1) + a0 (< 2p) -> [sp, #0..24]
+    \\subs x8, x19, x8
+    \\sbcs x9, x20, x9
+    \\sbcs x10, x21, x10
+    \\sbc x11, x22, x11
+    \\adds x8, x8, x24
+    \\adcs x9, x9, x25
+    \\adcs x10, x10, x26
+    \\adc x11, x11, x27
+    \\stp x8, x9, [sp]
+    \\stp x10, x11, [sp, #16]
+    \\mov x2, sp
+++ "\n" ++ ciosCorePinnedArm64("0", "16") ++
+    // 2*a0 (< 2p) -> x4..x7, b_ptr = a1 (x28)
+    \\adds x4, x24, x24
+    \\adcs x5, x25, x25
+    \\adcs x6, x26, x26
+    \\adc x7, x27, x27
+    \\mov x2, x28
+++ "\n" ++ ciosCorePinnedArm64("32", "48") ++
+    \\ldp x27, x28, [sp, #96]
+    \\ldp x25, x26, [sp, #80]
+    \\ldp x23, x24, [sp, #64]
+    \\ldp x21, x22, [sp, #48]
+    \\ldp x19, x20, [sp, #32]
+    \\add sp, sp, #112
     \\ret
 ;
 
@@ -319,7 +638,20 @@ fn fpMontRedcWideArm64Impl() callconv(.naked) void {
     asm volatile (fp_mont_redc_wide_arm64_asm);
 }
 
+fn fpMontSqrArm64Impl() callconv(.naked) void {
+    asm volatile (fp_mont_sqr_arm64_asm);
+}
+
+fn fp2MontMulArm64Impl() callconv(.naked) void {
+    asm volatile (fp2_mont_mul_arm64_asm);
+}
+
+fn fp2MontSqrArm64Impl() callconv(.naked) void {
+    asm volatile (fp2_mont_sqr_arm64_asm);
+}
+
 const MontMulFn = *const fn (*[4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
+const MontSqrFn = *const fn (*[4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
 const MontMulWideFn = *const fn (*[8]u64, *const [4]u64, *const [4]u64) callconv(.c) void;
 const MontRedcWideFn = *const fn (*[4]u64, *const [8]u64, *const [5]u64) callconv(.c) void;
 const Fp2MulFn = *const fn (*[2][4]u64, *const [4]u64, *const [4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
@@ -329,8 +661,22 @@ inline fn fpMontMulArm64(out: *[4]u64, a: *const [4]u64, b: *const [4]u64) void 
     @as(MontMulFn, @ptrCast(&fpMontMulArm64Impl))(out, a, b, &MONT_CONSTS);
 }
 
+inline fn fpMontSqrArm64(out: *[4]u64, a: *const [4]u64) void {
+    @as(MontSqrFn, @ptrCast(&fpMontSqrArm64Impl))(out, a, &MONT_CONSTS);
+}
+
 inline fn fpMontRedcWideArm64(out: *[4]u64, wide: *const [8]u64) void {
     @as(MontRedcWideFn, @ptrCast(&fpMontRedcWideArm64Impl))(out, wide, &MONT_CONSTS);
+}
+
+pub const use_arm64_fp2_asm = use_arm64_asm;
+
+pub inline fn fp2MulArm64(out: *[2][4]u64, a0: *const [4]u64, a1: *const [4]u64, b0: *const [4]u64, b1: *const [4]u64) void {
+    @as(Fp2MulFn, @ptrCast(&fp2MontMulArm64Impl))(out, a0, a1, b0, b1, &MONT_CONSTS);
+}
+
+pub inline fn fp2SqrArm64(out: *[2][4]u64, a0: *const [4]u64, a1: *const [4]u64) void {
+    @as(Fp2SqrFn, @ptrCast(&fp2MontSqrArm64Impl))(out, a0, a1, &MONT_CONSTS);
 }
 
 fn ciosReduceX86Adx(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
@@ -808,11 +1154,9 @@ noinline fn mulSmall(self: *const FpMont, other: *const FpMont) FpMont {
 inline fn mulBody(self: *const FpMont, other: *const FpMont) FpMont {
     if (!@inComptime()) {
         if (comptime use_arm64_asm) {
-            const a = toLimbs(self.value);
-            const b = toLimbs(other.value);
             var out: Limbs = undefined;
-            fpMontMulArm64(&out, &a, &b);
-            return FpMont{ .value = fromLimbs(out) };
+            fpMontMulArm64(&out, @ptrCast(&self.value), @ptrCast(&other.value));
+            return FpMont{ .value = @bitCast(out) };
         }
         if (comptime use_x86_adx_asm) {
             var out: Limbs = undefined;
@@ -919,11 +1263,10 @@ noinline fn redcWideSmall(wide: u512) u256 {
 inline fn redcWideBody(wide: u512) u256 {
     if (!@inComptime()) {
         if (comptime use_arm64_asm) {
-            var limbs8: [8]u64 = undefined;
-            inline for (0..8) |i| limbs8[i] = @truncate(wide >> (64 * i));
+            const limbs8: [8]u64 = @bitCast(wide);
             var out: Limbs = undefined;
             fpMontRedcWideArm64(&out, &limbs8);
-            return fromLimbs(out);
+            return @bitCast(out);
         }
         if (comptime use_x86_adx_asm) {
             const limbs8: [8]u64 = @bitCast(wide);
@@ -1000,7 +1343,12 @@ pub fn mulBySmallIntAssign(self: *FpMont, other: u8) void {
     self.* = self.mulBySmallInt(other);
 }
 
-pub fn square(self: *const FpMont) FpMont {
+pub inline fn square(self: *const FpMont) FpMont {
+    if (!@inComptime() and comptime use_arm64_asm) {
+        var out: Limbs = undefined;
+        fpMontSqrArm64(&out, @ptrCast(&self.value));
+        return FpMont{ .value = @bitCast(out) };
+    }
     return self.mul(self);
 }
 

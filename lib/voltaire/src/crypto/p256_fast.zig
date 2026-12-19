@@ -38,6 +38,13 @@ const has_x64_asm: bool = builtin.zig_backend == .stage2_llvm and
     builtin.cpu.arch.endian() == .little and
     (builtin.os.tag == .linux or builtin.os.tag == .macos);
 
+/// True when AArch64 P-256 Montgomery assembly kernels are available.
+pub const has_arm64_asm: bool = builtin.zig_backend == .stage2_llvm and
+    builtin.mode != .small and
+    builtin.cpu.arch == .aarch64 and
+    builtin.cpu.arch.endian() == .little and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos);
+
 /// NIST P-256 base field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
 pub const P_U256: u256 = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
 /// NIST P-256 scalar group order `n`.
@@ -191,6 +198,55 @@ inline fn feAdd(a: Limbs, b: Limbs) Limbs {
             : .{ .cc = true });
         return .{ a0, a1, a2, a3 };
     }
+    if (comptime has_arm64_asm) {
+        if (!@inComptime()) {
+            var a0 = a[0];
+            var a1 = a[1];
+            var a2 = a[2];
+            var a3 = a[3];
+            var t0: u64 = undefined;
+            var t1: u64 = undefined;
+            var t2: u64 = undefined;
+            var t3: u64 = undefined;
+            var c: u64 = undefined;
+            var p1: u64 = undefined;
+            var p3: u64 = undefined;
+            asm (
+                \\adds %[a0], %[a0], %[b0]
+                \\adcs %[a1], %[a1], %[b1]
+                \\adcs %[a2], %[a2], %[b2]
+                \\adcs %[a3], %[a3], %[b3]
+                \\adc %[c], xzr, xzr
+                \\orr %[p1], xzr, #0xffffffff
+                \\neg %[p3], %[p1]
+                \\adds %[t0], %[a0], #1
+                \\sbcs %[t1], %[a1], %[p1]
+                \\sbcs %[t2], %[a2], xzr
+                \\sbcs %[t3], %[a3], %[p3]
+                \\sbcs xzr, %[c], xzr
+                \\csel %[a0], %[t0], %[a0], cs
+                \\csel %[a1], %[t1], %[a1], cs
+                \\csel %[a2], %[t2], %[a2], cs
+                \\csel %[a3], %[t3], %[a3], cs
+                : [a0] "+&r" (a0),
+                  [a1] "+&r" (a1),
+                  [a2] "+&r" (a2),
+                  [a3] "+&r" (a3),
+                  [t0] "=&r" (t0),
+                  [t1] "=&r" (t1),
+                  [t2] "=&r" (t2),
+                  [t3] "=&r" (t3),
+                  [c] "=&r" (c),
+                  [p1] "=&r" (p1),
+                  [p3] "=&r" (p3),
+                : [b0] "r" (b[0]),
+                  [b1] "r" (b[1]),
+                  [b2] "r" (b[2]),
+                  [b3] "r" (b[3]),
+                : .{ .nzcv = true });
+            return .{ a0, a1, a2, a3 };
+        }
+    }
     const s = add256(a, b);
     const r = sub256(s[0], P_LIMBS);
     return if (s[1] != 0 or r[1] == 0) r[0] else s[0];
@@ -232,6 +288,44 @@ inline fn feSub(a: Limbs, b: Limbs) Limbs {
               [b3] "r" (b[3]),
             : .{ .cc = true });
         return .{ a0, a1, a2, a3 };
+    }
+    if (comptime has_arm64_asm) {
+        if (!@inComptime()) {
+            var a0 = a[0];
+            var a1 = a[1];
+            var a2 = a[2];
+            var a3 = a[3];
+            var mask: u64 = undefined;
+            var p1: u64 = undefined;
+            var p3: u64 = undefined;
+            asm (
+                \\subs %[a0], %[a0], %[b0]
+                \\sbcs %[a1], %[a1], %[b1]
+                \\sbcs %[a2], %[a2], %[b2]
+                \\sbcs %[a3], %[a3], %[b3]
+                \\csetm %[mask], cc
+                \\orr %[p1], xzr, #0xffffffff
+                \\neg %[p3], %[p1]
+                \\and %[p1], %[p1], %[mask]
+                \\and %[p3], %[p3], %[mask]
+                \\adds %[a0], %[a0], %[mask]
+                \\adcs %[a1], %[a1], %[p1]
+                \\adcs %[a2], %[a2], xzr
+                \\adc %[a3], %[a3], %[p3]
+                : [a0] "+&r" (a0),
+                  [a1] "+&r" (a1),
+                  [a2] "+&r" (a2),
+                  [a3] "+&r" (a3),
+                  [mask] "=&r" (mask),
+                  [p1] "=&r" (p1),
+                  [p3] "=&r" (p3),
+                : [b0] "r" (b[0]),
+                  [b1] "r" (b[1]),
+                  [b2] "r" (b[2]),
+                  [b3] "r" (b[3]),
+                : .{ .nzcv = true });
+            return .{ a0, a1, a2, a3 };
+        }
     }
     const d = sub256(a, b);
     return if (d[1] != 0) add256(d[0], P_LIMBS)[0] else d[0];
@@ -633,7 +727,188 @@ fn feMulPortable(a: Limbs, b: Limbs) Limbs {
     return montReducePortable(t);
 }
 
+fn p256ReduceArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8, comptime t5: []const u8) []const u8 {
+    return "lsl x13, " ++ t0 ++ ", #32\n" ++
+        "lsr x14, " ++ t0 ++ ", #32\n" ++
+        "subs x15, " ++ t0 ++ ", x13\n" ++
+        "sbc x16, " ++ t0 ++ ", x14\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x13\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x16\n" ++
+        "adc " ++ t5 ++ ", " ++ t5 ++ ", xzr\n";
+}
+
+fn p256MulStepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8, comptime t5: []const u8) []const u8 {
+    return "ldr x14, [x2, #" ++ b_off ++ "]\n" ++
+        "mul x16, x4, x14\n" ++
+        "umulh x17, x4, x14\n" ++
+        "adds " ++ t0 ++ ", " ++ t0 ++ ", x16\n" ++
+        "mul x16, x5, x14\n" ++
+        "umulh x1, x5, x14\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "mul x16, x6, x14\n" ++
+        "umulh x15, x6, x14\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "mul x16, x7, x14\n" ++
+        "umulh x13, x7, x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", xzr\n" ++
+        "adc " ++ t5 ++ ", xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x13\n" ++
+        "adc " ++ t5 ++ ", " ++ t5 ++ ", xzr\n" ++
+        p256ReduceArm64(t0, t1, t2, t3, t4, t5);
+}
+
+/// Leaf AArch64 P-256 Montgomery multiplication (zero stack frame, zero callee-saved regs, zero-mul shift-add reduction).
+/// (x0=out, x1=a, x2=b)
+const p256_fe_mul_arm64_asm =
+    \\hint #34
+    \\ldp x4, x5, [x1]
+    \\ldp x6, x7, [x1, #16]
+    \\ldr x14, [x2]
+    \\mul x8, x4, x14
+    \\umulh x9, x4, x14
+    \\mul x16, x5, x14
+    \\umulh x10, x5, x14
+    \\adds x9, x9, x16
+    \\mul x16, x6, x14
+    \\umulh x11, x6, x14
+    \\adcs x10, x10, x16
+    \\mul x16, x7, x14
+    \\umulh x12, x7, x14
+    \\adcs x11, x11, x16
+    \\adc x12, x12, xzr
+    \\mov x3, xzr
+++ "\n" ++ p256ReduceArm64("x8", "x9", "x10", "x11", "x12", "x3") ++
+    p256MulStepArm64("8", "x9", "x10", "x11", "x12", "x3", "x8") ++
+    p256MulStepArm64("16", "x10", "x11", "x12", "x3", "x8", "x9") ++
+    p256MulStepArm64("24", "x11", "x12", "x3", "x8", "x9", "x10") ++
+    \\mov x13, #-1
+    \\orr x14, xzr, #0xffffffff
+    \\neg x15, x14
+    \\subs x4, x12, x13
+    \\sbcs x5, x3, x14
+    \\sbcs x6, x8, xzr
+    \\sbcs x7, x9, x15
+    \\sbcs xzr, x10, xzr
+    \\csel x12, x4, x12, cs
+    \\csel x3, x5, x3, cs
+    \\csel x8, x6, x8, cs
+    \\csel x9, x7, x9, cs
+    \\stp x12, x3, [x0]
+    \\stp x8, x9, [x0, #16]
+    \\ret
+;
+
+fn p256RedcWideStepArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "lsl x13, " ++ t0 ++ ", #32\n" ++
+        "lsr x14, " ++ t0 ++ ", #32\n" ++
+        "subs x15, " ++ t0 ++ ", x13\n" ++
+        "sbc x16, " ++ t0 ++ ", x14\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x13\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x16\n" ++
+        "adc x17, xzr, xzr\n" ++
+        "adds " ++ t4 ++ ", " ++ t4 ++ ", x2\n" ++
+        "adc x2, x17, xzr\n";
+}
+
+/// Leaf AArch64 P-256 Montgomery squaring (10-mul 4x4 squaring + 4x zero-mul shift-add reduction, zero stack frame).
+/// (x0=out, x1=a)
+const p256_fe_sqr_arm64_asm =
+    \\hint #34
+    \\ldp x12, x13, [x1]
+    \\ldp x14, x15, [x1, #16]
+    \\mul x5, x12, x13
+    \\umulh x6, x12, x13
+    \\mul x16, x12, x14
+    \\umulh x7, x12, x14
+    \\adds x6, x6, x16
+    \\mul x16, x12, x15
+    \\umulh x8, x12, x15
+    \\adcs x7, x7, x16
+    \\adc x8, x8, xzr
+    \\mul x16, x13, x14
+    \\umulh x17, x13, x14
+    \\mul x1, x13, x15
+    \\umulh x9, x13, x15
+    \\adds x7, x7, x16
+    \\adcs x8, x8, x1
+    \\adc x9, x9, xzr
+    \\adds x8, x8, x17
+    \\adc x9, x9, xzr
+    \\mul x16, x14, x15
+    \\umulh x10, x14, x15
+    \\adds x9, x9, x16
+    \\adc x10, x10, xzr
+    \\lsr x11, x10, #63
+    \\extr x10, x10, x9, #63
+    \\extr x9, x9, x8, #63
+    \\extr x8, x8, x7, #63
+    \\extr x7, x7, x6, #63
+    \\extr x6, x6, x5, #63
+    \\lsl x5, x5, #1
+    \\mul x4, x12, x12
+    \\umulh x16, x12, x12
+    \\mul x17, x13, x13
+    \\umulh x1, x13, x13
+    \\adds x5, x5, x16
+    \\adcs x6, x6, x17
+    \\adcs x7, x7, x1
+    \\mul x16, x14, x14
+    \\umulh x17, x14, x14
+    \\mul x1, x15, x15
+    \\umulh x3, x15, x15
+    \\adcs x8, x8, x16
+    \\adcs x9, x9, x17
+    \\adcs x10, x10, x1
+    \\adc x11, x11, x3
+    \\mov x2, xzr
+++ "\n" ++ p256RedcWideStepArm64("x4", "x5", "x6", "x7", "x8") ++
+    p256RedcWideStepArm64("x5", "x6", "x7", "x8", "x9") ++
+    p256RedcWideStepArm64("x6", "x7", "x8", "x9", "x10") ++
+    p256RedcWideStepArm64("x7", "x8", "x9", "x10", "x11") ++
+    \\mov x13, #-1
+    \\orr x14, xzr, #0xffffffff
+    \\neg x15, x14
+    \\subs x4, x8, x13
+    \\sbcs x5, x9, x14
+    \\sbcs x6, x10, xzr
+    \\sbcs x7, x11, x15
+    \\sbcs xzr, x2, xzr
+    \\csel x8, x4, x8, cs
+    \\csel x9, x5, x9, cs
+    \\csel x10, x6, x10, cs
+    \\csel x11, x7, x11, cs
+    \\stp x8, x9, [x0]
+    \\stp x10, x11, [x0, #16]
+    \\ret
+;
+
+fn p256FeMulArm64Impl() callconv(.naked) void {
+    asm volatile (p256_fe_mul_arm64_asm);
+}
+
+fn p256FeSqrArm64Impl() callconv(.naked) void {
+    asm volatile (p256_fe_sqr_arm64_asm);
+}
+
+const P256MulFn = *const fn (*Limbs, *const Limbs, *const Limbs) callconv(.c) void;
+const P256SqrFn = *const fn (*Limbs, *const Limbs) callconv(.c) void;
+
 inline fn feMul(a: Limbs, b: Limbs) Limbs {
+    if (comptime has_arm64_asm) {
+        if (!@inComptime()) {
+            var out: Limbs = undefined;
+            @as(P256MulFn, @ptrCast(&p256FeMulArm64Impl))(&out, &a, &b);
+            return out;
+        }
+    }
     if (comptime has_x64_adx) {
         if (!@inComptime() and p256_x64.isAvailable()) {
             return feMulAdx(&a, &b);
@@ -643,6 +918,13 @@ inline fn feMul(a: Limbs, b: Limbs) Limbs {
 }
 
 inline fn feSqr(a: Limbs) Limbs {
+    if (comptime has_arm64_asm) {
+        if (!@inComptime()) {
+            var out: Limbs = undefined;
+            @as(P256SqrFn, @ptrCast(&p256FeSqrArm64Impl))(&out, &a);
+            return out;
+        }
+    }
     if (comptime has_x64_adx) {
         if (!@inComptime() and p256_x64.isAvailable()) {
             return feSqrAdx(&a);
