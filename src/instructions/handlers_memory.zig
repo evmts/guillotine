@@ -207,7 +207,7 @@ pub fn Handlers(FrameType: type) type {
                 byte.* = @truncate(s.pop_unsafe());
                 return N.next(self, .MSTORE8, cursor, s, gas);
             }
-            return @call(handler_abi.tail_mod, mstore8_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(mstore8_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// Memory never grows past this many bytes: the frame's configured memory limit,

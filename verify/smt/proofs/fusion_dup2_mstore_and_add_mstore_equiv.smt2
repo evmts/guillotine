@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_memory_synthetic.zig:149 (dup2_mstore)
+;; --- src/instructions/handlers_memory_synthetic.zig:181 (dup2_mstore)
 ;;   |         pub fn dup2_mstore(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -20,9 +20,9 @@
 ;;   |             t3: u64,
 ;;   |         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
 ;;   |             const off = sp[1];
-;;   |             if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+;;   |             if (self.memory.word_in_bounds(off)) {
 ;;   |                 @branchHint(.likely);
-;;   |                 const word = self.memory.word_ptr_unchecked(@truncate(off));
+;;   |                 const word = self.memory.word_ptr_unchecked(off);
 ;;   |                 var s = N.StackView.init(sp, t0, t1, t2, t3);
 ;;   |                 N.before(self, .DUP2_MSTORE, cursor, s, gas);
 ;;   |                 memory_mod.storeWordBigEndian(word, s.tos);
@@ -30,9 +30,9 @@
 ;;   |                 s.tos = off;
 ;;   |                 return N.next(self, .DUP2_MSTORE, cursor, s, gas);
 ;;   |             }
-;;   |             return @call(handler_abi.tail_mod, dup2_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+;;   |             return @call(handler_abi.tail_mod, N.outlined(&dup2_mstore_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
 ;;   |         }
-;; --- src/instructions/handlers_memory_synthetic.zig:174 (add_mstore)
+;; --- src/instructions/handlers_memory_synthetic.zig:239 (add_mstore)
 ;;   |         pub fn add_mstore(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -44,16 +44,16 @@
 ;;   |             t3: u64,
 ;;   |         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
 ;;   |             const off = handler_abi.fromLimbs(WordType, t0, t1, t2, t3) +% sp[1];
-;;   |             if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+;;   |             if (self.memory.word_in_bounds(off)) {
 ;;   |                 @branchHint(.likely);
-;;   |                 const word = self.memory.word_ptr_unchecked(@truncate(off));
+;;   |                 const word = self.memory.word_ptr_unchecked(off);
 ;;   |                 var s = N.StackView.init(sp, t0, t1, t2, t3);
 ;;   |                 N.before(self, .ADD_MSTORE, cursor, s, gas);
 ;;   |                 memory_mod.storeWordBigEndian(word, s.sp[2]);
 ;;   |                 s.drop_unsafe(3);
 ;;   |                 return N.next(self, .ADD_MSTORE, cursor, s, gas);
 ;;   |             }
-;;   |             return @call(handler_abi.tail_mod, add_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+;;   |             return @call(handler_abi.tail_mod, N.outlined(&add_mstore_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

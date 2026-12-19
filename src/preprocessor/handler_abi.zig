@@ -156,16 +156,30 @@ pub inline fn fromLimbs(comptime Word: type, t0: u64, t1: u64, t2: u64, t3: u64)
 ///
 /// The item lives in four general-purpose registers. A plain `u256` store lets LLVM merge
 /// the four limb stores into two vector stores, which costs four GPR-to-XMM moves and two
-/// shuffles per spill. On little-endian targets the limbs are written one by one through
-/// a volatile pointer instead: volatile stores are never merged, so the spill is four
-/// scalar stores. The bytes written are the same either way.
+/// shuffles per spill (and SIMD->GPR STLF stalls on Apple Silicon). On AArch64 we emit two
+/// paired 64-bit integer `stp` instructions; on other little-endian targets we write the
+/// four 64-bit limbs through a volatile pointer. The bytes written are identical.
 pub inline fn spill(comptime Word: type, slot: *Word, value: Word) void {
     if (comptime (Word != u256 or builtin.cpu.arch.endian() != .little)) {
         slot.* = value;
         return;
     }
-    const limbs: *volatile [tos_limb_count]u64 = @ptrCast(slot);
-    inline for (toLimbs(Word, value), 0..) |limb, index| limbs[index] = limb;
+    const limbs = toLimbs(Word, value);
+    if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile (
+            \\stp %[l0], %[l1], [%[p]]
+            \\stp %[l2], %[l3], [%[p], #16]
+            :
+            : [l0] "r" (limbs[0]),
+              [l1] "r" (limbs[1]),
+              [l2] "r" (limbs[2]),
+              [l3] "r" (limbs[3]),
+              [p] "r" (slot),
+            : .{ .memory = true });
+        return;
+    }
+    const dst: *volatile [tos_limb_count]u64 = @ptrCast(slot);
+    inline for (limbs, 0..) |limb, index| dst[index] = limb;
 }
 
 /// Adapt a step function to the handler ABI.
@@ -564,4 +578,18 @@ test "StackView stays inside the stack buffer at depth 0 and at capacity" {
     // Nothing was written below the buffer or past the sentinel.
     try std.testing.expectEqual(guard, words[0]);
     try std.testing.expectEqual(guard, words[6]);
+}
+
+test "handler_abi Wave 9: seeded fuzz spill preserves exact 256-bit limbs and neighbor guards" {
+    var prng = std.Random.DefaultPrng.init(0x5761_7665_395F_5350);
+    const rng = prng.random();
+    const guard: u256 = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788_99AA_BBCC_DDEE_FF00_0123_4567_89AB_CDEF;
+    var buf: [3]u256 align(64) = .{ guard, 0, guard };
+    for (0..512) |_| {
+        const w = rng.int(u256);
+        spill(u256, &buf[1], w);
+        try std.testing.expectEqual(guard, buf[0]);
+        try std.testing.expectEqual(w, buf[1]);
+        try std.testing.expectEqual(guard, buf[2]);
+    }
 }

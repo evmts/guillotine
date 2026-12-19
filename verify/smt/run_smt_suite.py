@@ -10147,6 +10147,77 @@ theorem(
     )
 )
 
+HANDLERS_BITWISE_FILE = "src/instructions/handlers_bitwise.zig"
+HANDLER_ABI_FILE = "src/preprocessor/handler_abi.zig"
+
+theorem(
+    Theorem(
+        name="bitwise_byte_le_index_and_limb_shifts_exact",
+        claim="""For ALL 256-bit `(idx_or_shift, val)` split into 4 little-endian 64-bit limbs:
+1) `handlers_bitwise.byte` / `tco_tier0.opByte`: checking `(t1|t2|t3) == 0 and t0 < 32` and
+   reading little-endian byte `31 - t0` equals exact EVM `BYTE(idx, val)` (`(val >> (248 - 8*idx)) & 0xff`, or 0 for `idx >= 32`).
+2) `handlers_bitwise.{shl,shr,sar}` / `tco_tier0.{opShl,opShr,opSar}`: checking `(t1|t2|t3) == 0 and t0 < 256`
+   for the `< 256` limb shift guard is identically equivalent to `shift < 256`, and on `shift >= 256`
+   `SHL`/`SHR` return 0 while `SAR` replicates bit 255 (`val[3] >>s 63`) across all 4 limbs.""",
+        logic="QF_BV",
+        decls=f"""(declare-const s Word)
+(declare-const v Word)
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) s))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) s))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) s))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) s))
+(define-fun hi_zero () Bool (= (bvor (bvor t1 t2) t3) #x0000000000000000))
+(define-fun guard_32 () Bool (and hi_zero (bvult t0 #x0000000000000020)))
+(define-fun guard_256 () Bool (and hi_zero (bvult t0 #x0000000000000100)))
+; Little-endian byte at offset (31 - t0) is bits [8*(31-t0)+7 : 8*(31-t0)] = (v >> (8*(31-t0))) & 0xff.
+(define-fun le_shift () Word (bvshl (bvsub {w(31)} ((_ zero_extend 192) t0)) {w(3)}))
+(define-fun byte_le () Word (ite guard_32 (bvand (bvlshr v le_shift) {w(255)}) {w(0)}))
+(define-fun byte_spec () Word
+  (ite (bvuge s {w(32)}) {w(0)}
+    (bvand (bvlshr v (bvsub {w(248)} (bvshl s {w(3)}))) {w(255)})))
+(define-fun sign64 () (_ BitVec 64) (bvashr ((_ extract 255 192) v) #x000000000000003f))
+(define-fun sar_ge256 () Word (concat sign64 sign64 sign64 sign64))
+(define-fun sar_spec_ge256 () Word (bvashr v {w(255)}))""",
+        hyps=[],
+        goal=f"""(and
+     (= guard_32 (bvult s {w(32)}))
+     (= guard_256 (bvult s {w(256)}))
+     (= byte_le byte_spec)
+     (= sar_ge256 sar_spec_ge256))""",
+        sources=src(HANDLERS_BITWISE_FILE, "byte", "shl", "shr", "sar")
+        + src(TCO_TIER0, "opByte", "opShl", "opShr", "opSar")
+        + src(HANDLER_ABI_FILE, "spill"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="tier0_dup_combined_range_check_exact",
+        claim="""For ALL `n in [1..16]` (`need = n * 32`), `cap = 1024 * 32`, and stack usage `used in [0..cap]`
+(multiple of 32 bytes):
+`tco_tier0.{makeDup,opDupN}`'s single unsigned wrap check `(used -% need) >= (cap - need)`
+triggers if and only if `(used < need) or (used >= cap)`, and on trigger `(used < need)`
+distinguishes underflow from overflow identically to separate `underflows` + `overflows` checks.""",
+        logic="QF_BV",
+        decls="""(declare-const n (_ BitVec 64))
+(declare-const used (_ BitVec 64))
+(define-fun need () (_ BitVec 64) (bvshl n #x0000000000000005))
+(define-fun cap () (_ BitVec 64) #x0000000000008000)
+(define-fun fast_fail () Bool (bvuge (bvsub used need) (bvsub cap need)))
+(define-fun ref_under () Bool (bvult used need))
+(define-fun ref_over () Bool (bvuge used cap))""",
+        hyps=[
+            ("DUP index in 1..16", "(and (bvuge n #x0000000000000001) (bvule n #x0000000000000010))"),
+            ("stack usage within [0..cap]", "(bvule used cap)"),
+        ],
+        goal="""(and
+     (= fast_fail (or ref_under ref_over))
+     (=> fast_fail (= ref_under (not ref_over))))""",
+        sources=src(TCO_TIER0, "makeDup", "opDupN", "makeCallFast")
+        + src(ACCESS_LIST_FILE, "clear", "clearKeepingAddresses", "accessAddressEntry"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

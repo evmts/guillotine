@@ -44,6 +44,38 @@ pub fn Handlers(FrameType: type) type {
                 s.push_unsafe(@truncate(memory_mod.loadWordBigEndian(word)));
                 return N.next(self, .PUSH_MLOAD_INLINE, cursor, s, gas);
             }
+            return @call(handler_abi.tail_mod, N.outlined(&push_mload_inline_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// Outlined fast path for `PUSH_MLOAD_INLINE` past the current memory end.
+        fn push_mload_inline_grow(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) grown: {
+                const offset: u64 = cursor[1].push_inline.value;
+                if (offset > MEMORY_LIMIT - 32) break :grown;
+                const offset_usize: usize = @intCast(offset);
+                const end = offset_usize + 32;
+                const cost = self.memory.get_expansion_cost(end);
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                if (!self.memory.growWithinCapacityZeroed(end)) {
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(offset)) break :grown;
+                }
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                s.push_unsafe(@truncate(memory_mod.loadWordBigEndian(self.memory.word_ptr_unchecked(offset))));
+                return N.next(self, .PUSH_MLOAD_INLINE, cursor, s, gas_after);
+            }
             return @call(handler_abi.tail_mod, push_mload_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
@@ -121,7 +153,7 @@ pub fn Handlers(FrameType: type) type {
                 byte.* = @truncate(s.pop_unsafe());
                 return N.next(self, .PUSH_MSTORE8_INLINE, cursor, s, gas);
             }
-            return @call(handler_abi.tail_mod, push_mstore8_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, N.outlined(push_mstore8_inline_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// PUSH_MEMORY_OUT_OF_BOUNDS - Fused `PUSH offset; MLOAD`, `PUSH offset; MSTORE` or
@@ -157,15 +189,48 @@ pub fn Handlers(FrameType: type) type {
             t3: u64,
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             const off = sp[1];
-            if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+            if (self.memory.word_in_bounds(off)) {
                 @branchHint(.likely);
-                const word = self.memory.word_ptr_unchecked(@truncate(off));
+                const word = self.memory.word_ptr_unchecked(off);
                 var s = N.StackView.init(sp, t0, t1, t2, t3);
                 N.before(self, .DUP2_MSTORE, cursor, s, gas);
                 memory_mod.storeWordBigEndian(word, s.tos);
                 s.sp += 1;
                 s.tos = off;
                 return N.next(self, .DUP2_MSTORE, cursor, s, gas);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&dup2_mstore_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn dup2_mstore_grow(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) grown: {
+                const off = sp[1];
+                if (!verified_ops.checkMemoryBoundsFast(off, 32, MEMORY_LIMIT)) break :grown;
+                const offset_usize: usize = @truncate(off);
+                const end = offset_usize + 32;
+                const cost = self.memory.get_expansion_cost(end);
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                if (!self.memory.growWithinCapacityForWordWrite(offset_usize)) {
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(off)) break :grown;
+                }
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                memory_mod.storeWordBigEndian(self.memory.word_ptr_unchecked(off), s.tos);
+                s.sp += 1;
+                s.tos = off;
+                return N.next(self, .DUP2_MSTORE, cursor, s, gas_after);
             }
             return @call(handler_abi.tail_mod, dup2_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
@@ -182,14 +247,46 @@ pub fn Handlers(FrameType: type) type {
             t3: u64,
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             const off = handler_abi.fromLimbs(WordType, t0, t1, t2, t3) +% sp[1];
-            if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+            if (self.memory.word_in_bounds(off)) {
                 @branchHint(.likely);
-                const word = self.memory.word_ptr_unchecked(@truncate(off));
+                const word = self.memory.word_ptr_unchecked(off);
                 var s = N.StackView.init(sp, t0, t1, t2, t3);
                 N.before(self, .ADD_MSTORE, cursor, s, gas);
                 memory_mod.storeWordBigEndian(word, s.sp[2]);
                 s.drop_unsafe(3);
                 return N.next(self, .ADD_MSTORE, cursor, s, gas);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&add_mstore_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn add_mstore_grow(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) grown: {
+                const off = handler_abi.fromLimbs(WordType, t0, t1, t2, t3) +% sp[1];
+                if (!verified_ops.checkMemoryBoundsFast(off, 32, MEMORY_LIMIT)) break :grown;
+                const offset_usize: usize = @truncate(off);
+                const end = offset_usize + 32;
+                const cost = self.memory.get_expansion_cost(end);
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                if (!self.memory.growWithinCapacityForWordWrite(offset_usize)) {
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(off)) break :grown;
+                }
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                memory_mod.storeWordBigEndian(self.memory.word_ptr_unchecked(off), s.sp[2]);
+                s.drop_unsafe(3);
+                return N.next(self, .ADD_MSTORE, cursor, s, gas_after);
             }
             return @call(handler_abi.tail_mod, add_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }

@@ -21,6 +21,8 @@ const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 const handlers_memory = @import("../instructions/handlers_memory.zig");
 const address_utils = @import("../instructions/address_utils.zig");
+const fused_limb_ops = @import("../instructions/fused_limb_ops.zig");
+const precompiles = @import("precompiles");
 const primitives = @import("voltaire");
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
@@ -378,20 +380,131 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         fn opXorFn(a: Word, b: Word) Word {
             return a ^ b;
         }
-        fn opByteFn(a: Word, b: Word) Word {
-            return verified_ops.byteFast(a, b);
+        fn opByte(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x1A, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x1A, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime Word == u256 and builtin.cpu.arch.endian() == .little) {
+                const res: u64 = if ((t1 | t2 | t3) == 0 and t0 < 32)
+                    @as(*const [32]u8, @ptrCast(&sp[1]))[31 - @as(usize, @intCast(t0))]
+                else
+                    0;
+                return nextLimbs(ctx, pc + 1, sp + 1, gas, res, 0, 0, 0);
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 1, gas, verified_ops.byteFast(tos, sp[1]));
         }
+
         fn opSignextendFn(a: Word, b: Word) Word {
             return verified_ops.signextendFast(a, b);
         }
-        fn opShlFn(a: Word, b: Word) Word {
-            return if (a >= 256) 0 else b << @as(u8, @intCast(a));
+
+        fn opShl(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x1B, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x1B, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime Word == u256) {
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.shlLimbs(handler_abi.toLimbs(u256, sp[1]), @truncate(t0))
+                else
+                    .{ 0, 0, 0, 0 };
+                return nextLimbs(ctx, pc + 1, sp + 1, gas, out[0], out[1], out[2], out[3]);
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 1, gas, if (tos >= 256) 0 else sp[1] << @as(u8, @intCast(tos)));
         }
-        fn opShrFn(a: Word, b: Word) Word {
-            return if (a >= 256) 0 else b >> @as(u8, @intCast(a));
+
+        fn opShr(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x1C, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x1C, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime Word == u256) {
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.shrLimbs(handler_abi.toLimbs(u256, sp[1]), @truncate(t0))
+                else
+                    .{ 0, 0, 0, 0 };
+                return nextLimbs(ctx, pc + 1, sp + 1, gas, out[0], out[1], out[2], out[3]);
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 1, gas, if (tos >= 256) 0 else sp[1] >> @as(u8, @intCast(tos)));
         }
-        fn opSarFn(a: Word, b: Word) Word {
-            return verified_ops.sarFast(a, b);
+
+        fn opSar(
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas_in: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x1D, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x1D, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime Word == u256) {
+                const val = handler_abi.toLimbs(u256, sp[1]);
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.sarLimbs(val, @truncate(t0))
+                else blk: {
+                    const sign: u64 = @bitCast(@as(i64, @bitCast(val[3])) >> 63);
+                    break :blk .{ sign, sign, sign, sign };
+                };
+                return nextLimbs(ctx, pc + 1, sp + 1, gas, out[0], out[1], out[2], out[3]);
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 1, gas, verified_ops.sarFast(tos, sp[1]));
         }
 
         inline fn fitsI64Limbs(l: [4]u64) bool {
@@ -2692,6 +2805,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
 
         fn makeDup(comptime n: u8) Handler {
             const op: u8 = 0x7F + n;
+            const need_bytes: usize = @as(usize, n) * @sizeOf(Word);
+            const cap_bytes: usize = @as(usize, FrameType.Stack.stack_capacity) * @sizeOf(Word);
             return &struct {
                 fn run(
                     ctx: *Context,
@@ -2708,21 +2823,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         @branchHint(.cold);
                         return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
                     }
-                    if (underflows(op, ctx, sp)) {
+                    const used = @intFromPtr(ctx.stack_base) - @intFromPtr(sp);
+                    if (used -% need_bytes >= cap_bytes - need_bytes) {
                         @branchHint(.cold);
-                        return @call(
-                            handler_abi.tail_mod,
-                            outlined(exitUnderflow),
-                            .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
-                        );
-                    }
-                    if (overflows(op, ctx, sp)) {
-                        @branchHint(.cold);
-                        return @call(
-                            handler_abi.tail_mod,
-                            outlined(exitOverflow),
-                            .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
-                        );
+                        const exit_fn = if (used < need_bytes) outlined(exitUnderflow) else outlined(exitOverflow);
+                        return @call(handler_abi.tail_mod, exit_fn, .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
                     }
                     handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                     if (comptime n == 1) {
@@ -2750,13 +2855,13 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const n: usize = pc[0] - 0x7F;
-            if (@intFromPtr(ctx.stack_base) - @intFromPtr(sp) < n * @sizeOf(Word)) {
+            const need_bytes = n * @sizeOf(Word);
+            const cap_bytes: usize = @as(usize, FrameType.Stack.stack_capacity) * @sizeOf(Word);
+            const used = @intFromPtr(ctx.stack_base) - @intFromPtr(sp);
+            if (used -% need_bytes >= cap_bytes - need_bytes) {
                 @branchHint(.cold);
-                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
-            }
-            if (overflows(0x84, ctx, sp)) {
-                @branchHint(.cold);
-                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                const exit_fn = if (used < need_bytes) outlined(exitUnderflow) else outlined(exitOverflow);
+                return @call(handler_abi.tail_mod, exit_fn, .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
             return next(ctx, pc + 1, sp - 1, gas, sp[n - 1]);
@@ -2889,6 +2994,210 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             }.run;
         }
 
+        const FastCallMem = struct {
+            in_end: usize,
+            out_end: usize,
+            max_end: usize,
+            mem_cost: u64,
+        };
+
+        inline fn prepareFastCallMemory(
+            frame: *FrameType,
+            in_off: Word,
+            in_size: Word,
+            out_off: Word,
+            out_size: Word,
+        ) ?FastCallMem {
+            const mem_len = frame.memory.flat.len;
+            const cap = if (frame.memory.checkpoint == 0)
+                @min(frame.memory.buffer_ptr.capacity, FrameType.Memory.MEMORY_LIMIT)
+            else
+                mem_len;
+            const in_end: usize = if (in_size == 0) 0 else blk: {
+                if (in_off > cap or in_size > cap) return null;
+                const o: usize = @intCast(in_off);
+                const s: usize = @intCast(in_size);
+                if (s > cap - o) return null;
+                break :blk o + s;
+            };
+            const out_end: usize = if (out_size == 0) 0 else blk: {
+                if (out_off > cap or out_size > cap) return null;
+                const o: usize = @intCast(out_off);
+                const s: usize = @intCast(out_size);
+                if (s > cap - o) return null;
+                break :blk o + s;
+            };
+            const max_end = @max(in_end, out_end);
+            if (max_end <= mem_len) {
+                return .{ .in_end = in_end, .out_end = out_end, .max_end = max_end, .mem_cost = 0 };
+            }
+            const rounded, const ov = @addWithOverflow(max_end, 31);
+            if (ov != 0) return null;
+            const rounded_end = rounded & ~@as(usize, 31);
+            if (rounded_end > cap) return null;
+            return .{
+                .in_end = in_end,
+                .out_end = out_end,
+                .max_end = max_end,
+                .mem_cost = frame.memory.get_expansion_cost(max_end),
+            };
+        }
+
+        inline fn isZeroHighAddressBytes(addr: primitives.Address) bool {
+            const hi = std.mem.readInt(u128, addr.bytes[0..16], .big) |
+                @as(u128, std.mem.readInt(u16, addr.bytes[16..18], .big));
+            return hi == 0;
+        }
+
+        inline fn isActiveBuiltinPrecompile(addr: primitives.Address) bool {
+            if (comptime @hasDecl(FrameType.Evm, "isBuiltinPrecompileActive")) {
+                return FrameType.Evm.isBuiltinPrecompileActive(addr);
+            }
+            return precompiles.isPrecompile(addr, hardfork);
+        }
+
+        const FastCallKind = enum { call, delegatecall, staticcall };
+
+        fn makeCallFast(comptime op: u8, comptime kind: FastCallKind) Handler {
+            const pop_count: usize = if (kind == .call) 6 else 5;
+            const arg_base: usize = if (kind == .call) 3 else 2;
+            return &struct {
+                fn run(
+                    ctx: *Context,
+                    pc: [*]const u8,
+                    sp: [*]Word,
+                    gas_in: Gas,
+                    t0: u64,
+                    t1: u64,
+                    t2: u64,
+                    t3: u64,
+                ) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(
+                            handler_abi.tail_mod,
+                            outlined(exitUnderflow),
+                            .{ ctx, pc, sp, gas, t0, t1, t2, t3 },
+                        );
+                    }
+                    if (comptime !FrameType.gas_checks_disabled and FrameType.Memory.is_flat and
+                        hardfork.isAtLeast(.BERLIN) and fork_gas.hasAllButOne64th(hardfork) and
+                        @hasDecl(FrameType.config.DatabaseType, "cachedCode") and
+                        @hasDecl(FrameType.Evm, "executeNestedCallCode") and
+                        @hasDecl(FrameType.Evm, "executeNestedDelegateCode") and
+                        @hasDecl(FrameType.Evm, "executeNestedStaticCode"))
+                    fast: {
+                        if (comptime kind == .call) {
+                            if (sp[2] != 0) break :fast;
+                        }
+                        const evm = ctx.evm;
+                        if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
+                            evm.depth > FrameType.Evm.max_call_depth_const) break :fast;
+                        const frame = ctx.frame;
+                        const in_off = sp[arg_base];
+                        const in_size = sp[arg_base + 1];
+                        const out_off = sp[arg_base + 2];
+                        const out_size = sp[arg_base + 3];
+                        const fm = prepareFastCallMemory(frame, in_off, in_size, out_off, out_size) orelse break :fast;
+                        const addr = address_utils.fromWord(Word, sp[1]);
+                        if (isZeroHighAddressBytes(addr)) {
+                            if (comptime @hasDecl(FrameType.Evm, "isFastBuiltinPrecompile")) {
+                                if (evm.depth < FrameType.Evm.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
+                                    var rem_gas = gas;
+                                    if (fm.mem_cost > 0) {
+                                        rem_gas = verified_ops.chargeGasChecked(Gas, rem_gas, fm.mem_cost) orelse {
+                                            @branchHint(.cold);
+                                            return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                                        };
+                                        _ = frame.memory.growWithinCapacityZeroed(fm.max_end);
+                                    }
+                                    const available: u64 = @intCast(rem_gas);
+                                    const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
+                                    const forwarded = @min(requested, available - available / 64);
+                                    const in_buf: []const u8 = if (fm.in_end == 0) &.{} else frame.memory.flat.data[@intCast(in_off)..fm.in_end];
+                                    const out_buf: []u8 = if (fm.out_end == 0) &.{} else frame.memory.flat.data[@intCast(out_off)..fm.out_end];
+                                    const outcome = evm.executeFastBuiltinPrecompile(addr, in_buf, forwarded, out_buf);
+                                    rem_gas = rem_gas - @as(Gas, @intCast(forwarded)) + @as(Gas, @intCast(outcome.gas_left));
+                                    const res_u64: u64 = @intFromBool(outcome.success);
+                                    if (comptime single_block and op_table[op].ends_block) {
+                                        return nextAfterBlockOp(ctx, pc, sp + pop_count, rem_gas, res_u64);
+                                    }
+                                    return nextLimbs(ctx, pc + 1, sp + pop_count, rem_gas, res_u64, 0, 0, 0);
+                                }
+                            }
+                            if (isActiveBuiltinPrecompile(addr)) break :fast;
+                        }
+                        const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
+                        const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                            @branchHint(.cold);
+                            flush(ctx, sp, gas, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                            return .allocation_error;
+                        };
+                        const extra_gas = verified_ops.saturatingGasSum(access_cost -| fork_gas.warm_access_cost, fm.mem_cost);
+                        var rem_gas = gas;
+                        if (extra_gas > 0) {
+                            rem_gas = verified_ops.chargeGasChecked(Gas, rem_gas, extra_gas) orelse {
+                                @branchHint(.cold);
+                                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                            };
+                        }
+                        if (fm.max_end > frame.memory.flat.len) {
+                            _ = frame.memory.growWithinCapacityZeroed(fm.max_end);
+                        }
+                        const available: u64 = @intCast(rem_gas);
+                        const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
+                        const forwarded = @min(requested, available - available / 64);
+                        rem_gas -= @intCast(forwarded);
+                        const in_buf: []const u8 = if (fm.in_end == 0) &.{} else frame.memory.flat.data[@intCast(in_off)..fm.in_end];
+                        const out_buf: []u8 = if (fm.out_end == 0) &.{} else frame.memory.flat.data[@intCast(out_off)..fm.out_end];
+                        const outcome = switch (kind) {
+                            .call => evm.executeNestedCallCode(
+                                frame.contract_address,
+                                addr,
+                                hit.hash,
+                                hit.bytes,
+                                in_buf,
+                                forwarded,
+                                out_buf,
+                            ),
+                            .delegatecall => evm.executeNestedDelegateCode(
+                                frame.caller,
+                                frame.contract_address,
+                                addr,
+                                frame.value,
+                                hit.hash,
+                                hit.bytes,
+                                in_buf,
+                                forwarded,
+                                out_buf,
+                            ),
+                            .staticcall => evm.executeNestedStaticCode(
+                                frame.contract_address,
+                                addr,
+                                hit.hash,
+                                hit.bytes,
+                                in_buf,
+                                forwarded,
+                                out_buf,
+                            ),
+                        };
+                        rem_gas += @intCast(outcome.gas_left);
+                        const res_u64: u64 = @intFromBool(outcome.success);
+                        if (comptime single_block and op_table[op].ends_block) {
+                            return nextAfterBlockOp(ctx, pc, sp + pop_count, rem_gas, res_u64);
+                        }
+                        return nextLimbs(ctx, pc + 1, sp + pop_count, rem_gas, res_u64, 0, 0, 0);
+                    }
+                    return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                }
+            }.run;
+        }
+
         fn makeHalt(comptime op: u8, comptime code: ExitCode) Handler {
             return &struct {
                 fn run(
@@ -2961,10 +3270,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     0x17 => makeBinary(0x17, opOrFn),
                     0x18 => makeBinary(0x18, opXorFn),
                     0x19 => &opNot,
-                    0x1A => makeBinary(0x1A, opByteFn),
-                    0x1B => makeBinary(0x1B, opShlFn),
-                    0x1C => makeBinary(0x1C, opShrFn),
-                    0x1D => makeBinary(0x1D, opSarFn),
+                    0x1A => &opByte,
+                    0x1B => &opShl,
+                    0x1C => &opShr,
+                    0x1D => &opSar,
                     0x20 => &opKeccak,
                     0x30 => &opAddress,
                     0x32 => &opOrigin,
@@ -3019,7 +3328,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     0x90...0x93 => makeSwap(op - 0x8F),
                     0x94...0x9F => &opSwapN,
                     0xA0...0xA4 => makeLog(op - 0xA0),
+                    0xF1 => makeCallFast(0xF1, .call),
                     0xF3 => makeHalt(0xF3, .@"return"),
+                    0xF4 => makeCallFast(0xF4, .delegatecall),
+                    0xFA => makeCallFast(0xFA, .staticcall),
                     0xFD => makeHalt(0xFD, .revert),
                     else => &opDelegate,
                 };

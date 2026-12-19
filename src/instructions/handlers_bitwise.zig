@@ -1,8 +1,10 @@
 //! Bitwise and shift opcode handlers (AND, OR, XOR, NOT, BYTE, SHL, SHR, SAR, CLZ).
 const std = @import("std");
+const builtin = @import("builtin");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
 const verified_ops = @import("../core/verified_ops.zig");
+const fused_limb_ops = @import("fused_limb_ops.zig");
 
 /// Bitwise opcode handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
@@ -137,6 +139,15 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .BYTE, cursor, s, gas);
+            if (comptime WordType == u256 and builtin.cpu.arch.endian() == .little) {
+                const res: u64 = if ((t1 | t2 | t3) == 0 and t0 < 32)
+                    @as(*const [32]u8, @ptrCast(&sp[1]))[31 - @as(usize, @intCast(t0))]
+                else
+                    0;
+                s.sp = sp + 1;
+                s.tos = res;
+                return N.next(self, .BYTE, cursor, s, gas);
+            }
             const byte_index = s.pop_unsafe(); // Top of stack - byte index
             const value = s.peek_unsafe(); // Second from top - value to extract from
             // `verified_ops.byteFast` is the form the proofs cover (`byte_fast_equiv`).
@@ -157,6 +168,15 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .SHL, cursor, s, gas);
+            if (comptime WordType == u256) {
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.shlLimbs(handler_abi.toLimbs(u256, sp[1]), @truncate(t0))
+                else
+                    .{ 0, 0, 0, 0 };
+                s.sp = sp + 1;
+                s.tos = handler_abi.fromLimbs(u256, out[0], out[1], out[2], out[3]);
+                return N.next(self, .SHL, cursor, s, gas);
+            }
             const shift = s.pop_unsafe(); // Top of stack - shift amount
             const value = s.peek_unsafe(); // Second from top - value to shift
             const result = if (shift >= 256) 0 else value << @intCast(shift);
@@ -177,6 +197,15 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .SHR, cursor, s, gas);
+            if (comptime WordType == u256) {
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.shrLimbs(handler_abi.toLimbs(u256, sp[1]), @truncate(t0))
+                else
+                    .{ 0, 0, 0, 0 };
+                s.sp = sp + 1;
+                s.tos = handler_abi.fromLimbs(u256, out[0], out[1], out[2], out[3]);
+                return N.next(self, .SHR, cursor, s, gas);
+            }
             const shift = s.pop_unsafe(); // Top of stack - shift amount
             const value = s.peek_unsafe(); // Second from top - value to shift
             const result = if (shift >= 256) 0 else value >> @intCast(shift);
@@ -198,6 +227,18 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .SAR, cursor, s, gas);
+            if (comptime WordType == u256) {
+                const val = handler_abi.toLimbs(u256, sp[1]);
+                const out: fused_limb_ops.Limbs = if ((t1 | t2 | t3) == 0 and t0 < 256)
+                    fused_limb_ops.sarLimbs(val, @truncate(t0))
+                else blk: {
+                    const sign: u64 = @bitCast(@as(i64, @bitCast(val[3])) >> 63);
+                    break :blk .{ sign, sign, sign, sign };
+                };
+                s.sp = sp + 1;
+                s.tos = handler_abi.fromLimbs(u256, out[0], out[1], out[2], out[3]);
+                return N.next(self, .SAR, cursor, s, gas);
+            }
             const shift = s.pop_unsafe(); // Top of stack - shift amount
             const value = s.peek_unsafe(); // Second from top - value to shift
             // `verified_ops.sarFast` is the branchless form the proofs cover (`sar_branchless_equiv`):
@@ -710,4 +751,30 @@ test "BYTE opcode - index wider than 64 bits" {
     // An index of 2^64 + 31 must not be truncated to 31.
     const index = (@as(u256, 1) << 64) + 31;
     try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.BYTE, &.{ index, 0xFF }));
+}
+
+test "handlers_bitwise Wave 9: seeded fuzz BYTE/SHL/SHR/SAR across limb boundaries and >256 shifts" {
+    var prng = std.Random.DefaultPrng.init(0x5761_7665_395F_4257);
+    const rng = prng.random();
+    const edge_shifts = [_]u256{ 0, 1, 7, 31, 32, 63, 64, 65, 127, 128, 129, 191, 192, 224, 248, 255, 256, 257, (@as(u256, 1) << 64) + 1, std.math.maxInt(u256) };
+    for (edge_shifts) |sh| {
+        const val = rng.int(u256);
+        const ref_shl: u256 = if (sh >= 256) 0 else val << @as(u8, @intCast(sh));
+        const ref_shr: u256 = if (sh >= 256) 0 else val >> @as(u8, @intCast(sh));
+        const ref_sar: u256 = verified_ops.sarRef(sh, val);
+        const ref_byte: u256 = verified_ops.byteRef(sh, val);
+        try testing.expectEqual(ref_shl, try TestProgram.eval(.SHL, &.{ sh, val }));
+        try testing.expectEqual(ref_shr, try TestProgram.eval(.SHR, &.{ sh, val }));
+        try testing.expectEqual(ref_sar, try TestProgram.eval(.SAR, &.{ sh, val }));
+        try testing.expectEqual(ref_byte, try TestProgram.eval(.BYTE, &.{ sh, val }));
+    }
+    for (0..64) |_| {
+        const val = rng.int(u256);
+        const sh: u256 = rng.uintLessThan(u16, 280);
+        const idx: u256 = rng.uintLessThan(u8, 40);
+        try testing.expectEqual(if (sh >= 256) @as(u256, 0) else val << @as(u8, @intCast(sh)), try TestProgram.eval(.SHL, &.{ sh, val }));
+        try testing.expectEqual(if (sh >= 256) @as(u256, 0) else val >> @as(u8, @intCast(sh)), try TestProgram.eval(.SHR, &.{ sh, val }));
+        try testing.expectEqual(verified_ops.sarRef(sh, val), try TestProgram.eval(.SAR, &.{ sh, val }));
+        try testing.expectEqual(verified_ops.byteRef(idx, val), try TestProgram.eval(.BYTE, &.{ idx, val }));
+    }
 }
