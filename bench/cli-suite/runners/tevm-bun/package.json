@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@evmts/zevm": "0.1.0"
+    "@evmts/zevm": "0.2.0"
   }
 }

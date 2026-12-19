@@ -7,6 +7,7 @@ import * as runtime from "vibelang-runtime/internal";
 // for AI coding agents working on Guillotine EVM (Zig 0.17.1, 4-tier formal
 // verification, MEMORY.md audit, Top-20 EVM chains, JIT/microarch benchmarks,
 // Bazel-like Smithers incremental targets, evals, and self-improving factory).
+import * as Effect from "effect/Effect";
 import * as Host from "../vibelang/host-fs.js";
 import { analyzeFactory } from "../vibelang/self-improve.js";
 export const TOOL_CATALOG = [
@@ -427,9 +428,10 @@ function toolRunTarget(root, args) {
     return Effect_1.gen(function* toolRunTarget() {
         const label = typeof args["label"] === "string" ? args["label"] : "";
         if (!SAFE_LABEL_RE.test(label)) {
+            const quotedLabel = yield* runtime.$catch(yield* (() => { return Effect_1.sync(() => { return Effect.try(() => JSON.stringify(label)); }); })(), () => Effect_1.sync(() => { return "<unprintable>"; }));
             return {
                 ok: false,
-                summary: `Refused invalid target label ${JSON.stringify(label)}`,
+                summary: `Refused invalid target label ${quotedLabel}`,
                 data: { error: "Label must match ^//(\\.smithers|evals):[a-z0-9-]+$" }
             };
         }
@@ -448,9 +450,10 @@ function toolExplainCache(root, args) {
     return Effect_1.gen(function* toolExplainCache() {
         const label = typeof args["label"] === "string" ? args["label"] : "";
         if (!SAFE_LABEL_RE.test(label)) {
+            const quotedLabel = yield* runtime.$catch(yield* (() => { return Effect_1.sync(() => { return Effect.try(() => JSON.stringify(label)); }); })(), () => Effect_1.sync(() => { return "<unprintable>"; }));
             return {
                 ok: false,
-                summary: `Refused invalid target label ${JSON.stringify(label)}`,
+                summary: `Refused invalid target label ${quotedLabel}`,
                 data: { error: "Label must match ^//(\\.smithers|evals):[a-z0-9-]+$" }
             };
         }
@@ -589,7 +592,8 @@ function toolChainMatrix(root, args) {
         let prompt = null;
         if (chainSlug.length > 0) {
             if (!SAFE_CHAIN_RE.test(chainSlug)) {
-                return { ok: false, summary: `Invalid chain slug ${JSON.stringify(chainSlug)}`, data: { error: "Invalid slug" } };
+                const quotedSlug = yield* runtime.$catch(yield* (() => { return Effect_1.sync(() => { return Effect.try(() => JSON.stringify(chainSlug)); }); })(), () => Effect_1.sync(() => { return "<unprintable>"; }));
+                return { ok: false, summary: `Invalid chain slug ${quotedSlug}`, data: { error: "Invalid slug" } };
             }
             const promptRes = yield* Host.runCommand(root, "node", ["scripts/chains-fanout.mjs", "--prompt", chainSlug], 20_000);
             prompt = promptRes.exitCode === 0 ? promptRes.stdout : promptRes.stderr;

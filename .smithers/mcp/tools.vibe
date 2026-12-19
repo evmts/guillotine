@@ -4,6 +4,7 @@
 // for AI coding agents working on Guillotine EVM (Zig 0.17.1, 4-tier formal
 // verification, MEMORY.md audit, Top-20 EVM chains, JIT/microarch benchmarks,
 // Bazel-like Smithers incremental targets, evals, and self-improving factory).
+import * as Effect from "effect/Effect"
 import * as Host from "../vibelang/host-fs.ts"
 import { analyzeFactory } from "../vibelang/self-improve.vibe"
 
@@ -441,9 +442,10 @@ effect function toolAffectedTargets(root: string, args: Readonly<Record<string, 
 effect function toolRunTarget(root: string, args: Readonly<Record<string, unknown>>): McpToolOutput!! {
   const label = typeof args["label"] === "string" ? args["label"] : ""
   if (!SAFE_LABEL_RE.test(label)) {
+    const quotedLabel = Effect.try(() => JSON.stringify(label)) catch () => "<unprintable>"
     return {
       ok: false,
-      summary: `Refused invalid target label ${JSON.stringify(label)}`,
+      summary: `Refused invalid target label ${quotedLabel}`,
       data: { error: "Label must match ^//(\\.smithers|evals):[a-z0-9-]+$" }
     }
   }
@@ -461,9 +463,10 @@ effect function toolRunTarget(root: string, args: Readonly<Record<string, unknow
 effect function toolExplainCache(root: string, args: Readonly<Record<string, unknown>>): McpToolOutput!! {
   const label = typeof args["label"] === "string" ? args["label"] : ""
   if (!SAFE_LABEL_RE.test(label)) {
+    const quotedLabel = Effect.try(() => JSON.stringify(label)) catch () => "<unprintable>"
     return {
       ok: false,
-      summary: `Refused invalid target label ${JSON.stringify(label)}`,
+      summary: `Refused invalid target label ${quotedLabel}`,
       data: { error: "Label must match ^//(\\.smithers|evals):[a-z0-9-]+$" }
     }
   }
@@ -601,7 +604,8 @@ effect function toolChainMatrix(root: string, args: Readonly<Record<string, unkn
   let prompt: string | null = null
   if (chainSlug.length > 0) {
     if (!SAFE_CHAIN_RE.test(chainSlug)) {
-      return { ok: false, summary: `Invalid chain slug ${JSON.stringify(chainSlug)}`, data: { error: "Invalid slug" } }
+      const quotedSlug = Effect.try(() => JSON.stringify(chainSlug)) catch () => "<unprintable>"
+      return { ok: false, summary: `Invalid chain slug ${quotedSlug}`, data: { error: "Invalid slug" } }
     }
     const promptRes = try Host.runCommand(root, "node", ["scripts/chains-fanout.mjs", "--prompt", chainSlug], 20_000)
     prompt = promptRes.exitCode === 0 ? promptRes.stdout : promptRes.stderr
