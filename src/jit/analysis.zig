@@ -1108,43 +1108,111 @@ pub fn analyzeWithParams(
     return true;
 }
 
-/// The top `const_depth` stack slots as known constants, stored as a ring.
-/// Stack slot `depth` (0 is the top) lives at `vals[(top + depth) % const_depth]`,
-/// so PUSH and POP write one slot. Shifting the array instead moved 816 bytes
-/// for every PUSH and POP the pass walked.
-const ConstAbsStack = struct {
-    vals: EntryConsts = @splat(null),
-    /// Index in `vals` of the top stack slot.
-    top: u8 = 0,
+/// Interns distinct `u256` constants observed during `propagateBlockConstants`
+/// into 16-bit IDs so each block's `ConstAbsStack` shrinks from 832 B to 40 B
+/// (20.8x smaller, fitting L1D even on 2000-block contracts). IDs `0` and `1`
+/// represent constants `0` and `1` directly with zero hash-map lookups.
+const ConstPool = struct {
+    vals: std.ArrayList(u256) = .empty,
+    map: std.AutoHashMapUnmanaged(u256, u16) = .empty,
+    overflow: bool = false,
 
-    fn index(self: *const ConstAbsStack, depth: usize) usize {
+    fn deinit(self: *ConstPool, allocator: std.mem.Allocator) void {
+        self.vals.deinit(allocator);
+        self.map.deinit(allocator);
+    }
+
+    fn intern(self: *ConstPool, allocator: std.mem.Allocator, value: u256) error{OutOfMemory}!?u16 {
+        if (value <= 1) return @intCast(value);
+        if (self.overflow) return null;
+        const gop = try self.map.getOrPut(allocator, value);
+        if (gop.found_existing) return gop.value_ptr.*;
+        if (self.vals.items.len >= std.math.maxInt(u16) - 1) {
+            _ = self.map.remove(value);
+            self.overflow = true;
+            return null;
+        }
+        errdefer _ = self.map.remove(value);
+        try self.vals.append(allocator, value);
+        const id: u16 = @intCast(self.vals.items.len + 1); // 2..65535; 0 and 1 are inline
+        gop.value_ptr.* = id;
+        return id;
+    }
+
+    inline fn resolve(self: *const ConstPool, id: u16) u256 {
+        return if (id <= 1) id else self.vals.items[id - 2];
+    }
+};
+
+/// The top `const_depth` stack slots as interned constant IDs, stored as a ring.
+/// Stack slot `depth` (0 is the top) lives at `ids[(top + depth) % const_depth]`,
+/// with `known_mask` bit `(top + depth) % const_depth` indicating whether that
+/// slot holds a known constant. Total size is 40 bytes (vs 832 bytes inline).
+const ConstAbsStack = struct {
+    ids: [const_depth]u16 = @splat(0),
+    /// Bit `i` (0 <= i < const_depth) is set iff ring slot `i` holds a known constant ID.
+    known_mask: u32 = 0,
+    /// Index in `ids` of the top stack slot.
+    top: u8 = 0,
+    /// True once at least one CFG path has reached this block.
+    reached: bool = false,
+
+    comptime {
+        if (const_depth > 32) @compileError("ConstAbsStack.known_mask requires const_depth <= 32");
+    }
+
+    inline fn index(self: *const ConstAbsStack, depth: usize) usize {
         invariant.assert(self.top < const_depth and depth < const_depth, "ConstAbsStack index: out of the window");
         const at = self.top + depth;
         return if (at >= const_depth) at - const_depth else at;
     }
 
-    fn get(self: *const ConstAbsStack, depth: usize) ?u256 {
-        return self.vals[self.index(depth)];
+    inline fn getId(self: *const ConstAbsStack, depth: usize) ?u16 {
+        const slot = self.index(depth);
+        return if ((self.known_mask & (@as(u32, 1) << @intCast(slot))) != 0) self.ids[slot] else null;
+    }
+
+    fn get(self: *const ConstAbsStack, pool: *const ConstPool, depth: usize) ?u256 {
+        return if (self.getId(depth)) |id| pool.resolve(id) else null;
     }
 
     /// The deepest slot becomes the top slot: its old value leaves the window.
-    fn push(self: *ConstAbsStack, v: ?u256) void {
+    fn pushId(self: *ConstAbsStack, id: ?u16) void {
         self.top = if (self.top == 0) const_depth - 1 else self.top - 1;
-        self.vals[self.top] = v;
+        const bit = @as(u32, 1) << @intCast(self.top);
+        if (id) |v| {
+            self.ids[self.top] = v;
+            self.known_mask |= bit;
+        } else {
+            self.known_mask &= ~bit;
+        }
     }
 
     /// The top slot becomes the deepest slot, whose value is unknown.
-    fn pop(self: *ConstAbsStack) ?u256 {
-        const value = self.vals[self.top];
-        self.vals[self.top] = null;
-        self.top = if (self.top + 1 == const_depth) 0 else self.top + 1;
+    fn popId(self: *ConstAbsStack) ?u16 {
+        const slot = self.top;
+        const bit = @as(u32, 1) << @intCast(slot);
+        const value: ?u16 = if ((self.known_mask & bit) != 0) self.ids[slot] else null;
+        self.known_mask &= ~bit;
+        self.top = if (slot + 1 == const_depth) 0 else slot + 1;
         return value;
     }
 
+    fn swapTop(self: *ConstAbsStack, depth: usize) void {
+        const a = self.top;
+        const b = self.index(depth);
+        const bit_a = @as(u32, 1) << @intCast(a);
+        const bit_b = @as(u32, 1) << @intCast(b);
+        const ka = (self.known_mask & bit_a) != 0;
+        const kb = (self.known_mask & bit_b) != 0;
+        if (ka != kb) self.known_mask ^= (bit_a | bit_b);
+        std.mem.swap(u16, &self.ids[a], &self.ids[b]);
+    }
+
     /// The window in stack order: element 0 is the top.
-    fn entryConsts(self: *const ConstAbsStack) EntryConsts {
+    fn entryConsts(self: *const ConstAbsStack, pool: *const ConstPool) EntryConsts {
         var out: EntryConsts = undefined;
-        for (&out, 0..) |*slot, depth| slot.* = self.get(depth);
+        for (&out, 0..) |*slot, depth| slot.* = self.get(pool, depth);
         return out;
     }
 
@@ -1173,59 +1241,74 @@ const ConstAbsStack = struct {
 
     fn step(
         self: *ConstAbsStack,
+        allocator: std.mem.Allocator,
+        pool: *ConstPool,
         code: []const u8,
         instr: Instr,
         param_pushes: ?*const template.ParamMask,
-    ) void {
+    ) error{OutOfMemory}!void {
         if (instr.kind == .push) {
             if (param_pushes) |mask| {
                 if (mask.contains(instr.pc)) {
-                    self.push(null);
+                    self.pushId(null);
                     return;
                 }
             }
-            self.push(instr.immediate(code));
+            self.pushId(try pool.intern(allocator, instr.immediate(code)));
             return;
         }
         if (instr.op == 0x50) {
-            _ = self.pop();
+            _ = self.popId();
             return;
         }
         if (instr.op >= 0x80 and instr.op <= 0x8F) {
-            self.push(self.get(instr.op - 0x80));
+            self.pushId(self.getId(instr.op - 0x80));
             return;
         }
         if (instr.op >= 0x90 and instr.op <= 0x9F) {
-            std.mem.swap(?u256, &self.vals[self.top], &self.vals[self.index(instr.op - 0x8F)]);
+            self.swapTop(instr.op - 0x8F);
             return;
         }
         if (instr.kind == .jumpdest) return;
         const shape = instr.shape();
         if (shape.pops == 1 and shape.pushes == 1 and (instr.op == 0x15 or instr.op == 0x19)) {
-            const a = self.pop();
-            const res: ?u256 = if (a) |v| (if (instr.op == 0x15) @intFromBool(v == 0) else ~v) else null;
-            self.push(res);
+            const a = self.popId();
+            const res: ?u16 = if (a) |id| blk: {
+                const v = pool.resolve(id);
+                const folded: u256 = if (instr.op == 0x15) @intFromBool(v == 0) else ~v;
+                break :blk try pool.intern(allocator, folded);
+            } else null;
+            self.pushId(res);
             return;
         }
         if (shape.pops == 2 and shape.pushes == 1) {
-            const a = self.pop();
-            const b = self.pop();
-            const res: ?u256 = if (a != null and b != null) foldPureBinary(instr.op, a.?, b.?) else null;
-            self.push(res);
+            const a = self.popId();
+            const b = self.popId();
+            const res: ?u16 = if (a != null and b != null) blk: {
+                const folded = foldPureBinary(instr.op, pool.resolve(a.?), pool.resolve(b.?)) orelse break :blk null;
+                break :blk try pool.intern(allocator, folded);
+            } else null;
+            self.pushId(res);
             return;
         }
-        for (0..shape.pops) |_| _ = self.pop();
-        for (0..shape.pushes) |_| self.push(null);
+        for (0..shape.pops) |_| _ = self.popId();
+        for (0..shape.pushes) |_| self.pushId(null);
     }
 
-    /// Pairwise meet into `dst`, slot by stack depth. Returns true if `dst`
-    /// changed (a slot widened to `null`).
+    /// Pairwise meet into `dst`, slot by stack depth, iterating only over
+    /// currently-known bits of `dst`. Returns true if any bit widened to unknown.
     fn joinInto(dst: *ConstAbsStack, src: *const ConstAbsStack) bool {
+        if (dst.known_mask == 0) return false;
         var changed = false;
-        for (0..const_depth) |depth| {
-            const d = &dst.vals[dst.index(depth)];
-            if (d.* != null and d.* != src.get(depth)) {
-                d.* = null;
+        var mask = dst.known_mask;
+        while (mask != 0) {
+            const d_slot: u5 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const depth: usize = if (d_slot >= dst.top) d_slot - dst.top else @as(usize, d_slot) + const_depth - dst.top;
+            const s_slot = src.index(depth);
+            const s_known = (src.known_mask & (@as(u32, 1) << @intCast(s_slot))) != 0;
+            if (!s_known or dst.ids[d_slot] != src.ids[s_slot]) {
+                dst.known_mask &= ~(@as(u32, 1) << d_slot);
                 changed = true;
             }
         }
@@ -1233,24 +1316,38 @@ const ConstAbsStack = struct {
     }
 
     fn hasAnyIn(self: *const ConstAbsStack, limit: usize) bool {
-        for (0..@min(limit, const_depth)) |depth| {
-            if (self.get(depth) != null) return true;
-        }
-        return false;
+        if (self.known_mask == 0 or limit == 0) return false;
+        const n = @min(limit, const_depth);
+        if (n == const_depth) return true;
+        const lo_count: usize = @min(n, const_depth - self.top);
+        const lo_mask: u32 = ((@as(u32, 1) << @intCast(lo_count)) - 1) << @intCast(self.top);
+        const hi_count: usize = n - lo_count;
+        const hi_mask: u32 = if (hi_count > 0) (@as(u32, 1) << @intCast(hi_count)) - 1 else 0;
+        return (self.known_mask & (lo_mask | hi_mask)) != 0;
     }
 };
 
+const max_const_prop_blocks = 2048;
+
 fn enqueueConstBlock(
     allocator: std.mem.Allocator,
-    states: []?ConstAbsStack,
+    states: []ConstAbsStack,
     worklist: *std.ArrayList(u32),
+    in_worklist: *[max_const_prop_blocks / 64]u64,
     idx: u32,
     incoming: *const ConstAbsStack,
 ) error{OutOfMemory}!void {
-    if (states[idx]) |*cur| {
-        if (cur.joinInto(incoming)) try worklist.append(allocator, idx);
-    } else {
-        states[idx] = incoming.*;
+    const cur = &states[idx];
+    const should_enqueue = if (cur.reached) cur.joinInto(incoming) else blk: {
+        cur.* = incoming.*;
+        cur.reached = true;
+        break :blk true;
+    };
+    if (!should_enqueue) return;
+    const word = idx >> 6;
+    const bit = @as(u64, 1) << @intCast(idx & 63);
+    if ((in_worklist[word] & bit) == 0) {
+        in_worklist[word] |= bit;
         try worklist.append(allocator, idx);
     }
 }
@@ -1266,18 +1363,21 @@ fn propagateBlockConstants(
     param_pushes: ?*const template.ParamMask,
 ) error{OutOfMemory}!void {
     const blocks = out.blocks.items;
-    if (blocks.len <= 1 or blocks.len > 2048) return;
-    const states = try allocator.alloc(?ConstAbsStack, blocks.len);
+    if (blocks.len <= 1 or blocks.len > max_const_prop_blocks) return;
+    const states = try allocator.alloc(ConstAbsStack, blocks.len);
     defer allocator.free(states);
-    @memset(states, null);
+    @memset(states, .{});
+    var pool: ConstPool = .{};
+    defer pool.deinit(allocator);
     var worklist: std.ArrayList(u32) = .empty;
     defer worklist.deinit(allocator);
+    var in_worklist: [max_const_prop_blocks / 64]u64 = @splat(0);
 
     const unknown: ConstAbsStack = .{};
-    try enqueueConstBlock(allocator, states, &worklist, 0, &unknown);
+    try enqueueConstBlock(allocator, states, &worklist, &in_worklist, 0, &unknown);
     if (out.has_dynamic_jump) {
         for (blocks, 0..) |blk, i| {
-            if (out.dynamicDest(blk)) try enqueueConstBlock(allocator, states, &worklist, @intCast(i), &unknown);
+            if (out.dynamicDest(blk)) try enqueueConstBlock(allocator, states, &worklist, &in_worklist, @intCast(i), &unknown);
         }
     }
 
@@ -1287,40 +1387,40 @@ fn propagateBlockConstants(
         steps += 1;
         if (steps > max_worklist_pops) return;
         const idx = worklist.pop().?;
+        in_worklist[idx >> 6] &= ~(@as(u64, 1) << @intCast(idx & 63));
         const blk = blocks[idx];
-        var stack = states[idx].?;
+        var stack = states[idx];
         var pc: u32 = blk.start_pc;
         var jumped = false;
         while (pc < blk.end_pc) {
             const instr = Instr.decode(code, kinds, pc);
             pc = instr.next();
             if (instr.kind == .jump or instr.kind == .jumpi) {
-                const popped = stack.pop();
-                if (instr.kind == .jumpi) _ = stack.pop();
-                const target_opt = popped orelse out.resolvedTarget(@intCast(instr.pc));
+                const popped_id = stack.popId();
+                if (instr.kind == .jumpi) _ = stack.popId();
+                const target_opt: ?u256 = if (popped_id) |id| pool.resolve(id) else out.resolvedTarget(@intCast(instr.pc));
                 if (target_opt) |target| {
                     if (out.destBlock(target)) |dst_idx| {
-                        try enqueueConstBlock(allocator, states, &worklist, dst_idx, &stack);
+                        try enqueueConstBlock(allocator, states, &worklist, &in_worklist, dst_idx, &stack);
                     }
                 }
                 if (instr.kind == .jumpi and blk.falls_through and idx + 1 < blocks.len) {
-                    try enqueueConstBlock(allocator, states, &worklist, idx + 1, &stack);
+                    try enqueueConstBlock(allocator, states, &worklist, &in_worklist, idx + 1, &stack);
                 }
                 jumped = true;
                 break;
             }
-            stack.step(code, instr, param_pushes);
+            try stack.step(allocator, &pool, code, instr, param_pushes);
         }
         if (!jumped and blk.falls_through and idx + 1 < blocks.len) {
-            try enqueueConstBlock(allocator, states, &worklist, idx + 1, &stack);
+            try enqueueConstBlock(allocator, states, &worklist, &in_worklist, idx + 1, &stack);
         }
     }
 
     for (blocks, states, 0..) |blk, *state, i| {
-        if (blk.min_stack == 0) continue;
-        const st = if (state.*) |*known| known else continue;
-        if (st.hasAnyIn(blk.min_stack)) {
-            try out.block_consts.put(allocator, @intCast(i), st.entryConsts());
+        if (blk.min_stack == 0 or !state.reached) continue;
+        if (state.hasAnyIn(blk.min_stack)) {
+            try out.block_consts.put(allocator, @intCast(i), state.entryConsts(&pool));
         }
     }
 }
@@ -1715,7 +1815,8 @@ test "propagateBlockConstants preserves hoisted masks/shifts across loops and wi
 }
 
 test "ConstAbsStack ring matches a shifting 17-slot window over PUSH, POP, DUP, SWAP and joins" {
-    // The model is the array the ring replaced: slot 0 is the top and every push or pop shifts.
+    // The model is the array the interned ring replaced: slot 0 is the top and every push or pop shifts.
+    const allocator = std.testing.allocator;
     const Model = struct {
         vals: EntryConsts = @splat(null),
 
@@ -1732,6 +1833,9 @@ test "ConstAbsStack ring matches a shifting 17-slot window over PUSH, POP, DUP, 
             return top;
         }
     };
+    try std.testing.expect(@sizeOf(ConstAbsStack) <= 44);
+    var pool: ConstPool = .{};
+    defer pool.deinit(allocator);
     var prng = std.Random.DefaultPrng.init(0x5eed_c0de);
     const random = prng.random();
     var ring: ConstAbsStack = .{};
@@ -1741,25 +1845,34 @@ test "ConstAbsStack ring matches a shifting 17-slot window over PUSH, POP, DUP, 
     for (0..20_000) |step_index| {
         switch (random.uintLessThan(u8, 6)) {
             0, 1 => {
-                const value: ?u256 = if (random.boolean()) random.int(u8) else null;
-                ring.push(value);
+                const value: ?u256 = if (random.boolean()) switch (random.uintLessThan(u8, 4)) {
+                    0 => 0,
+                    1 => 1,
+                    2 => random.int(u8),
+                    else => (@as(u256, random.int(u16)) << 192) | random.int(u8),
+                } else null;
+                const id = if (value) |v| try pool.intern(allocator, v) else null;
+                ring.pushId(id);
                 model.push(value);
             },
-            2 => try std.testing.expectEqual(model.pop(), ring.pop()),
+            2 => {
+                const popped = if (ring.popId()) |id| pool.resolve(id) else null;
+                try std.testing.expectEqual(model.pop(), popped);
+            },
             3 => {
                 const depth = random.uintLessThan(u8, 16);
-                ring.push(ring.get(depth));
+                ring.pushId(ring.getId(depth));
                 model.push(model.vals[depth]);
             },
             4 => {
                 const depth = 1 + random.uintLessThan(u8, 16);
-                std.mem.swap(?u256, &ring.vals[ring.top], &ring.vals[ring.index(depth)]);
+                ring.swapTop(depth);
                 std.mem.swap(?u256, &model.vals[0], &model.vals[depth]);
             },
             else => {
                 // Join a second stack that took a different path to the same block.
-                const value: ?u256 = random.int(u8);
-                other.push(value);
+                const value: u256 = random.int(u8);
+                other.pushId(try pool.intern(allocator, value));
                 other_model.push(value);
                 var changed = false;
                 for (&other_model.vals, model.vals) |*d, s| {
@@ -1769,10 +1882,10 @@ test "ConstAbsStack ring matches a shifting 17-slot window over PUSH, POP, DUP, 
                     }
                 }
                 try std.testing.expectEqual(changed, other.joinInto(&ring));
-                try std.testing.expectEqual(other_model.vals, other.entryConsts());
+                try std.testing.expectEqual(other_model.vals, other.entryConsts(&pool));
             },
         }
-        try std.testing.expectEqual(model.vals, ring.entryConsts());
+        try std.testing.expectEqual(model.vals, ring.entryConsts(&pool));
         const limit = step_index % (const_depth + 2);
         var any = false;
         for (model.vals[0..@min(limit, const_depth)]) |v| any = any or v != null;

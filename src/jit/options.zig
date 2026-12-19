@@ -100,6 +100,10 @@ pub const Options = struct {
     /// in native code, falling back to the host trampoline via a register-preserving
     /// slow stub on cache miss, cold access, or special SSTORE gas/refund cases.
     inline_storage: bool = false,
+    /// Host guarantees every `HostHelpers` trampoline pointer is populated and
+    /// preserves `ctx.stack_ptr` on net-zero (`pops == pushes`) opcodes, letting
+    /// native code omit the null-trampoline guard and redundant `stack_ptr` reload.
+    trampolines_nonnull: bool = false,
     /// EXP gas per exponent byte: 10 before Spurious Dragon, 50 from it
     /// (EIP-160). The native code passes this constant to the EXP helper.
     exp_byte_gas: u8 = exp_byte_gas_eip160,

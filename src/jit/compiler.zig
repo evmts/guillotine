@@ -257,6 +257,7 @@ pub fn assembleWithKinds(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     const built = (try build(code, &an, &cg)) orelse return null;
     return .{
         .words = try cg.e.words.toOwnedSlice(allocator),
@@ -358,6 +359,7 @@ pub fn assembleX86_64WithFeatures(
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
     cg.inline_storage = options.inline_storage;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     cg.use_movbe = use_movbe;
     cg.use_lzcnt = use_lzcnt;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -438,6 +440,7 @@ fn assembleNativeAarch64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try build(code, &an, &cg)) orelse return null;
@@ -460,6 +463,7 @@ fn assembleNativeX86_64(
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
     cg.inline_storage = options.inline_storage;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -481,6 +485,7 @@ fn compileAarch64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try build(code, &an, &cg)) orelse return null;
@@ -503,6 +508,7 @@ fn compileX86_64(
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
     cg.inline_storage = options.inline_storage;
+    cg.trampolines_nonnull = options.trampolines_nonnull;
     cg.param_pushes = param_pushes;
     cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;

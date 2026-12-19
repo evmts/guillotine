@@ -205,6 +205,74 @@ pub inline fn keccak256Word(input: []const u8) u256 {
     return lookupGeneral(table, input);
 }
 
+/// Direct C-ABI 32-byte cached Keccak-256 helper for Tier 2 JIT fast paths.
+pub fn keccak256CachedWord32(input: *const [32]u8, out: *u256) callconv(.c) u32 {
+    if (getTable()) |table| {
+        const h = hashKey32(input);
+        const entry = &table[@as(usize, @truncate(h)) & index_mask];
+        if (entry.len == 32 and entry.hash == h and eql32(&entry.data, input)) {
+            @branchHint(.likely);
+            out.* = entry.digest;
+            return 0;
+        }
+        out.* = fillMiss32(entry, h, input);
+        return 0;
+    }
+    if (comptime keccak_fast.has_direct_word) {
+        return keccak_fast.keccak256DirectWord32(input, out);
+    }
+    out.* = keccak_fast.keccak256Word(input);
+    return 0;
+}
+
+/// Direct C-ABI 64-byte cached Keccak-256 helper for Tier 2 JIT fast paths.
+pub fn keccak256CachedWord64(input: *const [64]u8, out: *u256) callconv(.c) u32 {
+    if (getTable()) |table| {
+        const h = hashKey64(input);
+        const entry = &table[@as(usize, @truncate(h)) & index_mask];
+        if (entry.len == 64 and entry.hash == h and eql64(&entry.data, input)) {
+            @branchHint(.likely);
+            out.* = entry.digest;
+            return 0;
+        }
+        out.* = fillMiss64(entry, h, input);
+        return 0;
+    }
+    if (comptime keccak_fast.has_direct_word) {
+        return keccak_fast.keccak256DirectWord64(input, out);
+    }
+    out.* = keccak_fast.keccak256Word(input);
+    return 0;
+}
+
+noinline fn fillMiss32(entry: *Entry, h: u64, input: *const [32]u8) u256 {
+    var digest: u256 = undefined;
+    if (comptime keccak_fast.has_direct_word) {
+        _ = keccak_fast.keccak256DirectWord32(input, &digest);
+    } else {
+        digest = keccak_fast.keccak256Word(input);
+    }
+    entry.hash = h;
+    entry.digest = digest;
+    @memcpy(entry.data[0..32], input);
+    entry.len = 32;
+    return digest;
+}
+
+noinline fn fillMiss64(entry: *Entry, h: u64, input: *const [64]u8) u256 {
+    var digest: u256 = undefined;
+    if (comptime keccak_fast.has_direct_word) {
+        _ = keccak_fast.keccak256DirectWord64(input, &digest);
+    } else {
+        digest = keccak_fast.keccak256Word(input);
+    }
+    entry.hash = h;
+    entry.digest = digest;
+    @memcpy(entry.data[0..64], input);
+    entry.len = 64;
+    return digest;
+}
+
 noinline fn fillMiss(entry: *Entry, h: u64, input: []const u8) u256 {
     const digest = keccak_fast.keccak256Word(input);
     entry.hash = h;
@@ -247,4 +315,41 @@ test "keccak_cache matches keccak_fast across sizes and repeated hits" {
     const h2 = keccak256Word(&b64);
     try testing.expect(h1 != h2);
     try testing.expectEqual(keccak_fast.keccak256Word(&b64), h2);
+}
+
+test "keccak256CachedWord32 and keccak256CachedWord64 match keccak_fast across seeded fuzz" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x5761_7665_3130_4B43); // "Wave10KC"
+    const rng = prng.random();
+    for (0..64) |_| {
+        var in32: [32]u8 = undefined;
+        rng.bytes(&in32);
+        var out32_miss: u256 = 0;
+        var out32_hit: u256 = 0;
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord32(&in32, &out32_miss));
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord32(&in32, &out32_hit));
+        const want32 = keccak_fast.keccak256Word(&in32);
+        try testing.expectEqual(want32, out32_miss);
+        try testing.expectEqual(want32, out32_hit);
+
+        in32[rng.uintLessThan(usize, 32)] ^= 0x80;
+        var out32_mut: u256 = 0;
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord32(&in32, &out32_mut));
+        try testing.expectEqual(keccak_fast.keccak256Word(&in32), out32_mut);
+
+        var in64: [64]u8 = undefined;
+        rng.bytes(&in64);
+        var out64_miss: u256 = 0;
+        var out64_hit: u256 = 0;
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord64(&in64, &out64_miss));
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord64(&in64, &out64_hit));
+        const want64 = keccak_fast.keccak256Word(&in64);
+        try testing.expectEqual(want64, out64_miss);
+        try testing.expectEqual(want64, out64_hit);
+
+        in64[rng.uintLessThan(usize, 64)] ^= 0x01;
+        var out64_mut: u256 = 0;
+        try testing.expectEqual(@as(u32, 0), keccak256CachedWord64(&in64, &out64_mut));
+        try testing.expectEqual(keccak_fast.keccak256Word(&in64), out64_mut);
+    }
 }

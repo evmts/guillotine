@@ -29,7 +29,8 @@ const slot_hash = @import("storage/slot_hash.zig");
 const verified_ops = @import("core/verified_ops.zig");
 const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
 const precompiles = @import("precompiles");
-const kzg_setup = @import("crypto").kzg_setup;
+const crypto = @import("crypto");
+const kzg_setup = crypto.kzg_setup;
 const evm_config_mod = @import("evm_config.zig");
 const EvmConfig = evm_config_mod.EvmConfig;
 const StatefulCallKind = evm_config_mod.StatefulCallKind;
@@ -6944,6 +6945,85 @@ pub fn Evm(config: EvmConfig) type {
                 };
             }
 
+            if (comptime config.eips.hardfork.isAtLeast(.BYZANTIUM)) {
+                if (address.equals(precompiles.ECADD_ADDRESS)) {
+                    const gas_cost = comptime precompiles.bn254_add.gasCost(config.eips.hardfork);
+                    if (gas < gas_cost) return CallResult.failed(0);
+                    var input_buf: [128]u8 = undefined;
+                    const in_ptr: *const [128]u8 = if (input.len >= 128) input[0..128] else blk: {
+                        input_buf = @splat(0);
+                        @memcpy(input_buf[0..input.len], input);
+                        break :blk &input_buf;
+                    };
+                    const buf = self.simulation_return orelse &self.inline_return;
+                    crypto.bn254.bn254Add(in_ptr, buf[0..64]) catch return CallResult.failed(0);
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = buf[0..64],
+                    };
+                }
+
+                if (address.equals(precompiles.ECMUL_ADDRESS)) {
+                    const gas_cost = comptime precompiles.bn254_mul.gasCost(config.eips.hardfork);
+                    if (gas < gas_cost) return CallResult.failed(0);
+                    var input_buf: [96]u8 = undefined;
+                    const in_ptr: *const [96]u8 = if (input.len >= 96) input[0..96] else blk: {
+                        input_buf = @splat(0);
+                        @memcpy(input_buf[0..input.len], input);
+                        break :blk &input_buf;
+                    };
+                    const buf = self.simulation_return orelse &self.inline_return;
+                    crypto.bn254.bn254Mul(in_ptr, buf[0..64]) catch return CallResult.failed(0);
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = buf[0..64],
+                    };
+                }
+
+                if (address.equals(precompiles.ECPAIRING_ADDRESS)) {
+                    if (input.len % 192 != 0) return CallResult.failed(0);
+                    const num_pairs: u64 = input.len / 192;
+                    const base: u64 = comptime if (config.eips.hardfork.isAtLeast(.ISTANBUL))
+                        precompiles.bn254_pairing.BASE_GAS
+                    else
+                        precompiles.bn254_pairing.BASE_GAS_BYZANTIUM;
+                    const per_pair: u64 = comptime if (config.eips.hardfork.isAtLeast(.ISTANBUL))
+                        precompiles.bn254_pairing.PER_POINT_GAS
+                    else
+                        precompiles.bn254_pairing.PER_POINT_GAS_BYZANTIUM;
+                    const pair_gas = std.math.mul(u64, per_pair, num_pairs) catch return CallResult.failed(0);
+                    const gas_cost = std.math.add(u64, base, pair_gas) catch return CallResult.failed(0);
+                    if (gas < gas_cost) return CallResult.failed(0);
+                    const valid = crypto.bn254.bn254Pairing(input) catch return CallResult.failed(0);
+                    const buf = self.simulation_return orelse &self.inline_return;
+                    @memset(buf[0..31], 0);
+                    buf[31] = @intFromBool(valid);
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = buf[0..32],
+                    };
+                }
+            }
+
+            if (comptime config.eips.hardfork.isAtLeast(.ISTANBUL)) {
+                if (address.equals(precompiles.BLAKE2F_ADDRESS)) {
+                    if (input.len != 213) return CallResult.failed(0);
+                    const rounds = std.mem.readInt(u32, input[0..4], .big);
+                    const gas_cost: u64 = precompiles.blake2f.PER_ROUND_GAS * rounds;
+                    if (gas < gas_cost) return CallResult.failed(0);
+                    const buf = self.simulation_return orelse &self.inline_return;
+                    crypto.Blake2.compress(input, buf[0..64]) catch return CallResult.failed(0);
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = buf[0..64],
+                    };
+                }
+            }
+
             if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
                 if (address.equals(precompiles.P256VERIFY_ADDRESS)) {
                     const gas_cost = precompiles.p256verify.GAS_COST_EIP7951;
@@ -7571,7 +7651,7 @@ pub fn Evm(config: EvmConfig) type {
             if (self.database.hasPrecompileAccount(address.bytes)) return false;
             if (address.bytes[18] == 0) {
                 const b = address.bytes[19];
-                if (b == 1 or b == 2 or b == 4) return isBuiltinPrecompileActive(address);
+                if (b == 1 or b == 2 or b == 4 or (b >= 6 and b <= 9)) return isBuiltinPrecompileActive(address);
                 return false;
             }
             if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
@@ -7637,6 +7717,105 @@ pub fn Evm(config: EvmConfig) type {
                         const buf = self.simulation_return orelse &self.inline_return;
                         precompiles.sha256.hash(input, buf[0..32]);
                         const out = buf[0..32];
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    6 => {
+                        const gas_cost = precompiles.bn254_add.GAS;
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        var input_buf: [128]u8 = undefined;
+                        const in_ptr: *const [128]u8 = if (input.len >= 128) input[0..128] else blk: {
+                            input_buf = @splat(0);
+                            @memcpy(input_buf[0..input.len], input);
+                            break :blk &input_buf;
+                        };
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        crypto.bn254.bn254Add(in_ptr, buf[0..64]) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        const out = buf[0..64];
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    7 => {
+                        const gas_cost = precompiles.bn254_mul.GAS;
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        var input_buf: [96]u8 = undefined;
+                        const in_ptr: *const [96]u8 = if (input.len >= 96) input[0..96] else blk: {
+                            input_buf = @splat(0);
+                            @memcpy(input_buf[0..input.len], input);
+                            break :blk &input_buf;
+                        };
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        crypto.bn254.bn254Mul(in_ptr, buf[0..64]) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        const out = buf[0..64];
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    8 => {
+                        if (input.len % 192 != 0) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const num_pairs: u64 = input.len / 192;
+                        const pair_gas = std.math.mul(u64, precompiles.bn254_pairing.PER_POINT_GAS, num_pairs) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        const gas_cost = std.math.add(u64, precompiles.bn254_pairing.BASE_GAS, pair_gas) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const valid = crypto.bn254.bn254Pairing(input) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        @memset(buf[0..31], 0);
+                        buf[31] = @intFromBool(valid);
+                        const out = buf[0..32];
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    9 => {
+                        if (input.len != 213) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const rounds = std.mem.readInt(u32, input[0..4], .big);
+                        const gas_cost: u64 = precompiles.blake2f.PER_ROUND_GAS * rounds;
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        crypto.Blake2.compress(input, buf[0..64]) catch {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        const out = buf[0..64];
                         self.return_data = out;
                         const copy_len = @min(out.len, out_buf.len);
                         if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
@@ -12406,6 +12585,96 @@ test "Amsterdam state gas rollback agrees across cold and cached CALL and DELEGA
                 }
                 if (cold) |expected| try std.testing.expectEqual(expected, result.gas_used) else cold = result.gas_used;
             }
+        }
+    }
+}
+
+test "Wave 10 zero-alloc precompiles 0x06..0x09 match precompiles.execute on valid, padded, invalid, and OOG inputs" {
+    const Vm = Evm(.{ .eips = .{ .hardfork = .OSAKA }, .enable_jit = false, .track_state_dump = false });
+    const allocator = std.testing.allocator;
+    const sender = primitives.Address.fromU256(0x1111);
+    const info = BlockInfo{
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    };
+    const context = TransactionContext{ .gas_limit = info.gas_limit, .coinbase = info.coinbase, .chain_id = 1 };
+    var db = Database.init(allocator);
+    defer db.deinit();
+    var vm = try Vm.init(allocator, &db, info, context, 0, sender);
+    defer vm.deinit();
+
+    // Valid G1 generator (1, 2) for BN254 add/mul + empty/single-zero pair for pairing + valid/invalid blake2f
+    var g1_add_in: [128]u8 = @splat(0);
+    g1_add_in[31] = 1;
+    g1_add_in[63] = 2;
+    g1_add_in[95] = 1;
+    g1_add_in[127] = 2;
+    var g1_bad_in: [128]u8 = @splat(0);
+    g1_bad_in[31] = 1;
+    g1_bad_in[63] = 3; // (1, 3) is NOT on y^2 = x^3 + 3
+
+    var g1_mul_in: [96]u8 = @splat(0);
+    g1_mul_in[31] = 1;
+    g1_mul_in[63] = 2;
+    g1_mul_in[95] = 7;
+
+    var pair_zero: [192]u8 = @splat(0);
+    var pair_bad_len: [191]u8 = @splat(0);
+
+    var blake_ok: [213]u8 = @splat(0);
+    std.mem.writeInt(u32, blake_ok[0..4], 12, .big);
+    blake_ok[212] = 1;
+    var blake_bad_flag: [213]u8 = blake_ok;
+    blake_bad_flag[212] = 2; // invalid final flag
+
+    const Case = struct { addr: primitives.Address, input: []const u8, gas: u64 };
+    const cases = [_]Case{
+        .{ .addr = precompiles.ECADD_ADDRESS, .input = &g1_add_in, .gas = 150 },
+        .{ .addr = precompiles.ECADD_ADDRESS, .input = g1_add_in[0..64], .gas = 150 }, // short padded
+        .{ .addr = precompiles.ECADD_ADDRESS, .input = &g1_add_in, .gas = 149 }, // OOG
+        .{ .addr = precompiles.ECADD_ADDRESS, .input = &g1_bad_in, .gas = 1000 }, // invalid point
+        .{ .addr = precompiles.ECMUL_ADDRESS, .input = &g1_mul_in, .gas = 6000 },
+        .{ .addr = precompiles.ECMUL_ADDRESS, .input = g1_mul_in[0..64], .gas = 6000 }, // short padded (scalar=0)
+        .{ .addr = precompiles.ECMUL_ADDRESS, .input = &g1_mul_in, .gas = 5999 }, // OOG
+        .{ .addr = precompiles.ECMUL_ADDRESS, .input = g1_bad_in[0..96], .gas = 10000 }, // invalid point
+        .{ .addr = precompiles.ECPAIRING_ADDRESS, .input = &.{}, .gas = 45000 },
+        .{ .addr = precompiles.ECPAIRING_ADDRESS, .input = &pair_zero, .gas = 79000 },
+        .{ .addr = precompiles.ECPAIRING_ADDRESS, .input = &pair_zero, .gas = 78999 }, // OOG
+        .{ .addr = precompiles.ECPAIRING_ADDRESS, .input = &pair_bad_len, .gas = 100000 }, // bad len
+        .{ .addr = precompiles.BLAKE2F_ADDRESS, .input = &blake_ok, .gas = 12 },
+        .{ .addr = precompiles.BLAKE2F_ADDRESS, .input = &blake_ok, .gas = 11 }, // OOG
+        .{ .addr = precompiles.BLAKE2F_ADDRESS, .input = &blake_bad_flag, .gas = 100 }, // invalid flag
+        .{ .addr = precompiles.BLAKE2F_ADDRESS, .input = blake_ok[0..212], .gas = 100 }, // bad len
+    };
+
+    for (cases) |c| {
+        try std.testing.expect(vm.isFastBuiltinPrecompile(c.addr));
+        var out_fast: [64]u8 = @splat(0xCC);
+        const fast = vm.executeFastBuiltinPrecompile(c.addr, c.input, c.gas, &out_fast);
+        var fast_ret_copy: [64]u8 = undefined;
+        const fast_ret_slice = vm.return_data orelse &.{};
+        @memcpy(fast_ret_copy[0..fast_ret_slice.len], fast_ret_slice);
+        const top = try vm.executePrecompileInlineInner(c.addr, c.input, c.gas, true, 0);
+        if (precompiles.execute(allocator, c.addr, c.input, c.gas, .OSAKA)) |ref| {
+            defer ref.deinit(allocator);
+            try std.testing.expect(fast.success);
+            try std.testing.expect(top.success);
+            try std.testing.expectEqual(c.gas - ref.gas_used, fast.gas_left);
+            try std.testing.expectEqual(c.gas - ref.gas_used, top.gas_left);
+            try std.testing.expectEqualSlices(u8, ref.output, fast_ret_copy[0..fast_ret_slice.len]);
+            try std.testing.expectEqualSlices(u8, ref.output, out_fast[0..ref.output.len]);
+            try std.testing.expectEqualSlices(u8, ref.output, top.output);
+        } else |_| {
+            try std.testing.expect(!fast.success);
+            try std.testing.expect(!top.success);
+            try std.testing.expectEqual(@as(u64, 0), fast.gas_left);
+            try std.testing.expectEqual(@as(u64, 0), top.gas_left);
+            try std.testing.expectEqual(@as(usize, 0), fast_ret_slice.len);
         }
     }
 }

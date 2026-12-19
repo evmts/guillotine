@@ -142,6 +142,12 @@ pub const Codegen = struct {
     count_budget: bool = true,
     /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
     inline_return: bool = false,
+    /// Host guarantees all `HostHelpers` trampolines are non-null and preserve
+    /// `ctx.stack_ptr` when `pops == pushes`.
+    trampolines_nonnull: bool = false,
+    /// Word index of the first optional callee-saved spill (`x25`, `x26..x27`, `x28`)
+    /// in `prologue()`, compacted out before `exits()` when unused.
+    prologue_save_start: u32 = 0,
     /// Optional sorted list of `PUSH32` PCs loaded dynamically from `ctx.code_ptr`.
     param_pushes: ?*const template.ParamMask = null,
     /// True when compiling a shared template program (makes `CODESIZE` read `ctx.code_len`).
@@ -358,6 +364,51 @@ pub const Codegen = struct {
         try self.bcond(.lt, exit_oog);
     }
 
+    inline fn needsSave25(self: *const Codegen) bool {
+        return self.count_budget or ((self.vs.used_mask & (@as(u32, 1) << R.budget)) != 0);
+    }
+
+    inline fn needsSave26_27(self: *const Codegen) bool {
+        return (self.vs.used_mask & ((@as(u32, 1) << 26) | (@as(u32, 1) << 27))) != 0;
+    }
+
+    inline fn needsSave28(self: *const Codegen) bool {
+        return (self.vs.used_mask & (@as(u32, 1) << 28)) != 0;
+    }
+
+    /// Compacts unused optional callee-saved spills (`x25`, `x26..x27`, `x28`)
+    /// out of `prologue()` before `exits()` and `emitJumpTable()`, shifting all
+    /// bound labels and fixups by the exact number of removed bytes.
+    fn compactPrologueSaves(self: *Codegen) void {
+        const start: usize = self.prologue_save_start;
+        const keep = [3]bool{ self.needsSave25(), self.needsSave26_27(), self.needsSave28() };
+        var write_idx: usize = start;
+        for (keep, 0..) |k, i| {
+            if (k) {
+                self.e.words.items[write_idx] = self.e.words.items[start + i];
+                write_idx += 1;
+            }
+        }
+        const removed_words: usize = (start + 3) - write_idx;
+        if (removed_words == 0) return;
+        const tail_start: usize = start + 3;
+        const tail_len: usize = self.e.words.items.len - tail_start;
+        std.mem.copyForwards(u32, self.e.words.items[write_idx..][0..tail_len], self.e.words.items[tail_start..][0..tail_len]);
+        self.e.words.items.len -= removed_words;
+        const shift_bytes: u32 = @intCast(removed_words * 4);
+        const min_shifted_byte: u32 = @intCast(tail_start * 4);
+        for (self.labels.items) |*lbl| {
+            if (lbl.* != unbound) {
+                invariant.assert(lbl.* >= min_shifted_byte, "compactPrologueSaves: label inside prologue saves");
+                lbl.* -= shift_bytes;
+            }
+        }
+        for (self.fixups.items) |*f| {
+            invariant.assert(f.at >= min_shifted_byte, "compactPrologueSaves: fixup inside prologue saves");
+            f.at -= shift_bytes;
+        }
+    }
+
     fn prologue(self: *Codegen) Error!void {
         const e = &self.e;
         try e.stp(a64.fp, a64.lr, a64.sp, -frame_size, .pre);
@@ -365,7 +416,8 @@ pub const Codegen = struct {
         try e.stp(19, 20, a64.sp, 16, .offset);
         try e.stp(21, 22, a64.sp, 32, .offset);
         try e.stp(23, 24, a64.sp, 48, .offset);
-        try e.stp(R.budget, a64.xzr, a64.sp, 64, .offset);
+        self.prologue_save_start = @intCast(e.words.items.len);
+        try e.str(R.budget, a64.sp, 64);
         try e.stp(26, 27, a64.sp, preserved_base, .offset);
         try e.str(28, a64.sp, preserved_base + 16);
         try e.mov(R.ctx, 0);
@@ -412,9 +464,9 @@ pub const Codegen = struct {
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.strW(0, R.ctx, ctxOffset("exit_code"));
-        try e.ldr(28, a64.sp, preserved_base + 16);
-        try e.ldp(26, 27, a64.sp, preserved_base, .offset);
-        try e.ldp(R.budget, a64.xzr, a64.sp, 64, .offset);
+        if (self.needsSave28()) try e.ldr(28, a64.sp, preserved_base + 16);
+        if (self.needsSave26_27()) try e.ldp(26, 27, a64.sp, preserved_base, .offset);
+        if (self.needsSave25()) try e.ldr(R.budget, a64.sp, 64);
         try e.ldp(23, 24, a64.sp, 48, .offset);
         try e.ldp(21, 22, a64.sp, 32, .offset);
         try e.ldp(19, 20, a64.sp, 16, .offset);
@@ -456,22 +508,28 @@ pub const Codegen = struct {
     }
 
     /// Calls the opcode's host trampoline on the flushed stack. A null
-    /// trampoline ends the run with a fallback before the call.
+    /// trampoline ends the run with a fallback before the call unless
+    /// `trampolines_nonnull` guarantees every trampoline is populated.
     fn emitHost(self: *Codegen, instr: Instr) Error!void {
         const e = &self.e;
         const shape = instr.shape();
+        const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
         try self.vs.flush();
-        self.checked_growth = 0;
-        self.checked_items = 0;
         try e.ldr(R.call, R.helpers, shape.helper);
-        try self.cbz(R.call, exit_budget);
+        if (!self.trampolines_nonnull) try self.cbz(R.call, exit_budget);
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.mov(0, R.ctx);
         try e.blr(R.call);
-        try e.ldr(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        if (!self.trampolines_nonnull or shape.pops != shape.pushes) {
+            try e.ldr(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        }
         try e.ldr(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try self.cbnzW(0, exit_helper_err);
+        const call_delta: i64 = @as(i64, shape.pushes) - @as(i64, shape.pops);
+        const net_delta: i64 = sp_growth + call_delta;
+        self.checked_items = @max(@as(i64, shape.pushes), self.checked_items + net_delta);
+        self.checked_growth = @max(0, self.checked_growth - net_delta);
         if (!try self.vs.afterCall(shape.pops, shape.pushes)) return error.UnsupportedOpcode;
         if (instr.kind == .host_exit) try self.exitWith(.stop);
     }
@@ -1194,6 +1252,7 @@ pub const Codegen = struct {
             if (self.routines[@backingInt(routine)]) try fast_paths.emitRoutine(self, routine);
         }
         if (self.uses_jump_table and self.jtab_hash_cap != 0) try self.emitJumpTableHashRoutine();
+        self.compactPrologueSaves();
         try self.exits();
         const native_len = self.e.offset();
         if (self.uses_jump_table) try self.emitJumpTable();

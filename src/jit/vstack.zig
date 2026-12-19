@@ -155,11 +155,18 @@ pub const VStack = struct {
     alloc_mask_val: u32 = alloc_mask,
     /// Bit `r` is set when register `r` holds no value (`refs[r] == 0`).
     free: u32 = alloc_mask,
+    /// Bit `r` is set if register `r` was ever allocated in this compiled function.
+    /// Used by `Codegen` to trim unused callee-saved prologue/epilogue spills.
+    used_mask: u32 = 0,
     /// Where the search for a free register starts, to spread reuse.
     next: u8 = 0,
     /// No entry below this index holds a register, so a spill starts its
     /// search here instead of at the bottom of a deep window.
     first_reg: usize = 0,
+
+    /// Registers with zero extra prologue/epilogue spill cost: caller-saved
+    /// `x0..x13` plus `x23` (already paired with `R.helpers`).
+    const preferred_mask: u32 = ((@as(u32, 1) << parked_count) - 1) | (@as(u32, 1) << 23);
 
     pub fn setBudgetMode(self: *VStack, count_budget: bool) void {
         self.alloc_mask_val = if (count_budget) alloc_mask else (alloc_mask | (@as(u32, 1) << R.budget));
@@ -193,8 +200,10 @@ pub const VStack = struct {
         for (0..carry) |position| {
             const limbs = carryRegs(position);
             for (limbs) |reg| {
+                const bit = @as(u32, 1) << @intCast(reg);
                 self.refs[reg] = 1;
-                self.free &= ~(@as(u32, 1) << @intCast(reg));
+                self.free &= ~bit;
+                self.used_mask |= bit;
             }
             self.items.items[min_stack - 1 - position] = .{ .val = .{ .reg256 = limbs }, .synced = false };
         }
@@ -249,12 +258,17 @@ pub const VStack = struct {
 
     pub fn alloc(self: *VStack) Error!Reg {
         while (self.free == 0) try self.spillDeepest();
-        // The lowest free register at or after `next`, wrapping around.
-        const from_next = self.free & ~((@as(u32, 1) << @intCast(self.next)) - 1);
-        const reg: u8 = @ctz(if (from_next != 0) from_next else self.free);
+        // Prefer zero-spill-cost registers (`x0..x13`, `x23`) before touching `x25..x28`.
+        const pool = self.free & preferred_mask;
+        const avail = if (pool != 0) pool else self.free;
+        // The lowest free register in `avail` at or after `next`, wrapping around.
+        const from_next = avail & ~((@as(u32, 1) << @intCast(self.next)) - 1);
+        const reg: u8 = @ctz(if (from_next != 0) from_next else avail);
         invariant.assert(self.refs[reg] == 0, "VStack alloc: free register has nonzero refcount");
         invariant.assert((self.alloc_mask_val & (@as(u32, 1) << @intCast(reg))) != 0, "VStack alloc: non-alloc reg");
-        self.free &= ~(@as(u32, 1) << @intCast(reg));
+        const bit = @as(u32, 1) << @intCast(reg);
+        self.free &= ~bit;
+        self.used_mask |= bit;
         self.refs[reg] = 1;
         self.next = (reg + 1) % 32;
         return @intCast(reg);

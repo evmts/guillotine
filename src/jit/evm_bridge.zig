@@ -152,6 +152,7 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             o.instruction_budget = false;
             o.inline_return = true;
             o.inline_storage = inline_storage_supported;
+            o.trampolines_nonnull = true;
             break :blk o;
         };
 
@@ -1244,7 +1245,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.addmod = &arithmetic.addmod;
             table.mulmod = &arithmetic.mulmod;
             table.keccak256 = &keccak256LeafDirect;
-            if (!EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_direct_word) {
+            if (EvmType.Frame.config.enable_keccak_cache) {
+                table.keccak_word32 = &keccak_cache.keccak256CachedWord32;
+                table.keccak_word64 = &keccak_cache.keccak256CachedWord64;
+            } else if (keccak_fast.has_direct_word) {
                 table.keccak_word32 = &keccak_fast.keccak256DirectWord32;
                 table.keccak_word64 = &keccak_fast.keccak256DirectWord64;
             }
@@ -1294,7 +1298,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             table.mstore8 = &mstore8Direct;
             table.mcopy = &mcopyDirect;
             table.keccak256 = &keccak256Direct;
-            if (!EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_direct_word) {
+            if (EvmType.Frame.config.enable_keccak_cache) {
+                table.keccak_word32 = &keccak_cache.keccak256CachedWord32;
+                table.keccak_word64 = &keccak_cache.keccak256CachedWord64;
+            } else if (keccak_fast.has_direct_word) {
                 table.keccak_word32 = &keccak_fast.keccak256DirectWord32;
                 table.keccak_word64 = &keccak_fast.keccak256DirectWord64;
             }

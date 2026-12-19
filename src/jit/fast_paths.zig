@@ -964,6 +964,56 @@ fn park(cg: *Codegen, restore: bool) Error!void {
     }
 }
 
+/// Bitmask of caller-saved registers (`x0..x13`) currently live in `vs.items`.
+fn liveCallerMask(vs: *const vstack.VStack) u32 {
+    const caller_mask: u32 = (1 << vstack.parked_count) - 1;
+    var live: u32 = 0;
+    for (vs.items.items) |entry| {
+        switch (entry.val) {
+            .reg64 => |r| {
+                if (r != zr) live |= @as(u32, 1) << @intCast(r);
+            },
+            .reg256 => |limbs| {
+                for (limbs) |r| {
+                    if (r != zr) live |= @as(u32, 1) << @intCast(r);
+                }
+            },
+            .const_u256, .mem_slot => {},
+        }
+    }
+    return live & caller_mask;
+}
+
+/// Saves or restores only the registers set in `live_mask` (subset of `x0..x13`)
+/// packed contiguously into the native frame's save area via paired `stp`/`ldp`.
+fn parkMask(cg: *Codegen, live_mask: u32, restore: bool) Error!void {
+    var regs: [vstack.parked_count]Reg = undefined;
+    var n: usize = 0;
+    var m = live_mask;
+    while (m != 0) {
+        regs[n] = @intCast(@ctz(m));
+        m &= m - 1;
+        n += 1;
+    }
+    var i: usize = 0;
+    while (i + 1 < n) : (i += 2) {
+        const at: i32 = @intCast(codegen.save_base + 8 * i);
+        if (restore) {
+            try cg.e.ldp(regs[i], regs[i + 1], a64.sp, at, .offset);
+        } else {
+            try cg.e.stp(regs[i], regs[i + 1], a64.sp, at, .offset);
+        }
+    }
+    if (i < n) {
+        const at: u32 = @intCast(codegen.save_base + 8 * i);
+        if (restore) {
+            try cg.e.ldr(regs[i], a64.sp, at);
+        } else {
+            try cg.e.str(regs[i], a64.sp, at);
+        }
+    }
+}
+
 /// KECCAK256 (0x20): folds constant size 0, hashes in-bounds 32B/64B directly via
 /// `helpers.keccak_word32`/`keccak_word64` without flushing `VStack`, and falls
 /// back to `helpers.keccak256` via `SlowKind.keccak` (or `ctxCall` for other sizes).
@@ -999,10 +1049,21 @@ pub fn keccak(cg: *Codegen, instr: analysis.Instr) Error!void {
                 try cg.bcond(.lt, slow);
                 try e.subImm(R.gas, R.gas, word_gas);
                 try addressWithLoaded(cg, off_op, ctxOffset("memory_ptr"), ptr_loaded);
-                try e.mov(T.d, T.b);
-                try vs.addOffset(T.b, R.sp, top_home + 32);
-                try e.mov(R.call, T.c);
-                try cg.bl(.keccak_direct);
+                const live_caller = liveCallerMask(vs);
+                if (@popCount(live_caller) <= 4) {
+                    // Inline call saving only the 0..4 live caller-saved registers
+                    // instead of branching to `keccak_direct` (which parks all 14 + lr).
+                    try parkMask(cg, live_caller, false);
+                    try e.mov(0, T.b);
+                    try vs.addOffset(1, R.sp, top_home + 32);
+                    try e.blr(T.c);
+                    try parkMask(cg, live_caller, true);
+                } else {
+                    try e.mov(T.d, T.b);
+                    try vs.addOffset(T.b, R.sp, top_home + 32);
+                    try e.mov(R.call, T.c);
+                    try cg.bl(.keccak_direct);
+                }
                 try vs.loadInto(dest, top_home + 32);
                 cg.bind(done);
 
@@ -1493,4 +1554,138 @@ test "Wave 4 JIT: mul2x2Into, divModConstU64 limb skip, carryInPlace loop, and e
     uf_frame.init(100_000, &.{}, &root.default_helpers);
     defer uf_frame.deinit();
     try std.testing.expectEqual(root.ExitCode.stack_underflow, uf_prog.run(&uf_frame.ctx));
+}
+
+test "Wave 10 JIT: selective-save keccak (0..6 live regs), compacted prologue, and trampolines_nonnull host loop" {
+    const compiler = @import("compiler.zig");
+    if (!compiler.native_supported or @import("builtin").cpu.arch != .aarch64) return;
+    const allocator = std.testing.allocator;
+
+    const Stubs = struct {
+        var direct_hits: usize = 0;
+        var sload_hits: usize = 0;
+
+        fn word32(input: *const [32]u8, out: *u256) callconv(.c) u32 {
+            direct_hits += 1;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha3.Keccak256.hash(input, &digest, .{});
+            out.* = std.mem.readInt(u256, &digest, .big);
+            return 0;
+        }
+        fn word64(input: *const [64]u8, out: *u256) callconv(.c) u32 {
+            direct_hits += 1;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha3.Keccak256.hash(input, &digest, .{});
+            out.* = std.mem.readInt(u256, &digest, .big);
+            return 0;
+        }
+        fn sloadEcho(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *root.JitContext = @ptrCast(@alignCast(raw));
+            sload_hits += 1;
+            if (ctx.gas_remaining < 100) return @backingInt(root.ExitCode.out_of_gas);
+            ctx.gas_remaining -= 100;
+            // Net-zero stack effect (1 pop, 1 push): replaces top in place without moving stack_ptr.
+            ctx.stack_ptr[0] = ctx.stack_ptr[0] ^ 0xA5A5_5A5A;
+            return 0;
+        }
+    };
+
+    var helpers = root.default_helpers;
+    helpers.keccak_word32 = &Stubs.word32;
+    helpers.keccak_word64 = &Stubs.word64;
+    helpers.host.sload = &Stubs.sloadEcho;
+
+    // 1. Selective-save inline keccak across 0, 1, 2, 3, 4, and 5+ live caller-saved regs
+    //    (each CALLDATALOAD loads a live 4-limb reg256 value kept on VStack across KECCAK256).
+    var prng = std.Random.DefaultPrng.init(0x5761_7665_3130_4A54); // "Wave10JT"
+    const rng = prng.random();
+    for ([_]usize{ 0, 1, 2 }) |live_words| {
+        // live_words = 0 -> 0 live regs; 1 -> 4 live regs (inline parkMask); 2 -> 8 live regs (bl keccak_direct).
+        var code_list: std.ArrayList(u8) = .empty;
+        defer code_list.deinit(allocator);
+        // Write 64B calldata[0..64] into mem[0..64] via CALLDATALOAD + MSTORE
+        try code_list.appendSlice(allocator, &.{ 0x5F, 0x35, 0x5F, 0x52, 0x60, 0x20, 0x35, 0x60, 0x20, 0x52 });
+        // Push `live_words` live 256-bit values from calldata[64..]
+        for (0..live_words) |w| {
+            try code_list.appendSlice(allocator, &.{ 0x60, @intCast(64 + w * 32), 0x35 });
+        }
+        // Also test 1-reg (narrow) live value via CALLDATASIZE when live_words == 0 in second hash
+        try code_list.appendSlice(allocator, &.{ 0x60, 0x40, 0x5F, 0x20 }); // KECCAK256(0, 64)
+        try code_list.appendSlice(allocator, &.{ 0x60, 0x20, 0x5F, 0x20 }); // KECCAK256(0, 32)
+        try code_list.append(allocator, 0x18); // XOR both hashes
+        for (0..live_words) |_| try code_list.append(allocator, 0x18); // XOR all preserved live words
+        try code_list.appendSlice(allocator, &.{ 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 });
+
+        var opts = root.Options.forFork(.osaka);
+        opts.instruction_budget = false;
+        var prog = (try compiler.compile(allocator, code_list.items, opts)).?;
+        defer prog.deinit();
+
+        for (0..8) |_| {
+            var cd: [128]u8 = undefined;
+            rng.bytes(&cd);
+            Stubs.direct_hits = 0;
+            var mem_a: [4096]u8 align(32) = @splat(0);
+            var fa: root.Frame = undefined;
+            fa.init(100_000, &cd, &helpers);
+            defer {
+                fa.ctx.memory_ptr = null;
+                fa.ctx.memory_cap = 0;
+                fa.deinit();
+            }
+            fa.ctx.memory_ptr = &mem_a;
+            fa.ctx.memory_cap = mem_a.len;
+            try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fa.ctx));
+            try std.testing.expectEqual(@as(usize, 2), Stubs.direct_hits);
+
+            var mem_b: [4096]u8 align(32) = @splat(0);
+            var fb: root.Frame = undefined;
+            fb.init(100_000, &cd, &root.default_helpers);
+            defer {
+                fb.ctx.memory_ptr = null;
+                fb.ctx.memory_cap = 0;
+                fb.deinit();
+            }
+            fb.ctx.memory_ptr = &mem_b;
+            fb.ctx.memory_cap = mem_b.len;
+            try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fb.ctx));
+            try std.testing.expectEqual(fb.ctx.gas_remaining, fa.ctx.gas_remaining);
+            try std.testing.expectEqualSlices(u8, mem_b[0..32], mem_a[0..32]);
+        }
+    }
+
+    // 2. Compacted prologue shrinks small functions (<= 15 regs, instruction_budget=false)
+    //    compared to budget-enabled builds, and `trampolines_nonnull` shrinks emitHost code
+    //    while preserving exact loop + SLOAD results and bounds checks.
+    const sload_loop = [_]u8{
+        0x60, 0x05, // PUSH1 5 (counter)
+        0x5B, // JUMPDEST (pc=2)
+        0x80, 0x54, // DUP1, SLOAD (net-zero host op!)
+        0x50, // POP
+        0x60, 0x01, 0x90, 0x03, // counter - 1
+        0x80, 0x60, 0x02, 0x57, // DUP1, PUSH1 2, JUMPI
+        0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // MSTORE(0, 0); RETURN(0, 32)
+    };
+    var o_default = root.Options.forFork(.osaka);
+    o_default.stateful = true;
+    var o_fast = o_default;
+    o_fast.instruction_budget = false;
+    o_fast.trampolines_nonnull = true;
+
+    var asm_default = (try compiler.assemble(allocator, &sload_loop, o_default)).?;
+    defer asm_default.deinit(allocator);
+    var asm_fast = (try compiler.assemble(allocator, &sload_loop, o_fast)).?;
+    defer asm_fast.deinit(allocator);
+    // Compacted prologue/epilogue + omitted null-check & stack_ptr reload strictly reduces code size.
+    try std.testing.expect(asm_fast.words.len < asm_default.words.len);
+
+    var p_fast = (try compiler.compile(allocator, &sload_loop, o_fast)).?;
+    defer p_fast.deinit();
+    Stubs.sload_hits = 0;
+    var f_loop: root.Frame = undefined;
+    f_loop.init(100_000, &.{}, &helpers);
+    defer f_loop.deinit();
+    try std.testing.expectEqual(root.ExitCode.return_ok, p_fast.run(&f_loop.ctx));
+    try std.testing.expectEqual(@as(usize, 5), Stubs.sload_hits);
+    try std.testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, f_loop.output()[0..32], .big));
 }

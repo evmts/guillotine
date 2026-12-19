@@ -217,6 +217,9 @@ pub const Codegen = struct {
     inline_return: bool = false,
     /// Inline warm SLOAD/SSTORE and TLOAD/TSTORE cache probes with register-preserving slow stubs.
     inline_storage: bool = false,
+    /// Host guarantees all `HostHelpers` trampolines are non-null and preserve
+    /// `ctx.stack_ptr` when `pops == pushes`.
+    trampolines_nonnull: bool = false,
     /// Optional sorted list of `PUSH32` PCs loaded dynamically from `ctx.code_ptr`.
     param_pushes: ?*const template.ParamMask = null,
     /// True when compiling a shared template program (makes `CODESIZE` read `ctx.code_len`).
@@ -507,13 +510,17 @@ pub const Codegen = struct {
         try self.st.sync();
         try e.load(.rax, R.ctx, ctxOffset("helpers"));
         try e.load(.rax, .rax, shape.helper);
-        try e.testRR(.rax, .rax);
-        try self.jcc(.e, exit_budget);
+        if (!self.trampolines_nonnull) {
+            try e.testRR(.rax, .rax);
+            try self.jcc(.e, exit_budget);
+        }
         try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
         try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
         try e.movRR(.rdi, R.ctx);
         try e.callReg(.rax);
-        try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        if (!self.trampolines_nonnull or shape.pops != shape.pushes) {
+            try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        }
         try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.testRR32(.rax, .rax);
         try self.jcc(.ne, exit_helper_err);

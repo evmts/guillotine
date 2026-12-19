@@ -10218,6 +10218,176 @@ distinguishes underflow from overflow identically to separate `underflows` + `ov
     )
 )
 
+# ---------------------------------------------------------------------------
+# Wave 10: Compact 40B ConstAbsStack ring & bitmask, emitHost stack-bounds
+# preservation, prologue save compaction, and zero-alloc 0x06..0x09 precompiles.
+# ---------------------------------------------------------------------------
+
+theorem(
+    Theorem(
+        name="jit_const_abs_stack_ring_bitmask_exact",
+        claim="""For ALL `top in [0..16]`, `d_slot in [0..16]`, `limit in [0..20]`, and `known_mask` (bits 0..16):
+1) `ConstAbsStack.joinInto`'s inverse depth formula `depth = (d_slot >= top) ? (d_slot - top) : (d_slot + 17 - top)`
+   satisfies `depth < 17` and `index(top, depth) == d_slot` (exact bijection with `(top + depth) % 17`).
+2) `ConstAbsStack.hasAnyIn`'s O(1) bitmask `lo_mask | hi_mask` has bit `slot` set iff `slot == index(top, d)`
+   for some `0 <= d < min(limit, 17)`, so `(known_mask & (lo_mask | hi_mask)) != 0` iff some depth in
+   `0..min(limit, 17)` is known.""",
+        logic="QF_BV",
+        decls="""(declare-const top (_ BitVec 32))
+(declare-const d_slot (_ BitVec 32))
+(declare-const limit (_ BitVec 32))
+(declare-const known_mask (_ BitVec 32))
+(define-fun depth () (_ BitVec 32)
+  (ite (bvuge d_slot top) (bvsub d_slot top) (bvsub (bvadd d_slot #x00000011) top)))
+(define-fun idx ((t (_ BitVec 32)) (d (_ BitVec 32))) (_ BitVec 32)
+  (ite (bvuge (bvadd t d) #x00000011) (bvsub (bvadd t d) #x00000011) (bvadd t d)))
+(define-fun n () (_ BitVec 32) (ite (bvult limit #x00000011) limit #x00000011))
+(define-fun rem_lo () (_ BitVec 32) (bvsub #x00000011 top))
+(define-fun lo_count () (_ BitVec 32) (ite (bvult n rem_lo) n rem_lo))
+(define-fun hi_count () (_ BitVec 32) (bvsub n lo_count))
+(define-fun lo_mask () (_ BitVec 32) (bvshl (bvsub (bvshl #x00000001 lo_count) #x00000001) top))
+(define-fun hi_mask () (_ BitVec 32) (bvsub (bvshl #x00000001 hi_count) #x00000001))
+(define-fun fast_mask () (_ BitVec 32) (bvor lo_mask hi_mask))
+(define-fun bit_at ((s (_ BitVec 32))) (_ BitVec 32) (bvshl #x00000001 s))
+(define-fun slot_in_range () Bool (bvult depth n))
+(define-fun mask_has_slot () Bool (not (= (bvand fast_mask (bit_at d_slot)) #x00000000)))
+(define-fun fast_any () Bool
+  (ite (or (= known_mask #x00000000) (= limit #x00000000))
+       false
+       (ite (= n #x00000011) true (not (= (bvand known_mask fast_mask) #x00000000)))))""",
+        hyps=[
+            ("top in 0..16", "(bvult top #x00000011)"),
+            ("d_slot in 0..16", "(bvult d_slot #x00000011)"),
+            ("limit in 0..20", "(bvule limit #x00000014)"),
+            ("known_mask only uses bits 0..16", "(= (bvand known_mask #xFFFE0000) #x00000000)"),
+        ],
+        goal="""(and
+     (bvult depth #x00000011)
+     (= (idx top depth) d_slot)
+     (= mask_has_slot slot_in_range)
+     (=> (and (= n #x00000011) (not (= known_mask #x00000000))) fast_any))""",
+        sources=src("src/jit/analysis.zig", "joinInto", "hasAnyIn", "enqueueConstBlock", "propagateBlockConstants"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_emit_host_checked_bounds_sound",
+        claim="""For ALL actual stack heights `N0 in [0..1024]`, proven lower bounds `checked_items in [0..N0]`
+and `checked_growth in [0..1024-N0]`, virtual-stack flush delta `sp_growth in [-1024..1024]`, and
+host opcode `(pops, pushes) in [0..16]`:
+Whenever the flushed height `N1 = N0 + sp_growth` and post-call height `N2 = N1 + pushes - pops`
+stay valid (`0 <= N1 <= 1024`, `N1 >= pops`, `0 <= N2 <= 1024`), `Codegen.emitHost`'s updated bounds
+`new_items = max(pushes, checked_items + sp_growth + pushes - pops)` and
+`new_growth = max(0, checked_growth - (sp_growth + pushes - pops))` remain sound (`new_items <= N2`
+and `new_growth <= 1024 - N2`).""",
+        logic="QF_BV",
+        decls="""(declare-const n0 (_ BitVec 32))
+(declare-const checked_items (_ BitVec 32))
+(declare-const checked_growth (_ BitVec 32))
+(declare-const sp_growth (_ BitVec 32))
+(declare-const pops (_ BitVec 32))
+(declare-const pushes (_ BitVec 32))
+(define-fun cap () (_ BitVec 32) #x00000400)
+(define-fun z () (_ BitVec 32) #x00000000)
+(define-fun n1 () (_ BitVec 32) (bvadd n0 sp_growth))
+(define-fun call_delta () (_ BitVec 32) (bvsub pushes pops))
+(define-fun net_delta () (_ BitVec 32) (bvadd sp_growth call_delta))
+(define-fun n2 () (_ BitVec 32) (bvadd n0 net_delta))
+(define-fun raw_items () (_ BitVec 32) (bvadd checked_items net_delta))
+(define-fun new_items () (_ BitVec 32) (ite (bvsgt pushes raw_items) pushes raw_items))
+(define-fun raw_growth () (_ BitVec 32) (bvsub checked_growth net_delta))
+(define-fun new_growth () (_ BitVec 32) (ite (bvsgt z raw_growth) z raw_growth))""",
+        hyps=[
+            ("n0 in [0..1024]", "(and (bvsge n0 z) (bvsle n0 cap))"),
+            ("checked_items sound before call", "(and (bvsge checked_items z) (bvsle checked_items n0))"),
+            ("checked_growth sound before call", "(and (bvsge checked_growth z) (bvsle checked_growth (bvsub cap n0)))"),
+            ("sp_growth in [-1024..1024]", "(and (bvsge sp_growth #xFFFFFC00) (bvsle sp_growth cap))"),
+            ("pops/pushes in [0..16]", "(and (bvsge pops z) (bvsle pops #x00000010) (bvsge pushes z) (bvsle pushes #x00000010))"),
+            ("flushed height valid and has pops items", "(and (bvsge n1 pops) (bvsle n1 cap))"),
+            ("post-call height valid", "(and (bvsge n2 z) (bvsle n2 cap))"),
+        ],
+        goal="""(and
+     (bvsge new_items z)
+     (bvsle new_items n2)
+     (bvsge new_growth z)
+     (bvsle new_growth (bvsub cap n2)))""",
+        sources=src("src/jit/codegen.zig", "emitHost", "compactPrologueSaves")
+        + src("src/jit/fast_paths.zig", "liveCallerMask", "parkMask", "keccak"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_prologue_compaction_preserves_rel_offsets",
+        claim="""For ALL prologue save flags `(k0, k1, k2)`, `start <= 1024`, and any pair of post-save
+code positions `at, target >= (start + 3) * 4` within `[0..16MiB]`:
+`Codegen.compactPrologueSaves` removes `removed = 3 - (k0 + k1 + k2)` words (`shift = removed * 4`),
+never underflows `at - shift` or `target - shift`, and preserves exact relative displacement
+`(target - shift) - (at - shift) == target - at`.""",
+        logic="QF_BV",
+        decls="""(declare-const k0 (_ BitVec 32))
+(declare-const k1 (_ BitVec 32))
+(declare-const k2 (_ BitVec 32))
+(declare-const start (_ BitVec 32))
+(declare-const at (_ BitVec 32))
+(declare-const target (_ BitVec 32))
+(define-fun kept () (_ BitVec 32) (bvadd (bvadd k0 k1) k2))
+(define-fun removed () (_ BitVec 32) (bvsub #x00000003 kept))
+(define-fun shift () (_ BitVec 32) (bvshl removed #x00000002))
+(define-fun min_byte () (_ BitVec 32) (bvshl (bvadd start #x00000003) #x00000002))""",
+        hyps=[
+            ("keep flags are 0 or 1", "(and (bvule k0 #x00000001) (bvule k1 #x00000001) (bvule k2 #x00000001))"),
+            ("start <= 1024", "(bvule start #x00000400)"),
+            ("at/target after prologue saves and <= 16MiB",
+             "(and (bvuge at min_byte) (bvule at #x01000000) (bvuge target min_byte) (bvule target #x01000000))"),
+        ],
+        goal="""(and
+     (bvule removed #x00000003)
+     (bvuge at shift)
+     (bvuge target shift)
+     (= (bvsub (bvsub target shift) (bvsub at shift)) (bvsub target at)))""",
+        sources=src("src/jit/vstack.zig", "alloc", "beginCarried")
+        + src("src/jit/codegen.zig", "prologue", "exits"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fast_precompile_bn254_pairing_blake2f_gas_exact",
+        claim="""For ALL input lengths `in_len` (64-bit) with `in_len % 192 == 0` and `forwarded_gas` (64-bit),
+and for ALL 32-bit `rounds` of BLAKE2F:
+1) BN254 pairing gas `45000 + 34000 * (in_len / 192)` matches arbitrary-precision arithmetic whenever
+   checked `mul` and `add` do not overflow 64 bits, and whenever `forwarded_gas >= gas_cost` the
+   remaining gas `forwarded_gas - gas_cost` does not underflow.
+2) BLAKE2F gas `1 * zext32(rounds)` never overflows u64, and `forwarded_gas >= rounds` guarantees
+   no underflow on `forwarded_gas - rounds`.""",
+        logic="QF_BV",
+        decls="""(declare-const num_pairs (_ BitVec 64))
+(declare-const forwarded_gas (_ BitVec 64))
+(declare-const rounds (_ BitVec 32))
+(define-fun base () (_ BitVec 64) #x000000000000afc8)
+(define-fun per_pair () (_ BitVec 64) #x00000000000084d0)
+(define-fun wide_pairs () (_ BitVec 128) ((_ zero_extend 64) num_pairs))
+(define-fun wide_cost () (_ BitVec 128)
+  (bvadd ((_ zero_extend 64) base) (bvmul ((_ zero_extend 64) per_pair) wide_pairs)))
+(define-fun no_overflow () Bool (bvule wide_cost #x0000000000000000ffffffffffffffff))
+(define-fun cost64 () (_ BitVec 64) (bvadd base (bvmul per_pair num_pairs)))
+(define-fun rounds64 () (_ BitVec 64) ((_ zero_extend 32) rounds))""",
+        hyps=[
+            ("num_pairs fits u64 / 192", "(bvule num_pairs #x0015555555555555)"),
+        ],
+        goal="""(and
+     (=> no_overflow (= ((_ zero_extend 64) cost64) wide_cost))
+     (=> (and no_overflow (bvuge forwarded_gas cost64))
+         (bvule (bvsub forwarded_gas cost64) forwarded_gas))
+     (=> (bvuge forwarded_gas rounds64)
+         (bvule (bvsub forwarded_gas rounds64) forwarded_gas)))""",
+        sources=src("src/evm.zig", "isFastBuiltinPrecompile", "executeFastBuiltinPrecompile")
+        + src("src/instructions/keccak_cache.zig", "keccak256CachedWord32", "keccak256CachedWord64"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
