@@ -799,9 +799,18 @@ test "storage_sequence: access list answers warm and cold correctly across growt
     try std.testing.expectEqual(AccessList.WARM_SLOAD_COST, try copy.access_storage_slot(rewarmed, 4000));
     try std.testing.expectEqual(AccessList.COLD_SLOAD_COST, try copy.access_storage_slot(rewarmed, 4001));
 
-    // A cleared list keeps its capacity and answers cold for everything.
+    // A map above the 512-entry retention limit releases its storage on clear.
+    try std.testing.expect(warm_list.storage_slots.capacity() > 512);
     warm_list.clear();
-    try std.testing.expectEqual(capacity, warm_list.storage_slots.capacity());
+    try std.testing.expectEqual(@as(usize, 0), warm_list.storage_slots.capacity());
+    try std.testing.expect(!warm_list.is_storage_slot_warm(rewarmed, 4000));
+    try std.testing.expectEqual(AccessList.COLD_SLOAD_COST, try warm_list.access_storage_slot(rewarmed, 4000));
+
+    // A small map keeps its allocation, but the same slot must still be cold.
+    const small_capacity = warm_list.storage_slots.capacity();
+    try std.testing.expect(small_capacity > 0 and small_capacity <= 512);
+    warm_list.clear();
+    try std.testing.expectEqual(small_capacity, warm_list.storage_slots.capacity());
     try std.testing.expect(!warm_list.is_storage_slot_warm(rewarmed, 4000));
     try std.testing.expectEqual(AccessList.COLD_SLOAD_COST, try warm_list.access_storage_slot(rewarmed, 4000));
 }
