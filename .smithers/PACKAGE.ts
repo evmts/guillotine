@@ -925,10 +925,10 @@ export const Package = S.Package({
         S.file("//scripts/test_check_observability.py"),
         S.file("//scripts/perf-toolkit.py"),
         S.file("//scripts/test_perf_toolkit.py"),
-        S.file("//scripts/fixtures/perf-report-sample.txt"),
-        S.file("//scripts/fixtures/perf-stat-hw-sample.txt"),
-        S.file("//scripts/fixtures/sw-cache-sample.json"),
-        S.file("//scripts/fixtures/objdump-elf64-sample.txt")
+        S.file("//scripts/perf-samples/perf-report-sample.txt"),
+        S.file("//scripts/perf-samples/perf-stat-hw-sample.txt"),
+        S.file("//scripts/perf-samples/sw-cache-sample.json"),
+        S.file("//scripts/perf-samples/objdump-elf64-sample.txt")
       ]
     }),
     bench: S.Shell.Run({

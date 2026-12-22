@@ -16,7 +16,7 @@ Work from repository root. Only ELF x86 (elf64-x86-64, elf32-i386) supported. Pr
    ```
 2. **Analyze** (or smoke with committed fixture):
    ```bash
-   python3 scripts/perf-toolkit.py codegen scripts/fixtures/objdump-elf64-sample.txt
+   python3 scripts/perf-toolkit.py codegen scripts/perf-samples/objdump-elf64-sample.txt
    ```
    Expected: `candidates` with `dispatch` showing 2 indirect branches.
 3. **Cross-reference** with hotpath (requires `--require-dso`):

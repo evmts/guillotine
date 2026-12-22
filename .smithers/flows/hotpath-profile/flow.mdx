@@ -17,7 +17,7 @@ Work from repository root. Prerequisites: Python >= 3.9.6, Linux `perf` for capt
    ```
 2. **Parse** a report (or use the committed fixture for offline smoke):
    ```bash
-   python3 scripts/perf-toolkit.py hotpath scripts/fixtures/perf-report-sample.txt --dso guillotine --top 5
+   python3 scripts/perf-toolkit.py hotpath scripts/perf-samples/perf-report-sample.txt --dso guillotine --top 5
    ```
    Expected: JSON with `symbols[0].symbol == "dispatch"`, `overhead_pct == 75.42`.
 3. **Review**: symbols sorted by overhead. Low-overhead symbols (<1%) may be statistical noise.

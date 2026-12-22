@@ -672,6 +672,41 @@
       }
     },
     {
+      "id": "cache-analysis",
+      "description": "Analyze CPU cache miss rates from perf stat hardware counters or application-level software counters.",
+      "summary": null,
+      "featured": false,
+      "kind": "mdx",
+      "path": ".smithers/flows/cache-analysis/flow.mdx",
+      "capabilities": [
+        "fs:read:**",
+        "proc:spawn:python3 scripts/perf-toolkit.py *"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "args"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": [],
+      "budget": {
+        "tokens": 32000,
+        "milliseconds": 600000
+      }
+    },
+    {
       "id": "ci",
       "description": "Run Guillotine review gates, VibeLang/MCP checks, Uphill Lighthouse audit, Zig EVM/multi-chain suites, and C/EVMC/TypeScript SDK verification.",
       "summary": null,
@@ -714,6 +749,41 @@
         "definitions": {}
       },
       "flows": []
+    },
+    {
+      "id": "codegen-inspect",
+      "description": "Inspect compiled x86/x86-64 assembly, link profile hotspots to source, identify actionable codegen candidates.",
+      "summary": null,
+      "featured": false,
+      "kind": "mdx",
+      "path": ".smithers/flows/codegen-inspect/flow.mdx",
+      "capabilities": [
+        "fs:read:**",
+        "proc:spawn:python3 scripts/perf-toolkit.py *"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "args"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": [],
+      "budget": {
+        "tokens": 48000,
+        "milliseconds": 900000
+      }
     },
     {
       "id": "formal-verify",
@@ -808,6 +878,41 @@
       "flows": []
     },
     {
+      "id": "hotpath-profile",
+      "description": "Profile actual workloads with perf report and rank real hot paths with sampling limitations.",
+      "summary": null,
+      "featured": false,
+      "kind": "mdx",
+      "path": ".smithers/flows/hotpath-profile/flow.mdx",
+      "capabilities": [
+        "fs:read:**",
+        "proc:spawn:python3 scripts/perf-toolkit.py *"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "args"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": [],
+      "budget": {
+        "tokens": 32000,
+        "milliseconds": 600000
+      }
+    },
+    {
       "id": "release",
       "description": "Verify Guillotine release lockstep, VibeLang factory integrity, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
       "summary": null,
@@ -850,6 +955,41 @@
         "definitions": {}
       },
       "flows": []
+    },
+    {
+      "id": "trace-bench-pair",
+      "description": "Paired Guillotine trace and bench on the same bytecode with semantic parity validation and bounded overhead measurement.",
+      "summary": null,
+      "featured": false,
+      "kind": "mdx",
+      "path": ".smithers/flows/trace-bench-pair/flow.mdx",
+      "capabilities": [
+        "fs:read:**",
+        "proc:spawn:python3 scripts/perf-toolkit.py *"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "args"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": [],
+      "budget": {
+        "tokens": 48000,
+        "milliseconds": 900000
+      }
     },
     {
       "id": "wiki",

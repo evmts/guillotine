@@ -21,7 +21,7 @@ import importlib
 pt = importlib.import_module("perf-toolkit")
 
 SCRIPT = str(Path(__file__).resolve().parent / "perf-toolkit.py")
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
+FIXTURES = Path(__file__).resolve().parent / "perf-samples"
 
 # ── Inline Fixtures ───────────────────────────────────────────────────────
 

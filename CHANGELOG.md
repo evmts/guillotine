@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `codegen`: GNU `objdump -d -l --no-show-raw-insn` parser, only `elf64-x86-64`/`elf32-i386`. Recognizes `calll`/`jmpl` (i386 AT&T) and `callq`/`jmpq`. Source refs for absolute, relative, and `;`-prefixed paths. `--require-dso` required with `--hotpath`; filters hotpath by DSO before join; handles duplicate symbols. Rejects empty objdump. Reports address+insn even without source info. Separates observations from hypotheses with concrete verification suggestions.
 - **4 Smithers flows**: `hotpath-profile`, `cache-analysis`, `trace-bench-pair`, `codegen-inspect` (manual, no automated triggers).
 - **Tests** (`scripts/test_perf_toolkit.py`): 40+ cases including negative/rejection (multi-event, missing fields, malformed JSON, timeout, bool-as-int, blank name, --top 0, ARM rejection), CLI end-to-end, mocked subprocess, deterministic seeded property tests. Integrated into `test-devx-scripts` in `.smithers/PACKAGE.ts`.
-- **Fixtures** (`scripts/fixtures/`): committed `perf-report-sample.txt`, `perf-stat-hw-sample.txt`, `sw-cache-sample.json`, `objdump-elf64-sample.txt` for offline smoke testing.
+- **Fixtures** (`scripts/perf-samples/`): committed `perf-report-sample.txt`, `perf-stat-hw-sample.txt`, `sw-cache-sample.json`, `objdump-elf64-sample.txt` for offline smoke testing.
 
 ### Dynamic `JUMP` return-address prefetch (Tier 1 and x86-64 Tier 2)
 

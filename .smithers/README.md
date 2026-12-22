@@ -12,7 +12,7 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 | VibeLang Workflow Library | `.smithers/workflows/*.vibe` | 14 QuickJS-safe VibeLang workflows: `ci`, `self-improve`, `perf-ablation`, `memory-and-fuzz`, `chain-onboard`, `panel-review`, `formal-verify`, `microarch-audit`, `opt-loop`, `ab-perf-gate`, `uphill`, `gardening`, `wiki`, and `release` |
 | Self-Improving Engine | `.smithers/vibelang/*.vibe` | VibeLang factory telemetry analyzer (`self-improve.vibe`) scoring factory health 0–100 and emitting ranked P0/P1/P2 improvement proposals + drift verifier (`check-vibe.mjs`) |
 | Agent Flows | `.smithers/flows/**/flow.{mdx,ts}` | 20 bounded flows covering review, repro, PoC, PR triage, perf ablation, A/B perf gating, memory/fuzz hardening, Top-20 chain onboarding, multi-AI panel review, self-improvement, microarch audit, opt-loop, wiki refresh, release check, Uphill, playground execution, hotpath profiling, cache analysis, trace-bench pairing, and codegen inspection |
-| Perf Toolkit | `scripts/perf-toolkit.py` | Portable stdlib Python CLI (>= 3.9.6) for hotpath ranking (`perf report`), cache analysis (HW: `perf stat`, SW: application JSON), paired Guillotine trace+bench with semantic parity, and ELF x86 codegen inspection (`objdump`). Tests: `scripts/test_perf_toolkit.py`. Fixtures: `scripts/fixtures/`. Docs: [Performance Toolkit](#performance-toolkit) |
+| Perf Toolkit | `scripts/perf-toolkit.py` | Portable stdlib Python CLI (>= 3.9.6) for hotpath ranking (`perf report`), cache analysis (HW: `perf stat`, SW: application JSON), paired Guillotine trace+bench with semantic parity, and ELF x86 codegen inspection (`objdump`). Tests: `scripts/test_perf_toolkit.py`. Fixtures: `scripts/perf-samples/`. Docs: [Performance Toolkit](#performance-toolkit) |
 | Deterministic Review Gates | `scripts/check-review-gates.py` | 6 sub-second deterministic linters with negative proofs (`scripts/test_check_review_gates.py`) preventing fuzz allocator bugs, incomplete chain adapters, workflow/cache regressions, handler drift, and eval/VibeLang drift |
 | Factory Guards & A/B Perf Gate | `scripts/factory-host-guard.sh`, `scripts/bench-pinned.sh`, `scripts/ab-perf-gate.py`, `scripts/check-site-deploy.mjs`, `scripts/deploy-site.sh` | Host admission and offload (disk floor, load, concurrency cap, `nyc-01`/`nyc-02` ranking), pinned noise-rejecting replay runner with exact `298,346/298,346` parity, fixed keep/discard rule that logs every discard to `docs/research/failed-experiments.md`, and the static-site pre-deploy gate |
 | Smithers Eval Suites | `evals/*.eval.ts` | 5 deterministic `smthrs eval` suites (`factory-workflows`, `review-gates`, `incremental-graph`, `agent-mcp`, `self-improve`) gated against committed `evals/*.baseline.json` baselines |
@@ -69,19 +69,19 @@ node scripts/smithers-auth.mjs verify
 
 ```bash
 # Hotpath: rank symbols from a perf report
-python3 scripts/perf-toolkit.py hotpath scripts/fixtures/perf-report-sample.txt --dso guillotine --top 3
+python3 scripts/perf-toolkit.py hotpath scripts/perf-samples/perf-report-sample.txt --dso guillotine --top 3
 # → {"symbols": [{"symbol": "dispatch", "overhead_pct": 75.42, ...}, ...]}
 
 # Cache hardware: compute miss rate from perf stat
-python3 scripts/perf-toolkit.py cache scripts/fixtures/perf-stat-hw-sample.txt --mode hardware
+python3 scripts/perf-toolkit.py cache scripts/perf-samples/perf-stat-hw-sample.txt --mode hardware
 # → {"analysis": {"miss_rate": 0.05, "misses_per_reference": "12500/250000"}}
 
 # Cache software: validate application-level counters
-python3 scripts/perf-toolkit.py cache scripts/fixtures/sw-cache-sample.json --mode software
+python3 scripts/perf-toolkit.py cache scripts/perf-samples/sw-cache-sample.json --mode software
 # → {"counters": [{"name": "dispatch", "hits": 8, "misses": 2, "hit_rate": 0.8, ...}]}
 
 # Codegen: inspect ELF x86 objdump for actionable candidates
-python3 scripts/perf-toolkit.py codegen scripts/fixtures/objdump-elf64-sample.txt
+python3 scripts/perf-toolkit.py codegen scripts/perf-samples/objdump-elf64-sample.txt
 # → {"candidates": [{"symbol": "dispatch", "indirect_branches": 2, "actionable": true, ...}]}
 ```
 
@@ -98,9 +98,9 @@ Expects `parity: true` and a filtered step with `op: "ADD"` at `pc: 4`. Parity i
 ### Fixture Hotpath → Codegen Cross-Reference
 
 ```bash
-python3 scripts/perf-toolkit.py hotpath scripts/fixtures/perf-report-sample.txt \
+python3 scripts/perf-toolkit.py hotpath scripts/perf-samples/perf-report-sample.txt \
   --dso guillotine -o /tmp/hotpath.json
-python3 scripts/perf-toolkit.py codegen scripts/fixtures/objdump-elf64-sample.txt \
+python3 scripts/perf-toolkit.py codegen scripts/perf-samples/objdump-elf64-sample.txt \
   --hotpath /tmp/hotpath.json --require-dso guillotine
 ```
 
@@ -130,7 +130,7 @@ objdump -d -l --no-show-raw-insn zig-out/bin/guillotine > /tmp/objdump.txt
 - **Upgrade**: This adds a standalone tool. No existing state changes or migrations are required.
 - **Provenance**: every JSON result includes `format` version and `subcommand`. File-based subcommands (`hotpath`, `cache`, `codegen`) also include `input` path. The `tracebench` subcommand does not emit an input path. Record workload identifier and matching binary revision separately. Run measurements on an idle machine to avoid scheduling noise.
 - **Rates and matching**. Software cache hit rate uses hits + misses as denominator and is null when total is zero. Hardware miss rate is `cache-misses / cache-references`, reported only when both counters have 100% coverage. Hardware counters are CPU-model-specific and do not imply a separate "hits" counter. Hotpath-to-codegen symbol matching requires the same binary, exact DSO via `--require-dso`, and exact symbol name. Ambiguous duplicates within the same DSO are rejected.
-- **Reuse in other projects**: copy `scripts/perf-toolkit.py` and `scripts/fixtures/`. The four `.smithers/flows/` directories (`hotpath-profile`, `cache-analysis`, `trace-bench-pair`, `codegen-inspect`) are self-contained and can be copied to another project's `.smithers/flows/`. `hotpath`, `cache`, and `codegen` work with any binary. Only `tracebench` is Guillotine-specific.
+- **Reuse in other projects**: copy `scripts/perf-toolkit.py` and `scripts/perf-samples/`. The four `.smithers/flows/` directories (`hotpath-profile`, `cache-analysis`, `trace-bench-pair`, `codegen-inspect`) are self-contained and can be copied to another project's `.smithers/flows/`. `hotpath`, `cache`, and `codegen` work with any binary. Only `tracebench` is Guillotine-specific.
 
 ### Tests
 

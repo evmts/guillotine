@@ -19,7 +19,7 @@ Work from repository root. Prerequisites: Python >= 3.9.6. Linux `perf` for hard
    ```
 2. **Analyze** (or smoke with committed fixture):
    ```bash
-   python3 scripts/perf-toolkit.py cache scripts/fixtures/perf-stat-hw-sample.txt --mode hardware
+   python3 scripts/perf-toolkit.py cache scripts/perf-samples/perf-stat-hw-sample.txt --mode hardware
    ```
    Expected: `analysis.miss_rate == 0.05`, `analysis.misses_per_reference == "12500/250000"`.
 3. **Check warnings**: unsupported counters, multiplexing (coverage != 100%), zero references, misses > references all produce `miss_rate: null` with an explicit warning. Rates are never invented.
@@ -28,7 +28,7 @@ Work from repository root. Prerequisites: Python >= 3.9.6. Linux `perf` for hard
 
 1. Provide a JSON file with `name`, `definition`, `hits`, `misses` (all required, hits/misses are non-negative integers):
    ```bash
-   python3 scripts/perf-toolkit.py cache scripts/fixtures/sw-cache-sample.json --mode software
+   python3 scripts/perf-toolkit.py cache scripts/perf-samples/sw-cache-sample.json --mode software
    ```
    Expected: `counters[0].hit_rate == 0.8`, `counters[1].hit_rate == null` (zero total).
 2. The tool rejects perf text in software mode and validates all fields strictly.
