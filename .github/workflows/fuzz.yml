@@ -129,7 +129,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, evm, ffi, l2, chains]
+        shard: [core, evm, ffi_c, ffi_evmc, ffi_storage, l2, chains]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:

@@ -9542,6 +9542,7 @@ as the two-check reference (`used < items*32 => underflow`, else `sp - limit < g
     )
 )
 
+# Z3's default NIA engine timed out on CI; smt.arith.solver 2 resolves this proof.
 theorem(
     Theorem(
         name="jit_arm64_mul2x2_equiv",
@@ -9551,7 +9552,8 @@ EXACT 256-bit product `a * b` with zero carry loss across all four 64-bit limbs
 (and `o3 < 2^64`, so the final `adc` never overflows).""",
         logic="QF_NIA",
         solver="z3",
-        decls=f"""(declare-const a0 Int)
+        decls=f"""(set-option :smt.arith.solver 2)
+(declare-const a0 Int)
 (declare-const a1 Int)
 (declare-const b0 Int)
 (declare-const b1 Int)
@@ -10508,7 +10510,7 @@ def main() -> int:
         for fut in futs:
             outcomes.append(fut.result())
         if fallback:
-            retry = [i for i, o in enumerate(outcomes) if o.answer not in ("sat", "unsat")]
+            retry = [i for i, o in enumerate(outcomes) if o.answer not in ("sat", "unsat") and o.solver != fallback]
             retried = [pool.submit(run_solver, fallback, outcomes[i].job, max(args.timeout, outcomes[i].job.timeout)) for i in retry]
             for i, fut in zip(retry, retried):
                 outcomes[i] = fut.result()

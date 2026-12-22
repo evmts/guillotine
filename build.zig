@@ -1488,10 +1488,11 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_step.dependOn(&run_fuzz_fast_tests.step);
 
         // Standalone multi-threaded cross-platform fuzz campaign runner (macOS + Linux).
-        // Shards (`-Dfuzz-suite=core|evm|ffi|l2|chains`) keep ReleaseSafe compilation
-        // well within 16 GiB GitHub hosted runners; `-Dfuzz-suite=all` (default) compiles every target.
-        const FuzzSuite = enum { all, core, evm, ffi, l2, chains };
-        const fuzz_suite = b.option(FuzzSuite, "fuzz-suite", "Fuzz campaign shard: all (default), core, evm, ffi, l2, or chains") orelse .all;
+        // Shards keep ReleaseSafe compilation within hosted runner limits.
+        // ffi_c = C API + C API extension targets, ffi_evmc = pure EVMC targets,
+        // ffi_storage = storage/trie targets. ffi and all include all 17 FFI targets.
+        const FuzzSuite = enum { all, core, evm, ffi, ffi_c, ffi_evmc, ffi_storage, l2, chains };
+        const fuzz_suite = b.option(FuzzSuite, "fuzz-suite", "Fuzz campaign shard: all (default), core, evm, ffi, ffi_c, ffi_evmc, ffi_storage, l2, or chains") orelse .all;
         const fuzz_chain = b.option([]const u8, "chain", "Optional single chain slug for fuzz-campaign-chains (e.g. -Dchain=polygon)");
         const fuzz_campaign_options = b.addOptions();
         fuzz_campaign_options.addOption(FuzzSuite, "suite", fuzz_suite);

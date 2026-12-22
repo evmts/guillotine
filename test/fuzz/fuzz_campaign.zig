@@ -166,22 +166,38 @@ const evm_targets = blk: {
     };
 };
 
-const ffi_targets = blk: {
+const ffi_c_targets = blk: {
     const c_api_fuzz = @import("c_api_fuzz.zig");
-    const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
-    const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
     break :blk [_]TargetSpec{
         .{ .name = "c_api_ffi", .weight = 6, .max_len = 160, .func = c_api_fuzz.fuzzCApiLifecycleAndExecution, .single_thread_only = true },
         .{ .name = "c_api_pretty_print", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzCApiPrettyPrint },
         .{ .name = "c_api_bytecode_null", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzBytecodeCNullSafety },
         .{ .name = "c_api_trace_budget", .weight = 2, .max_len = 8, .func = c_api_fuzz.fuzzSimulateIsolationAndTraceBudget, .single_thread_only = true },
         .{ .name = "c_api_handle_lifetime", .weight = 2, .max_len = 48, .func = c_api_fuzz.fuzzCApiHandleLifetime, .single_thread_only = true },
+    };
+};
+
+const ffi_evmc_targets = blk: {
+    const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
+    break :blk [_]TargetSpec{
         .{ .name = "evmc_execute_revisions", .weight = 8, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcExecuteAndRevisions },
         .{ .name = "evmc_code_digest_trusted", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcCodeDigestAndTrustedHash },
         .{ .name = "evmc_host_db_snapshots", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcHostDbSnapshots },
+    };
+};
+
+const ffi_c_ext_targets = blk: {
+    const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
+    break :blk [_]TargetSpec{
         .{ .name = "c_api_block_parallel", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiBlockParallel, .single_thread_only = true },
         .{ .name = "c_api_callback_host_db", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCallbackHostDbModel, .single_thread_only = true },
         .{ .name = "c_api_ext_tiers_dump", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiExtendedTiersAndDump, .single_thread_only = true },
+    };
+};
+
+const ffi_storage_targets = blk: {
+    const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
+    break :blk [_]TargetSpec{
         .{ .name = "storage_state_root_canon", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzStateRootCanonicalAndOrderIndependence },
         .{ .name = "storage_lru_cache_model", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzLruCacheModel },
         .{ .name = "storage_selfdestruct_created", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzSelfDestructAndCreatedContracts },
@@ -388,10 +404,13 @@ const TARGETS: []const TargetSpec = if (fuzz_options.chains_only)
 else switch (fuzz_options.suite) {
     .core => &core_targets,
     .evm => &evm_targets,
-    .ffi => &ffi_targets,
+    .ffi => &(ffi_c_targets ++ ffi_evmc_targets ++ ffi_c_ext_targets ++ ffi_storage_targets),
+    .ffi_c => &(ffi_c_targets ++ ffi_c_ext_targets),
+    .ffi_evmc => &ffi_evmc_targets,
+    .ffi_storage => &ffi_storage_targets,
     .l2 => &l2_targets,
     .chains => &chain_targets,
-    .all => &(core_targets ++ evm_targets ++ ffi_targets ++ l2_targets ++ chain_targets),
+    .all => &(core_targets ++ evm_targets ++ ffi_c_targets ++ ffi_evmc_targets ++ ffi_c_ext_targets ++ ffi_storage_targets ++ l2_targets ++ chain_targets),
 };
 
 const MAX_BUF_LEN: usize = 1024;

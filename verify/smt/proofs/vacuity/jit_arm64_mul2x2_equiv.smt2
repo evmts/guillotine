@@ -33,6 +33,7 @@
 (set-info :status sat)
 (set-logic QF_NIA)
 
+(set-option :smt.arith.solver 2)
 (declare-const a0 Int)
 (declare-const a1 Int)
 (declare-const b0 Int)

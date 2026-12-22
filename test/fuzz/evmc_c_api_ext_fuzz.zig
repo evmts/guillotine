@@ -20,11 +20,6 @@ const c_api = @import("evm_c_api");
 const evmc = @import("evmc_c_api");
 const fuzz_alloc = @import("fuzz_alloc.zig");
 
-comptime {
-    _ = c_api;
-    _ = evmc;
-}
-
 const EvmHandle = c_api.EvmHandle;
 const BlockInfoFFI = c_api.BlockInfoFFI;
 const CallParamsFFI = c_api.CallParams;

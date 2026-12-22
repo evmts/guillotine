@@ -63,6 +63,8 @@ jobs:
         run: |
           python3 scripts/check-lean-hygiene.py --stats
           python3 -m unittest scripts/test_check_lean_hygiene.py
+      - name: FFI fuzz campaign partition check
+        run: python3 -m unittest scripts/test_ffi_partition.py
       - name: SMT model pins & opcode table audit (solver-free)
         run: python3 verify/smt/run_smt_suite.py --check-pins
       - name: Deterministic review gates (+ negative-proof unit tests)
@@ -142,10 +144,29 @@ jobs:
           if-no-files-found: error
 
   build-test:
+    # Linux workload is split into independent clean VM lanes to reduce accumulated
+    # resource use per runner and isolate failures. macOS keeps one job.
+    name: build-test (${{ matrix.lane }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        include:
+          - os: macos-latest
+            lane: macos
+          - os: ubuntu-latest
+            lane: build-rust
+          - os: ubuntu-latest
+            lane: test-unit
+          - os: ubuntu-latest
+            lane: engine
+          - os: ubuntu-latest
+            lane: integration
+          - os: ubuntu-latest
+            lane: smoke-core-storage
+          - os: ubuntu-latest
+            lane: smoke-c
+          - os: ubuntu-latest
+            lane: smoke-evmc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
@@ -159,6 +180,7 @@ jobs:
       # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
       # build script die with SIGILL on a runner that lacks those instructions.
       GUILLOTINE_PORTABLE_RUST: "1"
+      CARGO_BUILD_JOBS: "2"
       SMITHERS_CACHE_ENDPOINT: https://build.smithers.sh
       SMITHERS_CACHE_READ_TOKEN: ${{ secrets.SMITHERS_CACHE_READ_TOKEN }}
       # Never pass cache write credentials to pull_request runs.
@@ -173,7 +195,7 @@ jobs:
         with:
           version: 0.17.1
       - name: Select a macOS SDK that Zig 0.17.1 can link
-        if: runner.os == 'macOS'
+        if: matrix.lane == 'macos'
         shell: bash
         # Some macOS SDKs list libSystem stubs only for arm64e-macos, which Zig
         # does not use, so native links fail with "undefined symbol: _abort".
@@ -209,23 +231,26 @@ jobs:
           uname -sm
           if [[ "$RUNNER_OS" == Linux ]]; then
             test "$(uname -m)" = x86_64
-            echo "ZIG_CI_FLAGS=-j1 -Dstrip=true" >> "$GITHUB_ENV"
+            echo "ZIG_CI_JOBS=1" >> "$GITHUB_ENV"
           else
             test "$(uname -m)" = arm64
             # Strip DWARF while keeping all Debug runtime safety checks so macOS arm64
             # stays well below hosted runner RAM and finishes `test-opcodes` quickly.
-            echo "ZIG_CI_FLAGS=-j2 -Dstrip=true" >> "$GITHUB_ENV"
+            echo "ZIG_CI_JOBS=2" >> "$GITHUB_ENV"
           fi
           echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - name: Resource diagnostics (pre-build)
+        if: runner.os == 'Linux'
+        run: df -h && free -m
       - name: Cache Zig
         uses: actions/cache@v6
         with:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ matrix.lane }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ matrix.lane }}-
       - name: Cache Cargo
         uses: actions/cache@v6
         with:
@@ -236,73 +261,112 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
+      # --- build-rust lane (Linux) + macOS ---
       - name: Foundry Linux archive regression (#815)
+        if: matrix.lane == 'build-rust' || matrix.lane == 'macos'
         run: node --test .smithers/tests/foundry-link.test.mjs
       - name: Rust workspace tests (warnings denied)
+        if: matrix.lane == 'build-rust' || matrix.lane == 'macos'
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --locked
       - name: Build
-        run: zig build $ZIG_CI_FLAGS
-      - name: Unit tests
-        if: ${{ !cancelled() }}
-        run: zig build test-unit $ZIG_CI_FLAGS
-      - name: Opcode differential tests (macOS arm64)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: zig build test-opcodes $ZIG_CI_FLAGS
-      - name: MODEXP arithmetic and gas tests
-        if: ${{ !cancelled() }}
-        run: zig build test-modexp $ZIG_CI_FLAGS
-      - name: Precompile tests
-        if: ${{ !cancelled() }}
-        run: zig build test-precompiles $ZIG_CI_FLAGS
-      - name: Layer 2 tests
-        if: ${{ !cancelled() }}
-        run: zig build test-layer2 $ZIG_CI_FLAGS
-      - name: Multi-chain EVM tests
-        if: ${{ !cancelled() }}
-        run: zig build test-chains $ZIG_CI_FLAGS
-      - name: Benchmark harness tests
-        if: ${{ !cancelled() }}
-        run: zig build test-bench $ZIG_CI_FLAGS
-      - name: Benchmark fixture differential tests
-        if: ${{ !cancelled() }}
-        run: zig build test-fixtures-differential $ZIG_CI_FLAGS
-      - name: Fusion tests
-        if: ${{ !cancelled() }}
-        run: zig build test-fusions $ZIG_CI_FLAGS
-      - name: EVMC ABI v12 tests
-        if: ${{ !cancelled() }}
-        run: zig build test-evmc $ZIG_CI_FLAGS
-      - name: Native JIT tests
-        if: ${{ !cancelled() }}
-        run: zig build test-jit $ZIG_CI_FLAGS
-      - name: Integration tests
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true -Dstrip=true --summary all
-      # Fast ReleaseSafe smoke of core + FFI campaign shards inside build-test;
-      # all 5 shards (core, evm, ffi, l2, chains) run in parallel in fuzz.yml.
-      - name: Fuzz campaign smoke run (core/ffi, ReleaseSafe)
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: matrix.lane == 'build-rust' || matrix.lane == 'macos'
+        shell: bash
         run: |
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=core -Dstrip=true -- --seconds=5
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi -Dstrip=true -- --seconds=5
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            /usr/bin/time -v zig build -j"$ZIG_CI_JOBS" -Dstrip=true
+          else
+            zig build -j"$ZIG_CI_JOBS" -Dstrip=true
+          fi
+      # --- test-unit lane (Linux) + macOS ---
+      - name: Unit tests
+        if: ${{ !cancelled() && (matrix.lane == 'test-unit' || matrix.lane == 'macos') }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            /usr/bin/time -v zig build test-unit -j"$ZIG_CI_JOBS" -Dstrip=true
+          else
+            zig build test-unit -j"$ZIG_CI_JOBS" -Dstrip=true
+          fi
+      # --- macOS only: opcode differential tests ---
+      - name: Opcode differential tests (macOS arm64)
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
+        run: zig build test-opcodes -j"$ZIG_CI_JOBS" -Dstrip=true
+      # --- engine lane (Linux) + macOS ---
+      - name: MODEXP arithmetic and gas tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-modexp -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Precompile tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-precompiles -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Layer 2 tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-layer2 -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Multi-chain EVM tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            /usr/bin/time -v zig build test-chains -j"$ZIG_CI_JOBS" -Dstrip=true
+          else
+            zig build test-chains -j"$ZIG_CI_JOBS" -Dstrip=true
+          fi
+      - name: Benchmark harness tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-bench -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Benchmark fixture differential tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-fixtures-differential -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Fusion tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-fusions -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: EVMC ABI v12 tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-evmc -j"$ZIG_CI_JOBS" -Dstrip=true
+      - name: Native JIT tests
+        if: ${{ !cancelled() && (matrix.lane == 'engine' || matrix.lane == 'macos') }}
+        run: zig build test-jit -j"$ZIG_CI_JOBS" -Dstrip=true
+      # --- integration lane (Linux only) ---
+      - name: Integration tests
+        if: ${{ !cancelled() && matrix.lane == 'integration' }}
+        run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true -Dstrip=true --summary all
+      # --- fuzz campaign smoke lanes (Linux only) ---
+      # Fast ReleaseSafe smoke of core + FFI sub-suite campaign shards;
+      # fuzz.yml runs all shards in parallel.
+      - name: Fuzz campaign smoke run (core + ffi_storage, ReleaseSafe)
+        if: ${{ !cancelled() && matrix.lane == 'smoke-core-storage' }}
+        run: |
+          df -h && free -m
+          /usr/bin/time -v zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=core -Dstrip=true -- --seconds=5
+          /usr/bin/time -v zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi_storage -Dstrip=true -- --seconds=5
+      - name: Fuzz campaign smoke run (ffi_c, ReleaseSafe)
+        if: ${{ !cancelled() && matrix.lane == 'smoke-c' }}
+        run: |
+          df -h && free -m
+          /usr/bin/time -v zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi_c -Dstrip=true -- --seconds=5
+      - name: Fuzz campaign smoke run (ffi_evmc, ReleaseSafe)
+        if: ${{ !cancelled() && matrix.lane == 'smoke-evmc' }}
+        run: |
+          df -h && free -m
+          /usr/bin/time -v zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi_evmc -Dstrip=true -- --seconds=5
+      # --- macOS only: SDK builds and tests ---
       - name: FFI, Node-API, EVMC, and static libraries (macOS ReleaseFast)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         run: zig build shared napi static evmc -j2 -Doptimize=ReleaseFast -Dstrip=true
       - name: C SDK tests (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         run: make -f sdks/c/Makefile -o build-core test
       - name: Setup Node.js (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         uses: actions/setup-node@v7
         with:
           node-version: 22
       - name: Setup Bun (macOS)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         uses: oven-sh/setup-bun@v2
       - name: TypeScript SDK tests (macOS Bun FFI + Node-API)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         working-directory: sdks/typescript
         run: |
           bun install --frozen-lockfile
@@ -315,7 +379,7 @@ jobs:
           bun run test:napi
           bun run lint:package
       - name: Packed npm tarball consumer smoke test (macOS Node + Bun)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: ${{ !cancelled() && matrix.lane == 'macos' }}
         run: |
           set -euo pipefail
           tarball_name=$(npm pack ./sdks/typescript --pack-destination /tmp | tail -n 1)

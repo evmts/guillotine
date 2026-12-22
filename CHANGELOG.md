@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### CI reliability and FFI fuzz campaign split
+
+- **SMT `jit_arm64_mul2x2_equiv`**: Added `(set-option :smt.arith.solver 2)` to select an alternative NIA engine after the default timed out on CI. Proof, hypotheses, claim, and solver pin are unchanged. Also fixed the SMT fallback retry to skip retrying the identical solver on a solver-pinned timeout.
+- **Linux CI lane split**: The monolithic Linux `build-test` job is split into 7 independent clean VM lanes (`build-rust`, `test-unit`, `engine`, `integration`, `smoke-core-storage`, `smoke-c`, `smoke-evmc`) to reduce accumulated resource use per runner and isolate failures. Each lane has its own Zig cache key, resource diagnostics (`df`/`free`/`time -v`), and bounded Cargo workers. Cargo cache keys are shared across lanes. macOS keeps one job.
+- **FFI fuzz campaign partition**: The monolithic `ffi` fuzz suite (17 targets) is split at comptime into `ffi_c` (5 C API + 3 C API extension targets), `ffi_evmc` (3 pure EVMC targets), and `ffi_storage` (6 storage/trie targets) via `-Dfuzz-suite=ffi_c|ffi_evmc|ffi_storage`. The aggregate `ffi` and `all` suites preserve the original 17 targets in order. Each sub-suite compiles independently (lazy imports) after a CI KILL was recorded during LLVM compilation of the monolithic FFI build. `scripts/test_ffi_partition.py` validates the partition, switch arms, and CI wiring. `fuzz.yml` and CI smoke steps schedule each sub-suite independently.
+
 ### Performance engineering toolkit (`scripts/perf-toolkit.py`)
 
 - **New `perf-toolkit.py` v2** — four composable subcommands (pure stdlib Python >= 3.9.6, JSON artifact I/O):
