@@ -1236,6 +1236,8 @@ pub fn build(b: *std.Build) void {
     const chains_tests_step = b.step("test-chains", "Run multi-chain EVM unit and E2E host tests");
     chains_tests_step.dependOn(&b.addRunArtifact(chains_tests).step);
 
+    // Split host tests into primary and secondary shards to reduce peak
+    // compile memory. Secondary compilation is serialized after primary.
     const chains_host_tests = b.addTest(.{
         .name = "chains-host-tests",
         .root_module = b.createModule(.{
@@ -1246,14 +1248,27 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = true,
     });
-    chains_host_tests.root_module.addImport("evm", modules.evm_mod);
-    chains_host_tests.root_module.addImport("voltaire", modules.primitives_mod);
-    chains_host_tests.root_module.addImport("precompiles", modules.precompiles_mod);
-    if (bn254_lib) |bn254| chains_host_tests.root_module.linkLibrary(bn254);
-    chains_host_tests.root_module.link_libc = true;
-    if (target.result.os.tag == .linux) chains_host_tests.root_module.linkSystemLibrary("unwind", .{});
-    if (test_filters.len > 0) chains_host_tests.filters = test_filters;
-    chains_tests_step.dependOn(&b.addRunArtifact(chains_host_tests).step);
+    const chains_host_secondary_tests = b.addTest(.{
+        .name = "chains-host-secondary-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/chains_secondary_host_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        }),
+        .use_llvm = true,
+    });
+    chains_host_secondary_tests.step.dependOn(&chains_host_tests.step);
+    for ([_]*std.Build.Step.Compile{ chains_host_tests, chains_host_secondary_tests }) |host_tests| {
+        host_tests.root_module.addImport("evm", modules.evm_mod);
+        host_tests.root_module.addImport("voltaire", modules.primitives_mod);
+        host_tests.root_module.addImport("precompiles", modules.precompiles_mod);
+        if (bn254_lib) |bn254| host_tests.root_module.linkLibrary(bn254);
+        host_tests.root_module.link_libc = true;
+        if (target.result.os.tag == .linux) host_tests.root_module.linkSystemLibrary("unwind", .{});
+        if (test_filters.len > 0) host_tests.filters = test_filters;
+        chains_tests_step.dependOn(&b.addRunArtifact(host_tests).step);
+    }
 
     // Self-contained in-repo benchmark steps (`bench`, `bench-build`, `test-bench`).
     // The benchmark links a host-built Rust crypto archive, so they exist only for

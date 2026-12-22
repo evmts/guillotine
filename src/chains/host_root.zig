@@ -29,22 +29,17 @@ const worldchain_e2e = @import("worldchain/host_e2e.zig");
 pub const xlayer = @import("xlayer/host.zig");
 const xlayer_e2e = @import("xlayer/host_e2e.zig");
 
+// Seven bulk chain hosts (gnosis, cronos, mantle, polygon, avalanche, flare,
+// monad) are tested via chains_secondary_host_tests.zig to reduce peak compile memory.
 test {
     _ = evm_profiles;
     _ = tx_types;
     _ = host_common;
     _ = op_host_common;
-    _ = mantle;
     _ = robinhood;
-    _ = polygon;
     _ = hyperevm;
     _ = hyperevm_e2e;
-    _ = avalanche;
-    _ = flare;
     _ = bsc;
-    _ = gnosis;
-    _ = monad;
-    _ = cronos;
     _ = plasma;
     _ = plasma_e2e;
     _ = arc;
