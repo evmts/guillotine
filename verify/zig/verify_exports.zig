@@ -619,9 +619,9 @@ export fn fast_lz_match_u32_fast(l_raw: u32, size: u32) u32 {
 // ============================================================================
 
 /// `flags` carries one bit per `bool` field of `jit.Options` in declaration
-/// order, most significant first: bit 19 is `call_scan`, bit 0 is
-/// `inline_storage`. The reference is the closed form of the packing; the fast
-/// side runs the production `Options.bits`. The comptime check compares the
+/// order, most significant first: bit 20 is `call_scan`, bit 0 is
+/// `trampolines_nonnull`. The reference is the closed form of the packing; the
+/// fast side runs the production `Options.bits`. The comptime check compares the
 /// production field names, order, and types with `jit_options_flag_names`, so
 /// the build fails when `Options` gains, loses, renames, reorders, or retypes a
 /// field and this pair cannot go stale silently.
@@ -646,6 +646,7 @@ const jit_options_flag_names = [_][]const u8{
     "instruction_budget",
     "inline_return",
     "inline_storage",
+    "trampolines_nonnull",
 };
 const jit_options_flag_count = jit_options_flag_names.len;
 comptime {
@@ -666,26 +667,27 @@ export fn jit_options_bits_pack_ref(flags: u32, exp_byte_gas: u8) u64 {
 }
 export fn jit_options_bits_pack_fast(flags: u32, exp_byte_gas: u8) u64 {
     const opts = jit_options.Options{
-        .call_scan = ((flags >> 19) & 1) != 0,
-        .push0 = ((flags >> 18) & 1) != 0,
-        .mcopy = ((flags >> 17) & 1) != 0,
-        .clz = ((flags >> 16) & 1) != 0,
-        .shifts = ((flags >> 15) & 1) != 0,
-        .revert = ((flags >> 14) & 1) != 0,
-        .delegatecall = ((flags >> 13) & 1) != 0,
-        .byzantium_stateful = ((flags >> 12) & 1) != 0,
-        .constantinople_stateful = ((flags >> 11) & 1) != 0,
-        .istanbul_stateful = ((flags >> 10) & 1) != 0,
-        .london_stateful = ((flags >> 9) & 1) != 0,
-        .cancun_stateful = ((flags >> 8) & 1) != 0,
-        .amsterdam_slotnum = ((flags >> 7) & 1) != 0,
-        .bogota_frame = ((flags >> 6) & 1) != 0,
-        .keccak256 = ((flags >> 5) & 1) != 0,
-        .replay_exceptional_halts = ((flags >> 4) & 1) != 0,
-        .stateful = ((flags >> 3) & 1) != 0,
-        .instruction_budget = ((flags >> 2) & 1) != 0,
-        .inline_return = ((flags >> 1) & 1) != 0,
-        .inline_storage = ((flags >> 0) & 1) != 0,
+        .call_scan = ((flags >> 20) & 1) != 0,
+        .push0 = ((flags >> 19) & 1) != 0,
+        .mcopy = ((flags >> 18) & 1) != 0,
+        .clz = ((flags >> 17) & 1) != 0,
+        .shifts = ((flags >> 16) & 1) != 0,
+        .revert = ((flags >> 15) & 1) != 0,
+        .delegatecall = ((flags >> 14) & 1) != 0,
+        .byzantium_stateful = ((flags >> 13) & 1) != 0,
+        .constantinople_stateful = ((flags >> 12) & 1) != 0,
+        .istanbul_stateful = ((flags >> 11) & 1) != 0,
+        .london_stateful = ((flags >> 10) & 1) != 0,
+        .cancun_stateful = ((flags >> 9) & 1) != 0,
+        .amsterdam_slotnum = ((flags >> 8) & 1) != 0,
+        .bogota_frame = ((flags >> 7) & 1) != 0,
+        .keccak256 = ((flags >> 6) & 1) != 0,
+        .replay_exceptional_halts = ((flags >> 5) & 1) != 0,
+        .stateful = ((flags >> 4) & 1) != 0,
+        .instruction_budget = ((flags >> 3) & 1) != 0,
+        .inline_return = ((flags >> 2) & 1) != 0,
+        .inline_storage = ((flags >> 1) & 1) != 0,
+        .trampolines_nonnull = ((flags >> 0) & 1) != 0,
         .exp_byte_gas = exp_byte_gas,
     };
     return opts.bits();

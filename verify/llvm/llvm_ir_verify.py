@@ -55,7 +55,7 @@ def parse_llvm_ir(ll_text: str) -> Dict[str, IRFunction]:
     i = 0
     n = len(lines)
     define_re = re.compile(
-        r"^define\b.*?\s+(i\d+|void|ptr)\s+@([A-Za-z0-9_$.]+)\(((?:[^()]|\([^)]*\))*)\)"
+        r"^define\b.*?\s+(i\d+|void|ptr|\{\s*i\d+\s*,\s*i\d+\s*\})\s+@([A-Za-z0-9_$.]+)\(((?:[^()]|\([^)]*\))*)\)"
     )
 
     while i < n:
@@ -197,6 +197,51 @@ def smt_and(*conds: str) -> str:
     return f"(and {' '.join(filtered)})"
 
 
+def _gep_stride(elem_ty: str) -> int:
+    """Byte stride of a GEP element type (e.g. i8 -> 1, [8 x i8] -> 8, i64 -> 8)."""
+    elem_ty = elem_ty.strip()
+    arr_m = re.fullmatch(r"\[(\d+)\s+x\s+(.+)\]", elem_ty)
+    if arr_m:
+        return int(arr_m.group(1)) * _gep_stride(arr_m.group(2))
+    int_m = re.fullmatch(r"i(\d+)", elem_ty)
+    if int_m:
+        bits = int(int_m.group(1))
+        if bits not in (8, 16, 32, 64, 128):
+            raise ValueError(f"Non-standard GEP element width i{bits}: {elem_ty}")
+        return bits // 8
+    raise ValueError(f"Unsupported GEP element type: {elem_ty}")
+
+
+def _parse_phi_arms(arms_str: str) -> List[Tuple[str, str]]:
+    """Parse phi arms ``[ val, %label ], ...`` handling nested braces in aggregate literals."""
+    arms: List[Tuple[str, str]] = []
+    i = 0
+    while i < len(arms_str):
+        if arms_str[i] == "[":
+            depth = 1
+            j = i + 1
+            while j < len(arms_str) and depth > 0:
+                if arms_str[j] == "[":
+                    depth += 1
+                elif arms_str[j] == "]":
+                    depth -= 1
+                j += 1
+            content = arms_str[i + 1 : j - 1].strip()
+            sep = content.rfind(", %")
+            if sep < 0:
+                raise ValueError(f"Cannot parse phi arm: [{content}]")
+            val = content[:sep].strip()
+            label = content[sep + 3 :].strip().strip('"')
+            arms.append((val, label))
+            i = j
+        else:
+            i += 1
+    return arms
+
+
+_ARR_SLOT = "\x00arr:"
+
+
 def split_top_level_commas(s: str) -> List[str]:
     parts: List[str] = []
     depth = 0
@@ -251,9 +296,12 @@ class SMTBuilder:
         #   ('bv', width, bv_expr, poison_bool)
         #   ('ptr_u256', byte_offset, bv256_expr, 'false')
         #   ('alloca', slot_name, None, 'false')
+        #   ('alloca_arr', base_name, byte_offset, 'false')
+        #   ('alloca_arr_dyn', base_name, (idx_expr, 64, addr_poison), 'false')
         #   ('struct2', (w0, e0, p0, w1, e1, p1), None, 'false')
         env: Dict[str, Tuple] = {}
         alloca_mem: Dict[str, Tuple[int, str, str]] = {}  # slot -> (width, bv_expr, poison_bool)
+        alloca_arr_meta: Dict[str, Tuple[int, int]] = {}  # base -> (n_elems, elem_bits)
 
         for (pty, pname), (akind, aexpr) in zip(fn.params, arg_exprs):
             if pty == "ptr":
@@ -320,6 +368,25 @@ class SMTBuilder:
             if track_ub and cond_bool != "false":
                 self.ub_conds.append((desc, self.def_bool("ub", smt_and(reach, cond_bool))))
 
+        def eval_struct2(val_s: str, w0: int, w1: int) -> Tuple[str, str, str, str]:
+            """(e0, p0, e1, p1) for a { iW0, iW1 } aggregate value."""
+            val_s = val_s.strip()
+            if val_s == "zeroinitializer":
+                return bv_const(0, w0), "false", bv_const(0, w1), "false"
+            if val_s in ("poison", "undef"):
+                return bv_const(0, w0), "true", bv_const(0, w1), "true"
+            lit_m = re.fullmatch(r"\{\s*i\d+\s+(-?\d+)\s*,\s*i\d+\s+(-?\d+)\s*\}", val_s)
+            if lit_m:
+                return (bv_const(int(lit_m.group(1)), w0), "false",
+                        bv_const(int(lit_m.group(2)), w1), "false")
+            if val_s in env:
+                entry = env[val_s]
+                if entry[0] == "struct2":
+                    s = entry[1]
+                    return s[1], s[2], s[4], s[5]
+                raise ValueError(f"Expected struct2 for {val_s}, got {entry[0]} in @{fn.name}")
+            raise ValueError(f"Unknown struct2 operand {val_s!r} in @{fn.name}")
+
         for lbl in order:
             if lbl == entry_lbl:
                 reach = "true"
@@ -332,6 +399,9 @@ class SMTBuilder:
             for p in preds[lbl]:
                 all_allocas.update(block_alloca_out.get(p, {}).keys())
             for aname in sorted(all_allocas):
+                if aname.startswith(_ARR_SLOT):
+                    if not all(aname in block_alloca_out.get(p, {}) for p in preds[lbl]):
+                        continue
                 merged_expr: Optional[str] = None
                 merged_p = "false"
                 merged_w = 0
@@ -350,11 +420,23 @@ class SMTBuilder:
                     alloca_mem[aname] = (merged_w, merged_expr, merged_p)
 
             for inst in label_to_block[lbl]:
-                # 1. ret
+                # 1. ret (scalar)
                 m = re.match(r"^ret\s+(i\d+)\s+(.+)$", inst)
                 if m:
                     rw = parse_int_width(m.group(1))
                     rval, rp = eval_val(m.group(2), rw)
+                    add_ub(reach, f"{fn.name}:{lbl}: returns poison", rp)
+                    ret_branches.append((reach, rval, rp, rw))
+                    continue
+
+                # 1b. ret (aggregate { iW0, iW1 } — x86_64 i128 lowering)
+                arm = re.match(r"^ret\s+\{\s*i(\d+)\s*,\s*i(\d+)\s*\}\s+(.+)$", inst)
+                if arm:
+                    rw0, rw1 = int(arm.group(1)), int(arm.group(2))
+                    e0, p0, e1, p1 = eval_struct2(arm.group(3), rw0, rw1)
+                    rw = rw0 + rw1
+                    rval = self.define(self.fresh("agg_ret"), f"(_ BitVec {rw})", f"(concat {e1} {e0})")
+                    rp = self.def_bool("agg_retp", smt_or(p0, p1))
                     add_ub(reach, f"{fn.name}:{lbl}: returns poison", rp)
                     ret_branches.append((reach, rval, rp, rw))
                     continue
@@ -409,9 +491,27 @@ class SMTBuilder:
                     sw = parse_int_width(m.group(1))
                     sval, sp = eval_val(m.group(2), sw)
                     ptr_name = m.group(3)
-                    if ptr_name not in env or env[ptr_name][0] != "alloca":
+                    if ptr_name not in env:
                         raise ValueError(f"Unsupported store target {ptr_name} in @{fn.name}")
-                    alloca_mem[env[ptr_name][1]] = (sw, sval, sp)
+                    pinfo = env[ptr_name]
+                    if pinfo[0] == "alloca":
+                        alloca_mem[pinfo[1]] = (sw, sval, sp)
+                    elif pinfo[0] == "alloca_arr":
+                        base, boff = pinfo[1], pinfo[2]
+                        n_e, e_bits = alloca_arr_meta[base]
+                        e_bytes = e_bits // 8
+                        if sw != e_bits:
+                            raise ValueError(f"Store width i{sw} != element width i{e_bits} in @{fn.name}")
+                        if boff < 0:
+                            raise ValueError(f"Negative byte offset {boff} in store in @{fn.name}")
+                        if boff % e_bytes != 0:
+                            raise ValueError(f"Misaligned store at byte {boff} in @{fn.name}")
+                        ei = boff // e_bytes
+                        if ei >= n_e:
+                            raise ValueError(f"OOB store at element {ei} in @{fn.name}")
+                        alloca_mem[f"{_ARR_SLOT}{base}:{ei}"] = (sw, sval, sp)
+                    else:
+                        raise ValueError(f"Unsupported store target kind {pinfo[0]} in @{fn.name}")
                     continue
 
                 am = re.match(r"^(%[^\s=]+)\s*=\s*(.+)$", inst)
@@ -419,41 +519,113 @@ class SMTBuilder:
                     raise ValueError(f"Unrecognized instruction in @{fn.name}: {inst}")
                 dst, rhs = am.group(1), am.group(2).strip()
 
-                # 7. alloca
+                # 7. alloca (scalar or fixed-size integer array)
                 if rhs.startswith("alloca "):
-                    env[dst] = ("alloca", dst, None, "false")
+                    arr_m = re.fullmatch(r"alloca\s+\[(\d+)\s+x\s+i(\d+)\](?:,\s*align\s+\d+)?", rhs)
+                    if arr_m:
+                        n_e = int(arr_m.group(1))
+                        e_bits = int(arr_m.group(2))
+                        if e_bits not in (8, 16, 32, 64):
+                            raise ValueError(f"Unsupported array element width i{e_bits} in @{fn.name}")
+                        if dst in alloca_arr_meta:
+                            raise ValueError(f"Duplicate array alloca {dst} in @{fn.name}")
+                        alloca_arr_meta[dst] = (n_e, e_bits)
+                        env[dst] = ("alloca_arr", dst, 0, "false")
+                    elif re.search(r"\[.*x\s+i\d+\]", rhs):
+                        raise ValueError(f"Unsupported dynamic or complex array alloca in @{fn.name}: {inst}")
+                    else:
+                        env[dst] = ("alloca", dst, None, "false")
                     continue
 
-                # 8. phi
+                # 8. phi (scalar or aggregate)
                 if rhs.startswith("phi "):
                     pm = re.match(r"^phi\s+(i\d+)\s+(.+)$", rhs)
-                    if not pm:
-                        raise ValueError(f"Unsupported phi in @{fn.name}: {inst}")
-                    pw = parse_int_width(pm.group(1))
-                    pairs = re.findall(r'\[\s*([^,\]]+),\s*%"?([A-Za-z0-9_.$%-]+)"?\s*\]', pm.group(2))
-                    expr: Optional[str] = None
-                    pexpr = "false"
-                    for val_s, pred_lbl in reversed(pairs):
-                        v_smt, v_p = eval_val(val_s, pw)
-                        if expr is None:
-                            expr, pexpr = v_smt, v_p
-                        else:
-                            ec = edge_cond.get((pred_lbl, lbl), "false")
-                            expr = f"(ite {ec} {v_smt} {expr})"
-                            pexpr = self.def_bool("phip", f"(ite {ec} {v_p} {pexpr})")
-                    assert expr is not None
-                    sym = self.define(self.fresh("phi"), f"(_ BitVec {pw})", expr)
-                    env[dst] = ("bv", pw, sym, pexpr)
-                    continue
+                    if pm:
+                        pw = parse_int_width(pm.group(1))
+                        pairs = re.findall(r'\[\s*([^,\]]+),\s*%"?([A-Za-z0-9_.$%-]+)"?\s*\]', pm.group(2))
+                        expr: Optional[str] = None
+                        pexpr = "false"
+                        for val_s, pred_lbl in reversed(pairs):
+                            v_smt, v_p = eval_val(val_s, pw)
+                            if expr is None:
+                                expr, pexpr = v_smt, v_p
+                            else:
+                                ec = edge_cond.get((pred_lbl, lbl), "false")
+                                expr = f"(ite {ec} {v_smt} {expr})"
+                                pexpr = self.def_bool("phip", f"(ite {ec} {v_p} {pexpr})")
+                        assert expr is not None
+                        sym = self.define(self.fresh("phi"), f"(_ BitVec {pw})", expr)
+                        env[dst] = ("bv", pw, sym, pexpr)
+                        continue
+                    apm = re.match(r"^phi\s+\{\s*i(\d+)\s*,\s*i(\d+)\s*\}\s+(.+)$", rhs)
+                    if apm:
+                        pw0, pw1 = int(apm.group(1)), int(apm.group(2))
+                        arms = _parse_phi_arms(apm.group(3))
+                        e0: Optional[str] = None
+                        p0 = "false"
+                        e1: Optional[str] = None
+                        p1 = "false"
+                        for val_s, pred_lbl in reversed(arms):
+                            v0, vp0, v1, vp1 = eval_struct2(val_s, pw0, pw1)
+                            if e0 is None:
+                                e0, p0, e1, p1 = v0, vp0, v1, vp1
+                            else:
+                                ec = edge_cond.get((pred_lbl, lbl), "false")
+                                e0 = f"(ite {ec} {v0} {e0})"
+                                p0 = self.def_bool("phip0", f"(ite {ec} {vp0} {p0})")
+                                e1 = f"(ite {ec} {v1} {e1})"
+                                p1 = self.def_bool("phip1", f"(ite {ec} {vp1} {p1})")
+                        assert e0 is not None and e1 is not None
+                        s0 = self.define(self.fresh("phi0"), f"(_ BitVec {pw0})", e0)
+                        s1 = self.define(self.fresh("phi1"), f"(_ BitVec {pw1})", e1)
+                        env[dst] = ("struct2", (pw0, s0, p0, pw1, s1, p1), None, "false")
+                        continue
+                    raise ValueError(f"Unsupported phi in @{fn.name}: {inst}")
 
-                # 9. getelementptr
+                # 9. getelementptr (constant or symbolic index with stride)
                 if rhs.startswith("getelementptr "):
-                    gm = re.search(r",\s*ptr\s+(%[^,\s]+),\s*i\d+\s+(-?\d+)$", rhs)
-                    if not gm:
+                    gep_m = re.match(
+                        r"^getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?(.+?),\s*ptr\s+(%[^,\s]+),\s*i(\d+)\s+(.+)$",
+                        rhs,
+                    )
+                    if not gep_m:
                         raise ValueError(f"Unsupported GEP in @{fn.name}: {inst}")
-                    base_p, byte_off = gm.group(1), int(gm.group(2))
-                    bkind, boff, bexpr, bp = env[base_p]
-                    env[dst] = (bkind, boff + byte_off, bexpr, bp)
+                    elem_ty_s = gep_m.group(1).strip()
+                    base_p = gep_m.group(2)
+                    idx_w = int(gep_m.group(3))
+                    idx_tok = gep_m.group(4).strip()
+                    stride = _gep_stride(elem_ty_s)
+                    pinfo = env[base_p]
+                    const_idx = re.fullmatch(r"-?\d+", idx_tok)
+                    if const_idx:
+                        byte_off = int(const_idx.group(0)) * stride
+                        if pinfo[0] == "ptr_u256":
+                            env[dst] = ("ptr_u256", pinfo[1] + byte_off, pinfo[2], pinfo[3])
+                        elif pinfo[0] == "alloca_arr":
+                            new_off = pinfo[2] + byte_off
+                            if new_off < 0:
+                                raise ValueError(f"Negative byte offset {new_off} in GEP on alloca_arr in @{fn.name}")
+                            n_e, e_bits = alloca_arr_meta[pinfo[1]]
+                            if new_off >= n_e * (e_bits // 8):
+                                raise ValueError(f"OOB byte offset {new_off} in GEP on alloca_arr in @{fn.name}")
+                            env[dst] = ("alloca_arr", pinfo[1], new_off, pinfo[3])
+                        else:
+                            raise ValueError(f"Unsupported constant GEP on {pinfo[0]} in @{fn.name}: {inst}")
+                    else:
+                        idx_v, idx_p = eval_val(idx_tok, idx_w)
+                        if pinfo[0] != "alloca_arr":
+                            raise ValueError(f"Unsupported symbolic GEP on {pinfo[0]} in @{fn.name}: {inst}")
+                        if pinfo[2] != 0:
+                            raise ValueError(f"Symbolic GEP with non-zero base offset {pinfo[2]} in @{fn.name}")
+                        n_e, e_bits = alloca_arr_meta[pinfo[1]]
+                        e_bytes = e_bits // 8
+                        if stride != e_bytes:
+                            raise ValueError(f"GEP stride {stride} != element size {e_bytes} in @{fn.name}")
+                        if idx_w != 64:
+                            raise ValueError(f"Symbolic GEP index width i{idx_w} != i64 in @{fn.name}")
+                        oob = f"(bvuge {idx_v} {bv_const(n_e, 64)})"
+                        addr_p = self.def_bool("gep_arr_p", smt_or(idx_p, oob))
+                        env[dst] = ("alloca_arr_dyn", pinfo[1], (idx_v, 64, addr_p), "false")
                     continue
 
                 # 10. load
@@ -473,6 +645,44 @@ class SMTBuilder:
                             ex = f"((_ extract {lw - 1} 0) {sval})"
                         sym = self.define(self.fresh("ld"), f"(_ BitVec {lw})", ex)
                         env[dst] = ("bv", lw, sym, sp)
+                    elif pinfo[0] == "alloca_arr":
+                        base, boff = pinfo[1], pinfo[2]
+                        n_e, e_bits = alloca_arr_meta[base]
+                        e_bytes = e_bits // 8
+                        if lw != e_bits:
+                            raise ValueError(f"Load width i{lw} != element width i{e_bits} in @{fn.name}")
+                        if boff < 0:
+                            raise ValueError(f"Negative byte offset {boff} in load in @{fn.name}")
+                        if boff % e_bytes != 0:
+                            raise ValueError(f"Misaligned load at byte {boff} in @{fn.name}")
+                        ei = boff // e_bytes
+                        if ei >= n_e:
+                            raise ValueError(f"OOB load at element {ei} in @{fn.name}")
+                        slot_key = f"{_ARR_SLOT}{base}:{ei}"
+                        if slot_key not in alloca_mem:
+                            raise ValueError(f"Uninitialized element {ei} of {base} in @{fn.name}")
+                        _, sval, sp = alloca_mem[slot_key]
+                        sym = self.define(self.fresh("ld_arr"), f"(_ BitVec {lw})", sval)
+                        env[dst] = ("bv", lw, sym, sp)
+                    elif pinfo[0] == "alloca_arr_dyn":
+                        base = pinfo[1]
+                        idx_v, idx_w, addr_p = pinfo[2]
+                        n_e, e_bits = alloca_arr_meta[base]
+                        if lw != e_bits:
+                            raise ValueError(f"Load width i{lw} != element width i{e_bits} in @{fn.name}")
+                        add_ub(reach, f"{fn.name}:{dst}: load from poisoned address", addr_p)
+                        ex = bv_const(0, lw)
+                        p_ex: str = "true"
+                        for i in range(n_e):
+                            slot_key = f"{_ARR_SLOT}{base}:{i}"
+                            if slot_key not in alloca_mem:
+                                raise ValueError(f"Uninitialized element {i} of {base} in @{fn.name}")
+                            _, sval, sp = alloca_mem[slot_key]
+                            eq = f"(= {idx_v} {bv_const(i, idx_w)})"
+                            ex = f"(ite {eq} {sval} {ex})"
+                            p_ex = f"(ite {eq} {sp} {p_ex})"
+                        sym = self.define(self.fresh("ld_dyn"), f"(_ BitVec {lw})", ex)
+                        env[dst] = ("bv", lw, sym, self.def_bool("arr_lp", smt_or(addr_p, p_ex)))
                     elif pinfo[0] == "ptr_u256":
                         boff, bexpr = pinfo[1], pinfo[2]
                         lo_bit = boff * 8
@@ -666,6 +876,16 @@ class SMTBuilder:
                         ovf_bv = self.define(self.fresh("usub_o"), "(_ BitVec 1)", f"(ite (bvult {a0} {a1}) (_ bv1 1) (_ bv0 1))")
                         env[dst] = ("struct2", (w, diff_bv, pp, 1, ovf_bv, pp), None, "false")
                         continue
+                    if callee.startswith("llvm.umul.with.overflow.i"):
+                        w, a0, p0 = parse_typed_arg(args[0])
+                        _, a1, p1 = parse_typed_arg(args[1])
+                        pp = self.def_bool("umulp", smt_or(p0, p1))
+                        prod_bv = self.define(self.fresh("umul_p"), f"(_ BitVec {w})", f"(bvmul {a0} {a1})")
+                        wide = f"(bvmul ((_ zero_extend {w}) {a0}) ((_ zero_extend {w}) {a1}))"
+                        ovf_b = f"(not (= ((_ extract {2 * w - 1} {w}) {wide}) {bv_const(0, w)}))"
+                        ovf_bv = self.define(self.fresh("umul_o"), "(_ BitVec 1)", f"(ite {ovf_b} (_ bv1 1) (_ bv0 1))")
+                        env[dst] = ("struct2", (w, prod_bv, pp, 1, ovf_bv, pp), None, "false")
+                        continue
                     if callee.startswith("llvm.umin.i"):
                         w, a0, p0 = parse_typed_arg(args[0])
                         _, a1, p1 = parse_typed_arg(args[1])
@@ -806,7 +1026,29 @@ class SMTBuilder:
                         raise ValueError(f"extractvalue index {idx} out of range in @{fn.name}")
                     continue
 
-                # 17. freeze (eliminates poison)
+                # 17. insertvalue (aggregate construction for x86_64 { i64, i64 })
+                iv_m = re.match(
+                    r"^insertvalue\s+\{\s*i(\d+)\s*,\s*i(\d+)\s*\}\s+([^,]+),\s*i(\d+)\s+([^,]+),\s*(\d+)$",
+                    rhs,
+                )
+                if iv_m:
+                    iw0, iw1 = int(iv_m.group(1)), int(iv_m.group(2))
+                    base_s = iv_m.group(3).strip()
+                    ins_w = int(iv_m.group(4))
+                    ins_v_s = iv_m.group(5).strip()
+                    ins_idx = int(iv_m.group(6))
+                    ie0, ip0, ie1, ip1 = eval_struct2(base_s, iw0, iw1)
+                    iv, ip = eval_val(ins_v_s, ins_w)
+                    if ins_idx == 0:
+                        ie0, ip0 = iv, ip
+                    elif ins_idx == 1:
+                        ie1, ip1 = iv, ip
+                    else:
+                        raise ValueError(f"insertvalue index {ins_idx} out of range in @{fn.name}")
+                    env[dst] = ("struct2", (iw0, ie0, ip0, iw1, ie1, ip1), None, "false")
+                    continue
+
+                # 18. freeze (eliminates poison)
                 fm = re.match(r"^freeze\s+(i\d+)\s+(.+)$", rhs)
                 if fm:
                     w = parse_int_width(fm.group(1))
@@ -900,7 +1142,9 @@ def verify_pair(
         dump_dir.mkdir(parents=True, exist_ok=True)
         (dump_dir / f"{base_name}.equiv.smt2").write_text(equiv_smt)
 
-    res, dt_eq, raw_out = run_solver(solver_cmd, equiv_smt)
+    # addmod64_reduced: 128-bit bvurem makes Bitwuzla solve ~29-30s; 90s budget
+    eq_timeout = 90 if base_name == "addmod64_reduced" else 30
+    res, dt_eq, raw_out = run_solver(solver_cmd, equiv_smt, timeout_s=eq_timeout)
     if res != "unsat":
         return False, f"EQUIV FAILED ({res} in {dt_eq:.2f}s):\n{raw_out[:600]}"
 
@@ -967,6 +1211,40 @@ def main() -> int:
 
     ll_text = args.ll_file.read_text()
     funcs = parse_llvm_ir(ll_text)
+
+    # Coverage gate: every declared _ref/_fast alias or define MUST have been parsed.
+    # Silently dropping functions (e.g. due to unsupported return types) is a hard error.
+    declared_exports: set[str] = set()
+    for raw_line in ll_text.splitlines():
+        sl = raw_line.strip()
+        am = re.match(r"^@([A-Za-z0-9_$.]+)\s*=\s*(?:[^@]*\s)?alias\b", sl)
+        if am:
+            declared_exports.add(am.group(1))
+        dm = re.match(r"^define\b[^@]*@([A-Za-z0-9_$.]+)\s*\(", sl)
+        if dm:
+            declared_exports.add(dm.group(1))
+    missing = sorted(
+        n for n in declared_exports
+        if (n.endswith("_ref") or n.endswith("_fast")) and n not in funcs
+    )
+    if missing:
+        print(f"ERROR: {len(missing)} exported _ref/_fast symbols not resolved by parser:", file=sys.stderr)
+        for m in missing:
+            print(f"  {m}", file=sys.stderr)
+        return 2
+
+    exported_ref = {n[:-4] for n in funcs if n.endswith("_ref") and "." not in n}
+    exported_fast = {n[:-5] for n in funcs if n.endswith("_fast") and "." not in n}
+    ref_only = sorted(exported_ref - exported_fast)
+    fast_only = sorted(exported_fast - exported_ref)
+    if ref_only or fast_only:
+        print("ERROR: Unpaired _ref/_fast exports (LLVM may have elided one member):", file=sys.stderr)
+        for n in ref_only:
+            print(f"  {n}_ref present, {n}_fast missing", file=sys.stderr)
+        for n in fast_only:
+            print(f"  {n}_fast present, {n}_ref missing", file=sys.stderr)
+        return 2
+
     all_pairs = sorted(
         name[:-4]
         for name in funcs

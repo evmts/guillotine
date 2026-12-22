@@ -133,8 +133,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
-      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       # `target/` is cached across runners with different CPUs. Host-tuned Rust
       # (`-C target-cpu=native`, the lib/foundry.zig default) makes a restored
@@ -150,20 +148,10 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          cache-key: ${{ matrix.shard }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Zig
-        uses: actions/cache@v6
-        with:
-          path: |
-            .smithers/cache/tools/zig/global
-            .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ matrix.shard }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ matrix.shard }}-
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-v2-
 
       - name: Cache Cargo
         uses: actions/cache@v6

@@ -170,8 +170,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
-      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       # One Cargo target directory for `cargo test` and the Rust archives that
       # build.zig links (lib/bn254.zig, lib/foundry.zig). Voltaire's
       # libcrypto_wrappers.a is built by `zig build` itself into the Zig cache.
@@ -194,6 +192,7 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          cache-key: ${{ matrix.lane }}
       - name: Select a macOS SDK that Zig 0.17.1 can link
         if: matrix.lane == 'macos'
         shell: bash
@@ -242,15 +241,6 @@ jobs:
       - name: Resource diagnostics (pre-build)
         if: runner.os == 'Linux'
         run: df -h && free -m
-      - name: Cache Zig
-        uses: actions/cache@v6
-        with:
-          path: |
-            .smithers/cache/tools/zig/global
-            .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ matrix.lane }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ matrix.lane }}-
       - name: Cache Cargo
         uses: actions/cache@v6
         with:

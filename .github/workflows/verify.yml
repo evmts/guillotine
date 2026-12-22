@@ -79,6 +79,8 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-verify-
       - name: Verify SMT-LIB2 formal proofs, model pins & opcode audit (Bitwuzla + Z3)
         run: python3 verify/smt/run_smt_suite.py --solver auto --strict-audit --timeout 180
+      - name: IR translator unit tests
+        run: python3 -m unittest discover -s verify/llvm -p 'test_*.py' -v
       - name: Verify compiled Zig ReleaseFast LLVM 20 IR equivalence & UB-freedom
         run: zig build verify-ir -j1
       - name: Run verified_ops and verified_evm ReleaseSafe unit tests
