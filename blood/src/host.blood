@@ -1,0 +1,85 @@
+namespace guillotine
+
+/// Runs one frame at `address` with persistent and transient storage. Everything
+/// outside SLOAD, SSTORE, TLOAD and TSTORE behaves as in `vm_run`.
+///
+/// REVERT and every exceptional halt restore `state` to how it was on entry: values,
+/// warmth, transient slots and the refund counter. REVERT keeps its gas and output;
+/// any status above `VM_REVERT` leaves neither. A successful frame stays open in the
+/// journal, so the caller ends the transaction with `state_end_tx`.
+pub fn vm_run_state(
+    mut state: State,
+    address: U256,
+    read_only: bool,
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+) -> VmState {
+    let start = state_snapshot(state)
+    let vm = vm_new(gas_limit)
+    let dests = vm_jumpdests(code)
+    let status = VM_RUNNING
+    while status == VM_RUNNING {
+        let op = host_next_op(vm, code)
+        if host_is_storage_op(op) {
+            status = host_step_storage(mut vm, mut state, address, read_only, op)
+        } else {
+            status = vm_step(mut vm, code, input, dests)
+        }
+    }
+    if status != VM_OK && state_revert(mut state, start) != VM_OK {
+        status = VM_INTERNAL_ERROR
+    }
+    if status > VM_REVERT {
+        vm.gas = 0
+        vm.out_at = 0
+        vm.out_len = 0
+    }
+    vm.status = status
+    vm
+}
+
+/// The opcode at the program counter. Past the end of the code it is STOP.
+priv fn host_next_op(vm: VmState, code: [u8]) -> u8 {
+    if vm.pc >= code.len() { return 0x00 }
+    code[vm.pc]
+}
+
+/// SLOAD, SSTORE, TLOAD or TSTORE.
+pub fn host_is_storage_op(op: u8) -> bool {
+    op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d
+}
+
+/// Runs one storage opcode; `host_is_storage_op(op)` holds. The order is stack bounds,
+/// write protection, then gas. No storage opcode grows the stack, so it cannot
+/// overflow. The `state_*` calls charge the whole price, including static gas.
+pub fn host_step_storage(
+    mut vm: VmState,
+    mut state: State,
+    address: U256,
+    read_only: bool,
+    op: u8,
+) -> u8 {
+    let writes = op == 0x55 || op == 0x5d
+    let pops: u64 = if writes { 2 } else { 1 }
+    if vm.depth < pops { return VM_STACK_UNDERFLOW }
+    vm.pc += 1
+    let gas = vm.gas
+    let slot = vm_pop(mut vm)
+    let value = word(0)
+    if writes {
+        value = vm_pop(mut vm)
+    }
+    let result = match op {
+        0x54 => state_sload(mut state, address, slot, gas),
+        0x55 => state_sstore(mut state, address, slot, value, gas, read_only),
+        0x5c => state_tload(state, address, slot, gas),
+        _ => state_tstore(mut state, address, slot, value, gas, read_only),
+    }
+    vm.gas = result.gas
+    if result.status != VM_OK { return result.status }
+    if !writes {
+        vm_push(mut vm, result.value)
+    }
+    VM_RUNNING
+}

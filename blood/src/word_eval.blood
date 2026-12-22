@@ -1,0 +1,66 @@
+namespace guillotine
+
+/// `base ^ exponent` modulo 2^256 by square and multiply. At most 256 rounds.
+pub fn word_exp(base: U256, exponent: U256) -> U256 {
+    let result = word(1)
+    let square = base
+    let rest = exponent
+    while !word_is_zero(rest) {
+        if rest.l0 & 1 == 1 {
+            result = word_mul(result, square)
+        }
+        square = word_mul(square, square)
+        rest = word_shr(rest, 1)
+    }
+    result
+}
+
+/// Whether `eval_op` implements `op`: 0x01 (ADD) to 0x0b (SIGNEXTEND), 0x10 (LT) to 0x1e (CLZ).
+pub fn is_word_op(op: u8) -> bool {
+    (op >= 0x01 && op <= 0x0b) || (op >= 0x10 && op <= 0x1e)
+}
+
+/// Runs one pure word opcode. `a` is the top of the stack, then `b`, then `c`.
+/// Callers check `is_word_op` first; any other opcode yields zero rather than trapping.
+pub fn eval_op(op: u8, a: U256, b: U256, c: U256) -> U256 {
+    match op {
+        0x01 => word_add(a, b),
+        0x02 => word_mul(a, b),
+        0x03 => word_sub(a, b),
+        0x04 => word_div_rem(a, b).quotient,
+        0x05 => word_sdiv(a, b),
+        0x06 => word_div_rem(a, b).remainder,
+        0x07 => word_smod(a, b),
+        0x08 => word_addmod(a, b, c),
+        0x09 => word_mulmod(a, b, c),
+        0x0a => word_exp(a, b),
+        0x0b => word_sign_extend(a, b),
+        0x10 => word_from_bool(word_lt(a, b)),
+        0x11 => word_from_bool(word_lt(b, a)),
+        0x12 => word_from_bool(word_slt(a, b)),
+        0x13 => word_from_bool(word_slt(b, a)),
+        0x14 => word_from_bool(word_is_zero(word_xor(a, b))),
+        0x15 => word_from_bool(word_is_zero(a)),
+        0x16 => word_and(a, b),
+        0x17 => word_or(a, b),
+        0x18 => word_xor(a, b),
+        0x19 => word_not(a),
+        0x1a => word_byte(a, b),
+        0x1b => word_shl(b, word_shift_amount(a)),
+        0x1c => word_shr(b, word_shift_amount(a)),
+        0x1d => word_sar(b, word_shift_amount(a)),
+        0x1e => word(word_leading_zeros(a)),
+        _ => word(0),
+    }
+}
+
+/// C entry point for one word opcode over 32-byte big-endian operands.
+/// Returns 0, 6 for an opcode outside `is_word_op`, or 8 for a slice that is not 32 bytes.
+/// `out` changes only on 0 and must not overlap an operand.
+@export("blood_u256_op")
+pub fn blood_u256_op(op: u8, a: [u8], b: [u8], c: [u8], mut out: [u8]) -> u8 {
+    if a.len() != 32 || b.len() != 32 || c.len() != 32 || out.len() != 32 { return 8 }
+    if !is_word_op(op) { return 6 }
+    write_word(eval_op(op, read_word(a), read_word(b), read_word(c)), mut out)
+    0
+}

@@ -1,0 +1,96 @@
+namespace guillotine
+
+pub const VM_OK: u8 = 0
+pub const VM_REVERT: u8 = 1
+pub const VM_OUT_OF_GAS: u8 = 2
+pub const VM_STACK_UNDERFLOW: u8 = 3
+pub const VM_STACK_OVERFLOW: u8 = 4
+pub const VM_INVALID_JUMP: u8 = 5
+pub const VM_INVALID_OPCODE: u8 = 6
+pub const VM_MEMORY_LIMIT: u8 = 7
+pub const VM_INTERNAL_ERROR: u8 = 8
+/// A valid Osaka opcode that needs state, environment or call support.
+pub const VM_UNSUPPORTED: u8 = 9
+
+/// Whether the VM runs `op`: `VM_OK`, `VM_UNSUPPORTED` or `VM_INVALID_OPCODE`.
+pub fn vm_support(op: u8) -> u8 {
+    if op == 0x00 || is_word_op(op) || op == 0x20 { return VM_OK }
+    if op >= 0x35 && op <= 0x39 { return VM_OK }
+    if op >= 0x50 && op <= 0x53 { return VM_OK }
+    if op >= 0x56 && op <= 0x5b { return VM_OK }
+    if op >= 0x5e && op <= 0x9f { return VM_OK }
+    if op == 0xf3 || op == 0xfd { return VM_OK }
+    // Environment and block opcodes.
+    if op >= 0x30 && op <= 0x4a { return VM_UNSUPPORTED }
+    // SLOAD, SSTORE, TLOAD, TSTORE.
+    if op == 0x54 || op == 0x55 { return VM_UNSUPPORTED }
+    if op == 0x5c || op == 0x5d { return VM_UNSUPPORTED }
+    // LOG0..LOG4.
+    if op >= 0xa0 && op <= 0xa4 { return VM_UNSUPPORTED }
+    // CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL, SELFDESTRUCT.
+    if op == 0xf0 || op == 0xf1 || op == 0xf2 { return VM_UNSUPPORTED }
+    if op == 0xf4 || op == 0xf5 || op == 0xfa { return VM_UNSUPPORTED }
+    if op == 0xff { return VM_UNSUPPORTED }
+    VM_INVALID_OPCODE
+}
+
+/// Static gas of a supported opcode. EXP, KECCAK256, copies and memory add
+/// dynamic gas.
+pub fn vm_static_gas(op: u8) -> u64 {
+    if op == 0x00 || op == 0xf3 || op == 0xfd { return 0 }
+    if op == 0x20 { return 30 }
+    if op == 0x01 || op == 0x03 { return 3 }
+    if op == 0x08 || op == 0x09 { return 8 }
+    if op == 0x0a { return 10 }
+    if op <= 0x0b || op == 0x1e { return 5 }
+    if op == 0x36 || op == 0x38 || op == 0x50 { return 2 }
+    if op >= 0x58 && op <= 0x5a { return 2 }
+    if op == 0x5f { return 2 }
+    if op == 0x56 { return 8 }
+    if op == 0x57 { return 10 }
+    if op == 0x5b { return 1 }
+    3
+}
+
+/// Words a supported opcode needs on the stack.
+pub fn vm_pops(op: u8) -> u64 {
+    if op >= 0x80 && op <= 0x8f { return op.to_u64() - 0x7f }
+    if op >= 0x90 && op <= 0x9f { return op.to_u64() - 0x8e }
+    if op == 0x00 || op == 0x36 || op == 0x38 { return 0 }
+    if op >= 0x58 && op <= 0x5b { return 0 }
+    if op >= 0x5f && op <= 0x7f { return 0 }
+    if op == 0x08 || op == 0x09 { return 3 }
+    if op == 0x37 || op == 0x39 || op == 0x5e { return 3 }
+    if op == 0x15 || op == 0x19 || op == 0x1e { return 1 }
+    if op == 0x35 || op == 0x50 || op == 0x51 || op == 0x56 { return 1 }
+    2
+}
+
+/// Words a supported opcode leaves in place of the ones `vm_pops` counts.
+pub fn vm_pushes(op: u8) -> u64 {
+    if op >= 0x80 && op <= 0x8f { return op.to_u64() - 0x7e }
+    if op >= 0x90 && op <= 0x9f { return op.to_u64() - 0x8e }
+    if is_word_op(op) || op == 0x20 { return 1 }
+    if op == 0x35 || op == 0x36 || op == 0x38 || op == 0x51 { return 1 }
+    if op >= 0x58 && op <= 0x5a { return 1 }
+    if op >= 0x5f && op <= 0x7f { return 1 }
+    0
+}
+
+/// One byte per code byte: 1 where a JUMPDEST starts an instruction, else 0.
+/// PUSH data is skipped, including data cut off by the end of the code.
+pub fn vm_jumpdests(code: [u8]) -> Vec<u8> {
+    let dests = std.Vec.zeroed_u8(code.len())
+    let pc: u64 = 0
+    while pc < code.len() {
+        let op = code[pc]
+        if op == 0x5b {
+            dests[pc] = 1
+        }
+        if op >= 0x60 && op <= 0x7f {
+            pc += op.to_u64() - 0x5f
+        }
+        pc += 1
+    }
+    dests
+}

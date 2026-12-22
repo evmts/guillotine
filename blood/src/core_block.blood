@@ -1,0 +1,131 @@
+/// Basic-block accounting and bounds checks, ported from `src/core/verified_ops.zig`.
+/// Each `_fast` function has a `_ref` function that states its specification.
+namespace guillotine
+
+/// Whether a block may start at a given stack height.
+@derive(Copy, Eq)
+pub enum BlockStackResult { Ok, Underflow, Overflow }
+
+/// Static gas and stack range of a basic block, relative to its entry height.
+/// Gas and heights saturate. A height that clamps leaves `min_stack` at `i32.MIN` or `max_stack` at
+/// `i32.MAX`. Later steps never relax either one, so the guard refuses the block at any capacity up to 1024.
+@derive(Copy)
+pub struct BlockAccumulator {
+    gas: u64
+    stack_effect: i32
+    /// Lowest height reached, never above 0. The block needs `-min_stack` words on entry.
+    min_stack: i32
+    /// Highest height reached, never below 0. The block needs this much spare room on entry.
+    max_stack: i32
+}
+
+pub fn block_new() -> BlockAccumulator {
+    BlockAccumulator { gas: 0, stack_effect: 0, min_stack: 0, max_stack: 0 }
+}
+
+pub fn block_add_gas(mut acc: BlockAccumulator, cost: u64) {
+    acc.gas = acc.gas.saturating_add(cost)
+}
+
+priv fn block_reach_low(mut acc: BlockAccumulator, height: i32) {
+    if height < acc.min_stack { acc.min_stack = height }
+}
+
+priv fn block_raise(mut acc: BlockAccumulator, outputs: i32) {
+    acc.stack_effect = std.i32.saturating_add(acc.stack_effect, outputs)
+    if acc.stack_effect > acc.max_stack { acc.max_stack = acc.stack_effect }
+}
+
+/// Records an opcode that pops `inputs` words, then pushes `outputs`.
+pub fn block_step_regular(mut acc: BlockAccumulator, inputs: u8, outputs: u8, gas: u64) {
+    block_add_gas(mut acc, gas)
+    acc.stack_effect = std.i32.saturating_sub(acc.stack_effect, inputs.to_i32())
+    let low = acc.stack_effect
+    block_reach_low(mut acc, low)
+    block_raise(mut acc, outputs.to_i32())
+}
+
+/// Records DUPn for `n` in 1..=16: needs `n` words and pushes one.
+pub fn block_step_dup(mut acc: BlockAccumulator, n: u8, gas: u64) {
+    block_add_gas(mut acc, gas)
+    let low = std.i32.saturating_sub(acc.stack_effect, n.to_i32())
+    block_reach_low(mut acc, low)
+    block_raise(mut acc, 1)
+}
+
+/// Records SWAPn for `n` in 1..=16: needs `n + 1` words and leaves the height alone.
+pub fn block_step_swap(mut acc: BlockAccumulator, n: u8, gas: u64) {
+    block_add_gas(mut acc, gas)
+    let low = std.i32.saturating_sub(acc.stack_effect, n.to_i32() + 1)
+    block_reach_low(mut acc, low)
+}
+
+pub fn block_step_push(mut acc: BlockAccumulator, gas: u64) {
+    block_add_gas(mut acc, gas)
+    block_raise(mut acc, 1)
+}
+
+/// Words needed on entry, clamped to `limit`. Negating `i32.MIN` saturates to `i32.MAX`, past every limit used.
+priv fn block_low(acc: BlockAccumulator, limit: u32) -> u32 {
+    if acc.min_stack >= 0 { return 0 }
+    std.num.min(std.i32.saturating_sub(0, acc.min_stack).to_u32(), limit)
+}
+
+/// Spare words needed on entry, clamped to `limit`.
+priv fn block_high(acc: BlockAccumulator, limit: u32) -> u32 {
+    if acc.max_stack <= 0 { return 0 }
+    std.num.min(acc.max_stack.to_u32(), limit)
+}
+
+/// Words needed on entry. The clamp stays above any stack capacity, so the guard still refuses.
+pub fn block_required_min(acc: BlockAccumulator) -> u16 {
+    block_low(acc, 65535).to_u16()
+}
+
+/// Spare words needed on entry, clamped to `u16`.
+pub fn block_required_max(acc: BlockAccumulator) -> u16 {
+    block_high(acc, 65535).to_u16()
+}
+
+/// `block_required_min` clamped to `i16`, the width dispatch metadata stores.
+pub fn block_required_min_i16(acc: BlockAccumulator) -> i16 {
+    block_low(acc, 32767).to_i16()
+}
+
+/// `block_required_max` clamped to `i16`, the width dispatch metadata stores.
+pub fn block_required_max_i16(acc: BlockAccumulator) -> i16 {
+    block_high(acc, 32767).to_i16()
+}
+
+/// Block gas clamped to `u32`, the width dispatch metadata stores.
+pub fn block_clamped_gas(acc: BlockAccumulator) -> u32 {
+    std.num.min(acc.gas, std.u32.MAX_U64).to_u32()
+}
+
+/// Specification of the entry guard. Underflow takes priority over overflow.
+pub fn block_stack_guard_ref(size: u32, min_stack: u16, max_stack: u16, capacity: u32) -> BlockStackResult {
+    if size < min_stack.to_u32() { return BlockStackResult.Underflow }
+    if size.to_u64() + max_stack.to_u64() > capacity.to_u64() { return BlockStackResult.Overflow }
+    BlockStackResult.Ok
+}
+
+/// The entry guard as one range check. A height below `min_stack` wraps past every valid span.
+pub fn block_stack_guard_fast(size: u32, min_stack: u16, max_stack: u16, capacity: u32) -> BlockStackResult {
+    let low = min_stack.to_u32()
+    let needed = low + max_stack.to_u32()
+    if needed <= capacity && size.wrapping_sub(low) <= capacity - needed { return BlockStackResult.Ok }
+    if size < low { BlockStackResult.Underflow } else { BlockStackResult.Overflow }
+}
+
+/// Specification of the memory bound: `offset + size <= limit` without wrapping.
+pub fn check_memory_bounds_ref(offset: U256, size: u64, limit: u64) -> bool {
+    if (offset.l1 | offset.l2 | offset.l3) != 0 { return false }
+    let end = offset.l0.carrying_add(size, false)
+    !end.1 && end.0 <= limit
+}
+
+/// The memory bound as one 256-bit compare once `size` is known to fit.
+pub fn check_memory_bounds_fast(offset: U256, size: u64, limit: u64) -> bool {
+    if size > limit { return false }
+    !word_lt(word(limit - size), offset)
+}

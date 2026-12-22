@@ -1,0 +1,317 @@
+namespace guillotine
+
+test "block accumulator starts empty" {
+    let acc = block_new()
+    assert acc.gas == 0 && acc.stack_effect == 0
+    assert block_required_min(acc) == 0
+    assert block_required_max(acc) == 0
+}
+
+test "block accumulator tracks the lowest and highest prefix" {
+    let acc = block_new()
+    block_step_push(mut acc, 3)
+    block_step_push(mut acc, 3)
+    // ADDMOD reaches one word below the block's entry height.
+    block_step_regular(mut acc, 3, 1, 8)
+    assert acc.stack_effect == 0
+    assert acc.min_stack == -1i32
+    assert acc.max_stack == 2
+    // The pops come first, so a wide pop does not count its push as headroom.
+    block_step_regular(mut acc, 6, 1, 0)
+    assert acc.stack_effect == -5i32
+    assert acc.min_stack == -6i32
+    assert acc.max_stack == 2
+    block_add_gas(mut acc, 5)
+    assert acc.gas == 19
+}
+
+test "block dup and swap need their full depth" {
+    let dup = block_new()
+    block_step_dup(mut dup, 16, 3)
+    assert dup.stack_effect == 1 && dup.min_stack == -16i32 && dup.max_stack == 1
+    let swap = block_new()
+    block_step_swap(mut swap, 16, 3)
+    assert swap.stack_effect == 0 && swap.min_stack == -17i32 && swap.max_stack == 0
+    // Words the block pushed itself satisfy a later DUP1 and SWAP1.
+    let own = block_new()
+    block_step_push(mut own, 3)
+    block_step_dup(mut own, 1, 3)
+    block_step_swap(mut own, 1, 3)
+    assert own.min_stack == 0 && own.max_stack == 2
+}
+
+test "block gas saturates in every step" {
+    let acc = BlockAccumulator { gas: std.u64.MAX - 1, ..block_new() }
+    let regular = acc
+    block_step_regular(mut regular, 0, 0, 2)
+    assert regular.gas == std.u64.MAX
+    let dup = acc
+    block_step_dup(mut dup, 1, 2)
+    assert dup.gas == std.u64.MAX
+    let swap = acc
+    block_step_swap(mut swap, 1, 2)
+    assert swap.gas == std.u64.MAX
+    let push = acc
+    block_step_push(mut push, 2)
+    assert push.gas == std.u64.MAX
+    block_add_gas(mut push, std.u64.MAX)
+    assert push.gas == std.u64.MAX
+}
+
+test "block metadata clamps instead of truncating" {
+    let at = BlockAccumulator { gas: 0xffffffff, min_stack: -32767i32, max_stack: 32767, ..block_new() }
+    assert block_clamped_gas(at) == 0xffffffff
+    assert block_required_min_i16(at) == 32767 && block_required_max_i16(at) == 32767
+    let past = BlockAccumulator { gas: 0x100000000, min_stack: -32768i32, max_stack: 32768, ..block_new() }
+    assert block_clamped_gas(past) == 0xffffffff
+    assert block_required_min_i16(past) == 32767 && block_required_max_i16(past) == 32767
+    assert block_required_min(past) == 32768 && block_required_max(past) == 32768
+    let wide = BlockAccumulator { min_stack: -65536i32, max_stack: 65536, ..block_new() }
+    assert block_required_min(wide) == 65535 && block_required_max(wide) == 65535
+    let far = BlockAccumulator { min_stack: -2147483647i32, max_stack: std.i32.MAX, ..block_new() }
+    assert block_required_min(far) == 65535 && block_required_max(far) == 65535
+}
+
+/// Whether both guards refuse the block at every height a 1024-word stack can have, and just past it.
+priv fn test_block_refused(acc: BlockAccumulator) -> bool {
+    let low = block_required_min(acc)
+    let high = block_required_max(acc)
+    for h in 0..1026u64 {
+        let size = h.to_u32()
+        let fast = block_stack_guard_fast(size, low, high, 1024)
+        if fast == BlockStackResult.Ok { return false }
+        if fast != block_stack_guard_ref(size, low, high, 1024) { return false }
+    }
+    true
+}
+
+test "block requirements accept every i32 height" {
+    let deepest = BlockAccumulator { min_stack: std.i32.MIN, ..block_new() }
+    assert block_required_min(deepest) == 65535 && block_required_min_i16(deepest) == 32767
+    assert block_required_max(deepest) == 0 && block_required_max_i16(deepest) == 0
+    assert test_block_refused(deepest)
+    let highest = BlockAccumulator { max_stack: std.i32.MAX, ..block_new() }
+    assert block_required_max(highest) == 65535 && block_required_max_i16(highest) == 32767
+    assert block_required_min(highest) == 0 && block_required_min_i16(highest) == 0
+    assert test_block_refused(highest)
+    // Signs no step can produce ask for nothing.
+    let flipped = BlockAccumulator { min_stack: std.i32.MAX, max_stack: std.i32.MIN, ..block_new() }
+    assert block_required_min(flipped) == 0 && block_required_min_i16(flipped) == 0
+    assert block_required_max(flipped) == 0 && block_required_max_i16(flipped) == 0
+}
+
+test "block heights are exact up to the i32 limits" {
+    let low = BlockAccumulator { stack_effect: std.i32.MIN + 17, ..block_new() }
+    let swap = low
+    block_step_swap(mut swap, 16, 0)
+    assert swap.min_stack == std.i32.MIN && swap.stack_effect == std.i32.MIN + 17
+    let dup = low
+    block_step_dup(mut dup, 16, 0)
+    assert dup.min_stack == std.i32.MIN + 1 && dup.stack_effect == std.i32.MIN + 18
+    let pop = low
+    block_step_regular(mut pop, 17, 1, 0)
+    assert pop.min_stack == std.i32.MIN && pop.stack_effect == std.i32.MIN + 1
+    let push = BlockAccumulator { stack_effect: std.i32.MAX - 1, ..block_new() }
+    block_step_push(mut push, 0)
+    assert push.stack_effect == std.i32.MAX && push.max_stack == std.i32.MAX
+}
+
+test "block steps saturate below i32 and stay refused" {
+    let floor = BlockAccumulator { stack_effect: std.i32.MIN, ..block_new() }
+    let swap = floor
+    block_step_swap(mut swap, 16, 0)
+    assert swap.min_stack == std.i32.MIN && swap.stack_effect == std.i32.MIN
+    assert test_block_refused(swap)
+    let dup = floor
+    block_step_dup(mut dup, 16, 0)
+    assert dup.min_stack == std.i32.MIN && dup.stack_effect == std.i32.MIN + 1
+    assert test_block_refused(dup)
+    // The pops clamp first, then the pushes count from the clamped height.
+    let pop = BlockAccumulator { stack_effect: std.i32.MIN + 1, ..block_new() }
+    block_step_regular(mut pop, 255, 3, 0)
+    assert pop.min_stack == std.i32.MIN && pop.stack_effect == std.i32.MIN + 3
+    assert test_block_refused(pop)
+    for i in 0..300u64 { block_step_regular(mut pop, 0, 255, 0) }
+    assert pop.min_stack == std.i32.MIN
+    assert test_block_refused(pop)
+}
+
+test "block steps saturate above i32 and stay refused" {
+    let ceiling = BlockAccumulator { stack_effect: std.i32.MAX, ..block_new() }
+    let push = ceiling
+    block_step_push(mut push, 0)
+    assert push.stack_effect == std.i32.MAX && push.max_stack == std.i32.MAX
+    assert test_block_refused(push)
+    let dup = ceiling
+    block_step_dup(mut dup, 1, 0)
+    assert dup.stack_effect == std.i32.MAX && dup.max_stack == std.i32.MAX
+    assert test_block_refused(dup)
+    let regular = BlockAccumulator { stack_effect: std.i32.MAX - 1, ..block_new() }
+    block_step_regular(mut regular, 0, 255, 0)
+    assert regular.stack_effect == std.i32.MAX && regular.max_stack == std.i32.MAX
+    assert test_block_refused(regular)
+    for i in 0..300u64 { block_step_regular(mut regular, 255, 0, 0) }
+    assert regular.max_stack == std.i32.MAX
+    assert test_block_refused(regular)
+}
+
+test "block stack guards refuse heights past the capacity" {
+    let sizes: Vec<u32> = [1025, 65535, 65536, 0x7fffffff, 0x80000000, 0xffffffff]
+    let spans: Vec<u16> = [0, 1, 1024, 32767, 65535]
+    for size in sizes {
+        for low in spans {
+            for high in spans {
+                let fast = block_stack_guard_fast(size, low, high, 1024)
+                assert fast != BlockStackResult.Ok
+                assert fast == block_stack_guard_ref(size, low, high, 1024)
+            }
+        }
+    }
+}
+
+test "block stack guard boundaries" {
+    assert block_stack_guard_fast(0, 0, 0, 1024) == BlockStackResult.Ok
+    assert block_stack_guard_fast(1024, 0, 0, 1024) == BlockStackResult.Ok
+    assert block_stack_guard_fast(1025, 0, 0, 1024) == BlockStackResult.Overflow
+    assert block_stack_guard_fast(1, 2, 0, 1024) == BlockStackResult.Underflow
+    assert block_stack_guard_fast(1023, 0, 1, 1024) == BlockStackResult.Ok
+    assert block_stack_guard_fast(1024, 0, 1, 1024) == BlockStackResult.Overflow
+    // Both limits broken: underflow wins, as in the reference.
+    assert block_stack_guard_fast(3, 4, 1024, 1024) == BlockStackResult.Underflow
+    // The reference needs a 64-bit sum here; a 32-bit one would wrap to 0.
+    assert block_stack_guard_ref(std.u32.MAX, 0, 1, 1024) == BlockStackResult.Overflow
+}
+
+test "fast stack guard matches the reference on edges" {
+    let sizes: Vec<u32> = [0, 1, 2, 16, 1022, 1023, 1024, 1025, 65535, 65536, 0x7fffffff, 0xffffffff]
+    let spans: Vec<u16> = [0, 1, 2, 16, 1023, 1024, 1025, 2000, 65535]
+    let caps: Vec<u32> = [0, 1, 1024, 131070, 0xffffffff]
+    for size in sizes {
+        for low in spans {
+            for high in spans {
+                for cap in caps {
+                    assert block_stack_guard_fast(size, low, high, cap) == block_stack_guard_ref(size, low, high, cap)
+                }
+            }
+        }
+    }
+}
+
+/// Runs a block one instruction at a time on a counted stack: the oracle for the accumulator.
+priv fn test_block_runs(depths: [u64], pops: [u64], pushes: [u64], height: u64, cap: u64) -> bool {
+    let h = height
+    if h > cap { return false }
+    for i in 0..depths.len() {
+        if h < depths[i] { return false }
+        h = h - pops[i] + pushes[i]
+        if h > cap { return false }
+    }
+    true
+}
+
+test "accumulated block accepts exactly the heights that run" (seed: u64) {
+    let state = seed ^ 0x626c6f636b
+    for trial in 0..200u64 {
+        let depths = [0u64; 12]
+        let pops = [0u64; 12]
+        let pushes = [0u64; 12]
+        let gas: u64 = 0
+        let acc = block_new()
+        for i in 0..12u64 {
+            let kind = test_random(mut state) & 3
+            let n = test_random(mut state) % 8
+            let cost = test_random(mut state) & 0xffff
+            gas += cost
+            if kind == 0 {
+                block_step_push(mut acc, cost)
+                pushes[i] = 1
+            }
+            if kind == 1 {
+                block_step_dup(mut acc, (n + 1).to_u8(), cost)
+                depths[i] = n + 1
+                pushes[i] = 1
+            }
+            if kind == 2 {
+                block_step_swap(mut acc, (n + 1).to_u8(), cost)
+                depths[i] = n + 2
+            }
+            if kind == 3 {
+                let out = test_random(mut state) & 3
+                block_step_regular(mut acc, n.to_u8(), out.to_u8(), cost)
+                depths[i] = n
+                pops[i] = n
+                pushes[i] = out
+            }
+        }
+        assert acc.gas == gas
+        let low = block_required_min(acc)
+        let high = block_required_max(acc)
+        // With the capacity set to need plus headroom, exactly one height runs.
+        let tight = low.to_u64() + high.to_u64()
+        assert test_block_runs(depths,pops, pushes, low.to_u64(), tight)
+        for h in 0..64u64 {
+            let runs = test_block_runs(depths,pops, pushes, h, tight)
+            assert runs == (h == low.to_u64())
+            let wide = test_block_runs(depths,pops, pushes, h, 48)
+            assert wide == (block_stack_guard_fast(h.to_u32(), low, high, 48) == BlockStackResult.Ok)
+        }
+    }
+}
+
+test "fast stack guard matches the reference on random inputs" (seed: u64) {
+    let state = seed ^ 0x6775617264
+    for trial in 0..2000u64 {
+        let low = (test_random(mut state) % 1100).to_u16()
+        let high = (test_random(mut state) % 1100).to_u16()
+        let near = (test_random(mut state) % 1100).to_u32()
+        assert block_stack_guard_fast(near, low, high, 1024) == block_stack_guard_ref(near, low, high, 1024)
+        let any = test_random(mut state).to_u32()
+        let cap = test_random(mut state).to_u32()
+        assert block_stack_guard_fast(any, low, high, cap) == block_stack_guard_ref(any, low, high, cap)
+    }
+}
+
+test "memory bounds boundaries" {
+    let limit: u64 = 0xffffff
+    assert check_memory_bounds_fast(word(0), 0, limit)
+    assert check_memory_bounds_fast(word(limit), 0, limit)
+    assert !check_memory_bounds_fast(word(limit + 1), 0, limit)
+    assert check_memory_bounds_fast(word(limit - 32), 32, limit)
+    assert !check_memory_bounds_fast(word(limit - 31), 32, limit)
+    assert check_memory_bounds_fast(word(0), limit, limit)
+    assert !check_memory_bounds_fast(word(0), limit + 1, limit)
+    // A set high limb with a zero low limb must not read as offset 0.
+    assert !check_memory_bounds_fast(U256 { l0: 0, l1: 1, l2: 0, l3: 0 }, 0, limit)
+    assert !check_memory_bounds_fast(U256 { l0: 0, l1: 0, l2: 0, l3: 1 }, 0, limit)
+    // offset + size wraps to 0 in 64 bits.
+    assert !check_memory_bounds_ref(word(std.u64.MAX), 1, limit)
+    assert !check_memory_bounds_ref(word(std.u64.MAX), 1, std.u64.MAX)
+    assert !check_memory_bounds_fast(word(std.u64.MAX), 1, std.u64.MAX)
+    assert check_memory_bounds_fast(word(std.u64.MAX), 0, std.u64.MAX)
+}
+
+test "fast memory bounds match the reference" (seed: u64) {
+    let state = seed ^ 0x6d656d6f7279
+    for trial in 0..2000u64 {
+        let limit = test_random_limb(mut state)
+        let size = test_random_limb(mut state)
+        let any = test_random_word(mut state)
+        assert check_memory_bounds_fast(any, size, limit) == check_memory_bounds_ref(any, size, limit)
+        // Offsets one below, at and one past the last one that fits.
+        let small = test_random(mut state) & 0xffff
+        let last = 0xffffff - small
+        for offset in (last - 1)..(last + 2) {
+            let fits = offset <= last
+            assert check_memory_bounds_fast(word(offset), small, 0xffffff) == fits
+            assert check_memory_bounds_ref(word(offset), small, 0xffffff) == fits
+        }
+    }
+}
+
+test "the shared test generator advances its state" {
+    let state: u64 = 0
+    // The first two outputs of SplitMix64 from seed 0.
+    assert test_random(mut state) == 0xe220a8397b1dcdaf
+    assert test_random(mut state) == 0x6e789e6aa1b965f4
+    assert state != 0
+}

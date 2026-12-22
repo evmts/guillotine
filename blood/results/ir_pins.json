@@ -1,0 +1,184 @@
+{
+  "sources": {
+    "package.blood": "900f8a6cd533c2f9e15bfd9c117c047aa30e2f066e5cd2bbd4609c36bc15f64c",
+    "src/core_block.blood": "0884fc93304bb48ab59a25c5c90243e2184a4131864ea727a87b2527c80da716",
+    "src/core_block_tests.blood": "12870c4702aa026ba1d16bbe2448fb47b2d4372968f18a486406aa51c29d102d",
+    "src/core_gas.blood": "ec1fcf5f1c009a8adbea359b6d8eb495f188ea2b3348e06b3dd6925ba8de12fe",
+    "src/core_tests.blood": "1b0a1138d6b57da21f89eb4ea702f6df58935a4993b1de47ea89ac358244fadf",
+    "src/ctx_abi.blood": "54bc9eed78b1ef163d93b3ef59bdc727535f868c64ed2725d2fe7b4270625e76",
+    "src/ctx_abi_tests.blood": "c2f2f8a1d7f670d5be1ef44cfc679104c3116fc2f63fdf76176c36b1ee7f14d0",
+    "src/ctx_ops.blood": "74254c5ce11e87e109db352d33d3ef488f0c40ad26591e8f31bd702995c29c06",
+    "src/ctx_property_tests.blood": "3ba610484cd45329fa5c24e5d56f8796cdf3ec7cd2a67875de046a952d706b45",
+    "src/ctx_tests.blood": "dbbadb0fcbca572330bcdde1d80aee09952e54d4cef02d3ae6bdf3857bf635a6",
+    "src/ctx_types.blood": "2a407acfd964d25c5b9ee9d24a9b29c201796073bfcd5217b5f54246982f7551",
+    "src/ctx_vm.blood": "d0114fab29b83a36f33c5ecbd8bf896f69a7e659b287a5e4184ab07cc4af43e7",
+    "src/host.blood": "62757813416a3f2d9e246c392f907696cca489e8d1222b71d8a25b2bac657001",
+    "src/host_abi.blood": "73ef62f1947b7b7811fb97bf5225407af72219d163619419b473e02650bf798a",
+    "src/host_abi_tests.blood": "aad3aabcfe490850fbf37ba91f8af3511537280ff93d9245fb663c8a3fc8ea60",
+    "src/host_tests.blood": "31c4ae6aa56eec247d1767ae6215e545a274ccde37c63f75c72198d712d1cd53",
+    "src/keccak.blood": "b051235059c471894f09792c1586372d99199ea64d1b13cdfe74c5030baca407",
+    "src/keccak_tests.blood": "f0f340e953b2604dcf9259de960f58524bec3d4c24f2471c6dd4d2a3a39d2f1c",
+    "src/keccak_vm_tests.blood": "7c0ccf555f580dc3ac61b9df947afe7ceb44d1a58b93454af77eb6128911ed8f",
+    "src/state_gas.blood": "886565466112cfcf580e503bbea0cda4668a8a72cfddeea99e0168348db7afbb",
+    "src/state_journal.blood": "6f07b63f7fdfadf1db356deec5e962bbb9025b1b767c0c606ae67cd8be7de714",
+    "src/state_ops.blood": "583072462167930530421d39997007d5b1f035b1f1df9a8103716f0b52fe21b3",
+    "src/state_property_tests.blood": "eb20cf2409e4e144d9a89f8cdafedc211c148a9ff8c0cbec3c62600c0dc0417c",
+    "src/state_tests.blood": "7e157d4cc4a2c63eee0fcc70ae85c4385ca2951042697c3d66e47cc6531afabc",
+    "src/vm.blood": "afd81b5768020ff76ec430d8cf621f0ca0ddcaab9d8522ac860adc04605cb8be",
+    "src/vm_gas_tests.blood": "70ed03e39650a9323029b82e02065491328d75a8f4954ad90b1967fbc433b75d",
+    "src/vm_opcodes.blood": "5c14611d63d2832137b9e38ea4330d45fd75018f75c6b1318b9761092ac167cc",
+    "src/vm_state.blood": "fc80d3208a25054282bec9394ce819e67fa7f8d751a077023e97e3e8f181e6e2",
+    "src/vm_status_tests.blood": "ec814d34ed73429af22d2aa241bdeb9e4f3678106f254b7cccf8167014e82457",
+    "src/vm_tests.blood": "0a46eff1671f117d4eb79a7e149b461c1075c32479f75bda5a7d5cd1150decb5",
+    "src/word.blood": "e9102d2aee18cae88ea298853de1b5a0007ca8aa2b94321120756141900e2f71",
+    "src/word_divide.blood": "09ee117536e68ed78cc9a492eac5e7032ba815bb57dfbad2c9af8b4271a59752",
+    "src/word_edges.blood": "afc49060c1c63fa387d834c1e92d8ffb6b33c20d2b91fbc401e5243fa7307bea",
+    "src/word_eval.blood": "32c46abffc5e810dc582e045fa8e8dcbb8ee461cf45909596ea410cfecaf16de",
+    "src/word_shift.blood": "b48e0398f18b4ef1cb16d1e0a2090c568dfba5f7b22e002b1e95cb87c15af216",
+    "src/word_tests.blood": "d4d9c3d51181c98383184b397eee5da253fa6fee0eff8bde7e9064414b47e24f"
+  },
+  "verifiers": {
+    "prove.py": "c64ecd4e5ea5f4eb8fe04830c64a217dbe28bb83d21697a98a3bbf9ddb1280e3",
+    "verify_ir.py": "20d54ca3bdc4e63cdd740bb69c72f82c1c31f35d57d4fb1ceaae85135dddf521",
+    "verify_words.py": "9516487d0dbcc775c4fcdb181f6ba16321ded95aaf8ee128ccef5d755e6bd06d"
+  },
+  "tools": {
+    "blood": {
+      "sha256": "32d3a8daea9302f9bef714a485a422583c6639af40398ab4aebd96c79e736ca8",
+      "version": "blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)"
+    },
+    "cc": {
+      "sha256": "b8763cf250e607a778bb4603cecb5b90338814d0a3dfcba0d57b1de242f610e9",
+      "version": "Apple clang version 17.0.0 (clang-1700.0.13.5)\nTarget: arm64-apple-darwin25.6.0\nThread model: posix"
+    },
+    "opt": {
+      "sha256": "bad940da11676c7d8c0c329faeaf4a1538728d6d06ec1a6a67042c0475154ab1",
+      "version": "Homebrew LLVM version 22.1.8\n  Optimized build.\n  Default target: arm64-apple-darwin25.6.0\n  Host CPU: apple-m4"
+    },
+    "z3": {
+      "sha256": "02a5ac1a995fbc9a320b8eaf4dc8dd82efccf35263110a00b5743554ad320335",
+      "version": "Z3 version 4.15.3 - 64 bit"
+    },
+    "llvm-link": {
+      "sha256": "a5136174a07e57733529e634f2facf186636fa7b3eb672ab0f8d4f8a1aaad187",
+      "version": "Homebrew LLVM version 22.1.8\n  Optimized build."
+    }
+  },
+  "inherited_blood_variables": [],
+  "raw_inputs_sha256": [
+    "75f909f9b75d94cb07e9befe880a9b18de8ba560ca93322f76d651f80f26fc21",
+    "a8d144ed2b9622d0958aa6aa7eb3f6c871a893874b30feb4a4bf51e0b88634e4"
+  ],
+  "raw_ir_sha256": "a9355589a31c77c24a5575523d77ef0ab251052598a11c0283c220959705b891",
+  "library": {
+    "file": "libguillotine_blood.dylib",
+    "sha256": "530e0e2e0ffb26a061f98062ee96f888b92f63acd37b7c952519bcc19424efbc"
+  },
+  "verify_ir": {
+    "passes": "mem2reg,instcombine,simplifycfg",
+    "ir_sha256": "391dae4a1bb7013e8b6e0d13f8e824a3c669332957f8f551247ff9fce95f7a7a",
+    "functions": {
+      "memory_gas_cost": {
+        "symbol": "blood$guillotine_guillotine.memory_gas_cost$21936ffe957488479d87fbaf6500ff0d",
+        "limit": 137438953471,
+        "external_bodies": [
+          "blood$std.u64.checked_add$ced958ccd00b3ef49af9c3f6f6813a58",
+          "blood$std.u64.saturating_add$58b4c194b3b42a5d3cc44af8df1a4620"
+        ],
+        "mutants": {
+          "refuted": 9,
+          "rejected": 0,
+          "survived": 0
+        }
+      },
+      "word_count": {
+        "symbol": "blood$guillotine_guillotine.word_count$0ea5524cc7d3559df17690fb6527e97b",
+        "limit": 18446744073709551615,
+        "external_bodies": [],
+        "mutants": {
+          "refuted": 4,
+          "rejected": 0,
+          "survived": 0
+        }
+      }
+    }
+  },
+  "verify_words": {
+    "passes": "sroa,instcombine,simplifycfg",
+    "ir_sha256": "50b885992617e32d6d62bde9e82ded85b238df6dbc5a2e6c358e268a89c21bc5",
+    "functions": {
+      "word_add": {
+        "symbol": "blood$guillotine_guillotine.word_add$8de8397767d7bff99ef80f659e86eda7",
+        "mutants": {
+          "refuted": 18,
+          "rejected": 3,
+          "survived": 0
+        }
+      },
+      "word_and": {
+        "symbol": "blood$guillotine_guillotine.word_and$a50786981ea70137cbd8f3c43402faa0",
+        "mutants": {
+          "refuted": 10,
+          "rejected": 3,
+          "survived": 0
+        }
+      },
+      "word_is_negative": {
+        "symbol": "blood$guillotine_guillotine.word_is_negative$523c8a19cda25b743e7eaf9007d61a4a",
+        "mutants": {
+          "refuted": 2,
+          "rejected": 0,
+          "survived": 0
+        }
+      },
+      "word_is_zero": {
+        "symbol": "blood$guillotine_guillotine.word_is_zero$0fe5a96abd5530706cf6f3445b5940f7",
+        "mutants": {
+          "refuted": 7,
+          "rejected": 0,
+          "survived": 0
+        }
+      },
+      "word_lt": {
+        "symbol": "blood$guillotine_guillotine.word_lt$200a5802cbbce463e69d1905a7db6bb3",
+        "mutants": {
+          "refuted": 19,
+          "rejected": 0,
+          "survived": 0
+        }
+      },
+      "word_not": {
+        "symbol": "blood$guillotine_guillotine.word_not$5f677def57a3a8834147a04260af32e4",
+        "mutants": {
+          "refuted": 7,
+          "rejected": 3,
+          "survived": 0
+        }
+      },
+      "word_or": {
+        "symbol": "blood$guillotine_guillotine.word_or$9f6457b8e309b49168b2f34bb9030bc5",
+        "mutants": {
+          "refuted": 10,
+          "rejected": 3,
+          "survived": 0
+        }
+      },
+      "word_sub": {
+        "symbol": "blood$guillotine_guillotine.word_sub$e6cbf3980df08fb7a169e14d3becf99c",
+        "mutants": {
+          "refuted": 18,
+          "rejected": 3,
+          "survived": 0
+        }
+      },
+      "word_xor": {
+        "symbol": "blood$guillotine_guillotine.word_xor$4017005d0aae75b1fb7ca6bffed4eebf",
+        "mutants": {
+          "refuted": 10,
+          "rejected": 3,
+          "survived": 0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,409 @@
+namespace guillotine
+
+// Expected gas is hand-computed from the Osaka schedule, EIP-2929 and EIP-3529.
+
+priv const TEST_HOST_GAS: u64 = 100000
+
+priv fn test_host_address() -> U256 { word(0xaa) }
+
+/// A state whose slot `key` held `value` before the transaction.
+priv fn test_host_state(key: u64, value: u64) -> State {
+    let s = state_new([7u8; 16])
+    assert state_load_slot(mut s, test_host_address(), word(key), word(value)) == VM_OK
+    s
+}
+
+priv fn test_host_run(mut s: State, code: [u8], gas: u64) -> VmState {
+    let none: Vec<u8> = []
+    vm_run_state(mut s, test_host_address(), false, code, none, gas)
+}
+
+priv fn test_host_static(mut s: State, code: [u8], gas: u64) -> VmState {
+    let none: Vec<u8> = []
+    vm_run_state(mut s, test_host_address(), true, code, none, gas)
+}
+
+test "vm state sload is cold then warm" {
+    let s = test_host_state(5, 9)
+    // SLOAD(5); SLOAD(5)
+    let vm = test_host_run(mut s, b"\x60\x05\x54\x60\x05\x54", 2206)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 2
+    assert vm.stack[0] == word(9)
+    assert vm.stack[1] == word(9)
+    assert state_slot_is_warm(s, test_host_address(), word(5))
+    // One gas less fails on the second load, which rolls the warming back.
+    let short = test_host_state(5, 9)
+    let failed = test_host_run(mut short, b"\x60\x05\x54\x60\x05\x54", 2205)
+    assert failed.status == VM_OUT_OF_GAS
+    assert failed.gas == 0
+    assert !state_slot_is_warm(short, test_host_address(), word(5))
+}
+
+test "vm state sstore takes the key from the top of the stack" {
+    let s = state_new([7u8; 16])
+    // SSTORE(key 1, value 7); PC
+    let vm = test_host_run(mut s, b"\x60\x07\x60\x01\x55\x58", 22108)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1
+    assert vm.stack[0] == word(5)
+    assert state_storage(s, test_host_address(), word(1)) == word(7)
+    assert state_storage(s, test_host_address(), word(7)) == word(0)
+    assert state_storage(s, word(0xab), word(1)) == word(0)
+}
+
+test "vm state storage persists and refunds reset across transactions" {
+    let s = state_new([7u8; 16])
+    let a = test_host_address()
+    let set = test_host_run(mut s, b"\x60\x07\x60\x01\x55", TEST_HOST_GAS)
+    assert set.status == VM_OK
+    assert TEST_HOST_GAS - set.gas == 22106
+    assert state_original(s, a, word(1)) == word(0)
+    state_end_tx(mut s)
+    assert state_original(s, a, word(1)) == word(7)
+    assert !state_slot_is_warm(s, a, word(1))
+    // The slot is cold again, and clearing it now earns the EIP-3529 refund.
+    let clear = test_host_run(mut s, b"\x5f\x60\x01\x55", TEST_HOST_GAS)
+    assert clear.status == VM_OK
+    assert TEST_HOST_GAS - clear.gas == 5005
+    assert s.refund == 4800
+    assert state_refund_due(s, 5005) == 1001
+    state_end_tx(mut s)
+    assert s.refund == 0
+    assert s.slots.len() == 0
+}
+
+test "vm state counter prices each transaction from its own original" {
+    let s = state_new([7u8; 16])
+    // SSTORE(0, SLOAD(0) + 1)
+    let code: Vec<u8> = b"\x5f\x54\x60\x01\x01\x5f\x55"
+    let first = test_host_run(mut s, code, TEST_HOST_GAS)
+    assert first.status == VM_OK
+    assert TEST_HOST_GAS - first.gas == 22110
+    // Another frame of the same transaction: the slot is warm and already dirty.
+    let again = test_host_run(mut s, code, TEST_HOST_GAS)
+    assert again.status == VM_OK
+    assert TEST_HOST_GAS - again.gas == 210
+    state_end_tx(mut s)
+    let later = test_host_run(mut s, code, TEST_HOST_GAS)
+    assert later.status == VM_OK
+    assert TEST_HOST_GAS - later.gas == 5010
+    assert state_storage(s, test_host_address(), word(0)) == word(3)
+}
+
+test "vm state transient storage lasts one transaction" {
+    let s = state_new([7u8; 16])
+    // TSTORE(1, 7); TLOAD(1)
+    let vm = test_host_run(mut s, b"\x60\x07\x60\x01\x5d\x60\x01\x5c", 209)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1
+    assert vm.stack[0] == word(7)
+    let same = test_host_run(mut s, b"\x60\x01\x5c", 103)
+    assert same.status == VM_OK
+    assert same.gas == 0
+    assert same.stack[0] == word(7)
+    assert state_storage(s, test_host_address(), word(1)) == word(0)
+    state_end_tx(mut s)
+    let next = test_host_run(mut s, b"\x60\x01\x5c", 103)
+    assert next.status == VM_OK
+    assert next.stack[0] == word(0)
+}
+
+test "vm state revert undoes the frame and keeps gas and output" {
+    let s = test_host_state(1, 5)
+    let a = test_host_address()
+    // MSTORE(0, 42); SSTORE(1, 0); TSTORE(1, 7); REVERT(31, 1)
+    let code: Vec<u8> = b"\x60\x2a\x5f\x52\x5f\x60\x01\x55\x60\x07\x60\x01\x5d\x60\x01\x60\x1f\xfd"
+    let vm = test_host_run(mut s, code, TEST_HOST_GAS)
+    assert vm.status == VM_REVERT
+    assert TEST_HOST_GAS - vm.gas == 11 + 5005 + 106 + 6
+    assert vm.out_len == 1
+    assert vm.memory[vm.out_at] == 42
+    assert state_storage(s, a, word(1)) == word(5)
+    assert state_tload(s, a, word(1), 100).value == word(0)
+    assert !state_slot_is_warm(s, a, word(1))
+    assert s.refund == 0
+    assert s.slot_undo.len() == 0
+    // The transaction ends with nothing to commit.
+    state_end_tx(mut s)
+    assert state_storage(s, a, word(1)) == word(5)
+    assert state_original(s, a, word(1)) == word(5)
+}
+
+test "vm state failed frame keeps what earlier frames did" {
+    let s = test_host_state(1, 5)
+    let a = test_host_address()
+    // SSTORE(1, 0) earns 4800.
+    assert test_host_run(mut s, b"\x5f\x60\x01\x55", TEST_HOST_GAS).status == VM_OK
+    assert s.refund == 4800
+    // SSTORE(1, 5) gives 4800 back and earns 2800; then the frame fails.
+    let bad = test_host_run(mut s, b"\x60\x05\x60\x01\x55\xfe", TEST_HOST_GAS)
+    assert bad.status == VM_INVALID_OPCODE
+    assert s.refund == 4800
+    assert state_storage(s, a, word(1)) == word(0)
+    assert state_slot_is_warm(s, a, word(1))
+    // Without the failing opcode the same frame keeps its refund change.
+    assert test_host_run(mut s, b"\x60\x05\x60\x01\x55", TEST_HOST_GAS).status == VM_OK
+    assert s.refund == 2800
+    state_end_tx(mut s)
+    assert state_storage(s, a, word(1)) == word(5)
+}
+
+test "vm state every exceptional halt rolls storage back" {
+    // SSTORE(1, 7), then a tail that fails: (tail bytes, status)
+    let tails: Vec<(u8, u8, u8)> = [
+        (0xfe, 0x00, VM_INVALID_OPCODE),
+        (0x30, 0x00, VM_UNSUPPORTED),
+        (0x50, 0x00, VM_STACK_UNDERFLOW),
+        (0x54, 0x00, VM_STACK_UNDERFLOW),
+        (0x5f, 0x56, VM_INVALID_JUMP),
+    ]
+    for tail in tails {
+        let code: Vec<u8> = b"\x60\x07\x60\x01\x55"
+        code.push(tail.0)
+        code.push(tail.1)
+        let s = state_new([7u8; 16])
+        let vm = test_host_run(mut s, code, TEST_HOST_GAS)
+        assert vm.status == tail.2
+        assert vm.gas == 0
+        assert vm.out_len == 0
+        assert s.slots.len() == 0
+        assert s.slot_undo.len() == 0
+    }
+    // Out of gas right after the store, and a memory range past the limit.
+    let s = state_new([7u8; 16])
+    assert test_host_run(mut s, b"\x60\x07\x60\x01\x55\x5f", 22107).status == VM_OUT_OF_GAS
+    assert s.slots.len() == 0
+    assert test_host_run(mut s, b"\x60\x07\x60\x01\x55\x5f\x19\x51", TEST_HOST_GAS).status == VM_MEMORY_LIMIT
+    assert s.slots.len() == 0
+}
+
+test "vm state static frame reads and refuses writes" {
+    let s = test_host_state(1, 5)
+    let read = test_host_static(mut s, b"\x60\x01\x54\x60\x01\x5c", TEST_HOST_GAS)
+    assert read.status == VM_OK
+    assert read.stack[0] == word(5)
+    assert read.stack[1] == word(0)
+    state_end_tx(mut s)
+    // The SLOAD before the refused SSTORE is undone too.
+    let store = test_host_static(mut s, b"\x60\x01\x54\x60\x01\x55", TEST_HOST_GAS)
+    assert store.status == STATE_WRITE_PROTECTION
+    assert store.gas == 0
+    assert !state_slot_is_warm(s, test_host_address(), word(1))
+    assert test_host_static(mut s, b"\x5f\x5f\x5d", TEST_HOST_GAS).status == STATE_WRITE_PROTECTION
+    // A missing operand is reported first; an empty gas budget is not.
+    assert test_host_static(mut s, b"\x5f\x55", TEST_HOST_GAS).status == VM_STACK_UNDERFLOW
+    assert test_host_static(mut s, b"\x5f\x5f\x55", 4).status == STATE_WRITE_PROTECTION
+    assert state_storage(s, test_host_address(), word(1)) == word(5)
+}
+
+test "vm state sstore sentry" {
+    let s = state_new([7u8; 16])
+    // SSTORE(0, 0) after 4 gas of pushes.
+    assert test_host_run(mut s, b"\x5f\x5f\x55", 2304).status == VM_OUT_OF_GAS
+    assert !state_slot_is_warm(s, test_host_address(), word(0))
+    let vm = test_host_run(mut s, b"\x5f\x5f\x55", 2305)
+    assert vm.status == VM_OK
+    assert vm.gas == 101
+}
+
+test "vm state storage opcodes check the stack" {
+    let s = state_new([7u8; 16])
+    assert test_host_run(mut s, b"\x54", 0).status == VM_STACK_UNDERFLOW
+    assert test_host_run(mut s, b"\x5c", 0).status == VM_STACK_UNDERFLOW
+    assert test_host_run(mut s, b"\x5f\x55", TEST_HOST_GAS).status == VM_STACK_UNDERFLOW
+    assert test_host_run(mut s, b"\x5f\x5d", TEST_HOST_GAS).status == VM_STACK_UNDERFLOW
+    // Loads replace the top word, so they work on a full stack.
+    let code: Vec<u8> = []
+    for i in 0..1024u64 {
+        code.push(0x5f)
+    }
+    code.push(0x54)
+    code.push(0x5c)
+    let vm = test_host_run(mut s, code, 2048 + 2100 + 100)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1024
+}
+
+test "vm state ignores storage bytes inside push data" {
+    let s = state_new([7u8; 16])
+    let vm = test_host_run(mut s, b"\x61\x55\x54", 3)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.stack[0] == word(0x5554)
+}
+
+test "vm state matches the stateless vm on random code without state access" (seed: u64) {
+    let rng = seed
+    let input: Vec<u8> = b"\x11\x22\x33\x44"
+    let s = state_new([3u8; 16])
+    for round in 0..200u64 {
+        let code: Vec<u8> = []
+        for i in 0..48u64 {
+            let draw = test_random(mut rng)
+            let pick = draw & 3
+            if pick == 0 {
+                code.push(0x60)
+            }
+            if pick == 1 {
+                code.push(0x5f)
+            }
+            if pick > 1 {
+                code.push(((draw >> 2) % 160).to_u8())
+            }
+        }
+        let plain = vm_run(code, input, 30000)
+        let vm = vm_run_state(mut s, test_host_address(), false, code, input, 30000)
+        assert vm.status != VM_INTERNAL_ERROR
+        if plain.status != VM_UNSUPPORTED {
+            assert vm.status == plain.status
+            assert vm.gas == plain.gas
+            assert vm.depth == plain.depth
+            assert vm.out_len == plain.out_len
+        }
+        if vm.status != VM_OK {
+            assert s.slot_undo.len() == 0
+            assert s.refund == 0
+        }
+        state_end_tx(mut s)
+    }
+}
+
+/// Plain arrays, copied whole before each frame, so rollback shares no code with the
+/// undo log. A failing seed replays.
+priv struct TestHostModel {
+    current: Vec<u64>
+    original: Vec<u64>
+    transient: Vec<u64>
+    warm: Vec<bool>
+    refund: u64
+}
+
+/// Appends one storage opcode to `code`, applies it to the model and returns its gas.
+priv fn test_host_step(
+    mut m: TestHostModel,
+    mut code: Vec<u8>,
+    mut reads: Vec<u64>,
+    op: u64,
+    k: u64,
+    v: u64,
+) -> u64 {
+    let gas: u64 = 3
+    if op < 2 {
+        code.push(0x60)
+        code.push(v.to_u8())
+        gas += 3
+    }
+    code.push(0x60)
+    code.push(k.to_u8())
+    if op == 1 {
+        code.push(0x5d)
+        m.transient[k] = v
+        return gas + 100
+    }
+    if op == 2 {
+        code.push(0x5c)
+        reads.push(m.transient[k])
+        return gas + 100
+    }
+    let cold = !m.warm[k]
+    m.warm[k] = true
+    if op == 3 {
+        code.push(0x54)
+        reads.push(m.current[k])
+        return if cold { gas + 2100 } else { gas + 100 }
+    }
+    code.push(0x55)
+    let cost = test_model_cost(m.original[k], m.current[k], v)
+    m.current[k] = v
+    m.refund = m.refund + cost.1 - cost.2
+    if cold { gas + cost.0 + 2100 } else { gas + cost.0 }
+}
+
+priv fn test_host_matches(s: State, m: TestHostModel) -> bool {
+    for k in 0..4u64 {
+        let x = state_get_slot(s, state_slot_key(test_host_address(), word(k)))
+        if x.current != word(m.current[k]) || x.original != word(m.original[k]) { return false }
+        if x.transient != word(m.transient[k]) || x.warm != m.warm[k] { return false }
+    }
+    s.refund == m.refund
+}
+
+test "vm state random frames and transactions match a copying model" (seed: u64) {
+    let rng = seed
+    let s = state_new([3u8; 16])
+    let m = TestHostModel {
+        current: [0, 0, 0, 0],
+        original: [0, 0, 0, 0],
+        transient: [0, 0, 0, 0],
+        warm: [false, false, false, false],
+        refund: 0,
+    }
+    for frame in 0..80u64 {
+        let before = m.clone()
+        let code: Vec<u8> = []
+        let reads: Vec<u64> = []
+        let used: u64 = 0
+        for step in 0..12u64 {
+            let op = test_random(mut rng) % 4
+            let k = test_random(mut rng) % 4
+            let v = test_random(mut rng) % 3
+            used += test_host_step(mut m, mut code, mut reads, op, k, v)
+        }
+        // 0 falls off the end, 1 reverts, 2 is invalid, 3 is one gas short.
+        let ending = test_random(mut rng) % 4
+        let limit: u64 = 400000
+        if ending == 1 {
+            code.push(0x5f)
+            code.push(0x5f)
+            code.push(0xfd)
+            used += 4
+        }
+        if ending == 2 {
+            code.push(0xfe)
+        }
+        if ending == 3 {
+            limit = used - 1
+        }
+        let vm = test_host_run(mut s, code, limit)
+        if ending == 0 {
+            assert vm.status == VM_OK
+            assert vm.gas == limit - used
+            assert vm.depth == reads.len()
+            for i in 0..reads.len() {
+                assert vm.stack[i] == word(reads[i])
+            }
+        }
+        if ending == 1 {
+            assert vm.status == VM_REVERT
+            assert vm.gas == limit - used
+        }
+        if ending == 2 {
+            assert vm.status == VM_INVALID_OPCODE
+        }
+        if ending == 3 {
+            assert vm.status == VM_OUT_OF_GAS
+        }
+        if ending > 1 {
+            assert vm.gas == 0
+        }
+        if ending != 0 {
+            m = before
+        }
+        assert test_host_matches(s, m)
+        if test_random(mut rng) % 3 == 0 {
+            state_end_tx(mut s)
+            for k in 0..4u64 {
+                m.original[k] = m.current[k]
+                m.transient[k] = 0
+                m.warm[k] = false
+            }
+            m.refund = 0
+            assert test_host_matches(s, m)
+        }
+    }
+}

@@ -1,0 +1,248 @@
+namespace guillotine
+
+// Byte layouts for `blood_evm_exec_ctx`. CONTEXT.md describes them for callers.
+
+/// Offset of the block hash count in `cfg`; every earlier field has a fixed offset.
+pub const CTX_ABI_HASHES: u64 = 337
+/// The shortest `cfg`: both hash lists empty.
+pub const CTX_ABI_CFG_MIN: u64 = 341
+/// An account record before its code: address, balance, nonce and code length.
+pub const CTX_ABI_ACCOUNT: u64 = 64
+/// A log record without topics or data: address, topic count and data length.
+pub const CTX_ABI_LOG: u64 = 25
+pub const CTX_ABI_META: u64 = 5
+
+/// A parsed `cfg`.
+pub struct CtxAbiConfig {
+    seed: [u8; 16]
+    frame: FrameContext
+    block: BlockContext
+}
+
+/// The big-endian integer in `width` bytes at `at`. `width` is at most 8.
+priv fn ctx_abi_uint(bytes: [u8], at: u64, width: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..width {
+        x = (x << 8) | bytes[at + i].to_u64()
+    }
+    x
+}
+
+priv fn ctx_abi_word(bytes: [u8], at: u64) -> U256 {
+    read_word(bytes[at..at + 32])
+}
+
+/// The 20-byte address at `at`.
+priv fn ctx_abi_address(bytes: [u8], at: u64) -> U256 {
+    let padded: [u8; 32] = [0; 32]
+    for i in 0..20u64 {
+        padded[12 + i] = bytes[at + i]
+    }
+    read_word(padded)
+}
+
+priv fn ctx_abi_words(bytes: [u8], at: u64, count: u64) -> Vec<U256> {
+    let words: Vec<U256> = []
+    for i in 0..count {
+        words.push(ctx_abi_word(bytes, at + i * 32))
+    }
+    words
+}
+
+priv fn ctx_abi_is_address(x: U256) -> bool {
+    state_address(x) == x
+}
+
+/// Parses `cfg`, or returns `.None` for a wrong length, a flag above 1, too many block
+/// hashes or an address above 160 bits. Lengths are checked before any list is read.
+pub fn ctx_abi_config(cfg: [u8]) -> Option<CtxAbiConfig> {
+    if cfg.len() < CTX_ABI_CFG_MIN || cfg[16] > 1 { return .None }
+    let hashes = ctx_abi_uint(cfg, CTX_ABI_HASHES, 2)
+    if hashes > CTX_BLOCK_WINDOW { return .None }
+    let blobs_at = CTX_ABI_HASHES + 2 + hashes * 32
+    if cfg.len() < blobs_at + 2 { return .None }
+    let blobs = ctx_abi_uint(cfg, blobs_at, 2)
+    if cfg.len() != blobs_at + 2 + blobs * 32 { return .None }
+    let address = ctx_abi_word(cfg, 17)
+    let caller = ctx_abi_word(cfg, 49)
+    let origin = ctx_abi_word(cfg, 81)
+    let coinbase = ctx_abi_word(cfg, 209)
+    if !ctx_abi_is_address(address) || !ctx_abi_is_address(caller) { return .None }
+    if !ctx_abi_is_address(origin) || !ctx_abi_is_address(coinbase) { return .None }
+    let seed: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        seed[i] = cfg[i]
+    }
+    let frame = FrameContext {
+        address: address,
+        caller: caller,
+        origin: origin,
+        call_value: ctx_abi_word(cfg, 113),
+        gas_price: ctx_abi_word(cfg, 145),
+        read_only: cfg[16] == 1,
+        blob_hashes: ctx_abi_words(cfg, blobs_at + 2, blobs),
+    }
+    let block = BlockContext {
+        number: ctx_abi_uint(cfg, 177, 8),
+        timestamp: ctx_abi_uint(cfg, 185, 8),
+        gas_limit: ctx_abi_uint(cfg, 193, 8),
+        chain_id: ctx_abi_uint(cfg, 201, 8),
+        coinbase: coinbase,
+        base_fee: ctx_abi_word(cfg, 241),
+        prev_randao: ctx_abi_word(cfg, 273),
+        blob_base_fee: ctx_abi_word(cfg, 305),
+        block_hashes: ctx_abi_words(cfg, CTX_ABI_HASHES + 2, hashes),
+    }
+    .Some(CtxAbiConfig { seed: seed, frame: move frame, block: move block })
+}
+
+/// Loads account records as pre-transaction state. Returns false for a truncated record
+/// or a repeated address. `ctx_add_code` detects the repeat, because `state` does not
+/// store empty accounts.
+priv fn ctx_abi_load_accounts(mut state: State, mut codes: CodeStore, bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes.len() - at < CTX_ABI_ACCOUNT { return false }
+        let address = ctx_abi_address(bytes, at)
+        let balance = ctx_abi_word(bytes, at + 20)
+        let nonce = ctx_abi_uint(bytes, at + 52, 8)
+        let size = ctx_abi_uint(bytes, at + 60, 4)
+        at += CTX_ABI_ACCOUNT
+        if size > bytes.len() - at { return false }
+        if !ctx_add_code(mut codes, address, bytes[at..at + size]) { return false }
+        // Zero when the code is empty, which is also how `state` marks no code.
+        let hash = if size == 0 { word(0) } else { keccak256(bytes[at..at + size]) }
+        let account = StateAccount { balance: balance, nonce: nonce, code_hash: hash }
+        if state_load_account(mut state, address, account) != VM_OK { return false }
+        at += size
+    }
+    true
+}
+
+/// Warms what a transaction starts with: its participants (EIP-2929), the coinbase
+/// (EIP-3651) and the Osaka precompiles 0x01..0x11 and 0x100 (EIP-7951).
+priv fn ctx_abi_warm(mut state: State, frame: FrameContext, block: BlockContext) {
+    state_warm_account(mut state, frame.origin)
+    state_warm_account(mut state, frame.caller)
+    state_warm_account(mut state, frame.address)
+    state_warm_account(mut state, block.coinbase)
+    for i in 1..=17u64 {
+        state_warm_account(mut state, word(i))
+    }
+    state_warm_account(mut state, word(0x100))
+}
+
+/// Bytes that `ctx_abi_store_logs` writes.
+priv fn ctx_abi_logs_size(logs: [LogRecord]) -> u64 {
+    let size: u64 = 0
+    for i in 0..logs.len() {
+        size += CTX_ABI_LOG + logs[i].topic_count.to_u64() * 32 + logs[i].data.len()
+    }
+    size
+}
+
+/// Writes the last `count` bytes of `x` big endian at `at`.
+priv fn ctx_abi_store_tail(x: U256, count: u64, mut out: [u8], at: u64) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(x, mut bytes)
+    for i in 0..count {
+        out[at + i] = bytes[32 - count + i]
+    }
+}
+
+/// Packs the logs in emission order. `out` holds at least `ctx_abi_logs_size(logs)` bytes.
+priv fn ctx_abi_store_logs(logs: [LogRecord], mut out: [u8]) {
+    let at: u64 = 0
+    for i in 0..logs.len() {
+        let topics = logs[i].topic_count.to_u64()
+        let size = logs[i].data.len()
+        ctx_abi_store_tail(logs[i].address, 20, mut out, at)
+        out[at + 20] = logs[i].topic_count
+        at += 21
+        for j in 0..topics {
+            ctx_abi_store_tail(logs[i].topics[j], 32, mut out, at)
+            at += 32
+        }
+        ctx_abi_store_tail(word(size), 4, mut out, at)
+        at += 4
+        for j in 0..size {
+            out[at + j] = logs[i].data[j]
+        }
+        at += size
+    }
+}
+
+/// C entry point: runs `code` as the first frame of a fresh transaction with account,
+/// block and log support. Each slice is a pointer then a `size_t`, and the buffers must
+/// not overlap. CONTEXT.md gives the byte layouts.
+///
+/// - `cfg`: hash seed, static flag, frame context and block context.
+/// - `accounts`: packed account records with distinct addresses.
+/// - `slots`: storage of the frame address, as in `blood_evm_exec_storage`.
+/// - `logs_out`: receives the packed logs of a successful frame.
+/// - `out`: receives the RETURN or REVERT data.
+/// - `meta`: exactly five words: output length, gas left, refund counter before the
+///   EIP-3529 cap, log bytes and log count.
+///
+/// Returns a `VM_*` status, or 10 for a write in a static frame. Returns 8 for malformed
+/// input or a result that does not fit `out` or `logs_out`; `slots`, `logs_out` and `out`
+/// are then unchanged. `meta` is all zero after any status above `VM_REVERT`, except that
+/// a `meta` of the wrong length is not written.
+@export("blood_evm_exec_ctx")
+pub fn blood_evm_exec_ctx(
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    cfg: [u8],
+    accounts: [u8],
+    mut slots: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    ctx_abi_execute(code, input, gas_limit, cfg, accounts, mut slots, mut logs_out, mut out, mut meta)
+}
+
+/// The whole of `blood_evm_exec_ctx`, callable from Blood code and tests.
+pub fn ctx_abi_execute(
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    cfg: [u8],
+    accounts: [u8],
+    mut slots: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    if meta.len() != CTX_ABI_META { return VM_INTERNAL_ERROR }
+    for i in 0..CTX_ABI_META {
+        meta[i] = 0
+    }
+    if slots.len() % HOST_RECORD != 0 { return VM_INTERNAL_ERROR }
+    let .Some(config) = ctx_abi_config(cfg) else { return VM_INTERNAL_ERROR }
+    let address = config.frame.address
+    let state = state_new(config.seed)
+    let codes = ctx_codes(config.seed)
+    // Loading comes first: the state refuses it once warming has been logged.
+    if !ctx_abi_load_accounts(mut state, mut codes, accounts) { return VM_INTERNAL_ERROR }
+    if !host_load_slots(mut state, config.seed, address, slots) { return VM_INTERNAL_ERROR }
+    ctx_abi_warm(mut state, config.frame, config.block)
+    let logs: Vec<LogRecord> = []
+    let vm = vm_run_ctx(mut state, config.frame, config.block, codes, code, input, gas_limit, mut logs)
+    // Both sizes are checked before the first write to a caller's buffer.
+    let logs_size = ctx_abi_logs_size(logs)
+    if vm.out_len > out.len() || logs_size > logs_out.len() { return VM_INTERNAL_ERROR }
+    for i in 0..vm.out_len {
+        out[i] = vm.memory[vm.out_at + i]
+    }
+    ctx_abi_store_logs(logs, mut logs_out)
+    host_store_slots(state, address, mut slots)
+    // The VM leaves all five at zero after a status above VM_REVERT.
+    meta[0] = vm.out_len
+    meta[1] = vm.gas
+    meta[2] = state.refund
+    meta[3] = logs_size
+    meta[4] = logs.len()
+    vm.status
+}

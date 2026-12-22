@@ -1,0 +1,256 @@
+namespace guillotine
+
+/// Internal step result: keep going. Never leaves `vm_run`.
+pub const VM_RUNNING: u8 = 255
+
+/// Runs `code` until it halts. Every opcode that does not halt costs at least 1
+/// gas, so `gas_limit` bounds the loop. Any status above `VM_REVERT` leaves zero
+/// gas and no output.
+pub fn vm_run(code: [u8], input: [u8], gas_limit: u64) -> VmState {
+    let vm = vm_new(gas_limit)
+    let dests = vm_jumpdests(code)
+    let status = VM_RUNNING
+    while status == VM_RUNNING {
+        status = vm_step(mut vm, code, input, dests)
+    }
+    if status > VM_REVERT {
+        vm.gas = 0
+        vm.out_at = 0
+        vm.out_len = 0
+    }
+    vm.status = status
+    vm
+}
+
+/// Checks and runs one opcode. The order is support, stack bounds, static gas,
+/// then the opcode itself, which charges its own dynamic gas.
+pub fn vm_step(mut vm: VmState, code: [u8], input: [u8], dests: [u8]) -> u8 {
+    if vm.pc >= code.len() { return VM_OK }
+    let op = code[vm.pc]
+    let support = vm_support(op)
+    if support != VM_OK { return support }
+    let pops = vm_pops(op)
+    if vm.depth < pops { return VM_STACK_UNDERFLOW }
+    if vm.depth - pops + vm_pushes(op) > VM_STACK_MAX { return VM_STACK_OVERFLOW }
+    if !vm_charge(mut vm, vm_static_gas(op)) { return VM_OUT_OF_GAS }
+    vm.pc += 1
+    if op == 0x00 { return VM_OK }
+    if is_word_op(op) { return vm_op_alu(mut vm, op) }
+    if op == 0x20 { return vm_op_keccak(mut vm) }
+    if op <= 0x39 { return vm_op_data(mut vm, op, code, input) }
+    if op >= 0x5f && op <= 0x7f { return vm_op_push(mut vm, op, code) }
+    if op >= 0x80 && op <= 0x8f { return vm_op_dup(mut vm, op) }
+    if op >= 0x90 && op <= 0x9f { return vm_op_swap(mut vm, op) }
+    if op == 0x56 || op == 0x57 { return vm_op_jump(mut vm, op, dests) }
+    if op >= 0x51 && op <= 0x53 { return vm_op_memory(mut vm, op) }
+    if op == 0x5e { return vm_op_mcopy(mut vm) }
+    if op == 0xf3 { return vm_op_halt(mut vm, VM_OK) }
+    if op == 0xfd { return vm_op_halt(mut vm, VM_REVERT) }
+    vm_op_simple(mut vm, op)
+}
+
+/// 0x01..0x0b and 0x10..0x1e.
+pub fn vm_op_alu(mut vm: VmState, op: u8) -> u8 {
+    let pops = vm_pops(op)
+    let a = vm_pop(mut vm)
+    let b = word(0)
+    let c = word(0)
+    if pops > 1 {
+        b = vm_pop(mut vm)
+    }
+    if pops > 2 {
+        c = vm_pop(mut vm)
+    }
+    // EXP: 50 gas per byte of the exponent.
+    if op == 0x0a && !vm_charge(mut vm, exp_bytes(b) * 50) { return VM_OUT_OF_GAS }
+    vm_push(mut vm, eval_op(op, a, b, c))
+    VM_RUNNING
+}
+
+/// KECCAK256: pops offset and size. An empty range ignores its offset.
+pub fn vm_op_keccak(mut vm: VmState) -> u8 {
+    let at = vm_pop(mut vm)
+    let size = vm_pop(mut vm)
+    let .Some(end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    let start: u64 = 0
+    if end > 0 {
+        start = at.l0
+    }
+    if !vm_touch(mut vm, end, vm_keccak_gas(size.l0)) { return VM_OUT_OF_GAS }
+    let hash = keccak256(vm.memory[start..end])
+    vm_push(mut vm, hash)
+    VM_RUNNING
+}
+
+/// CALLDATALOAD, CALLDATASIZE, CALLDATACOPY, CODESIZE and CODECOPY.
+pub fn vm_op_data(mut vm: VmState, op: u8, code: [u8], input: [u8]) -> u8 {
+    if op == 0x35 {
+        let at = vm_pop(mut vm)
+        vm_push(mut vm, vm_load_padded(input, at))
+        return VM_RUNNING
+    }
+    if op == 0x36 {
+        vm_push(mut vm, word(input.len()))
+        return VM_RUNNING
+    }
+    if op == 0x38 {
+        vm_push(mut vm, word(code.len()))
+        return VM_RUNNING
+    }
+    if op == 0x37 { return vm_op_copy(mut vm, input) }
+    vm_op_copy(mut vm, code)
+}
+
+/// CALLDATACOPY and CODECOPY: pops destination, source offset and size.
+pub fn vm_op_copy(mut vm: VmState, src: [u8]) -> u8 {
+    let at = vm_pop(mut vm)
+    let from = vm_pop(mut vm)
+    let size = vm_pop(mut vm)
+    let .Some(end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    if end == 0 { return VM_RUNNING }
+    if !vm_touch(mut vm, end, vm_copy_gas(size.l0)) { return VM_OUT_OF_GAS }
+    vm_copy_in(mut vm, src, at.l0, from, size.l0)
+    VM_RUNNING
+}
+
+/// PUSH0..PUSH32. Code reads as zero past its end.
+pub fn vm_op_push(mut vm: VmState, op: u8, code: [u8]) -> u8 {
+    let width = op.to_u64() - 0x5f
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..width {
+        if vm.pc + i < code.len() {
+            bytes[32 - width + i] = code[vm.pc + i]
+        }
+    }
+    vm_push(mut vm, read_word(bytes))
+    vm.pc += width
+    VM_RUNNING
+}
+
+pub fn vm_op_dup(mut vm: VmState, op: u8) -> u8 {
+    let x = vm_peek(vm, op.to_u64() - 0x80)
+    vm_push(mut vm, x)
+    VM_RUNNING
+}
+
+pub fn vm_op_swap(mut vm: VmState, op: u8) -> u8 {
+    let n = op.to_u64() - 0x8f
+    let top = vm_peek(vm, 0)
+    let low = vm_peek(vm, n)
+    let last = vm.depth - 1
+    vm.stack[last] = low
+    vm.stack[last - n] = top
+    VM_RUNNING
+}
+
+/// JUMP and JUMPI. A JUMPI that is not taken never checks its target.
+pub fn vm_op_jump(mut vm: VmState, op: u8, dests: [u8]) -> u8 {
+    let dest = vm_pop(mut vm)
+    if op == 0x57 {
+        let cond = vm_pop(mut vm)
+        if word_is_zero(cond) { return VM_RUNNING }
+    }
+    if !vm_fits_u64(dest) || dest.l0 >= dests.len() { return VM_INVALID_JUMP }
+    if dests[dest.l0] == 0 { return VM_INVALID_JUMP }
+    vm.pc = dest.l0
+    VM_RUNNING
+}
+
+/// MLOAD, MSTORE and MSTORE8.
+pub fn vm_op_memory(mut vm: VmState, op: u8) -> u8 {
+    let at = vm_pop(mut vm)
+    let size: u64 = 32
+    if op == 0x53 {
+        size = 1
+    }
+    let .Some(end) = vm_range_end(at, word(size)) else { return VM_MEMORY_LIMIT }
+    if !vm_touch(mut vm, end, 0) { return VM_OUT_OF_GAS }
+    if op == 0x51 {
+        let x = read_word(vm.memory[at.l0..end])
+        vm_push(mut vm, x)
+        return VM_RUNNING
+    }
+    let value = vm_pop(mut vm)
+    if op == 0x53 {
+        vm.memory[at.l0] = value.l0.to_u8()
+        return VM_RUNNING
+    }
+    let bytes: [u8; 32] = [0; 32]
+    write_word(value, mut bytes)
+    vm.memory.copy_from_slice(at.l0, bytes, 0, 32)
+    VM_RUNNING
+}
+
+/// MCOPY: pops destination, source and size. Both ranges expand memory.
+pub fn vm_op_mcopy(mut vm: VmState) -> u8 {
+    let at = vm_pop(mut vm)
+    let from = vm_pop(mut vm)
+    let size = vm_pop(mut vm)
+    let .Some(to_end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    let .Some(from_end) = vm_range_end(from, size) else { return VM_MEMORY_LIMIT }
+    if to_end == 0 { return VM_RUNNING }
+    let end = to_end
+    if from_end > end {
+        end = from_end
+    }
+    if !vm_touch(mut vm, end, vm_copy_gas(size.l0)) { return VM_OUT_OF_GAS }
+    vm.memory.copy_within(at.l0, from.l0, size.l0)
+    VM_RUNNING
+}
+
+/// RETURN and REVERT: records the output range and halts with `status`.
+pub fn vm_op_halt(mut vm: VmState, status: u8) -> u8 {
+    let at = vm_pop(mut vm)
+    let size = vm_pop(mut vm)
+    let .Some(end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    if end == 0 { return status }
+    if !vm_touch(mut vm, end, 0) { return VM_OUT_OF_GAS }
+    vm.out_at = at.l0
+    vm.out_len = size.l0
+    status
+}
+
+/// POP, PC, MSIZE, GAS and JUMPDEST. `pc` is already past the opcode.
+pub fn vm_op_simple(mut vm: VmState, op: u8) -> u8 {
+    if op == 0x50 {
+        vm.depth -= 1
+        return VM_RUNNING
+    }
+    if op == 0x58 {
+        let pc = vm.pc - 1
+        vm_push(mut vm, word(pc))
+        return VM_RUNNING
+    }
+    if op == 0x59 {
+        let size = vm.memory.len()
+        vm_push(mut vm, word(size))
+        return VM_RUNNING
+    }
+    if op == 0x5a {
+        let gas = vm.gas
+        vm_push(mut vm, word(gas))
+        return VM_RUNNING
+    }
+    if op == 0x5b { return VM_RUNNING }
+    // Unreachable while `vm_support` and `vm_step` agree.
+    VM_INTERNAL_ERROR
+}
+
+/// C entry point. Each slice is a pointer then a `size_t`, and the buffers must
+/// not overlap. `meta` holds exactly two words: output length and gas left.
+/// Returns 8 for a bad `meta` length, or for output longer than `out`, in which
+/// case `out` is untouched and both `meta` words are zero.
+@export("blood_evm_exec_raw")
+pub fn blood_evm_exec_raw(code: [u8], input: [u8], gas_limit: u64, mut out: [u8], mut meta: [u64]) -> u8 {
+    if meta.len() != 2 { return VM_INTERNAL_ERROR }
+    meta[0] = 0
+    meta[1] = 0
+    let vm = vm_run(code, input, gas_limit)
+    if vm.out_len > out.len() { return VM_INTERNAL_ERROR }
+    for i in 0..vm.out_len {
+        out[i] = vm.memory[vm.out_at + i]
+    }
+    meta[0] = vm.out_len
+    meta[1] = vm.gas
+    vm.status
+}

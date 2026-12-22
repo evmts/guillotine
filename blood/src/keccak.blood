@@ -1,0 +1,106 @@
+namespace guillotine
+
+/// Bytes absorbed per permutation: 1600 bits of state less twice 256 bits.
+pub const KECCAK_RATE: u64 = 136
+
+/// Iota constants, one per round.
+priv const KECCAK_ROUND: [u64; 24] = [
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+]
+
+/// Pi moves lane 1 to the first index here, that lane to the second, and so on.
+/// Lane 0 stays.
+priv const KECCAK_LANE: [u64; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
+    15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+]
+
+/// Rho rotation of the lane that lands at the same position in `KECCAK_LANE`.
+priv const KECCAK_TURN: [u64; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
+    27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+]
+
+/// Rotates left by `n`, which must be in 1..=63.
+priv fn keccak_rotate(x: u64, n: u64) -> u64 {
+    (x << n) | (x >> (64 - n))
+}
+
+/// Keccak-f[1600]. Lane (x, y) of the state is at index `x + 5 * y`.
+pub fn keccak_permute(mut state: [u64; 25]) {
+    let column: [u64; 5] = [0; 5]
+    for round in 0..24u64 {
+        // Theta: mix each lane with the parity of two columns.
+        for x in 0..5u64 {
+            column[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+        }
+        for x in 0..5u64 {
+            let mix = column[(x + 4) % 5] ^ keccak_rotate(column[(x + 1) % 5], 1)
+            for y in 0..5u64 {
+                state[x + 5 * y] = state[x + 5 * y] ^ mix
+            }
+        }
+        // Rho and pi: rotate each lane and move it along the cycle.
+        let moving = state[1]
+        for i in 0..24u64 {
+            let lane = KECCAK_LANE[i]
+            let next = state[lane]
+            state[lane] = keccak_rotate(moving, KECCAK_TURN[i])
+            moving = next
+        }
+        // Chi: the only nonlinear step, applied to each row.
+        for y in 0..5u64 {
+            let row = 5 * y
+            let a0 = state[row]
+            let a1 = state[row + 1]
+            let a2 = state[row + 2]
+            let a3 = state[row + 3]
+            let a4 = state[row + 4]
+            state[row] = a0 ^ (~a1 & a2)
+            state[row + 1] = a1 ^ (~a2 & a3)
+            state[row + 2] = a2 ^ (~a3 & a4)
+            state[row + 3] = a3 ^ (~a4 & a0)
+            state[row + 4] = a4 ^ (~a0 & a1)
+        }
+        // Iota
+        state[0] = state[0] ^ KECCAK_ROUND[round]
+    }
+}
+
+/// Absorbs the `KECCAK_RATE` bytes of `data` that start at `at`.
+priv fn keccak_absorb(mut state: [u64; 25], data: [u8], at: u64) {
+    for i in 0..17u64 {
+        state[i] = state[i] ^ std.bytes.load_u64_le(data, at + 8 * i)
+    }
+    keccak_permute(mut state)
+}
+
+/// Ethereum's Keccak-256 of `data`, with the digest read as a big-endian word.
+/// The padding is the original 0x01, not the 0x06 of NIST SHA3-256.
+pub fn keccak256(data: [u8]) -> U256 {
+    let state: [u64; 25] = [0; 25]
+    let at: u64 = 0
+    while data.len() - at >= KECCAK_RATE {
+        keccak_absorb(mut state, data, at)
+        at += KECCAK_RATE
+    }
+    // The last block holds 0..=135 bytes. With 135, both padding bits share a byte.
+    let last: [u8; 136] = [0; 136]
+    let rest = data.len() - at
+    for i in 0..rest {
+        last[i] = data[at + i]
+    }
+    last[rest] = 0x01
+    last[135] = last[135] | 0x80
+    keccak_absorb(mut state, last, 0)
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        digest[i] = ((state[i >> 3] >> ((i & 7) * 8)) & 255).to_u8()
+    }
+    read_word(digest)
+}

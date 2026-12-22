@@ -1,0 +1,32 @@
+namespace guillotine
+
+/// Total gas for `words` words of memory: `3 * words + floor(words^2 / 512)`, exact for every
+/// input whose cost fits a `u64` and `u64.MAX` above that, so a caller always sees out of gas.
+pub fn memory_gas_cost(words: u64) -> u64 {
+    let high = words.mul_hi(words)
+    // From here on words^2 < 2^73, so 3 * words cannot overflow.
+    if high >= 512 { return std.u64.MAX }
+    let quadratic = (high << 55) | (words.wrapping_mul(words) >> 9)
+    quadratic.saturating_add(words * 3)
+}
+
+/// `ceil(bytes / 32)` for every `u64`.
+pub fn word_count(bytes: u64) -> u64 {
+    let partial: u64 = if bytes & 31 == 0 { 0 } else { 1 }
+    (bytes >> 5) + partial
+}
+
+/// Significant bytes in an EXP exponent, 0 for zero.
+pub fn exp_bytes(x: U256) -> u64 {
+    (263 - word_leading_zeros(x)) >> 3
+}
+
+@export("blood_memory_gas_cost")
+pub fn blood_memory_gas_cost(words: u64) -> u64 {
+    memory_gas_cost(words)
+}
+
+@export("blood_word_count")
+pub fn blood_word_count(bytes: u64) -> u64 {
+    word_count(bytes)
+}

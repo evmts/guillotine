@@ -1,0 +1,194 @@
+namespace guillotine
+
+// The model prices opcodes from their definitions and copies itself before each frame,
+// so it shares neither gas code nor rollback with the VM. A failing seed replays.
+
+/// Account `i` of four is at address `0xe0 + i` and holds `i + 10` wei.
+priv struct TestCtxModel {
+    warm: Vec<bool>
+    /// Topic count, data length and first topic of each log.
+    logs: Vec<(u64, u64, u64)>
+}
+
+priv fn test_ctx_model_state() -> State {
+    let s = state_new([3u8; 16])
+    for i in 0..4u64 {
+        let account = StateAccount { balance: word(i + 10), nonce: 0, code_hash: word(0) }
+        assert state_load_account(mut s, word(0xe0 + i), account) == VM_OK
+    }
+    s
+}
+
+/// Appends BALANCE of a random account and returns its gas.
+priv fn test_ctx_model_balance(mut m: TestCtxModel, mut code: Vec<u8>, mut reads: Vec<u64>, i: u64) -> u64 {
+    code.push(0x60)
+    code.push((0xe0 + i).to_u8())
+    code.push(0x31)
+    reads.push(i + 10)
+    let cold = !m.warm[i]
+    m.warm[i] = true
+    if cold { 2603 } else { 103 }
+}
+
+/// Appends a LOG with `k` topics that all equal `topic`. Returns its gas without memory
+/// growth.
+priv fn test_ctx_model_log(
+    mut m: TestCtxModel,
+    mut code: Vec<u8>,
+    k: u64,
+    topic: u64,
+    at: u64,
+    size: u64,
+) -> u64 {
+    for i in 0..k {
+        code.push(0x60)
+        code.push(topic.to_u8())
+    }
+    code.push(0x60)
+    code.push(size.to_u8())
+    code.push(0x60)
+    code.push(at.to_u8())
+    code.push((0xa0 + k).to_u8())
+    let first: u64 = if k == 0 { 0 } else { topic }
+    m.logs.push((k, size, first))
+    3 * k + 6 + 375 + 375 * k + 8 * size
+}
+
+priv fn test_ctx_model_matches(s: State, logs: Vec<LogRecord>, m: TestCtxModel) -> bool {
+    for i in 0..4u64 {
+        if state_account_is_warm(s, word(0xe0 + i)) != m.warm[i] { return false }
+    }
+    if logs.len() != m.logs.len() { return false }
+    for i in 0..logs.len() {
+        if logs[i].topic_count.to_u64() != m.logs[i].0 { return false }
+        if logs[i].data.len() != m.logs[i].1 { return false }
+        if logs[i].topics[0] != word(m.logs[i].2) { return false }
+    }
+    true
+}
+
+test "ctx random frames match a copying model" (seed: u64) {
+    let rng = seed
+    let s = test_ctx_model_state()
+    let logs: Vec<LogRecord> = []
+    let m = TestCtxModel { warm: [false, false, false, false], logs: [] }
+    let none: Vec<u8> = []
+    for round in 0..60u64 {
+        let before = m.clone()
+        let code: Vec<u8> = []
+        let reads: Vec<u64> = []
+        let used: u64 = 0
+        let words: u64 = 0
+        for step in 0..10u64 {
+            let i = test_random(mut rng) % 4
+            if test_random(mut rng) % 2 == 0 {
+                used += test_ctx_model_balance(mut m, mut code, mut reads, i)
+            } else {
+                let k = test_random(mut rng) % 5
+                let at = test_random(mut rng) % 256
+                let size = test_random(mut rng) % 100
+                used += test_ctx_model_log(mut m, mut code, k, i + 1, at, size)
+                let need: u64 = if size == 0 { 0 } else { (at + size + 31) / 32 }
+                // Below 23 words the quadratic part of the memory price is zero.
+                if need > words {
+                    used += 3 * (need - words)
+                    words = need
+                }
+            }
+        }
+        // 0 falls off the end, 1 reverts, 2 is invalid, 3 is one gas short.
+        let ending = test_random(mut rng) % 4
+        let limit: u64 = 400000
+        if ending == 1 {
+            code.push(0x5f)
+            code.push(0x5f)
+            code.push(0xfd)
+            used += 4
+        }
+        if ending == 2 {
+            code.push(0xfe)
+        }
+        if ending == 3 {
+            limit = used - 1
+        }
+        let frame = test_ctxvm_frame()
+        let vm = vm_run_ctx(mut s, frame, test_ctxvm_block(), test_ctxvm_codes(), code, none, limit, mut logs)
+        if ending == 0 {
+            assert vm.status == VM_OK
+            assert vm.gas == limit - used
+            assert vm.memory.len() == words * 32
+            assert vm.depth == reads.len()
+            for i in 0..reads.len() {
+                assert vm.stack[i] == word(reads[i])
+            }
+        }
+        if ending == 1 {
+            assert vm.status == VM_REVERT
+            assert vm.gas == limit - used
+        }
+        if ending == 2 {
+            assert vm.status == VM_INVALID_OPCODE
+        }
+        if ending == 3 {
+            assert vm.status == VM_OUT_OF_GAS
+        }
+        if ending > 1 {
+            assert vm.gas == 0
+        }
+        if ending != 0 {
+            m = before
+        }
+        assert test_ctx_model_matches(s, logs, m)
+        if test_random(mut rng) % 3 == 0 {
+            state_end_tx(mut s)
+            for i in 0..4u64 {
+                m.warm[i] = false
+            }
+            assert test_ctx_model_matches(s, logs, m)
+        }
+    }
+}
+
+test "ctx random bytes never break the vm and agree with the storage vm" (seed: u64) {
+    let rng = seed
+    let input: Vec<u8> = b"\x11\x22\x33\x44"
+    let s = state_new([3u8; 16])
+    let plain = state_new([3u8; 16])
+    let logs: Vec<LogRecord> = []
+    for round in 0..200u64 {
+        let code: Vec<u8> = []
+        for i in 0..48u64 {
+            let draw = test_random(mut rng)
+            let pick = draw & 3
+            if pick < 2 {
+                // PUSH0 or PUSH1
+                code.push(0x5f + pick.to_u8())
+            } else {
+                code.push(((draw >> 2) % 165).to_u8())
+            }
+        }
+        let kept = logs.len()
+        let frame = test_ctxvm_frame()
+        let vm = vm_run_ctx(mut s, frame, test_ctxvm_block(), test_ctxvm_codes(), code, input, 30000, mut logs)
+        let other = vm_run_state(mut plain, word(0xaa), false, code, input, 30000)
+        assert vm.status != VM_INTERNAL_ERROR
+        assert vm.depth <= VM_STACK_MAX
+        // The storage VM stops at the first context opcode.
+        if other.status != VM_UNSUPPORTED {
+            assert vm.status == other.status
+            assert vm.gas == other.gas
+            assert vm.depth == other.depth
+            assert vm.out_len == other.out_len
+            assert s.refund == plain.refund
+            assert logs.len() == kept
+        }
+        if vm.status != VM_OK {
+            assert logs.len() == kept
+            assert s.slot_undo.len() == 0
+            assert s.account_undo.len() == 0
+        }
+        // Start both from the same empty state again.
+        s = state_new([3u8; 16])
+        plain = state_new([3u8; 16])
+    }
+}

@@ -1,0 +1,88 @@
+namespace guillotine
+
+/// The account that `blood_evm_exec_storage` runs as.
+pub const HOST_ADDRESS: u64 = 0x1234
+/// A 32-byte big-endian key, then a 32-byte big-endian value.
+pub const HOST_RECORD: u64 = 64
+pub const HOST_SEED: u64 = 16
+
+/// Loads the records as pre-transaction storage. Returns false on a repeated key.
+/// The set is separate from `state`, which does not store zero values.
+pub fn host_load_slots(mut state: State, seed: [u8; 16], address: U256, slots: [u8]) -> bool {
+    let seen = std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed))
+    for i in 0..slots.len() / HOST_RECORD {
+        let at = i * HOST_RECORD
+        let slot = read_word(slots[at..at + 32])
+        let value = read_word(slots[at + 32..at + 64])
+        seen.insert(state_slot_key(address, slot), true)
+        if seen.len() != i + 1 { return false }
+        if state_load_slot(mut state, address, slot, value) != VM_OK { return false }
+    }
+    true
+}
+
+/// Writes the current value of every listed key back into its record.
+pub fn host_store_slots(state: State, address: U256, mut slots: [u8]) {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..slots.len() / HOST_RECORD {
+        let at = i * HOST_RECORD
+        let slot = read_word(slots[at..at + 32])
+        write_word(state_storage(state, address, slot), mut bytes)
+        for j in 0..32u64 {
+            slots[at + 32 + j] = bytes[j]
+        }
+    }
+}
+
+/// C entry point: runs `code` as one frame of a fresh transaction at `HOST_ADDRESS`,
+/// with every slot cold. Each slice is a pointer then a `size_t`, and the buffers must
+/// not overlap.
+///
+/// - `read_only`: 1 for a static frame, else 0.
+/// - `seed`: 16 bytes that key the hash maps. Use random bytes for hostile input.
+/// - `slots`: `HOST_RECORD`-byte records with distinct keys. Holds the prestate on
+///   entry and the poststate on return, which equals the prestate unless the status is
+///   `VM_OK`. A key not listed starts at zero, and writes to it are not reported.
+/// - `out`: receives the RETURN or REVERT data.
+/// - `meta`: exactly three words: output length, gas left, and the refund counter
+///   before the EIP-3529 cap.
+///
+/// Returns a `VM_*` status, or 10 for a write in a static frame. Returns 8 for a bad
+/// length or flag, a repeated key, or output longer than `out`; `slots` and `out` are
+/// then unchanged. `meta` is all zero after any status above `VM_REVERT`, except that a
+/// `meta` of the wrong length is not written.
+@export("blood_evm_exec_storage")
+pub fn blood_evm_exec_storage(
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    read_only: u8,
+    seed: [u8],
+    mut slots: [u8],
+    mut out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    if meta.len() != 3 { return VM_INTERNAL_ERROR }
+    meta[0] = 0
+    meta[1] = 0
+    meta[2] = 0
+    if read_only > 1 || seed.len() != HOST_SEED { return VM_INTERNAL_ERROR }
+    if slots.len() % HOST_RECORD != 0 { return VM_INTERNAL_ERROR }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..HOST_SEED {
+        key[i] = seed[i]
+    }
+    let address = word(HOST_ADDRESS)
+    let state = state_new(key)
+    if !host_load_slots(mut state, key, address, slots) { return VM_INTERNAL_ERROR }
+    let vm = vm_run_state(mut state, address, read_only == 1, code, input, gas_limit)
+    if vm.out_len > out.len() { return VM_INTERNAL_ERROR }
+    for i in 0..vm.out_len {
+        out[i] = vm.memory[vm.out_at + i]
+    }
+    host_store_slots(state, address, mut slots)
+    meta[0] = vm.out_len
+    meta[1] = vm.gas
+    meta[2] = state.refund
+    vm.status
+}

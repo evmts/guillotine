@@ -1,0 +1,150 @@
+namespace guillotine
+
+// KECCAK256 (0x20) in the VM. It costs 30, plus 6 per word hashed, plus memory
+// growth. Every gas limit below is hand-computed.
+
+test "vm keccak of an empty range" {
+    let none: Vec<u8> = []
+    let empty = U256 {
+        l3: 0xc5d2460186f7233c, l2: 0x927e7db2dcc703c0, l1: 0xe500b653ca82273b, l0: 0x7bfad8045d85a470,
+    }
+    let vm = vm_run(b"\x5f\x5f\x20", none, 34)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1
+    assert vm.stack[0] == empty
+    assert vm.memory.len() == 0
+    assert vm_run(b"\x5f\x5f\x20", none, 33).status == VM_OUT_OF_GAS
+    // An offset of 2 ** 256 - 1 is ignored.
+    let far = vm_run(b"\x5f\x5f\x19\x20", none, 37)
+    assert far.status == VM_OK
+    assert far.gas == 0
+    assert far.stack[0] == empty
+    assert far.memory.len() == 0
+    // The same offset over memory that is already in use.
+    let used = vm_run(b"\x5f\x5f\x52\x5f\x5f\x19\x20", none, 47)
+    assert used.status == VM_OK
+    assert used.gas == 0
+    assert used.stack[0] == empty
+    assert used.memory.len() == 32
+}
+
+test "vm keccak hashes stored bytes with exact gas" {
+    let none: Vec<u8> = []
+    // MSTORE(0, "abc") leaves the text at 29..32. KECCAK256(29, 3).
+    let code: Vec<u8> = b"\x62abc\x5f\x52\x60\x03\x60\x1d\x20"
+    let vm = vm_run(code, none, 53)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1
+    assert vm.stack[0] == U256 {
+        l3: 0x4e03657aea45a94f, l2: 0xc7d47ba826c8d667, l1: 0xc0d1e6e33a64a036, l0: 0xec44f58fa12d6c45,
+    }
+    assert vm.memory.len() == 32
+    assert vm.memory[29] == 0x61
+    assert vm.memory[31] == 0x63
+    assert vm_run(code, none, 52).status == VM_OUT_OF_GAS
+}
+
+test "vm keccak gas for word cost and memory growth" {
+    let none: Vec<u8> = []
+    // (size, gas): 3 + 2 for the pushes, 30, 6 per word, then growth from empty.
+    let rows: Vec<(u64, u64)> = [
+        (1, 44),
+        (31, 44),
+        (32, 44),
+        (33, 53),
+        (64, 53),
+        (65, 62),
+        (135, 80),
+        (136, 80),
+        (137, 80),
+        (160, 80),
+        (161, 89),
+        (1024, 325),
+    ]
+    for row in rows {
+        let code: Vec<u8> = []
+        code.push(0x61)
+        code.push((row.0 >> 8).to_u8())
+        code.push((row.0 & 255).to_u8())
+        code.push(0x5f)
+        code.push(0x20)
+        let exact = vm_run(code, none, row.1)
+        assert exact.status == VM_OK
+        assert exact.gas == 0
+        assert exact.memory.len() == word_count(row.0) * 32
+        let zeros: Vec<u8> = []
+        for i in 0..row.0 {
+            zeros.push(0)
+        }
+        assert exact.stack[0] == keccak256(zeros)
+        let short = vm_run(code, none, row.1 - 1)
+        assert short.status == VM_OUT_OF_GAS
+        assert short.gas == 0
+        assert short.memory.len() == 0
+    }
+}
+
+test "vm keccak across a word boundary grows memory" {
+    let none: Vec<u8> = []
+    // MSTORE8(31, 0xab); KECCAK256(31, 2) reads 0xab and one new zero byte.
+    let code: Vec<u8> = b"\x60\xab\x60\x1f\x53\x60\x02\x60\x1f\x20"
+    let vm = vm_run(code, none, 57)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.memory.len() == 64
+    assert vm.stack[0] == keccak256(b"\xab\x00")
+    assert vm_run(code, none, 56).status == VM_OUT_OF_GAS
+}
+
+test "vm keccak memory limit is checked between static and dynamic gas" {
+    let none: Vec<u8> = []
+    // Size 0x1000000 at offset 0 ends one byte past the limit.
+    assert vm_run(b"\x63\x01\x00\x00\x00\x5f\x20", none, 34).status == VM_OUT_OF_GAS
+    let limit = vm_run(b"\x63\x01\x00\x00\x00\x5f\x20", none, 35)
+    assert limit.status == VM_MEMORY_LIMIT
+    assert limit.gas == 0
+    // Size 0xffffff is allowed at offset 0, so the price decides. Offset 1 is not.
+    assert vm_run(b"\x62\xff\xff\xff\x5f\x20", none, 1000).status == VM_OUT_OF_GAS
+    assert vm_run(b"\x62\xff\xff\xff\x60\x01\x20", none, 1000).status == VM_MEMORY_LIMIT
+    // A size of 2 ** 64, then a size and an offset of 2 ** 256 - 1.
+    assert vm_run(b"\x68\x01\x00\x00\x00\x00\x00\x00\x00\x00\x5f\x20", none, 1000).status == VM_MEMORY_LIMIT
+    assert vm_run(b"\x5f\x19\x5f\x20", none, 1000).status == VM_MEMORY_LIMIT
+    assert vm_run(b"\x60\x01\x5f\x19\x20", none, 1000).status == VM_MEMORY_LIMIT
+}
+
+test "vm keccak stack effects" {
+    let none: Vec<u8> = []
+    assert vm_run(b"\x20", none, 1000).status == VM_STACK_UNDERFLOW
+    assert vm_run(b"\x5f\x20", none, 1000).status == VM_STACK_UNDERFLOW
+    // The word below the operands survives.
+    let below = vm_run(b"\x60\x07\x5f\x5f\x20", none, 37)
+    assert below.status == VM_OK
+    assert below.depth == 2
+    assert below.stack[0] == word(7)
+    let code: Vec<u8> = []
+    for i in 0..1024u64 {
+        code.push(0x5f)
+    }
+    code.push(0x20)
+    let full = vm_run(code, none, 2078)
+    assert full.status == VM_OK
+    assert full.gas == 0
+    assert full.depth == 1023
+}
+
+test "vm export returns a keccak digest big endian" {
+    let none: Vec<u8> = []
+    let out: [u8; 32] = [0; 32]
+    let meta: [u64; 2] = [9, 9]
+    // MSTORE(0, KECCAK256(0, 0)); RETURN(0, 32)
+    let status = blood_evm_exec_raw(b"\x5f\x5f\x20\x5f\x52\x60\x20\x5f\xf3", none, 100, mut out, mut meta)
+    assert status == VM_OK
+    assert meta[0] == 32
+    assert meta[1] == 100 - 47
+    assert out[0] == 0xc5
+    assert out[1] == 0xd2
+    assert out[30] == 0xa4
+    assert out[31] == 0x70
+}

@@ -1,0 +1,191 @@
+namespace guillotine
+
+// `ref_keccak256` is a second Keccak-256 written from the specification. It
+// derives the round constants and rotation offsets that `keccak.blood` tables,
+// pads the whole message up front and moves lanes through a separate buffer.
+
+priv fn ref_rotate(x: u64, n: u64) -> u64 {
+    if n == 0 { return x }
+    (x << n) | (x >> (64 - n))
+}
+
+/// Lane (x, y) is at index x + 5y.
+priv fn ref_permute(mut a: [u64; 25]) {
+    let lfsr: u64 = 1
+    for round in 0..24u64 {
+        // Theta
+        let c: [u64; 5] = [0; 5]
+        for x in 0..5u64 {
+            for y in 0..5u64 {
+                c[x] = c[x] ^ a[x + 5 * y]
+            }
+        }
+        for x in 0..5u64 {
+            for y in 0..5u64 {
+                a[x + 5 * y] = a[x + 5 * y] ^ c[(x + 4) % 5] ^ ref_rotate(c[(x + 1) % 5], 1)
+            }
+        }
+        // Rho: the offset of step t is the triangular number (t + 1)(t + 2) / 2.
+        let x: u64 = 1
+        let y: u64 = 0
+        for t in 0..24u64 {
+            a[x + 5 * y] = ref_rotate(a[x + 5 * y], ((t + 1) * (t + 2) / 2) % 64)
+            let next = (2 * x + 3 * y) % 5
+            x = y
+            y = next
+        }
+        // Pi: lane (x, y) moves to (y, 2x + 3y).
+        let b: [u64; 25] = [0; 25]
+        for i in 0..5u64 {
+            for j in 0..5u64 {
+                b[j + 5 * ((2 * i + 3 * j) % 5)] = a[i + 5 * j]
+            }
+        }
+        // Chi
+        for i in 0..5u64 {
+            for j in 0..5u64 {
+                a[i + 5 * j] = b[i + 5 * j] ^ (~b[(i + 1) % 5 + 5 * j] & b[(i + 2) % 5 + 5 * j])
+            }
+        }
+        // Iota: constant bits come from the LFSR x^8 + x^6 + x^5 + x^4 + 1.
+        for j in 0..7u64 {
+            lfsr = ((lfsr << 1) ^ ((lfsr >> 7) * 0x71)) & 255
+            if lfsr & 2 != 0 {
+                a[0] = a[0] ^ (1u64 << ((1u64 << j) - 1))
+            }
+        }
+    }
+}
+
+priv fn ref_keccak256(data: [u8]) -> U256 {
+    let padded: Vec<u8> = []
+    for i in 0..data.len() {
+        padded.push(data[i])
+    }
+    padded.push(1)
+    while padded.len() % 136 != 0 {
+        padded.push(0)
+    }
+    let last = padded.len() - 1
+    padded[last] = padded[last] | 0x80
+    let a: [u64; 25] = [0; 25]
+    for i in 0..padded.len() {
+        let at = i % 136
+        a[at / 8] = a[at / 8] ^ (padded[i].to_u64() << (8 * (at % 8)))
+        if at == 135 {
+            ref_permute(mut a)
+        }
+    }
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        digest[i] = ((a[i / 8] >> (8 * (i % 8))) & 255).to_u8()
+    }
+    read_word(digest)
+}
+
+test "keccak permutation matches the XKCP intermediate values" {
+    // KeccakF-1600-IntermediateValues.txt: the zero state permuted once and twice.
+    let once: [u64; 25] = [
+        0xf1258f7940e1dde7, 0x84d5ccf933c0478a, 0xd598261ea65aa9ee, 0xbd1547306f80494d, 0x8b284e056253d057,
+        0xff97a42d7f8e6fd4, 0x90fee5a0a44647c4, 0x8c5bda0cd6192e76, 0xad30a6f71b19059c, 0x30935ab7d08ffc64,
+        0xeb5aa93f2317d635, 0xa9a6e6260d712103, 0x81a57c16dbcf555f, 0x43b831cd0347c826, 0x01f22f1a11a5569f,
+        0x05e5635a21d9ae61, 0x64befef28cc970f2, 0x613670957bc46611, 0xb87c5a554fd00ecb, 0x8c3ee88a1ccf32c8,
+        0x940c7922ae3a2614, 0x1841f924a2c509e4, 0x16f53526e70465c2, 0x75f644e97f30a13b, 0xeaf1ff7b5ceca249,
+    ]
+    let twice: [u64; 25] = [
+        0x2d5c954df96ecb3c, 0x6a332cd07057b56d, 0x093d8d1270d76b6c, 0x8a20d9b25569d094, 0x4f9c4f99e5e7f156,
+        0xf957b9a2da65fb38, 0x85773dae1275af0d, 0xfaf4f247c3d810f7, 0x1f1b9ee6f79a8759, 0xe4fecc0fee98b425,
+        0x68ce61b6b9ce68a1, 0xdeea66c4ba8f974f, 0x33c43d836eafb1f5, 0xe00654042719dbd9, 0x7cf8a9f009831265,
+        0xfd5449a6bf174743, 0x97ddad33d8994b40, 0x48ead5fc5d0be774, 0xe3b8c8ee55b7b03c, 0x91a0226e649e42e9,
+        0x900e3129e7badd7b, 0x202a9ec5faa3cce8, 0x5b3402464e1c3db6, 0x609f4e62a44c1059, 0x20d06cd26a8fbf5c,
+    ]
+    let state: [u64; 25] = [0; 25]
+    keccak_permute(mut state)
+    for i in 0..25u64 {
+        assert state[i] == once[i]
+    }
+    keccak_permute(mut state)
+    for i in 0..25u64 {
+        assert state[i] == twice[i]
+    }
+}
+
+test "keccak256 of published short messages" {
+    let none: Vec<u8> = []
+    assert keccak256(none) == U256 {
+        l3: 0xc5d2460186f7233c, l2: 0x927e7db2dcc703c0, l1: 0xe500b653ca82273b, l0: 0x7bfad8045d85a470,
+    }
+    assert keccak256(b"abc") == U256 {
+        l3: 0x4e03657aea45a94f, l2: 0xc7d47ba826c8d667, l1: 0xc0d1e6e33a64a036, l0: 0xec44f58fa12d6c45,
+    }
+    assert keccak256(b"\xcc") == U256 {
+        l3: 0xeead6dbfc7340a56, l2: 0xcaedc044696a1688, l1: 0x70549a6a7f6f5696, l0: 0x1e84a54bd9970b8a,
+    }
+    assert keccak256(b"\x41\xfb") == U256 {
+        l3: 0xa8eaceda4d47b328, l2: 0x1a795ad9e1ea2122, l1: 0xb407baf9aabcb9e1, l0: 0x8b5717b7873537d2,
+    }
+    assert keccak256(b"The quick brown fox jumps over the lazy dog") == U256 {
+        l3: 0x4d741b6f1eb29cb2, l2: 0xa9b9911c82f56fa8, l1: 0xd73b04959d3d9d22, l0: 0x2895df6c0b28aa15,
+    }
+}
+
+test "keccak256 of published messages longer than one block" {
+    // 200 bytes of 0xa3: one full block and 64 bytes.
+    let fill: Vec<u8> = []
+    for i in 0..200u64 {
+        fill.push(0xa3)
+    }
+    assert keccak256(fill) == U256 {
+        l3: 0x3a57666b048777f2, l2: 0xc953dc4456f45a25, l1: 0x88e1cb6f2da76012, l0: 0x2d530ac2ce607d4a,
+    }
+    // Bytes 0, 1, .., 255 four times over: seven full blocks and 72 bytes.
+    let count: Vec<u8> = []
+    for i in 0..1024u64 {
+        count.push((i & 255).to_u8())
+    }
+    assert keccak256(count) == U256 {
+        l3: 0x5902e53903be0d0f, l2: 0x9656bdbd5b9f0d8c, l1: 0x2d815f865645d629, l0: 0xeef77f5185f6cd7f,
+    }
+}
+
+test "keccak256 around the 136-byte rate" {
+    // 135 bytes put both padding bits in one byte. 136 bytes need a block of
+    // padding alone.
+    let data: Vec<u8> = []
+    for i in 0..135u64 {
+        data.push(0x61)
+    }
+    assert keccak256(data) == U256 {
+        l3: 0x34367dc248bbd832, l2: 0xf4e3e69dfaac2f92, l1: 0x638bd0bbd18f2912, l0: 0xba4ef454919cf446,
+    }
+    data.push(0x61)
+    assert keccak256(data) == U256 {
+        l3: 0xa6c4d403279fe3e0, l2: 0xaf03729caada8374, l1: 0xb5ca54d8065329a3, l0: 0xebcaeb4b60aa386e,
+    }
+    data.push(0x61)
+    assert keccak256(data) == U256 {
+        l3: 0xd869f639c7046b49, l2: 0x29fc92a4d988a8b2, l1: 0x2c55fbadb802c0c6, l0: 0x6ebcd484f1915f39,
+    }
+}
+
+test "keccak256 matches the reference at every length up to three blocks" {
+    let data: Vec<u8> = []
+    for n in 0..=410u64 {
+        assert keccak256(data) == ref_keccak256(data)
+        data.push(((n * 167 + 13) & 255).to_u8())
+    }
+}
+
+test "keccak256 matches the reference on random bytes" (seed: u64) {
+    let state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    for round in 0..40u64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let size = (state >> 33) % 600
+        let data: Vec<u8> = []
+        for i in 0..size {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            data.push(((state >> 40) & 255).to_u8())
+        }
+        assert keccak256(data) == ref_keccak256(data)
+    }
+}

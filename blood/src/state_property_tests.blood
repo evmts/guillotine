@@ -1,0 +1,204 @@
+namespace guillotine
+
+// The model keeps plain arrays and copies all of them at each snapshot, so it shares
+// neither the undo log nor the map with the code it checks. A failing seed replays.
+
+priv const TEST_MODEL_SLOTS: u64 = 6
+priv const TEST_MODEL_ACCOUNTS: u64 = 3
+
+priv struct TestModel {
+    current: Vec<u64>
+    original: Vec<u64>
+    transient: Vec<u64>
+    warm: Vec<bool>
+    balance: Vec<u64>
+    account_warm: Vec<bool>
+    refund: u64
+}
+
+priv struct TestSaved {
+    at: StateSnapshot
+    model: TestModel
+}
+
+/// Model slot `i` belongs to address `i / 2 + 1`; its two slots differ only in the top limb.
+priv fn test_model_address(i: u64) -> U256 { word(i / 2 + 1) }
+
+priv fn test_model_slot(i: u64) -> U256 { test_limbs(7, 0, 0, i % 2) }
+
+/// (gas without the cold surcharge, refund added, refund taken back), one row per
+/// EVMC storage status.
+priv fn test_model_cost(o: u64, c: u64, v: u64) -> (u64, u64, u64) {
+    if c == v { return (100, 0, 0) }
+    if o == 0 && c == 0 { return (20000, 0, 0) }
+    if o == 0 && v == 0 { return (100, 19900, 0) }
+    if o == 0 { return (100, 0, 0) }
+    if o == c && v == 0 { return (2900, 4800, 0) }
+    if o == c { return (2900, 0, 0) }
+    if c == 0 && v == o { return (100, 2800, 4800) }
+    if c == 0 { return (100, 0, 4800) }
+    if v == 0 { return (100, 4800, 0) }
+    if v == o { return (100, 2800, 0) }
+    (100, 0, 0)
+}
+
+priv fn test_model_matches(s: State, m: TestModel) -> bool {
+    for i in 0..TEST_MODEL_SLOTS {
+        let x = state_get_slot(s, state_slot_key(test_model_address(i), test_model_slot(i)))
+        if x.current != word(m.current[i]) || x.original != word(m.original[i]) { return false }
+        if x.transient != word(m.transient[i]) || x.warm != m.warm[i] { return false }
+    }
+    for i in 0..TEST_MODEL_ACCOUNTS {
+        if state_account(s, word(i + 1)).balance != word(m.balance[i]) { return false }
+        if state_account_is_warm(s, word(i + 1)) != m.account_warm[i] { return false }
+    }
+    s.refund == m.refund
+}
+
+priv fn test_model_sstore(mut s: State, mut m: TestModel, i: u64, v: u64, gas: u64) -> bool {
+    let r = state_sstore(mut s, test_model_address(i), test_model_slot(i), word(v), gas, false)
+    let cost = test_model_cost(m.original[i], m.current[i], v)
+    let total = cost.0
+    if !m.warm[i] {
+        total += 2100
+    }
+    if gas <= 2300 || gas < total { return r.status == VM_OUT_OF_GAS && r.gas == 0 }
+    m.current[i] = v
+    m.warm[i] = true
+    m.refund = m.refund + cost.1 - cost.2
+    r.status == VM_OK && r.gas == gas - total
+}
+
+priv fn test_model_sload(mut s: State, mut m: TestModel, i: u64, gas: u64) -> bool {
+    let r = state_sload(mut s, test_model_address(i), test_model_slot(i), gas)
+    let cost: u64 = if m.warm[i] { 100 } else { 2100 }
+    if gas < cost { return r.status == VM_OUT_OF_GAS && r.gas == 0 }
+    m.warm[i] = true
+    r.status == VM_OK && r.gas == gas - cost && r.value == word(m.current[i])
+}
+
+priv fn test_model_transfer(mut s: State, mut m: TestModel, a: u64, b: u64, v: u64) -> bool {
+    let moved = state_transfer(mut s, word(a + 1), word(b + 1), word(v))
+    if m.balance[a] < v { return !moved }
+    m.balance[a] -= v
+    m.balance[b] += v
+    moved
+}
+
+priv fn test_model_access(mut s: State, mut m: TestModel, a: u64, gas: u64) -> bool {
+    let r = state_access_account(mut s, word(a + 1), gas)
+    let cost: u64 = if m.account_warm[a] { 100 } else { 2600 }
+    if gas < cost { return r.status == VM_OUT_OF_GAS && r.gas == 0 }
+    m.account_warm[a] = true
+    r.status == VM_OK && r.gas == gas - cost
+}
+
+priv fn test_model_end_tx(mut s: State, mut m: TestModel) {
+    state_end_tx(mut s)
+    for i in 0..TEST_MODEL_SLOTS {
+        m.original[i] = m.current[i]
+        m.transient[i] = 0
+        m.warm[i] = false
+    }
+    for i in 0..TEST_MODEL_ACCOUNTS {
+        m.account_warm[i] = false
+    }
+    m.refund = 0
+}
+
+priv fn test_model_new() -> TestModel {
+    TestModel {
+        current: [0, 1, 2, 0, 1, 2],
+        original: [0, 1, 2, 0, 1, 2],
+        transient: [0, 0, 0, 0, 0, 0],
+        warm: [false, false, false, false, false, false],
+        balance: [10, 0, 5],
+        account_warm: [false, false, false],
+        refund: 0,
+    }
+}
+
+priv fn test_model_state(m: TestModel) -> State {
+    let s = state_new([3u8; 16])
+    for i in 0..TEST_MODEL_SLOTS {
+        assert state_load_slot(mut s, test_model_address(i), test_model_slot(i), word(m.current[i])) == VM_OK
+    }
+    for i in 0..TEST_MODEL_ACCOUNTS {
+        let account = StateAccount { balance: word(m.balance[i]), nonce: 0, code_hash: word(0) }
+        assert state_load_account(mut s, word(i + 1), account) == VM_OK
+    }
+    s
+}
+
+test "sstore cost matches the status table for every small triple" {
+    for o in 0..4u64 {
+        for c in 0..4u64 {
+            for v in 0..4u64 {
+                let want = test_model_cost(o, c, v)
+                let warm = state_sstore_cost(word(o), word(c), word(v), false)
+                assert warm.gas == want.0
+                assert warm.refund_add == want.1
+                assert warm.refund_sub == want.2
+                let cold = state_sstore_cost(word(o), word(c), word(v), true)
+                assert cold == StateCost { gas: want.0 + 2100, ..warm }
+            }
+        }
+    }
+}
+
+test "sstore cost compares whole words" {
+    let high = test_limbs(0, 0, 0, 1)
+    assert state_sstore_cost(word(0), word(0), high, false).gas == 20000
+    assert state_sstore_cost(high, high, word(0), false).refund_add == 4800
+    assert state_sstore_cost(high, test_limbs(0, 0, 1, 0), high, false).refund_add == 2800
+}
+
+test "random nested frames and transactions match a copying model" (seed: u64) {
+    let rng = seed
+    let m = test_model_new()
+    let s = test_model_state(m)
+    let saved: Vec<TestSaved> = []
+    for step in 0..400u64 {
+        let op = test_random(mut rng) % 16
+        let i = test_random(mut rng) % TEST_MODEL_SLOTS
+        let v = test_random(mut rng) % 4
+        // A quarter of the calls run near the gas boundaries.
+        let gas: u64 = if test_random(mut rng) % 4 == 0 { test_random(mut rng) % 6000 } else { 50000 }
+        if op < 5 {
+            assert test_model_sstore(mut s, mut m, i, v, gas)
+        } else if op < 7 {
+            assert test_model_sload(mut s, mut m, i, gas)
+        } else if op == 7 {
+            assert state_tstore(mut s, test_model_address(i), test_model_slot(i), word(v), 100, false).status == VM_OK
+            m.transient[i] = v
+        } else if op == 8 {
+            assert test_model_access(mut s, mut m, i % TEST_MODEL_ACCOUNTS, gas)
+        } else if op == 9 {
+            assert test_model_transfer(mut s, mut m, i % TEST_MODEL_ACCOUNTS, v % TEST_MODEL_ACCOUNTS, v * 2)
+        } else if op < 13 {
+            saved.push(TestSaved { at: state_snapshot(s), model: m.clone() })
+        } else if op < 15 {
+            if saved.len() > 0 {
+                // Reverting to any open frame drops the ones inside it.
+                let k = test_random(mut rng) % saved.len()
+                assert state_revert(mut s, saved[k].at) == VM_OK
+                m = saved[k].model.clone()
+                saved.truncate(k)
+            }
+        } else if v == 0 {
+            test_model_end_tx(mut s, mut m)
+            saved.clear()
+        }
+        assert test_model_matches(s, m)
+    }
+    // Clearing all value leaves nothing behind in the maps.
+    for i in 0..TEST_MODEL_SLOTS {
+        assert test_model_sstore(mut s, mut m, i, 0, 50000)
+    }
+    for i in 0..TEST_MODEL_ACCOUNTS {
+        state_set_account(mut s, word(i + 1), state_empty_account())
+    }
+    state_end_tx(mut s)
+    assert s.slots.len() == 0
+    assert s.accounts.len() == 0
+}

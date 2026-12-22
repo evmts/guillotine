@@ -1,0 +1,223 @@
+namespace guillotine
+
+// Calls the exported storage entry point with the buffers a C caller would pass.
+
+priv fn test_abi_put(mut slots: [u8], i: u64, key: U256, value: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(key, mut bytes)
+    for j in 0..32u64 {
+        slots[i * 64 + j] = bytes[j]
+    }
+    write_word(value, mut bytes)
+    for j in 0..32u64 {
+        slots[i * 64 + 32 + j] = bytes[j]
+    }
+}
+
+priv fn test_abi_key(slots: [u8], i: u64) -> U256 {
+    read_word(slots[i * 64..i * 64 + 32])
+}
+
+priv fn test_abi_value(slots: [u8], i: u64) -> U256 {
+    read_word(slots[i * 64 + 32..i * 64 + 64])
+}
+
+test "vm storage export loads, stores and returns output" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 128] = [0; 128]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    test_abi_put(mut slots, 1, test_max(), word(3))
+    let out: [u8; 33] = [7; 33]
+    let meta: [u64; 3] = [9, 9, 9]
+    // SSTORE(5, SLOAD(5) + 1); MSTORE(0, 42); RETURN(0, 32)
+    let code: Vec<u8> = b"\x60\x05\x54\x60\x01\x01\x60\x05\x55\x60\x2a\x5f\x52\x60\x20\x5f\xf3"
+    let status = blood_evm_exec_storage(code, none, 10000, 0, seed, mut slots, mut out, mut meta)
+    assert status == VM_OK
+    assert meta[0] == 32
+    assert meta[1] == 10000 - 5028
+    assert meta[2] == 0
+    assert out[31] == 42
+    assert out[32] == 7
+    assert test_abi_key(slots, 0) == word(5)
+    assert test_abi_value(slots, 0) == word(10)
+    assert test_abi_key(slots, 1) == test_max()
+    assert test_abi_value(slots, 1) == word(3)
+}
+
+test "vm storage export reports the refund before the cap" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    // SSTORE(5, 0)
+    let status = blood_evm_exec_storage(b"\x5f\x60\x05\x55", none, 10000, 0, seed, mut slots, mut out, mut meta)
+    assert status == VM_OK
+    assert meta[0] == 0
+    assert meta[1] == 10000 - 5005
+    assert meta[2] == 4800
+    assert test_abi_value(slots, 0) == word(0)
+    // The poststate is the next call's prestate: the slot is now zero and cold.
+    let again = blood_evm_exec_storage(b"\x60\x01\x60\x05\x55", none, 30000, 0, seed, mut slots, mut out, mut meta)
+    assert again == VM_OK
+    assert meta[1] == 30000 - 22106
+    assert meta[2] == 0
+    assert test_abi_value(slots, 0) == word(1)
+}
+
+test "vm storage export revert returns data and the prestate" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 4] = [7; 4]
+    let meta: [u64; 3] = [9, 9, 9]
+    // MSTORE(0, 42); SSTORE(5, 0); REVERT(31, 1)
+    let code: Vec<u8> = b"\x60\x2a\x5f\x52\x5f\x60\x05\x55\x60\x01\x60\x1f\xfd"
+    let status = blood_evm_exec_storage(code, none, 10000, 0, seed, mut slots, mut out, mut meta)
+    assert status == VM_REVERT
+    assert meta[0] == 1
+    assert meta[1] == 10000 - 5022
+    assert meta[2] == 0
+    assert out[0] == 42
+    assert out[1] == 7
+    assert test_abi_value(slots, 0) == word(9)
+}
+
+test "vm storage export exceptional halt clears meta and keeps the prestate" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    let status = blood_evm_exec_storage(b"\x5f\x60\x05\x55\xfe", none, 10000, 0, seed, mut slots, mut out, mut meta)
+    assert status == VM_INVALID_OPCODE
+    assert meta[0] == 0
+    assert meta[1] == 0
+    assert meta[2] == 0
+    assert out[0] == 7
+    assert test_abi_value(slots, 0) == word(9)
+}
+
+test "vm storage export static flag" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    let store = blood_evm_exec_storage(b"\x5f\x60\x05\x55", none, 10000, 1, seed, mut slots, mut out, mut meta)
+    assert store == 10
+    assert meta[1] == 0
+    assert test_abi_value(slots, 0) == word(9)
+    let load = blood_evm_exec_storage(b"\x60\x05\x54", none, 2103, 1, seed, mut slots, mut out, mut meta)
+    assert load == VM_OK
+    assert meta[1] == 0
+    // Only 0 and 1 are flags.
+    assert blood_evm_exec_storage(b"\x00", none, 5, 2, seed, mut slots, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert meta[1] == 0
+}
+
+test "vm storage export rejects bad lengths" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    let short_seed: [u8; 15] = [7; 15]
+    let long_seed: [u8; 17] = [7; 17]
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, short_seed, mut slots, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert meta[1] == 0
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, long_seed, mut slots, mut out, mut meta) == VM_INTERNAL_ERROR
+    let cut: [u8; 63] = [0; 63]
+    let extra: [u8; 65] = [0; 65]
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut cut, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut extra, mut out, mut meta) == VM_INTERNAL_ERROR
+    // A `meta` of the wrong length is not written at all.
+    let small: [u64; 2] = [9, 9]
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut slots, mut out, mut small) == VM_INTERNAL_ERROR
+    assert small[0] == 9
+    assert small[1] == 9
+    let empty: [u8; 0] = []
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut empty, mut out, mut meta) == VM_OK
+    assert meta[1] == 5
+}
+
+test "vm storage export rejects duplicate keys even when their values are zero" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    let zeros: [u8; 128] = [0; 128]
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut zeros, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert meta[0] == 0
+    assert meta[1] == 0
+    assert meta[2] == 0
+    // The repeat is the last of 256 records.
+    let slots: [u8; 16384] = [0; 16384]
+    for i in 0..256u64 {
+        test_abi_put(mut slots, i, word(i), word(i + 1))
+    }
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut slots, mut out, mut meta) == VM_OK
+    test_abi_put(mut slots, 255, word(0), word(8))
+    assert blood_evm_exec_storage(b"\x00", none, 5, 0, seed, mut slots, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert test_abi_value(slots, 0) == word(1)
+    assert test_abi_value(slots, 255) == word(8)
+}
+
+test "vm storage export with a small output buffer changes nothing but meta" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 31] = [7; 31]
+    let meta: [u64; 3] = [9, 9, 9]
+    // SSTORE(5, 0); RETURN(0, 32)
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\x60\x20\x5f\xf3"
+    assert blood_evm_exec_storage(code, none, 10000, 0, seed, mut slots, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert meta[0] == 0
+    assert meta[1] == 0
+    assert meta[2] == 0
+    assert out[0] == 7
+    assert test_abi_value(slots, 0) == word(9)
+}
+
+test "vm storage export reads unlisted keys as zero" {
+    let none: Vec<u8> = []
+    let seed: [u8; 16] = [7; 16]
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let out: [u8; 32] = [7; 32]
+    let meta: [u64; 3] = [9, 9, 9]
+    // SSTORE(6, 1); MSTORE(0, SLOAD(6)); RETURN(0, 32)
+    let code: Vec<u8> = b"\x60\x01\x60\x06\x55\x60\x06\x54\x5f\x52\x60\x20\x5f\xf3"
+    let status = blood_evm_exec_storage(code, none, 30000, 0, seed, mut slots, mut out, mut meta)
+    assert status == VM_OK
+    assert out[31] == 1
+    assert meta[1] == 30000 - 22106 - 103 - 8 - 5
+    // The write is not reported, because the caller did not list the key.
+    assert test_abi_key(slots, 0) == word(5)
+    assert test_abi_value(slots, 0) == word(9)
+}
+
+test "vm storage export result does not depend on the seed" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        key[i] = (test_random(mut rng) & 255).to_u8()
+    }
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, test_max(), word(9))
+    let out: [u8; 1] = [7]
+    let meta: [u64; 3] = [9, 9, 9]
+    // SSTORE(2 ** 256 - 1, 4)
+    let code: Vec<u8> = b"\x60\x04\x5f\x19\x55"
+    assert blood_evm_exec_storage(code, none, 10000, 0, key, mut slots, mut out, mut meta) == VM_OK
+    assert meta[1] == 10000 - 5008
+    assert meta[2] == 0
+    assert test_abi_value(slots, 0) == word(4)
+}

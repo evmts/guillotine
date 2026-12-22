@@ -1,0 +1,93 @@
+namespace guillotine
+
+/// EIP-2929 access costs. Each is the whole price of the access.
+pub const STATE_COLD_SLOT: u64 = 2100
+pub const STATE_COLD_ACCOUNT: u64 = 2600
+pub const STATE_WARM: u64 = 100
+/// EIP-2200: SSTORE fails when this much gas or less is left.
+pub const STATE_SSTORE_SENTRY: u64 = 2300
+pub const STATE_SSTORE_SET: u64 = 20000
+/// EIP-2929: 5000 less the cold access that is charged separately.
+pub const STATE_SSTORE_RESET: u64 = 2900
+/// EIP-3529.
+pub const STATE_CLEAR_REFUND: u64 = 4800
+
+/// Gas of one SSTORE and its change to the refund counter: `+ refund_add - refund_sub`.
+@derive(Copy, Eq)
+pub struct StateCost {
+    gas: u64
+    refund_add: u64
+    refund_sub: u64
+}
+
+/// Facts about one SSTORE, as bits of the `flags` that `state_sstore_price` takes.
+pub const STATE_ORIGINAL_ZERO: u64 = 1
+pub const STATE_CURRENT_ZERO: u64 = 2
+pub const STATE_VALUE_ZERO: u64 = 4
+pub const STATE_ORIGINAL_IS_CURRENT: u64 = 8
+pub const STATE_CURRENT_IS_VALUE: u64 = 16
+pub const STATE_ORIGINAL_IS_VALUE: u64 = 32
+pub const STATE_IS_COLD: u64 = 64
+
+/// A packed price holds gas in bits 0..15, `refund_add` in bits 16..31 and `refund_sub`
+/// from bit 32. Gas is at most 22100 and either refund at most 19900, so all three fit.
+pub const STATE_PRICE_MASK: u64 = 0xffff
+pub const STATE_PRICE_ADD_SHIFT: u64 = 16
+pub const STATE_PRICE_SUB_SHIFT: u64 = 32
+
+/// Prices an SSTORE under Berlin and London rules. `original` is the value when the
+/// transaction began and `current` the value now.
+pub fn state_sstore_cost(original: U256, current: U256, value: U256, cold: bool) -> StateCost {
+    let flags = state_flag(cold, STATE_IS_COLD)
+    flags = flags | state_flag(word_is_zero(original), STATE_ORIGINAL_ZERO)
+    flags = flags | state_flag(word_is_zero(current), STATE_CURRENT_ZERO)
+    flags = flags | state_flag(word_is_zero(value), STATE_VALUE_ZERO)
+    flags = flags | state_flag(original == current, STATE_ORIGINAL_IS_CURRENT)
+    flags = flags | state_flag(current == value, STATE_CURRENT_IS_VALUE)
+    flags = flags | state_flag(original == value, STATE_ORIGINAL_IS_VALUE)
+    let price = state_sstore_price(flags)
+    StateCost {
+        gas: price & STATE_PRICE_MASK,
+        refund_add: (price >> STATE_PRICE_ADD_SHIFT) & STATE_PRICE_MASK,
+        refund_sub: price >> STATE_PRICE_SUB_SHIFT,
+    }
+}
+
+priv fn state_flag(on: bool, bit: u64) -> u64 {
+    if on { bit } else { 0 }
+}
+
+/// The packed price for `flags`, which must be below 128. `blood/verify/verify_w2.py`
+/// proves the compiled function for all 128 inputs.
+pub fn state_sstore_price(flags: u64) -> u64 {
+    let access: u64 = if flags & STATE_IS_COLD == 0 { 0 } else { STATE_COLD_SLOT }
+    let gas = access + STATE_WARM
+    if flags & STATE_CURRENT_IS_VALUE != 0 { return gas }
+    let fresh = flags & STATE_ORIGINAL_ZERO != 0
+    let clean = flags & STATE_ORIGINAL_IS_CURRENT != 0
+    let paid: u64 = if fresh { STATE_SSTORE_SET } else { STATE_SSTORE_RESET }
+    let add: u64 = 0
+    let sub: u64 = 0
+    if clean {
+        gas = access + paid
+    } else if flags & STATE_ORIGINAL_IS_VALUE != 0 {
+        add = paid - STATE_WARM
+    }
+    if !fresh {
+        if flags & STATE_VALUE_ZERO != 0 {
+            add += STATE_CLEAR_REFUND
+        }
+        if !clean && flags & STATE_CURRENT_ZERO != 0 {
+            sub = STATE_CLEAR_REFUND
+        }
+    }
+    gas | (add << STATE_PRICE_ADD_SHIFT) | (sub << STATE_PRICE_SUB_SHIFT)
+}
+
+test "sstore price packs gas and both refunds" {
+    assert state_sstore_price(0) == 100
+    assert state_sstore_price(STATE_ORIGINAL_ZERO | STATE_CURRENT_ZERO | STATE_ORIGINAL_IS_CURRENT) == 20000
+    let restored = STATE_CURRENT_ZERO | STATE_ORIGINAL_IS_VALUE | STATE_IS_COLD
+    let want = 2200u64 | (2800u64 << 16) | (4800u64 << 32)
+    assert state_sstore_price(restored) == want
+}

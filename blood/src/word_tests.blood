@@ -1,0 +1,309 @@
+namespace guillotine
+
+priv const TEST_ONES: u64 = 0xffffffffffffffff
+priv const TEST_HIGH: u64 = 0x8000000000000000
+
+priv fn test_limbs(l0: u64, l1: u64, l2: u64, l3: u64) -> U256 {
+    U256 { l0: l0, l1: l1, l2: l2, l3: l3 }
+}
+
+priv fn test_max() -> U256 { test_limbs(TEST_ONES, TEST_ONES, TEST_ONES, TEST_ONES) }
+
+priv fn test_min_signed() -> U256 { test_limbs(0, 0, 0, TEST_HIGH) }
+
+/// SplitMix64, so a failing seed replays without outside state.
+priv fn test_random(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15)
+    let x = (state ^ (state >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let y = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    y ^ (y >> 31)
+}
+
+/// A limb biased toward carry and normalization boundaries.
+priv fn test_random_limb(mut state: u64) -> u64 {
+    let kind = test_random(mut state) & 7
+    let x = test_random(mut state)
+    match kind {
+        0 | 1 => 0,
+        2 => TEST_ONES,
+        3 => TEST_HIGH,
+        4 => x & 0xffffffff,
+        _ => x,
+    }
+}
+
+priv fn test_random_word(mut state: u64) -> U256 {
+    let l0 = test_random_limb(mut state)
+    let l1 = test_random_limb(mut state)
+    let l2 = test_random_limb(mut state)
+    let l3 = test_random_limb(mut state)
+    test_limbs(l0, l1, l2, l3)
+}
+
+/// Bit-serial 512-bit remainder. It shares no code with the digit division it checks.
+priv fn test_slow_rem(hi: U256, lo: U256, m: U256) -> U256 {
+    let r = word(0)
+    for i in 0..512u64 {
+        let at = 511 - i
+        let source = if at >= 256 { hi } else { lo }
+        let bit = word_shr(source, at & 255).l0 & 1
+        let carry = r.l3 >> 63
+        r = word_add(word_add(r, r), word(bit))
+        if carry == 1 || !word_lt(r, m) {
+            r = word_sub(r, m)
+        }
+    }
+    r
+}
+
+/// Shift-and-add product modulo 2^256.
+priv fn test_slow_mul(a: U256, b: U256) -> U256 {
+    let r = word(0)
+    for i in 0..256u64 {
+        if word_shr(b, i).l0 & 1 == 1 {
+            r = word_add(r, word_shl(a, i))
+        }
+    }
+    r
+}
+
+test "word codec is big endian" {
+    let raw = [0u8; 32]
+    raw[0] = 0x80
+    raw[23] = 2
+    raw[31] = 1
+    let x = read_word(raw)
+    assert x == test_limbs(1, 2, 0, TEST_HIGH)
+    let out = [0xffu8; 32]
+    write_word(x, mut out)
+    for i in 0..32u64 {
+        assert out[i] == raw[i]
+    }
+}
+
+test "add and sub carry through every limb" {
+    let zero = word(0)
+    assert eval_op(0x01, test_max(), word(1), zero) == zero
+    assert eval_op(0x01, word(TEST_ONES), word(1), zero) == test_limbs(0, 1, 0, 0)
+    assert eval_op(0x01, test_limbs(TEST_ONES, TEST_ONES, 0, 0), word(1), zero) == test_limbs(0, 0, 1, 0)
+    assert eval_op(0x03, zero, word(1), zero) == test_max()
+    assert eval_op(0x03, test_limbs(0, 0, 1, 0), word(1), zero) == test_limbs(TEST_ONES, TEST_ONES, 0, 0)
+}
+
+test "mul wraps" {
+    let zero = word(0)
+    assert eval_op(0x02, test_max(), test_max(), zero) == word(1)
+    assert eval_op(0x02, test_min_signed(), word(2), zero) == zero
+    assert eval_op(0x02, word(TEST_ONES), word(TEST_ONES), zero) == test_limbs(1, TEST_ONES - 1, 0, 0)
+    assert eval_op(0x02, test_limbs(0, 1, 0, 0), test_limbs(0, 0, 1, 0), zero) == test_limbs(0, 0, 0, 1)
+}
+
+test "unsigned division" {
+    let zero = word(0)
+    assert eval_op(0x04, word(17), word(5), zero) == word(3)
+    assert eval_op(0x06, word(17), word(5), zero) == word(2)
+    assert eval_op(0x04, test_max(), test_max(), zero) == word(1)
+    assert eval_op(0x06, test_max(), test_max(), zero) == zero
+    assert eval_op(0x04, test_max(), word(1), zero) == test_max()
+    assert eval_op(0x04, word(1), test_max(), zero) == zero
+    assert eval_op(0x06, word(1), test_max(), zero) == word(1)
+    assert eval_op(0x04, test_limbs(0, 1, 0, 0), word(2), zero) == word(TEST_HIGH)
+}
+
+test "division restores an overestimated digit" {
+    let zero = word(0)
+    let n = test_limbs(3, 0x80000000, 0, 0)
+    let d = test_limbs(1, 0x20000000, 0, 0)
+    assert eval_op(0x04, n, d, zero) == word(3)
+    assert eval_op(0x06, n, d, zero) == test_limbs(0, 0x20000000, 0, 0)
+}
+
+test "a zero divisor gives zero" {
+    let zero = word(0)
+    let x = test_max()
+    assert eval_op(0x04, x, zero, zero) == zero
+    assert eval_op(0x05, x, zero, zero) == zero
+    assert eval_op(0x06, x, zero, zero) == zero
+    assert eval_op(0x07, x, zero, zero) == zero
+    assert eval_op(0x08, x, x, zero) == zero
+    assert eval_op(0x09, x, x, zero) == zero
+}
+
+test "signed division truncates toward zero" {
+    let zero = word(0)
+    let neg7 = word_negate(word(7))
+    let neg2 = word_negate(word(2))
+    assert eval_op(0x05, test_min_signed(), test_max(), zero) == test_min_signed()
+    assert eval_op(0x07, test_min_signed(), test_max(), zero) == zero
+    assert eval_op(0x05, neg7, word(2), zero) == word_negate(word(3))
+    assert eval_op(0x05, word(7), neg2, zero) == word_negate(word(3))
+    assert eval_op(0x05, neg7, neg2, zero) == word(3)
+    assert eval_op(0x07, neg7, word(2), zero) == test_max()
+    assert eval_op(0x07, word(7), neg2, zero) == word(1)
+}
+
+test "modular ops keep the full intermediate" {
+    assert eval_op(0x08, test_max(), word(2), word(2)) == word(1)
+    assert eval_op(0x08, test_max(), test_max(), test_max()) == word(0)
+    assert eval_op(0x09, test_max(), test_max(), word(12)) == word(9)
+    assert eval_op(0x09, test_max(), test_max(), test_max()) == word(0)
+    assert eval_op(0x09, test_max(), test_max(), word(1)) == word(0)
+    let less = word_sub(test_max(), word(1))
+    assert eval_op(0x09, less, less, test_max()) == word(1)
+}
+
+test "exp" {
+    let zero = word(0)
+    assert eval_op(0x0a, zero, zero, zero) == word(1)
+    assert eval_op(0x0a, zero, word(1), zero) == zero
+    assert eval_op(0x0a, word(3), word(5), zero) == word(243)
+    assert eval_op(0x0a, word(2), word(255), zero) == test_min_signed()
+    assert eval_op(0x0a, word(2), word(256), zero) == zero
+    assert eval_op(0x0a, test_max(), test_max(), zero) == test_max()
+}
+
+test "signextend" {
+    let zero = word(0)
+    assert eval_op(0x0b, zero, word(0xff), zero) == test_max()
+    assert eval_op(0x0b, zero, word(0x17f), zero) == word(0x7f)
+    assert eval_op(0x0b, word(7), word(TEST_HIGH), zero) == test_limbs(TEST_HIGH, TEST_ONES, TEST_ONES, TEST_ONES)
+    assert eval_op(0x0b, word(30), test_min_signed(), zero) == zero
+    assert eval_op(0x0b, word(31), test_min_signed(), zero) == test_min_signed()
+    assert eval_op(0x0b, test_limbs(0, 1, 0, 0), word(0xff), zero) == word(0xff)
+}
+
+test "comparisons" {
+    let zero = word(0)
+    let one = word(1)
+    let high = test_limbs(0, 0, 0, 1)
+    assert eval_op(0x10, one, high, zero) == one
+    assert eval_op(0x10, one, one, zero) == zero
+    assert eval_op(0x11, high, one, zero) == one
+    assert eval_op(0x11, one, one, zero) == zero
+    assert eval_op(0x12, test_max(), zero, zero) == one
+    assert eval_op(0x12, zero, test_max(), zero) == zero
+    assert eval_op(0x12, test_min_signed(), test_max(), zero) == one
+    assert eval_op(0x13, zero, test_max(), zero) == one
+    assert eval_op(0x13, test_max(), zero, zero) == zero
+    assert eval_op(0x14, high, high, zero) == one
+    assert eval_op(0x14, high, zero, zero) == zero
+    assert eval_op(0x15, zero, zero, zero) == one
+    assert eval_op(0x15, high, zero, zero) == zero
+}
+
+test "bitwise and byte" {
+    let zero = word(0)
+    let a = test_limbs(12, 0, 0, 12)
+    let b = test_limbs(10, 0, 0, 10)
+    assert eval_op(0x16, a, b, zero) == test_limbs(8, 0, 0, 8)
+    assert eval_op(0x17, a, b, zero) == test_limbs(14, 0, 0, 14)
+    assert eval_op(0x18, a, b, zero) == test_limbs(6, 0, 0, 6)
+    assert eval_op(0x19, zero, zero, zero) == test_max()
+    assert eval_op(0x1a, word(31), word(0x1234), zero) == word(0x34)
+    assert eval_op(0x1a, zero, test_min_signed(), zero) == word(0x80)
+    assert eval_op(0x1a, word(32), test_max(), zero) == zero
+    assert eval_op(0x1a, test_limbs(0, 0, 0, 1), test_max(), zero) == zero
+}
+
+test "shifts take the amount from the top of the stack" {
+    let zero = word(0)
+    assert eval_op(0x1b, zero, test_max(), zero) == test_max()
+    assert eval_op(0x1b, word(1), word(TEST_HIGH), zero) == test_limbs(0, 1, 0, 0)
+    assert eval_op(0x1b, word(65), word(1), zero) == test_limbs(0, 2, 0, 0)
+    assert eval_op(0x1b, word(255), word(1), zero) == test_min_signed()
+    assert eval_op(0x1b, word(256), test_max(), zero) == zero
+    assert eval_op(0x1c, word(255), test_min_signed(), zero) == word(1)
+    assert eval_op(0x1c, word(64), test_limbs(1, 2, 3, 4), zero) == test_limbs(2, 3, 4, 0)
+    assert eval_op(0x1c, word(256), test_max(), zero) == zero
+    assert eval_op(0x1c, test_limbs(0, 1, 0, 0), test_max(), zero) == zero
+    assert eval_op(0x1d, word(4), test_min_signed(), zero) == test_limbs(0, 0, 0, 0xf800000000000000)
+    assert eval_op(0x1d, word(255), test_min_signed(), zero) == test_max()
+    assert eval_op(0x1d, word(256), test_min_signed(), zero) == test_max()
+    assert eval_op(0x1d, test_max(), word(5), zero) == zero
+}
+
+test "clz" {
+    let zero = word(0)
+    assert eval_op(0x1e, zero, zero, zero) == word(256)
+    assert eval_op(0x1e, word(1), zero, zero) == word(255)
+    assert eval_op(0x1e, test_limbs(0, 1, 0, 0), zero, zero) == word(191)
+    assert eval_op(0x1e, test_limbs(0, 0, 1, 0), zero, zero) == word(127)
+    assert eval_op(0x1e, test_min_signed(), zero, zero) == zero
+}
+
+test "word op opcode ranges" {
+    for op in 0..256u64 {
+        let expected = (op >= 0x01 && op <= 0x0b) || (op >= 0x10 && op <= 0x1e)
+        assert is_word_op(op.to_u8()) == expected
+    }
+}
+
+test "division satisfies its defining identity" (seed: u64) {
+    let state = seed
+    for i in 0..128u64 {
+        let n = test_random_word(mut state)
+        let d = test_random_word(mut state)
+        if word_is_zero(d) {
+            assert eval_op(0x04, n, d, word(0)) == word(0)
+            assert eval_op(0x06, n, d, word(0)) == word(0)
+        } else {
+            let q = eval_op(0x04, n, d, word(0))
+            let r = eval_op(0x06, n, d, word(0))
+            assert word_lt(r, d)
+            assert r == test_slow_rem(word(0), n, d)
+            assert word_add(test_slow_mul(q, d), r) == n
+        }
+    }
+}
+
+test "mul and modular ops match bit-serial oracles" (seed: u64) {
+    let state = seed ^ 0x5bd1e995
+    for i in 0..64u64 {
+        let a = test_random_word(mut state)
+        let b = test_random_word(mut state)
+        let m = test_random_word(mut state)
+        assert word_mul(a, b) == test_slow_mul(a, b)
+        let wide = word_mul_wide(a, b)
+        assert wide.lo == word_mul(a, b)
+        if !word_is_zero(m) {
+            assert eval_op(0x09, a, b, m) == test_slow_rem(wide.hi, wide.lo, m)
+            let sum = word_add(a, b)
+            let carry: u64 = if word_lt(sum, a) { 1 } else { 0 }
+            assert eval_op(0x08, a, b, m) == test_slow_rem(word(carry), sum, m)
+            // (a mod m) * (b mod m) = a * b (mod m) checks the high half on its own.
+            let ar = test_slow_rem(word(0), a, m)
+            let br = test_slow_rem(word(0), b, m)
+            assert eval_op(0x09, a, b, m) == eval_op(0x09, ar, br, m)
+        }
+    }
+}
+
+test "blood_u256_op validates and writes big endian" {
+    let a = [0u8; 32]
+    let b = [0u8; 32]
+    let c = [0u8; 32]
+    let out = [0u8; 32]
+    a[31] = 5
+    b[31] = 7
+    assert blood_u256_op(0x01, a, b, c, mut out) == 0
+    assert out[31] == 12 && out[0] == 0
+    assert blood_u256_op(0x03, a, b, c, mut out) == 0
+    assert out[31] == 0xfe && out[0] == 0xff
+}
+
+test "blood_u256_op leaves the output alone on error" {
+    let a = [0u8; 32]
+    let short = [0u8; 31]
+    let out = [9u8; 32]
+    assert blood_u256_op(0x00, a, a, a, mut out) == 6
+    assert blood_u256_op(0x0c, a, a, a, mut out) == 6
+    assert blood_u256_op(0x1f, a, a, a, mut out) == 6
+    assert blood_u256_op(0x01, short, a, a, mut out) == 8
+    assert blood_u256_op(0x01, a, short, a, mut out) == 8
+    assert blood_u256_op(0x01, a, a, short, mut out) == 8
+    for i in 0..32u64 {
+        assert out[i] == 9
+    }
+    let small = [9u8; 31]
+    assert blood_u256_op(0x01, a, a, a, mut small) == 8
+}

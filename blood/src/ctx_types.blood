@@ -1,0 +1,70 @@
+namespace guillotine
+
+/// Block hashes BLOCKHASH can reach.
+pub const CTX_BLOCK_WINDOW: u64 = 256
+
+/// `block_hashes` is newest first: entry 0 is the hash of block `number - 1`. Entries
+/// past the 256th are never read.
+pub struct BlockContext {
+    number: u64
+    timestamp: u64
+    gas_limit: u64
+    chain_id: u64
+    coinbase: U256
+    base_fee: U256
+    prev_randao: U256
+    blob_base_fee: U256
+    block_hashes: Vec<U256>
+}
+
+/// The frame and its transaction. `blob_hashes` holds versioned hashes in transaction order.
+pub struct FrameContext {
+    address: U256
+    caller: U256
+    origin: U256
+    call_value: U256
+    gas_price: U256
+    read_only: bool
+    blob_hashes: Vec<U256>
+}
+
+/// `topics[0]` is the first topic. Entries from `topic_count` on are zero.
+pub struct LogRecord {
+    address: U256
+    topic_count: u8
+    topics: [U256; 4]
+    data: Vec<u8>
+}
+
+/// Account code for EXTCODESIZE and EXTCODECOPY. EXTCODEHASH reads `code_hash` of the
+/// account in `State`, so whoever adds code here must store its hash there. Entry 0 of
+/// `codes` stands for every address without an entry: no code. Build a store with
+/// `ctx_codes` and `ctx_add_code`.
+pub struct CodeStore {
+    index: std.SecureMap<StateKey, u64>
+    codes: Vec<Vec<u8>>
+}
+
+/// `seed` keys the hash map, as in `state_new`.
+pub fn ctx_codes(seed: [u8; 16]) -> CodeStore {
+    CodeStore {
+        index: std.SecureMap.with_key<StateKey, u64>(std.crypto.SipKey.from_bytes(seed)),
+        codes: [[]],
+    }
+}
+
+/// Copies `code` in as the code of the low 160 bits of `address`. Returns false and
+/// changes nothing when the address was added before, even with empty code.
+pub fn ctx_add_code(mut codes: CodeStore, address: U256, code: [u8]) -> bool {
+    // Real entries start at 1.
+    if ctx_code_at(codes, address) != 0 { return false }
+    let at = codes.codes.len()
+    codes.index.insert(state_account_key(address), at)
+    codes.codes.push(code.to_vec())
+    true
+}
+
+/// Position of the address's code in `codes`, 0 when it has no entry.
+pub fn ctx_code_at(codes: CodeStore, address: U256) -> u64 {
+    codes.index.get_cloned(state_account_key(address)) ?? 0
+}

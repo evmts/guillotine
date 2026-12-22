@@ -1,0 +1,78 @@
+namespace guillotine
+
+/// The high limb of `hi:lo << s` for `s < 64`. Two shifts keep every count below 64.
+priv fn word_funnel_left(hi: u64, lo: u64, s: u64) -> u64 {
+    (hi << s) | ((lo >> 1) >> (63 - s))
+}
+
+/// The low limb of `hi:lo >> s` for `s < 64`.
+priv fn word_funnel_right(hi: u64, lo: u64, s: u64) -> u64 {
+    (lo >> s) | ((hi << 1) << (63 - s))
+}
+
+/// A stack word as a shift amount. Anything past 255 becomes 256.
+pub fn word_shift_amount(x: U256) -> u64 {
+    if (x.l1 | x.l2 | x.l3) != 0 || x.l0 > 255 { 256 } else { x.l0 }
+}
+
+/// `x << n`, zero for `n >= 256`.
+pub fn word_shl(x: U256, n: u64) -> U256 {
+    if n >= 256 { return word(0) }
+    let s = n & 63
+    let m = match n >> 6 {
+        0 => x,
+        1 => U256 { l0: 0, l1: x.l0, l2: x.l1, l3: x.l2 },
+        2 => U256 { l0: 0, l1: 0, l2: x.l0, l3: x.l1 },
+        _ => U256 { l0: 0, l1: 0, l2: 0, l3: x.l0 },
+    }
+    U256 {
+        l0: m.l0 << s,
+        l1: word_funnel_left(m.l1, m.l0, s),
+        l2: word_funnel_left(m.l2, m.l1, s),
+        l3: word_funnel_left(m.l3, m.l2, s),
+    }
+}
+
+/// `x >> n` with `fill` (0 or all ones) shifted in from above.
+priv fn word_shift_right(x: U256, n: u64, fill: u64) -> U256 {
+    if n >= 256 { return U256 { l0: fill, l1: fill, l2: fill, l3: fill } }
+    let s = n & 63
+    let m = match n >> 6 {
+        0 => x,
+        1 => U256 { l0: x.l1, l1: x.l2, l2: x.l3, l3: fill },
+        2 => U256 { l0: x.l2, l1: x.l3, l2: fill, l3: fill },
+        _ => U256 { l0: x.l3, l1: fill, l2: fill, l3: fill },
+    }
+    U256 {
+        l0: word_funnel_right(m.l1, m.l0, s),
+        l1: word_funnel_right(m.l2, m.l1, s),
+        l2: word_funnel_right(m.l3, m.l2, s),
+        l3: word_funnel_right(fill, m.l3, s),
+    }
+}
+
+/// Logical `x >> n`, zero for `n >= 256`.
+pub fn word_shr(x: U256, n: u64) -> U256 {
+    word_shift_right(x, n, 0)
+}
+
+/// Arithmetic `x >> n`, all sign bits for `n >= 256`.
+pub fn word_sar(x: U256, n: u64) -> U256 {
+    let fill: u64 = if word_is_negative(x) { std.u64.MAX } else { 0 }
+    word_shift_right(x, n, fill)
+}
+
+/// Byte `index` of `x`, counting from the most significant. Zero past byte 31.
+pub fn word_byte(index: U256, x: U256) -> U256 {
+    let i = word_shift_amount(index)
+    if i > 31 { return word(0) }
+    word(word_shr(x, 248 - 8 * i).l0 & 255)
+}
+
+/// Extends the sign of byte `index`, counting from the least significant.
+pub fn word_sign_extend(index: U256, x: U256) -> U256 {
+    let i = word_shift_amount(index)
+    if i > 30 { return x }
+    let n = 248 - 8 * i
+    word_sar(word_shl(x, n), n)
+}

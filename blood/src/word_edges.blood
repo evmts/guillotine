@@ -1,0 +1,225 @@
+/// Edge vectors and seeded oracles for the word and gas cores.
+/// The oracles work one bit or byte at a time and share no shift or division code with the cores.
+namespace guillotine
+
+priv fn edge_limbs(l0: u64, l1: u64, l2: u64, l3: u64) -> U256 {
+    U256 { l0: l0, l1: l1, l2: l2, l3: l3 }
+}
+
+/// SplitMix64. This file is outside the test batch, so it cannot use that batch's generator.
+priv fn edge_random(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15)
+    let x = (state ^ (state >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let y = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    y ^ (y >> 31)
+}
+
+/// A limb that is often zero or all ones, so words vary in length and sign.
+priv fn edge_random_limb(mut state: u64) -> u64 {
+    let kind = edge_random(mut state) & 3
+    let x = edge_random(mut state)
+    if kind == 0 { return 0 }
+    if kind == 1 { return std.u64.MAX }
+    x
+}
+
+priv fn edge_random_word(mut state: u64) -> U256 {
+    let l0 = edge_random_limb(mut state)
+    let l1 = edge_random_limb(mut state)
+    let l2 = edge_random_limb(mut state)
+    let l3 = edge_random_limb(mut state)
+    edge_limbs(l0, l1, l2, l3)
+}
+
+/// Bit `i` of `x`, for `i < 256`.
+priv fn edge_bit(x: U256, i: u64) -> u64 {
+    let limb = match i >> 6 {
+        0 => x.l0,
+        1 => x.l1,
+        2 => x.l2,
+        _ => x.l3,
+    }
+    (limb >> (i & 63)) & 1
+}
+
+/// Result bit `i` of SIGNEXTEND, BYTE, SHL, SHR or SAR with first operand `n`.
+priv fn edge_result_bit(op: u8, n: u64, x: U256, i: u64) -> u64 {
+    match op {
+        0x0b => if n < 31 && i > 8 * n + 7 { edge_bit(x, 8 * n + 7) } else { edge_bit(x, i) },
+        0x1a => if n < 32 && i < 8 { edge_bit(x, 8 * (31 - n) + i) } else { 0 },
+        0x1b => if i >= n { edge_bit(x, i - n) } else { 0 },
+        0x1c => if i + n < 256 { edge_bit(x, i + n) } else { 0 },
+        _ => if i + n < 256 { edge_bit(x, i + n) } else { edge_bit(x, 255) },
+    }
+}
+
+priv fn edge_result(op: u8, n: u64, x: U256) -> U256 {
+    let out = [0u64; 4]
+    for i in 0..256u64 {
+        out[i >> 6] = out[i >> 6] | (edge_result_bit(op, n, x, i) << (i & 63))
+    }
+    edge_limbs(out[0], out[1], out[2], out[3])
+}
+
+priv fn edge_negate(x: U256) -> U256 {
+    word_add(word_not(x), word(1))
+}
+
+/// Restoring division of magnitudes, one bit at a time. `b` is nonzero.
+priv fn edge_divide(a: U256, b: U256) -> WordDivision {
+    let q = [0u64; 4]
+    let r = word(0)
+    for step in 0..256u64 {
+        let i = 255 - step
+        let carry = edge_bit(r, 255)
+        r = word_add(word_add(r, r), word(edge_bit(a, i)))
+        if carry == 1 || !word_lt(r, b) {
+            r = word_sub(r, b)
+            q[i >> 6] = q[i >> 6] | (1u64 << (i & 63))
+        }
+    }
+    WordDivision { quotient: edge_limbs(q[0], q[1], q[2], q[3]), remainder: r }
+}
+
+/// `x mod m` for a one-digit modulus, a byte at a time.
+priv fn edge_small_mod(x: U256, m: u64) -> u64 {
+    let bytes = [0u8; 32]
+    write_word(x, mut bytes)
+    let r: u64 = 0
+    for i in 0..32u64 {
+        r = ((r << 8) | bytes[i].to_u64()) % m
+    }
+    r
+}
+
+test "division adds back with a normalized divisor" {
+    // Shift 0: the first estimate is 0xffffffff and one too large.
+    let n = edge_limbs(0, 0x7fffffff80000000, 0, 0)
+    let d = edge_limbs(1, 0x80000000, 0, 0)
+    let r = word_div_rem(n, d)
+    assert r.quotient == word(0xfffffffe)
+    assert r.remainder == edge_limbs(0xffffffff00000002, 0x7fffffff, 0, 0)
+}
+
+test "division adds back with the largest shift" {
+    // Shift 31: the divisor's top digit is 1.
+    let r = word_div_rem(edge_limbs(0, 0xffffffff, 0, 0), edge_limbs(1, 1, 0, 0))
+    assert r.quotient == word(0xfffffffe)
+    assert r.remainder == word(0xffffffff00000002)
+}
+
+test "division corrects an estimate above the digit range" {
+    // The two top digits match, so the first estimate is 2^32 + 1.
+    let r = word_div_rem(edge_limbs(0x8000000000000000, 0x80000000, 0, 0), word(0x80000000ffffffff))
+    assert r.quotient == word(0xffffffff)
+    assert r.remainder == word(0x1ffffffff)
+}
+
+test "memory gas saturates at the exact word count" {
+    // 97184015231 is the last count whose cost fits: (words + 768)^2 < 2^73 + 768^2.
+    assert memory_gas_cost(97184015231) == std.u64.MAX - 88677830
+    assert memory_gas_cost(97184015232) == std.u64.MAX
+    assert memory_gas_cost(97184015233) == std.u64.MAX
+}
+
+test "word count at the top of the range" {
+    assert word_count(std.u64.MAX - 32) == 576460752303423487
+    assert word_count(std.u64.MAX - 31) == 576460752303423487
+    assert word_count(std.u64.MAX - 30) == 576460752303423488
+}
+
+test "exp byte length at every byte boundary" {
+    for n in 1..33u64 {
+        let first = [0u8; 32]
+        first[32 - n] = 1
+        assert exp_bytes(read_word(first)) == n
+        assert exp_bytes(word_sub(read_word(first), word(1))) == n - 1
+        let last = [0u8; 32]
+        for i in (32 - n)..32u64 {
+            last[i] = 0xff
+        }
+        assert exp_bytes(read_word(last)) == n
+    }
+}
+
+test "shifts, byte and signextend match a bit oracle" (seed: u64) {
+    let state = seed ^ 0x7368696674
+    let ops: Vec<u8> = [0x0b, 0x1a, 0x1b, 0x1c, 0x1d]
+    for trial in 0..24u64 {
+        let x = edge_random_word(mut state)
+        let bits = edge_random(mut state) % 260
+        let index = edge_random(mut state) % 34
+        // Only a high limb is set, so the amount is far out of range.
+        let huge = edge_limbs(index, 0, edge_random(mut state) | 1, 0)
+        for op in ops {
+            assert eval_op(op, word(bits), x, word(0)) == edge_result(op, bits, x)
+            assert eval_op(op, word(index), x, word(0)) == edge_result(op, index, x)
+            assert eval_op(op, huge, x, word(0)) == edge_result(op, 256, x)
+        }
+    }
+}
+
+test "clz matches a bit scan" (seed: u64) {
+    let state = seed ^ 0x636c7a
+    for trial in 0..257u64 {
+        // Trial `t` keeps only the bits below `t`, which sweeps the leading zeros.
+        let x = edge_result(0x1c, 256 - trial, edge_random_word(mut state))
+        let zeros: u64 = 0
+        while zeros < 256 && edge_bit(x, 255 - zeros) == 0 {
+            zeros += 1
+        }
+        assert eval_op(0x1e, x, word(0), word(0)) == word(zeros)
+    }
+}
+
+test "signed division matches restoring division on magnitudes" (seed: u64) {
+    let state = seed ^ 0x73646976
+    for trial in 0..64u64 {
+        let a = edge_random_word(mut state)
+        let b = edge_random_word(mut state)
+        if word_is_zero(b) {
+            assert eval_op(0x05, a, b, word(0)) == word(0)
+            assert eval_op(0x07, a, b, word(0)) == word(0)
+        } else {
+            let a_negative = edge_bit(a, 255) == 1
+            let b_negative = edge_bit(b, 255) == 1
+            let a_size = if a_negative { edge_negate(a) } else { a }
+            let b_size = if b_negative { edge_negate(b) } else { b }
+            let r = edge_divide(a_size, b_size)
+            let quotient = if a_negative != b_negative { edge_negate(r.quotient) } else { r.quotient }
+            let remainder = if a_negative { edge_negate(r.remainder) } else { r.remainder }
+            assert eval_op(0x05, a, b, word(0)) == quotient
+            assert eval_op(0x07, a, b, word(0)) == remainder
+        }
+    }
+}
+
+test "exp matches square and multiply from the top bit" (seed: u64) {
+    let state = seed ^ 0x657870
+    for trial in 0..24u64 {
+        let base = edge_random_word(mut state)
+        let exponent = edge_random_word(mut state)
+        let expected = word(1)
+        for step in 0..256u64 {
+            expected = word_mul(expected, expected)
+            if edge_bit(exponent, 255 - step) == 1 {
+                expected = word_mul(expected, base)
+            }
+        }
+        assert eval_op(0x0a, base, exponent, word(0)) == expected
+    }
+}
+
+test "one-digit moduli reduce the full intermediate" (seed: u64) {
+    let state = seed ^ 0x6d6f64
+    for trial in 0..128u64 {
+        // The top limb is nonzero, so the product always has a high half.
+        let a = U256 { l3: edge_random(mut state) | 0x8000000000000000, ..edge_random_word(mut state) }
+        let b = U256 { l3: edge_random(mut state) | 0x8000000000000000, ..edge_random_word(mut state) }
+        let m = (edge_random(mut state) & 0xffffffff) | 1
+        let ar = edge_small_mod(a, m)
+        let br = edge_small_mod(b, m)
+        assert eval_op(0x09, a, b, word(m)) == word(ar * br % m)
+        assert eval_op(0x08, a, b, word(m)) == word((ar + br) % m)
+    }
+}

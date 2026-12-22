@@ -1,0 +1,257 @@
+namespace guillotine
+
+/// Map key. `address` holds only its low 160 bits; an account uses slot 0.
+@derive(Copy, Eq)
+pub struct StateKey {
+    address: U256
+    slot: U256
+}
+
+/// Everything about one storage slot. A slot missing from the map is all zero and cold.
+@derive(Copy, Eq)
+pub struct StateSlot {
+    current: U256
+    /// The value when the transaction began.
+    original: U256
+    transient: U256
+    warm: bool
+}
+
+/// `code_hash` is the big-endian hash as a word. Zero means no code.
+@derive(Copy, Eq)
+pub struct StateAccount {
+    balance: U256
+    nonce: u64
+    code_hash: U256
+}
+
+@derive(Copy, Eq)
+pub struct StateAccountEntry {
+    account: StateAccount
+    warm: bool
+}
+
+@derive(Copy)
+pub struct StateSlotUndo {
+    key: StateKey
+    old: StateSlot
+}
+
+@derive(Copy)
+pub struct StateAccountUndo {
+    key: StateKey
+    old: StateAccountEntry
+}
+
+/// Marks a point to revert to. Valid until the transaction ends or an earlier
+/// snapshot is reverted.
+@derive(Copy)
+pub struct StateSnapshot {
+    tx: u64
+    slots: u64
+    accounts: u64
+    refund: u64
+}
+
+/// World state plus the undo logs of the open transaction. Outside a transaction the
+/// logs are empty, every entry is cold, and each slot's original equals its current
+/// value. The maps never hold an all-zero cold entry. Change them only through the
+/// `state_*` functions, which log the old entry first.
+pub struct State {
+    slots: std.SecureMap<StateKey, StateSlot>
+    accounts: std.SecureMap<StateKey, StateAccountEntry>
+    slot_undo: Vec<StateSlotUndo>
+    account_undo: Vec<StateAccountUndo>
+    refund: u64
+    tx: u64
+}
+
+impl std.SipHash for StateKey {
+    fn sip_hash(x: StateKey, key: std.crypto.SipKey) -> u64 {
+        // address.l3 is always zero.
+        let bytes: [u8; 56] = [0; 56]
+        std.bytes.store_u64_be_slice(mut bytes, 0, x.address.l0)
+        std.bytes.store_u64_be_slice(mut bytes, 8, x.address.l1)
+        std.bytes.store_u64_be_slice(mut bytes, 16, x.address.l2)
+        std.bytes.store_u64_be_slice(mut bytes, 24, x.slot.l0)
+        std.bytes.store_u64_be_slice(mut bytes, 32, x.slot.l1)
+        std.bytes.store_u64_be_slice(mut bytes, 40, x.slot.l2)
+        std.bytes.store_u64_be_slice(mut bytes, 48, x.slot.l3)
+        key.hash13(bytes)
+    }
+}
+
+/// Contracts choose storage keys, so `seed` must be random where inputs are hostile.
+/// It affects speed only, never results.
+pub fn state_new(seed: [u8; 16]) -> State {
+    State {
+        slots: std.SecureMap.with_key<StateKey, StateSlot>(std.crypto.SipKey.from_bytes(seed)),
+        accounts: std.SecureMap.with_key<StateKey, StateAccountEntry>(std.crypto.SipKey.from_bytes(seed)),
+        slot_undo: [],
+        account_undo: [],
+        refund: 0,
+        tx: 0,
+    }
+}
+
+/// The low 160 bits of `x`.
+pub fn state_address(x: U256) -> U256 {
+    U256 { l0: x.l0, l1: x.l1, l2: x.l2 & 0xffffffff, l3: 0 }
+}
+
+pub fn state_slot_key(address: U256, slot: U256) -> StateKey {
+    StateKey { address: state_address(address), slot: slot }
+}
+
+pub fn state_account_key(address: U256) -> StateKey {
+    StateKey { address: state_address(address), slot: word(0) }
+}
+
+pub fn state_empty_slot() -> StateSlot {
+    StateSlot { current: word(0), original: word(0), transient: word(0), warm: false }
+}
+
+pub fn state_empty_account() -> StateAccount {
+    StateAccount { balance: word(0), nonce: 0, code_hash: word(0) }
+}
+
+pub fn state_get_slot(s: State, key: StateKey) -> StateSlot {
+    s.slots.get_cloned(key) ?? state_empty_slot()
+}
+
+pub fn state_get_account(s: State, key: StateKey) -> StateAccountEntry {
+    s.accounts.get_cloned(key) ?? StateAccountEntry { account: state_empty_account(), warm: false }
+}
+
+/// Stores without logging.
+priv fn state_put_slot(mut s: State, key: StateKey, x: StateSlot) {
+    if x == state_empty_slot() {
+        let _ = s.slots.remove(key)
+        return
+    }
+    s.slots.insert(key, x)
+}
+
+/// Stores without logging.
+priv fn state_put_account(mut s: State, key: StateKey, x: StateAccountEntry) {
+    if !x.warm && x.account == state_empty_account() {
+        let _ = s.accounts.remove(key)
+        return
+    }
+    s.accounts.insert(key, x)
+}
+
+/// Logs the entry's old value, then stores `x`. Storing an equal entry does nothing.
+pub fn state_write_slot(mut s: State, key: StateKey, x: StateSlot) {
+    let old = state_get_slot(s, key)
+    if x == old { return }
+    s.slot_undo.push(StateSlotUndo { key: key, old: old })
+    state_put_slot(mut s, key, x)
+}
+
+/// Logs the entry's old value, then stores `x`. Storing an equal entry does nothing.
+pub fn state_write_account(mut s: State, key: StateKey, x: StateAccountEntry) {
+    let old = state_get_account(s, key)
+    if x == old { return }
+    s.account_undo.push(StateAccountUndo { key: key, old: old })
+    state_put_account(mut s, key, x)
+}
+
+priv fn state_slot_undo_at(s: State, i: u64) -> StateSlotUndo {
+    s.slot_undo[i]
+}
+
+priv fn state_account_undo_at(s: State, i: u64) -> StateAccountUndo {
+    s.account_undo[i]
+}
+
+/// Take one before each frame. A frame that succeeds needs no further call.
+pub fn state_snapshot(s: State) -> StateSnapshot {
+    StateSnapshot {
+        tx: s.tx,
+        slots: s.slot_undo.len(),
+        accounts: s.account_undo.len(),
+        refund: s.refund,
+    }
+}
+
+/// Undoes every change since `to`: storage, transient storage, accounts, warmth and
+/// the refund counter. Returns `VM_INTERNAL_ERROR` and changes nothing when `to` is
+/// from another transaction or lies past the logs.
+pub fn state_revert(mut s: State, to: StateSnapshot) -> u8 {
+    if to.tx != s.tx { return VM_INTERNAL_ERROR }
+    if to.slots > s.slot_undo.len() || to.accounts > s.account_undo.len() { return VM_INTERNAL_ERROR }
+    let i = s.slot_undo.len()
+    while i > to.slots {
+        i -= 1
+        let undo = state_slot_undo_at(s, i)
+        state_put_slot(mut s, undo.key, undo.old)
+    }
+    s.slot_undo.truncate(to.slots)
+    let j = s.account_undo.len()
+    while j > to.accounts {
+        j -= 1
+        let undo = state_account_undo_at(s, j)
+        state_put_account(mut s, undo.key, undo.old)
+    }
+    s.account_undo.truncate(to.accounts)
+    s.refund = to.refund
+    VM_OK
+}
+
+/// Commits the transaction: current values become originals, and transient storage,
+/// warmth, the refund counter and the undo logs are cleared. Every entry that differs
+/// from its resting form has a log record, so this visits only what was touched.
+pub fn state_end_tx(mut s: State) {
+    for i in 0..s.slot_undo.len() {
+        let key = state_slot_undo_at(s, i).key
+        let x = state_get_slot(s, key)
+        state_put_slot(mut s, key, StateSlot { original: x.current, transient: word(0), warm: false, ..x })
+    }
+    for i in 0..s.account_undo.len() {
+        let key = state_account_undo_at(s, i).key
+        let x = state_get_account(s, key)
+        state_put_account(mut s, key, StateAccountEntry { account: x.account, warm: false })
+    }
+    s.slot_undo.clear()
+    s.account_undo.clear()
+    s.refund = 0
+    s.tx += 1
+}
+
+priv fn state_has_changes(s: State) -> bool {
+    s.slot_undo.len() != 0 || s.account_undo.len() != 0
+}
+
+/// Sets a slot's pre-transaction value. Returns `VM_INTERNAL_ERROR` once the open
+/// transaction has logged a change.
+pub fn state_load_slot(mut s: State, address: U256, slot: U256, value: U256) -> u8 {
+    if state_has_changes(s) { return VM_INTERNAL_ERROR }
+    let x = StateSlot { current: value, original: value, transient: word(0), warm: false }
+    state_put_slot(mut s, state_slot_key(address, slot), x)
+    VM_OK
+}
+
+/// Sets an account's pre-transaction value, with the same rule as `state_load_slot`.
+pub fn state_load_account(mut s: State, address: U256, account: StateAccount) -> u8 {
+    if state_has_changes(s) { return VM_INTERNAL_ERROR }
+    let x = StateAccountEntry { account: state_canonical(account), warm: false }
+    state_put_account(mut s, state_account_key(address), x)
+    VM_OK
+}
+
+/// keccak256 of the empty string.
+pub fn state_empty_code_hash() -> U256 {
+    U256 {
+        l0: 0x7bfad8045d85a470,
+        l1: 0xe500b653ca82273b,
+        l2: 0x927e7db2dcc703c0,
+        l3: 0xc5d2460186f7233c,
+    }
+}
+
+/// Rewrites the empty code hash to zero, so an account without code has one form.
+pub fn state_canonical(account: StateAccount) -> StateAccount {
+    if account.code_hash != state_empty_code_hash() { return account }
+    StateAccount { code_hash: word(0), ..account }
+}

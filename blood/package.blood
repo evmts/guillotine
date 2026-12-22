@@ -1,0 +1,4 @@
+Package {
+    name: "guillotine"
+    ffi: Ffi { symbols: ["blood_*"] }
+}

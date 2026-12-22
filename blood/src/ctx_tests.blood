@@ -1,0 +1,470 @@
+namespace guillotine
+
+// Expected gas is hand-computed from the Osaka schedule and EIP-2929.
+
+priv const TEST_CTXVM_GAS: u64 = 100000
+
+priv fn test_ctxvm_frame() -> FrameContext {
+    FrameContext {
+        address: word(0xaa),
+        caller: word(0xca),
+        origin: word(0x0e),
+        call_value: word(0x77),
+        gas_price: word(0x99),
+        read_only: false,
+        blob_hashes: [word(0xb0), word(0xb1)],
+    }
+}
+
+/// Block 1000, whose ancestor `1000 - n` has hash `n`.
+priv fn test_ctxvm_block() -> BlockContext {
+    let hashes: Vec<U256> = []
+    for i in 0..256u64 {
+        hashes.push(word(i + 1))
+    }
+    BlockContext {
+        number: 1000,
+        timestamp: 2000,
+        gas_limit: 3000,
+        chain_id: 4,
+        coinbase: word(0xc0),
+        base_fee: word(0xfee),
+        prev_randao: test_max(),
+        blob_base_fee: word(0xbb),
+        block_hashes: move hashes,
+    }
+}
+
+/// 0xaa holds 500 wei and 0xee holds 1 wei. 0xcc has code but no balance or nonce.
+priv fn test_ctxvm_state() -> State {
+    let s = state_new([7u8; 16])
+    let running = StateAccount { balance: word(500), nonce: 1, code_hash: word(0) }
+    let plain = StateAccount { balance: word(1), nonce: 0, code_hash: word(0) }
+    let hash = keccak256(b"\xde\xad\xbe\xef\xca")
+    let contract = StateAccount { balance: word(0), nonce: 0, code_hash: hash }
+    assert state_load_account(mut s, word(0xcc), contract) == VM_OK
+    assert state_load_account(mut s, word(0xaa), running) == VM_OK
+    assert state_load_account(mut s, word(0xee), plain) == VM_OK
+    s
+}
+
+priv fn test_ctxvm_codes() -> CodeStore {
+    let codes = ctx_codes([7u8; 16])
+    assert ctx_add_code(mut codes, word(0xcc), b"\xde\xad\xbe\xef\xca")
+    codes
+}
+
+priv fn test_ctxvm_run(mut s: State, mut logs: Vec<LogRecord>, code: [u8], gas: u64) -> VmState {
+    let none: Vec<u8> = []
+    vm_run_ctx(mut s, test_ctxvm_frame(), test_ctxvm_block(), test_ctxvm_codes(), code, none, gas, mut logs)
+}
+
+/// Runs in a fresh state and drops the logs.
+priv fn test_ctxvm_once(code: [u8], gas: u64) -> VmState {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    test_ctxvm_run(mut s, mut logs, code, gas)
+}
+
+priv fn test_ctxvm_static(code: [u8], gas: u64) -> VmState {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    let none: Vec<u8> = []
+    let frame = test_ctxvm_frame()
+    frame.read_only = true
+    let vm = vm_run_ctx(mut s, frame, test_ctxvm_block(), test_ctxvm_codes(), code, none, gas, mut logs)
+    assert logs.len() == 0
+    vm
+}
+
+/// Appends PUSH32 `x`.
+priv fn test_ctxvm_push(mut code: Vec<u8>, x: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(x, mut bytes)
+    code.push(0x7f)
+    for i in 0..32u64 {
+        code.push(bytes[i])
+    }
+}
+
+/// Runs `op` on the single operand `x` with exactly `gas`, which must be the whole price.
+priv fn test_ctxvm_unary(op: u8, x: U256, gas: u64) -> U256 {
+    let code: Vec<u8> = []
+    test_ctxvm_push(mut code, x)
+    code.push(op)
+    let vm = test_ctxvm_once(code, gas)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 1
+    assert test_ctxvm_once(code, gas - 1).status == VM_OUT_OF_GAS
+    vm.stack[0]
+}
+
+test "ctx exactly 25 opcodes are handled" {
+    let count: u64 = 0
+    for i in 0..256u64 {
+        let op = i.to_u8()
+        if ctx_is_op(op) {
+            count += 1
+            // The stateless VM leaves every one of them to this VM.
+            assert vm_support(op) == VM_UNSUPPORTED
+        }
+    }
+    assert count == 25
+    assert !ctx_is_op(0x3d)
+    assert !ctx_is_op(0x3e)
+    assert !ctx_is_op(0x4b)
+}
+
+test "ctx value opcodes push one word at their exact price" {
+    // (opcode, value, gas)
+    let cases: Vec<(u8, u64, u64)> = [
+        (0x30, 0xaa, 2),
+        (0x32, 0x0e, 2),
+        (0x33, 0xca, 2),
+        (0x34, 0x77, 2),
+        (0x3a, 0x99, 2),
+        (0x41, 0xc0, 2),
+        (0x42, 2000, 2),
+        (0x43, 1000, 2),
+        (0x45, 3000, 2),
+        (0x46, 4, 2),
+        (0x47, 500, 5),
+        (0x48, 0xfee, 2),
+        (0x4a, 0xbb, 2),
+    ]
+    for c in cases {
+        let code: Vec<u8> = []
+        code.push(c.0)
+        let vm = test_ctxvm_once(code, c.2)
+        assert vm.status == VM_OK
+        assert vm.gas == 0
+        assert vm.depth == 1
+        assert vm.stack[0] == word(c.1)
+        assert test_ctxvm_once(code, c.2 - 1).status == VM_OUT_OF_GAS
+    }
+    let randao = test_ctxvm_once(b"\x44", 2)
+    assert randao.status == VM_OK
+    assert randao.stack[0] == test_max()
+}
+
+test "ctx value opcodes need a free stack word" {
+    let checked: u64 = 0
+    for i in 0..256u64 {
+        let op = i.to_u8()
+        if ctx_is_op(op) && ctx_pops(op) == 0 {
+            checked += 1
+            let code: Vec<u8> = []
+            for j in 0..1023u64 {
+                code.push(0x5f)
+            }
+            code.push(op)
+            assert test_ctxvm_once(code, TEST_CTXVM_GAS).status == VM_OK
+            code.push(op)
+            assert test_ctxvm_once(code, TEST_CTXVM_GAS).status == VM_STACK_OVERFLOW
+        }
+    }
+    assert checked == 14
+}
+
+test "ctx opcodes check for missing operands before gas" {
+    // (opcode, operands)
+    let cases: Vec<(u8, u64)> = [
+        (0x31, 1), (0x3b, 1), (0x3c, 4), (0x3f, 1), (0x40, 1), (0x49, 1),
+        (0xa0, 2), (0xa1, 3), (0xa2, 4), (0xa3, 5), (0xa4, 6),
+    ]
+    for c in cases {
+        let code: Vec<u8> = []
+        for i in 0..c.1 - 1 {
+            code.push(0x5f)
+        }
+        code.push(c.0)
+        assert test_ctxvm_once(code, 2 * (c.1 - 1)).status == VM_STACK_UNDERFLOW
+        // One more operand is enough.
+        let full: Vec<u8> = []
+        for i in 0..c.1 {
+            full.push(0x5f)
+        }
+        full.push(c.0)
+        assert test_ctxvm_once(full, TEST_CTXVM_GAS).status == VM_OK
+    }
+}
+
+test "ctx balance is cold then warm and ignores the high 96 bits" {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    // BALANCE(0xee), then the same account with every bit above 160 set.
+    let code: Vec<u8> = b"\x60\xee\x31"
+    test_ctxvm_push(mut code, test_limbs(0xee, 0, 0xffffffff00000000, TEST_ONES))
+    code.push(0x31)
+    let vm = test_ctxvm_run(mut s, mut logs, code, 2706)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.stack[0] == word(1)
+    assert vm.stack[1] == word(1)
+    assert state_account_is_warm(s, word(0xee))
+    // One gas less fails on the second access, which rolls the warming back.
+    let short = test_ctxvm_state()
+    assert test_ctxvm_run(mut short, mut logs, code, 2705).status == VM_OUT_OF_GAS
+    assert !state_account_is_warm(short, word(0xee))
+    // An account the caller warmed costs 100.
+    let warmed = test_ctxvm_state()
+    state_warm_account(mut warmed, word(0xaa))
+    let own = test_ctxvm_run(mut warmed, mut logs, b"\x60\xaa\x31", 103)
+    assert own.status == VM_OK
+    assert own.gas == 0
+    assert own.stack[0] == word(500)
+}
+
+test "ctx selfbalance does not warm the account" {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    let vm = test_ctxvm_run(mut s, mut logs, b"\x47", 5)
+    assert vm.status == VM_OK
+    assert vm.stack[0] == word(500)
+    assert !state_account_is_warm(s, word(0xaa))
+}
+
+test "ctx extcodesize and extcodehash tell absent, plain and contract accounts apart" {
+    assert test_ctxvm_unary(0x3b, word(0xcc), 2603) == word(5)
+    assert test_ctxvm_unary(0x3b, word(0xee), 2603) == word(0)
+    assert test_ctxvm_unary(0x3b, word(0x01), 2603) == word(0)
+    let hash = keccak256(b"\xde\xad\xbe\xef\xca")
+    // 0xcc has no balance and no nonce, but its code makes it non-empty.
+    assert test_ctxvm_unary(0x3f, word(0xcc), 2603) == hash
+    assert test_ctxvm_unary(0x3f, test_limbs(0xcc, 0, 0, 1), 2603) == hash
+    assert test_ctxvm_unary(0x3f, word(0xee), 2603) == state_empty_code_hash()
+    assert test_ctxvm_unary(0x3f, word(0x01), 2603) == word(0)
+}
+
+test "ctx extcodecopy pads with zeros and charges access, words and memory" {
+    // EXTCODECOPY(0xcc, to 2, from 1, size 8): 12 + 2600 + 3 + 3
+    let code: Vec<u8> = b"\x60\x08\x60\x01\x60\x02\x60\xcc\x3c"
+    let vm = test_ctxvm_once(code, 2618)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 0
+    assert vm.memory.len() == 32
+    let want: Vec<u8> = b"\x00\x00\xad\xbe\xef\xca\x00\x00\x00\x00"
+    for i in 0..want.len() {
+        assert vm.memory[i] == want[i]
+    }
+    assert test_ctxvm_once(code, 2617).status == VM_OUT_OF_GAS
+    // MSTORE(0, NOT 0), then 4 bytes of an account without code: zeros, and no more.
+    let absent = test_ctxvm_once(b"\x5f\x19\x5f\x52\x60\x04\x5f\x5f\x60\x01\x3c", TEST_CTXVM_GAS)
+    assert absent.status == VM_OK
+    assert absent.memory[3] == 0
+    assert absent.memory[4] == 0xff
+}
+
+test "ctx extcodecopy range limits" {
+    // Size 0 ignores the destination, but still pays for the account.
+    let empty = test_ctxvm_once(b"\x5f\x5f\x5f\x19\x60\xcc\x3c", 2612)
+    assert empty.status == VM_OK
+    assert empty.gas == 0
+    assert empty.memory.len() == 0
+    assert test_ctxvm_once(b"\x5f\x5f\x5f\x19\x60\xcc\x3c", 2611).status == VM_OUT_OF_GAS
+    let far = test_ctxvm_once(b"\x60\x01\x5f\x5f\x19\x60\xcc\x3c", TEST_CTXVM_GAS)
+    assert far.status == VM_MEMORY_LIMIT
+    assert far.gas == 0
+    // A source offset past 64 bits reads zeros.
+    let past = test_ctxvm_once(b"\x60\x01\x5f\x19\x5f\x60\xcc\x3c", TEST_CTXVM_GAS)
+    assert past.status == VM_OK
+    assert past.memory[0] == 0
+}
+
+test "ctx blockhash reaches back 256 blocks" {
+    // (block, hash)
+    let cases: Vec<(u64, u64)> = [
+        (999, 1), (998, 2), (745, 255), (744, 256), (743, 0), (0, 0), (1000, 0), (1001, 0),
+    ]
+    for c in cases {
+        assert test_ctxvm_unary(0x40, word(c.0), 23) == word(c.1)
+    }
+    // 2^64 + 999 is not block 999.
+    assert test_ctxvm_unary(0x40, test_limbs(999, 1, 0, 0), 23) == word(0)
+    assert test_ctxvm_unary(0x40, test_max(), 23) == word(0)
+}
+
+test "ctx blockhash with fewer or more hashes than the window" {
+    let blk = test_ctxvm_block()
+    blk.block_hashes.truncate(2)
+    assert ctx_block_hash(blk, word(998)) == word(2)
+    assert ctx_block_hash(blk, word(997)) == word(0)
+    // Block 5 has 5 ancestors.
+    let early = test_ctxvm_block()
+    early.number = 5
+    assert ctx_block_hash(early, word(0)) == word(5)
+    assert ctx_block_hash(early, word(5)) == word(0)
+    // A 257th hash stays out of reach.
+    let long = test_ctxvm_block()
+    long.block_hashes.push(word(257))
+    assert ctx_block_hash(long, word(743)) == word(0)
+}
+
+test "ctx blobhash is zero past the last hash" {
+    assert test_ctxvm_unary(0x49, word(0), 6) == word(0xb0)
+    assert test_ctxvm_unary(0x49, word(1), 6) == word(0xb1)
+    assert test_ctxvm_unary(0x49, word(2), 6) == word(0)
+    assert test_ctxvm_unary(0x49, test_limbs(0, 1, 0, 0), 6) == word(0)
+    assert test_ctxvm_unary(0x49, test_max(), 6) == word(0)
+}
+
+test "ctx block distance and log data gas helpers" {
+    for delta in 0..600u64 {
+        let want: u64 = if delta >= 1 && delta <= 256 { delta - 1 } else { 256 }
+        assert ctx_block_distance(delta) == want
+    }
+    assert ctx_block_distance(TEST_ONES) == 256
+    assert ctx_log_data_gas(0) == 0
+    assert ctx_log_data_gas(1) == 8
+    assert ctx_log_data_gas(VM_MEMORY_MAX) == 134217720
+    assert ctx_log_data_gas(VM_MEMORY_MAX + 1) == TEST_ONES
+    assert ctx_log_data_gas(TEST_ONES) == TEST_ONES
+}
+
+test "ctx log4 records topics in stack order and copies its data" {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    // MSTORE(0, 0x2a); LOG4(offset 31, size 2, topics 1, 2, 3, 4)
+    let code: Vec<u8> = b"\x60\x2a\x5f\x52\x60\x04\x60\x03\x60\x02\x60\x01\x60\x02\x60\x1f\xa4"
+    // 11 for the store, 18 of pushes, 5 * 375, 8 * 2 of data, 3 for the second word.
+    let vm = test_ctxvm_run(mut s, mut logs, code, 1923)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.depth == 0
+    assert vm.memory.len() == 64
+    assert logs.len() == 1
+    assert logs[0].address == word(0xaa)
+    assert logs[0].topic_count == 4
+    for i in 0..4u64 {
+        assert logs[0].topics[i] == word(i + 1)
+    }
+    assert logs[0].data.len() == 2
+    assert logs[0].data[0] == 0x2a
+    assert logs[0].data[1] == 0
+    assert test_ctxvm_once(code, 1922).status == VM_OUT_OF_GAS
+}
+
+test "ctx every log opcode charges 375 a topic and leaves unused topics zero" {
+    for k in 0..5u64 {
+        let s = test_ctxvm_state()
+        let logs: Vec<LogRecord> = []
+        let code: Vec<u8> = []
+        for i in 0..k {
+            code.push(0x60)
+            code.push((k - i).to_u8())
+        }
+        code.push(0x5f)
+        code.push(0x5f)
+        code.push((0xa0 + k).to_u8())
+        let vm = test_ctxvm_run(mut s, mut logs, code, 3 * k + 4 + 375 * (k + 1))
+        assert vm.status == VM_OK
+        assert vm.gas == 0
+        assert logs.len() == 1
+        assert logs[0].topic_count.to_u64() == k
+        assert logs[0].data.len() == 0
+        for i in 0..4u64 {
+            let want: u64 = if i < k { i + 1 } else { 0 }
+            assert logs[0].topics[i] == word(want)
+        }
+    }
+}
+
+test "ctx log range limits" {
+    // An empty log ignores its offset and grows nothing.
+    let empty = test_ctxvm_once(b"\x5f\x5f\x19\xa0", 382)
+    assert empty.status == VM_OK
+    assert empty.gas == 0
+    assert empty.memory.len() == 0
+    assert test_ctxvm_once(b"\x60\x01\x5f\x19\xa0", TEST_CTXVM_GAS).status == VM_MEMORY_LIMIT
+    assert test_ctxvm_once(b"\x5f\x19\x5f\xa0", TEST_CTXVM_GAS).status == VM_MEMORY_LIMIT
+    // Static gas comes before the range check.
+    assert test_ctxvm_once(b"\x60\x01\x5f\x19\xa0", 382).status == VM_OUT_OF_GAS
+}
+
+test "ctx static frame refuses logs only after charging for them" {
+    // LOG0(0, 0)
+    assert test_ctxvm_static(b"\x5f\x5f\xa0", 379).status == STATE_WRITE_PROTECTION
+    assert test_ctxvm_static(b"\x5f\x5f\xa0", 378).status == VM_OUT_OF_GAS
+    // LOG0(0, 1): 5 + 375 + 8 + 3
+    let vm = test_ctxvm_static(b"\x60\x01\x5f\xa0", 391)
+    assert vm.status == STATE_WRITE_PROTECTION
+    assert vm.gas == 0
+    assert test_ctxvm_static(b"\x60\x01\x5f\xa0", 390).status == VM_OUT_OF_GAS
+    assert test_ctxvm_static(b"\x60\x01\x5f\x19\xa0", TEST_CTXVM_GAS).status == VM_MEMORY_LIMIT
+    assert test_ctxvm_static(b"\x5f\xa0", TEST_CTXVM_GAS).status == VM_STACK_UNDERFLOW
+    // Storage writes stay refused, and reads still work.
+    assert test_ctxvm_static(b"\x5f\x5f\x55", TEST_CTXVM_GAS).status == STATE_WRITE_PROTECTION
+    assert test_ctxvm_static(b"\x60\xee\x31\x30\x43", TEST_CTXVM_GAS).status == VM_OK
+}
+
+test "ctx a failed frame drops its own logs and state changes only" {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    // LOG0(0, 0) in a frame that succeeds.
+    assert test_ctxvm_run(mut s, mut logs, b"\x5f\x5f\xa0", 379).status == VM_OK
+    assert logs.len() == 1
+    // SSTORE(1, 7); BALANCE(0xee); LOG0(0, 0); REVERT(0, 0)
+    let code: Vec<u8> = b"\x60\x07\x60\x01\x55\x60\xee\x31\x5f\x5f\xa0\x5f\x5f\xfd"
+    let vm = test_ctxvm_run(mut s, mut logs, code, TEST_CTXVM_GAS)
+    assert vm.status == VM_REVERT
+    assert TEST_CTXVM_GAS - vm.gas == 22106 + 2603 + 379 + 4
+    assert logs.len() == 1
+    assert state_storage(s, word(0xaa), word(1)) == word(0)
+    assert !state_account_is_warm(s, word(0xee))
+    // The same frame ending in INVALID also loses its gas.
+    let bad: Vec<u8> = b"\x60\x07\x60\x01\x55\x60\xee\x31\x5f\x5f\xa0\xfe"
+    let failed = test_ctxvm_run(mut s, mut logs, bad, TEST_CTXVM_GAS)
+    assert failed.status == VM_INVALID_OPCODE
+    assert failed.gas == 0
+    assert logs.len() == 1
+    assert state_storage(s, word(0xaa), word(1)) == word(0)
+    assert !state_account_is_warm(s, word(0xee))
+}
+
+test "ctx storage opcodes use the frame address" {
+    let s = test_ctxvm_state()
+    let logs: Vec<LogRecord> = []
+    // SSTORE(1, 7); SLOAD(1)
+    let vm = test_ctxvm_run(mut s, mut logs, b"\x60\x07\x60\x01\x55\x60\x01\x54", 22106 + 103)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.stack[0] == word(7)
+    assert state_storage(s, word(0xaa), word(1)) == word(7)
+}
+
+test "ctx call opcodes stay unsupported" {
+    let ops: Vec<u8> = b"\x3d\x3e\xf0\xf1\xf2\xf4\xf5\xfa\xff"
+    for op in ops {
+        let code: Vec<u8> = []
+        code.push(op)
+        assert test_ctxvm_once(code, TEST_CTXVM_GAS).status == VM_UNSUPPORTED
+    }
+    assert test_ctxvm_once(b"\x4b", TEST_CTXVM_GAS).status == VM_INVALID_OPCODE
+}
+
+test "ctx ignores context bytes inside push data" {
+    let vm = test_ctxvm_once(b"\x61\xa0\x31", 3)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.stack[0] == word(0xa031)
+}
+
+test "ctx code store refuses a repeated address" {
+    let codes = ctx_codes([1u8; 16])
+    assert ctx_code_at(codes, word(1)) == 0
+    assert ctx_add_code(mut codes, word(1), b"\x01\x02")
+    assert !ctx_add_code(mut codes, word(1), b"\x03")
+    // Bits above 160 do not make a new address.
+    assert !ctx_add_code(mut codes, test_limbs(1, 0, 0, 9), b"\x03")
+    // Empty code takes its address too.
+    let none: Vec<u8> = []
+    assert ctx_add_code(mut codes, word(2), none)
+    assert !ctx_add_code(mut codes, word(2), b"\x03")
+    assert ctx_add_code(mut codes, word(3), b"\x04")
+    assert codes.codes.len() == 4
+    assert codes.codes[ctx_code_at(codes, word(1))].len() == 2
+    assert codes.codes[ctx_code_at(codes, word(3))][0] == 4
+    assert codes.codes[ctx_code_at(codes, word(4))].len() == 0
+}

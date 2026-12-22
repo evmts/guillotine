@@ -1,0 +1,161 @@
+namespace guillotine
+
+/// A state write in a static frame (EIP-214). Continues the `VM_*` status codes.
+pub const STATE_WRITE_PROTECTION: u8 = 10
+
+/// `gas` is what is left. A failure leaves zero gas, a zero value and unchanged state.
+@derive(Copy, Eq)
+pub struct StateResult {
+    status: u8
+    gas: u64
+    value: U256
+}
+
+priv fn state_ok(gas: u64, value: U256) -> StateResult {
+    StateResult { status: VM_OK, gas: gas, value: value }
+}
+
+priv fn state_failed(status: u8) -> StateResult {
+    StateResult { status: status, gas: 0, value: word(0) }
+}
+
+/// SLOAD. Charges its full price, 2100 cold or 100 warm, and warms the slot.
+pub fn state_sload(mut s: State, address: U256, slot: U256, gas: u64) -> StateResult {
+    let key = state_slot_key(address, slot)
+    let x = state_get_slot(s, key)
+    let cost: u64 = if x.warm { STATE_WARM } else { STATE_COLD_SLOT }
+    if cost > gas { return state_failed(VM_OUT_OF_GAS) }
+    if !x.warm {
+        state_write_slot(mut s, key, StateSlot { warm: true, ..x })
+    }
+    state_ok(gas - cost, x.current)
+}
+
+/// SSTORE. Charges its full price and updates the refund counter. `gas` is the gas
+/// left before the opcode. Static frames fail before the gas sentry.
+pub fn state_sstore(
+    mut s: State,
+    address: U256,
+    slot: U256,
+    value: U256,
+    gas: u64,
+    read_only: bool,
+) -> StateResult {
+    if read_only { return state_failed(STATE_WRITE_PROTECTION) }
+    if gas <= STATE_SSTORE_SENTRY { return state_failed(VM_OUT_OF_GAS) }
+    let key = state_slot_key(address, slot)
+    let x = state_get_slot(s, key)
+    let cost = state_sstore_cost(x.original, x.current, value, !x.warm)
+    if cost.gas > gas { return state_failed(VM_OUT_OF_GAS) }
+    // `refund_sub` takes back a refund this slot granted earlier in the transaction,
+    // so neither check fails while the journal is consistent.
+    if cost.refund_add > std.u64.MAX - s.refund { return state_failed(VM_INTERNAL_ERROR) }
+    let refund = s.refund + cost.refund_add
+    if cost.refund_sub > refund { return state_failed(VM_INTERNAL_ERROR) }
+    s.refund = refund - cost.refund_sub
+    state_write_slot(mut s, key, StateSlot { current: value, warm: true, ..x })
+    state_ok(gas - cost.gas, word(0))
+}
+
+/// TLOAD. Charges 100 and never warms the slot.
+pub fn state_tload(s: State, address: U256, slot: U256, gas: u64) -> StateResult {
+    if gas < STATE_WARM { return state_failed(VM_OUT_OF_GAS) }
+    state_ok(gas - STATE_WARM, state_get_slot(s, state_slot_key(address, slot)).transient)
+}
+
+/// TSTORE. Charges 100, with no sentry and no refund.
+pub fn state_tstore(
+    mut s: State,
+    address: U256,
+    slot: U256,
+    value: U256,
+    gas: u64,
+    read_only: bool,
+) -> StateResult {
+    if read_only { return state_failed(STATE_WRITE_PROTECTION) }
+    if gas < STATE_WARM { return state_failed(VM_OUT_OF_GAS) }
+    let key = state_slot_key(address, slot)
+    let x = state_get_slot(s, key)
+    state_write_slot(mut s, key, StateSlot { transient: value, ..x })
+    state_ok(gas - STATE_WARM, word(0))
+}
+
+/// Charges an account access, 2600 cold or 100 warm, and warms the address.
+pub fn state_access_account(mut s: State, address: U256, gas: u64) -> StateResult {
+    let cost: u64 = if state_account_is_warm(s, address) { STATE_WARM } else { STATE_COLD_ACCOUNT }
+    if cost > gas { return state_failed(VM_OUT_OF_GAS) }
+    state_warm_account(mut s, address)
+    state_ok(gas - cost, word(0))
+}
+
+/// Warms an address without gas: sender, target, coinbase, precompiles, EIP-2930 list.
+pub fn state_warm_account(mut s: State, address: U256) {
+    let key = state_account_key(address)
+    let x = state_get_account(s, key)
+    state_write_account(mut s, key, StateAccountEntry { account: x.account, warm: true })
+}
+
+/// Warms a slot without gas, for an EIP-2930 list.
+pub fn state_warm_slot(mut s: State, address: U256, slot: U256) {
+    let key = state_slot_key(address, slot)
+    let x = state_get_slot(s, key)
+    state_write_slot(mut s, key, StateSlot { warm: true, ..x })
+}
+
+pub fn state_account_is_warm(s: State, address: U256) -> bool {
+    state_get_account(s, state_account_key(address)).warm
+}
+
+pub fn state_slot_is_warm(s: State, address: U256, slot: U256) -> bool {
+    state_get_slot(s, state_slot_key(address, slot)).warm
+}
+
+/// The current persistent value, without gas or warming.
+pub fn state_storage(s: State, address: U256, slot: U256) -> U256 {
+    state_get_slot(s, state_slot_key(address, slot)).current
+}
+
+/// The persistent value when the transaction began.
+pub fn state_original(s: State, address: U256, slot: U256) -> U256 {
+    state_get_slot(s, state_slot_key(address, slot)).original
+}
+
+/// The account, all zero when absent. No gas or warming.
+pub fn state_account(s: State, address: U256) -> StateAccount {
+    state_get_account(s, state_account_key(address)).account
+}
+
+/// Replaces an account and keeps its warmth. The caller checks for a static frame.
+pub fn state_set_account(mut s: State, address: U256, account: StateAccount) {
+    let key = state_account_key(address)
+    let x = state_get_account(s, key)
+    state_write_account(mut s, key, StateAccountEntry { account: state_canonical(account), warm: x.warm })
+}
+
+/// Moves `amount`. Returns false and changes nothing when the sender lacks it or the
+/// receiver's balance would wrap. The caller checks for a static frame.
+pub fn state_transfer(mut s: State, sender: U256, receiver: U256, amount: U256) -> bool {
+    let source = state_account(s, sender)
+    if word_lt(source.balance, amount) { return false }
+    if state_address(sender) == state_address(receiver) { return true }
+    let target = state_account(s, receiver)
+    let sum = word_add(target.balance, amount)
+    if word_lt(sum, amount) { return false }
+    state_set_account(mut s, sender, StateAccount { balance: word_sub(source.balance, amount), ..source })
+    state_set_account(mut s, receiver, StateAccount { balance: sum, ..target })
+    true
+}
+
+/// EXTCODEHASH: zero for an empty account (EIP-161), the empty hash for one without code.
+pub fn state_extcodehash(account: StateAccount) -> U256 {
+    let x = state_canonical(account)
+    if x == state_empty_account() { return word(0) }
+    if word_is_zero(x.code_hash) { return state_empty_code_hash() }
+    x.code_hash
+}
+
+/// The refund to pay when `gas_used` was spent before refunds (EIP-3529: at most a fifth).
+pub fn state_refund_due(s: State, gas_used: u64) -> u64 {
+    let cap = gas_used / 5
+    if s.refund < cap { s.refund } else { cap }
+}

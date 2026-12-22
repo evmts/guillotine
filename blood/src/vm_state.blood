@@ -1,0 +1,119 @@
+namespace guillotine
+
+pub const VM_STACK_MAX: u64 = 1024
+/// Largest end offset of a memory range, the same limit as the Zig EVM.
+pub const VM_MEMORY_MAX: u64 = 0xffffff
+
+/// One frame. `status` and the output range are final once `vm_run` returns it.
+pub struct VmState {
+    stack: Vec<U256>
+    depth: u64
+    memory: Vec<u8>
+    pc: u64
+    gas: u64
+    out_at: u64
+    out_len: u64
+    status: u8
+}
+
+pub fn vm_new(gas: u64) -> VmState {
+    VmState {
+        stack: Vec.filled(VM_STACK_MAX, word(0)),
+        depth: 0,
+        memory: [],
+        pc: 0,
+        gas: gas,
+        out_at: 0,
+        out_len: 0,
+        status: VM_OK,
+    }
+}
+
+/// Takes `cost` gas. Returns false and takes nothing when too little is left.
+pub fn vm_charge(mut vm: VmState, cost: u64) -> bool {
+    if cost > vm.gas { return false }
+    vm.gas -= cost
+    true
+}
+
+/// `vm_step` checks the stack bounds of an opcode before any push or pop.
+pub fn vm_push(mut vm: VmState, x: U256) {
+    vm.stack[vm.depth] = x
+    vm.depth += 1
+}
+
+pub fn vm_pop(mut vm: VmState) -> U256 {
+    vm.depth -= 1
+    vm.stack[vm.depth]
+}
+
+/// The word `n` places below the top; 0 is the top.
+pub fn vm_peek(vm: VmState, n: u64) -> U256 {
+    vm.stack[vm.depth - 1 - n]
+}
+
+pub fn vm_fits_u64(x: U256) -> bool {
+    (x.l1 | x.l2 | x.l3) == 0
+}
+
+/// End of the memory range `[at, at + size)`, or `.None` past `VM_MEMORY_MAX`.
+/// An empty range ends at 0 whatever `at` is, because it touches no memory.
+pub fn vm_range_end(at: U256, size: U256) -> Option<u64> {
+    if word_is_zero(size) { return .Some(0) }
+    if !vm_fits_u64(at) || !vm_fits_u64(size) { return .None }
+    if at.l0 > VM_MEMORY_MAX { return .None }
+    if size.l0 > VM_MEMORY_MAX - at.l0 { return .None }
+    .Some(at.l0 + size.l0)
+}
+
+/// Gas for copying `size` bytes: 3 per word. `size` is at most `VM_MEMORY_MAX`.
+pub fn vm_copy_gas(size: u64) -> u64 {
+    word_count(size) * 3
+}
+
+/// Gas for hashing `size` bytes: 6 per word. `size` is at most `VM_MEMORY_MAX`.
+pub fn vm_keccak_gas(size: u64) -> u64 {
+    word_count(size) * 6
+}
+
+/// Charges `extra` plus the cost of growing memory to `end`, then grows it with
+/// zeros. `end` is at most `VM_MEMORY_MAX`. Changes nothing when gas runs out.
+pub fn vm_touch(mut vm: VmState, end: u64, extra: u64) -> bool {
+    let words = word_count(end)
+    let held = vm.memory.len() >> 5
+    if words <= held { return vm_charge(mut vm, extra) }
+    let growth = memory_gas_cost(words) - memory_gas_cost(held)
+    if !vm_charge(mut vm, growth + extra) { return false }
+    vm.memory.resize_u8(words << 5, 0)
+    true
+}
+
+/// Copies `size` bytes of `src` from `from` into memory at `at`, writing zeros
+/// for bytes past the end of `src`. `vm_touch` has already covered the range.
+pub fn vm_copy_in(mut vm: VmState, src: [u8], at: u64, from: U256, size: u64) {
+    let have: u64 = 0
+    if vm_fits_u64(from) && from.l0 < src.len() {
+        have = src.len() - from.l0
+    }
+    if have > size {
+        have = size
+    }
+    if have > 0 {
+        vm.memory.copy_from_slice(at, src, from.l0, have)
+    }
+    for i in have..size {
+        vm.memory[at + i] = 0
+    }
+}
+
+/// The 32 bytes of `src` at `at` as a big-endian word, zero past the end.
+pub fn vm_load_padded(src: [u8], at: U256) -> U256 {
+    if !vm_fits_u64(at) || at.l0 >= src.len() { return word(0) }
+    let have = src.len() - at.l0
+    if have >= 32 { return read_word(src[at.l0..at.l0 + 32]) }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..have {
+        bytes[i] = src[at.l0 + i]
+    }
+    read_word(bytes)
+}

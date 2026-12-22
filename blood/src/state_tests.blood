@@ -1,0 +1,293 @@
+namespace guillotine
+
+// Gas and refund values are hand-computed from EIP-2200, EIP-2929 and EIP-3529.
+
+priv const TEST_STATE_GAS: u64 = 1000000
+
+priv fn test_state_seed() -> [u8; 16] {
+    [7u8; 16]
+}
+
+test "sstore sequences match the EIP-3529 table on a warm slot" {
+    // (original, number of writes, the writes, storage gas, final refund)
+    let cases: Vec<(u64, u64, u64, u64, u64, u64, u64)> = [
+        (0, 2, 0, 0, 0, 200, 0),
+        (0, 2, 0, 1, 0, 20100, 0),
+        (0, 2, 1, 0, 0, 20100, 19900),
+        (0, 2, 1, 2, 0, 20100, 0),
+        (0, 2, 1, 1, 0, 20100, 0),
+        (1, 2, 0, 0, 0, 3000, 4800),
+        (1, 2, 0, 1, 0, 3000, 2800),
+        (1, 2, 0, 2, 0, 3000, 0),
+        (1, 2, 2, 0, 0, 3000, 4800),
+        (1, 2, 2, 3, 0, 3000, 0),
+        (1, 2, 2, 1, 0, 3000, 2800),
+        (1, 2, 2, 2, 0, 3000, 0),
+        (1, 2, 1, 0, 0, 3000, 4800),
+        (1, 2, 1, 2, 0, 3000, 0),
+        (1, 2, 1, 1, 0, 200, 0),
+        (0, 3, 1, 0, 1, 40100, 19900),
+        (1, 3, 0, 1, 0, 5900, 7600),
+    ]
+    let a = word(0xaa)
+    let k = word(5)
+    for c in cases {
+        let s = state_new(test_state_seed())
+        assert state_load_slot(mut s, a, k, word(c.0)) == VM_OK
+        state_warm_slot(mut s, a, k)
+        let r = state_sstore(mut s, a, k, word(c.2), TEST_STATE_GAS, false)
+        assert r.status == VM_OK
+        r = state_sstore(mut s, a, k, word(c.3), r.gas, false)
+        assert r.status == VM_OK
+        if c.1 == 3 {
+            r = state_sstore(mut s, a, k, word(c.4), r.gas, false)
+            assert r.status == VM_OK
+        }
+        assert TEST_STATE_GAS - r.gas == c.5
+        assert s.refund == c.6
+        assert state_original(s, a, k) == word(c.0)
+    }
+}
+
+test "a cold slot costs 2100 once" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = test_max()
+    assert state_load_slot(mut s, a, k, word(9)) == VM_OK
+    let cold = state_sload(mut s, a, k, 2100)
+    assert cold.status == VM_OK
+    assert cold.gas == 0
+    assert cold.value == word(9)
+    let warm = state_sload(mut s, a, k, 100)
+    assert warm.status == VM_OK
+    assert warm.gas == 0
+    assert warm.value == word(9)
+    // Another slot and another address stay cold. A cold no-op write is 2100 + 100.
+    let noop = state_sstore(mut s, a, word(0), word(0), TEST_STATE_GAS, false)
+    assert TEST_STATE_GAS - noop.gas == 2200
+    let set = state_sstore(mut s, word(2), k, word(1), TEST_STATE_GAS, false)
+    assert TEST_STATE_GAS - set.gas == 22100
+}
+
+test "sload out of gas leaves the slot cold" {
+    let s = state_new(test_state_seed())
+    let r = state_sload(mut s, word(1), word(2), 2099)
+    assert r.status == VM_OUT_OF_GAS
+    assert r.gas == 0
+    assert !state_slot_is_warm(s, word(1), word(2))
+    assert s.slot_undo.len() == 0
+    state_warm_slot(mut s, word(1), word(2))
+    assert state_sload(mut s, word(1), word(2), 99).status == VM_OUT_OF_GAS
+}
+
+test "sstore sentry refuses 2300 gas and accepts 2301" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = word(2)
+    assert state_sstore(mut s, a, k, word(0), 2300, false).status == VM_OUT_OF_GAS
+    assert !state_slot_is_warm(s, a, k)
+    let r = state_sstore(mut s, a, k, word(0), 2301, false)
+    assert r.status == VM_OK
+    assert r.gas == 101
+}
+
+test "sstore out of gas past the sentry changes nothing" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = word(2)
+    assert state_sstore(mut s, a, k, word(1), 22099, false).status == VM_OUT_OF_GAS
+    assert state_storage(s, a, k) == word(0)
+    assert !state_slot_is_warm(s, a, k)
+    assert s.refund == 0
+    assert state_sstore(mut s, a, k, word(1), 22100, false).status == VM_OK
+    assert state_storage(s, a, k) == word(1)
+}
+
+test "a static frame reads but never writes" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = word(2)
+    let stored = state_sstore(mut s, a, k, word(3), TEST_STATE_GAS, true)
+    assert stored.status == STATE_WRITE_PROTECTION
+    assert stored.gas == 0
+    // Write protection wins over the gas sentry, even for a write that changes nothing.
+    assert state_sstore(mut s, a, k, word(0), 0, true).status == STATE_WRITE_PROTECTION
+    assert state_tstore(mut s, a, k, word(3), TEST_STATE_GAS, true).status == STATE_WRITE_PROTECTION
+    assert s.slot_undo.len() == 0
+    assert state_sload(mut s, a, k, TEST_STATE_GAS).value == word(0)
+    assert state_tload(s, a, k, TEST_STATE_GAS).value == word(0)
+}
+
+test "transient storage is separate, costs 100 and never warms" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = word(2)
+    assert state_tstore(mut s, a, k, word(3), 99, false).status == VM_OUT_OF_GAS
+    let r = state_tstore(mut s, a, k, word(3), 100, false)
+    assert r.status == VM_OK
+    assert r.gas == 0
+    assert state_tload(s, a, k, 99).status == VM_OUT_OF_GAS
+    let read = state_tload(s, a, k, 100)
+    assert read.status == VM_OK
+    assert read.gas == 0
+    assert read.value == word(3)
+    assert state_tload(s, word(9), k, 100).value == word(0)
+    assert state_storage(s, a, k) == word(0)
+    assert !state_slot_is_warm(s, a, k)
+    assert s.refund == 0
+    state_end_tx(mut s)
+    assert state_tload(s, a, k, 100).value == word(0)
+}
+
+test "nested reverts restore values, warmth, transient slots and the refund" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let k = word(2)
+    assert state_load_slot(mut s, a, k, word(5)) == VM_OK
+    let outer = state_snapshot(s)
+    assert state_sstore(mut s, a, k, word(0), TEST_STATE_GAS, false).status == VM_OK
+    assert s.refund == 4800
+    let inner = state_snapshot(s)
+    assert state_sstore(mut s, a, k, word(5), TEST_STATE_GAS, false).status == VM_OK
+    assert s.refund == 2800
+    assert state_tstore(mut s, a, k, word(8), TEST_STATE_GAS, false).status == VM_OK
+    assert state_sload(mut s, a, word(3), TEST_STATE_GAS).status == VM_OK
+    assert state_access_account(mut s, a, TEST_STATE_GAS).status == VM_OK
+    assert state_revert(mut s, inner) == VM_OK
+    assert state_storage(s, a, k) == word(0)
+    assert s.refund == 4800
+    assert state_tload(s, a, k, 100).value == word(0)
+    assert state_slot_is_warm(s, a, k)
+    assert !state_slot_is_warm(s, a, word(3))
+    assert !state_account_is_warm(s, a)
+    assert state_revert(mut s, outer) == VM_OK
+    assert state_storage(s, a, k) == word(5)
+    assert state_original(s, a, k) == word(5)
+    assert !state_slot_is_warm(s, a, k)
+    assert s.refund == 0
+}
+
+test "a kept child still unwinds with its parent" {
+    let s = state_new(test_state_seed())
+    let parent = state_snapshot(s)
+    let child = state_snapshot(s)
+    assert state_sstore(mut s, word(1), word(2), word(3), TEST_STATE_GAS, false).status == VM_OK
+    assert child.slots == 0
+    assert state_revert(mut s, parent) == VM_OK
+    assert state_storage(s, word(1), word(2)) == word(0)
+    assert s.slots.len() == 0
+}
+
+test "revert refuses a snapshot it cannot honor" {
+    let s = state_new(test_state_seed())
+    let start = state_snapshot(s)
+    state_warm_slot(mut s, word(1), word(2))
+    let late = state_snapshot(s)
+    assert state_revert(mut s, start) == VM_OK
+    assert state_revert(mut s, late) == VM_INTERNAL_ERROR
+    state_end_tx(mut s)
+    assert state_revert(mut s, start) == VM_INTERNAL_ERROR
+}
+
+test "ending a transaction rebases originals and drops empty entries" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    assert state_sstore(mut s, a, word(1), word(7), TEST_STATE_GAS, false).status == VM_OK
+    assert state_sload(mut s, a, word(2), TEST_STATE_GAS).status == VM_OK
+    state_warm_account(mut s, a)
+    state_end_tx(mut s)
+    assert s.slots.len() == 1
+    assert s.accounts.len() == 0
+    assert s.refund == 0
+    assert state_original(s, a, word(1)) == word(7)
+    assert !state_slot_is_warm(s, a, word(1))
+    // Cold reset with a clear: 2100 + 2900, refund 4800.
+    let r = state_sstore(mut s, a, word(1), word(0), TEST_STATE_GAS, false)
+    assert TEST_STATE_GAS - r.gas == 5000
+    assert s.refund == 4800
+    state_end_tx(mut s)
+    assert s.slots.len() == 0
+}
+
+test "loading is refused while a transaction has changes" {
+    let s = state_new(test_state_seed())
+    state_warm_account(mut s, word(1))
+    assert state_load_slot(mut s, word(1), word(2), word(3)) == VM_INTERNAL_ERROR
+    assert state_load_account(mut s, word(1), state_empty_account()) == VM_INTERNAL_ERROR
+    assert state_storage(s, word(1), word(2)) == word(0)
+    state_end_tx(mut s)
+    assert state_load_slot(mut s, word(1), word(2), word(3)) == VM_OK
+}
+
+test "addresses use only their low 160 bits and slots use all 256" {
+    let s = state_new(test_state_seed())
+    let clean = test_limbs(1, 2, 3, 0)
+    let dirty = test_limbs(1, 2, 0xffffffff00000003, TEST_ONES)
+    assert state_address(dirty) == clean
+    assert state_address(test_max()) == test_limbs(TEST_ONES, TEST_ONES, 0xffffffff, 0)
+    assert state_sstore(mut s, dirty, word(0), word(4), TEST_STATE_GAS, false).status == VM_OK
+    assert state_storage(s, clean, word(0)) == word(4)
+    assert state_storage(s, clean, test_limbs(0, 0, 0, 1)) == word(0)
+    assert state_storage(s, clean, test_limbs(0, 0, 1, 0)) == word(0)
+    assert state_storage(s, clean, test_limbs(0, 1, 0, 0)) == word(0)
+    assert state_storage(s, test_limbs(1, 2, 0x80000003, 0), word(0)) == word(0)
+}
+
+test "account access is 2600 cold and 100 warm" {
+    let s = state_new(test_state_seed())
+    assert state_access_account(mut s, word(1), 2599).status == VM_OUT_OF_GAS
+    assert !state_account_is_warm(s, word(1))
+    let cold = state_access_account(mut s, word(1), 2600)
+    assert cold.status == VM_OK
+    assert cold.gas == 0
+    let warm = state_access_account(mut s, word(1), 100)
+    assert warm.status == VM_OK
+    assert warm.gas == 0
+    assert state_access_account(mut s, word(1), 99).status == VM_OUT_OF_GAS
+}
+
+test "transfers conserve value or change nothing" {
+    let s = state_new(test_state_seed())
+    let a = word(1)
+    let b = word(2)
+    let rich = StateAccount { balance: word(10), nonce: 3, code_hash: word(0) }
+    assert state_load_account(mut s, a, rich) == VM_OK
+    let start = state_snapshot(s)
+    assert state_transfer(mut s, a, b, word(4))
+    assert state_account(s, a).balance == word(6)
+    assert state_account(s, a).nonce == 3
+    assert state_account(s, b).balance == word(4)
+    assert !state_transfer(mut s, a, b, word(7))
+    assert state_transfer(mut s, a, a, word(6))
+    assert !state_transfer(mut s, a, a, word(7))
+    assert state_account(s, a).balance == word(6)
+    // A credit that would wrap is refused before the debit.
+    state_set_account(mut s, b, StateAccount { balance: test_max(), nonce: 0, code_hash: word(0) })
+    assert !state_transfer(mut s, a, b, word(1))
+    assert state_account(s, a).balance == word(6)
+    assert state_revert(mut s, start) == VM_OK
+    assert state_account(s, a) == rich
+    assert state_account(s, b) == state_empty_account()
+}
+
+test "code hashes of empty, plain and contract accounts" {
+    let empty_hash = state_empty_code_hash()
+    assert state_extcodehash(state_empty_account()) == word(0)
+    let plain = StateAccount { balance: word(1), nonce: 0, code_hash: word(0) }
+    assert state_extcodehash(plain) == empty_hash
+    let contract = StateAccount { balance: word(0), nonce: 0, code_hash: word(77) }
+    assert state_extcodehash(contract) == word(77)
+    // The empty hash is stored as zero, so an account without code has one form.
+    let s = state_new(test_state_seed())
+    state_set_account(mut s, word(1), StateAccount { balance: word(0), nonce: 0, code_hash: empty_hash })
+    assert state_account(s, word(1)) == state_empty_account()
+    assert s.accounts.len() == 0
+}
+
+test "the refund due is capped at a fifth of the gas used" {
+    let s = state_new(test_state_seed())
+    s.refund = 4800
+    assert state_refund_due(s, 24000) == 4800
+    assert state_refund_due(s, 23999) == 4799
+    assert state_refund_due(s, 4) == 0
+}

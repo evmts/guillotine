@@ -1,0 +1,52 @@
+namespace guillotine
+
+/// Runs one frame with storage, account, block and transaction context. Everything
+/// outside the context opcodes behaves as in `vm_run_state`.
+///
+/// The caller has already moved `ctx.call_value`, and has warmed the origin, the
+/// recipient, the coinbase, the precompiles and any access list. `code` runs whether or
+/// not `code_store` holds it, so init code works; EXTCODE* sees only `code_store`.
+///
+/// Logs are appended to `logs`. REVERT and every exceptional halt restore `state` and
+/// drop the logs of this frame, keeping any that were there on entry. A successful frame
+/// stays open in the journal, so the caller ends the transaction with `state_end_tx`.
+pub fn vm_run_ctx(
+    mut state: State,
+    ctx: FrameContext,
+    blk: BlockContext,
+    code_store: CodeStore,
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    mut logs: Vec<LogRecord>,
+) -> VmState {
+    let start = state_snapshot(state)
+    let kept = logs.len()
+    let vm = vm_new(gas_limit)
+    let dests = vm_jumpdests(code)
+    let status = VM_RUNNING
+    while status == VM_RUNNING {
+        // Past the end of the code the opcode is STOP.
+        let op: u8 = if vm.pc < code.len() { code[vm.pc] } else { 0x00 }
+        if ctx_is_op(op) {
+            status = ctx_step(mut vm, mut state, ctx, blk, code_store, mut logs, op)
+        } else if host_is_storage_op(op) {
+            status = host_step_storage(mut vm, mut state, ctx.address, ctx.read_only, op)
+        } else {
+            status = vm_step(mut vm, code, input, dests)
+        }
+    }
+    if status != VM_OK {
+        logs.truncate(kept)
+        if state_revert(mut state, start) != VM_OK {
+            status = VM_INTERNAL_ERROR
+        }
+    }
+    if status > VM_REVERT {
+        vm.gas = 0
+        vm.out_at = 0
+        vm.out_len = 0
+    }
+    vm.status = status
+    vm
+}

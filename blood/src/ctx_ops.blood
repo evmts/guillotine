@@ -1,0 +1,174 @@
+namespace guillotine
+
+/// Gas of LOG0, and of each topic on top of it.
+pub const CTX_LOG_GAS: u64 = 375
+
+/// The 25 opcodes that `ctx_step` runs: 0x30..0x34, 0x3a..0x3c, 0x3f, 0x40..0x4a and
+/// 0xa0..0xa4.
+pub fn ctx_is_op(op: u8) -> bool {
+    if op >= 0x30 && op <= 0x34 { return true }
+    if op >= 0x3a && op <= 0x3c { return true }
+    if op >= 0x3f && op <= 0x4a { return true }
+    op >= 0xa0 && op <= 0xa4
+}
+
+/// BALANCE, EXTCODESIZE, EXTCODECOPY and EXTCODEHASH.
+pub fn ctx_is_account_op(op: u8) -> bool {
+    op == 0x31 || op == 0x3b || op == 0x3c || op == 0x3f
+}
+
+/// Words a context opcode takes from the stack.
+pub fn ctx_pops(op: u8) -> u64 {
+    if op >= 0xa0 { return op.to_u64() - 0x9e }
+    if op == 0x3c { return 4 }
+    if ctx_is_account_op(op) || op == 0x40 || op == 0x49 { return 1 }
+    0
+}
+
+/// Words a context opcode puts on the stack.
+pub fn ctx_pushes(op: u8) -> u64 {
+    if op >= 0xa0 || op == 0x3c { 0 } else { 1 }
+}
+
+/// Gas charged before the opcode runs. The account opcodes have none here, because
+/// `state_access_account` charges the whole access.
+pub fn ctx_static_gas(op: u8) -> u64 {
+    if op >= 0xa0 { return (op.to_u64() - 0x9f) * CTX_LOG_GAS }
+    if ctx_is_account_op(op) { return 0 }
+    if op == 0x40 { return 20 }
+    if op == 0x47 { return 5 }
+    if op == 0x49 { return 3 }
+    2
+}
+
+/// Gas for `size` bytes of log data: 8 per byte. A size past `VM_MEMORY_MAX` costs
+/// `u64.MAX`, but the memory range check refuses such a log first.
+pub fn ctx_log_data_gas(size: u64) -> u64 {
+    if size > VM_MEMORY_MAX { return std.u64.MAX }
+    size * 8
+}
+
+/// Position in the newest-first hash list of the block `delta` before the current one.
+/// It is `CTX_BLOCK_WINDOW`, which is never a position, unless `delta` is in 1..=256.
+pub fn ctx_block_distance(delta: u64) -> u64 {
+    if delta == 0 || delta > CTX_BLOCK_WINDOW { return CTX_BLOCK_WINDOW }
+    delta - 1
+}
+
+/// Runs one context opcode; `ctx_is_op(op)` holds. The order matches `vm_step`: stack
+/// bounds, static gas, then the opcode with its dynamic gas.
+pub fn ctx_step(
+    mut vm: VmState,
+    mut state: State,
+    frame: FrameContext,
+    blk: BlockContext,
+    codes: CodeStore,
+    mut logs: Vec<LogRecord>,
+    op: u8,
+) -> u8 {
+    let pops = ctx_pops(op)
+    if vm.depth < pops { return VM_STACK_UNDERFLOW }
+    if vm.depth - pops + ctx_pushes(op) > VM_STACK_MAX { return VM_STACK_OVERFLOW }
+    if !vm_charge(mut vm, ctx_static_gas(op)) { return VM_OUT_OF_GAS }
+    vm.pc += 1
+    if op >= 0xa0 { return ctx_op_log(mut vm, frame, mut logs, op) }
+    if ctx_is_account_op(op) { return ctx_op_account(mut vm, mut state, codes, op) }
+    let value = word(0)
+    if op == 0x40 {
+        let number = vm_pop(mut vm)
+        value = ctx_block_hash(blk, number)
+    } else if op == 0x49 {
+        let index = vm_pop(mut vm)
+        value = ctx_blob_hash(frame, index)
+    } else if op == 0x47 {
+        value = state_account(state, frame.address).balance
+    } else {
+        value = ctx_value(frame, blk, op)
+    }
+    vm_push(mut vm, value)
+    VM_RUNNING
+}
+
+/// The word pushed by an opcode that only reads the frame or block context.
+priv fn ctx_value(frame: FrameContext, blk: BlockContext, op: u8) -> U256 {
+    match op {
+        0x30 => state_address(frame.address),
+        0x32 => state_address(frame.origin),
+        0x33 => state_address(frame.caller),
+        0x34 => frame.call_value,
+        0x3a => frame.gas_price,
+        0x41 => state_address(blk.coinbase),
+        0x42 => word(blk.timestamp),
+        0x43 => word(blk.number),
+        0x44 => blk.prev_randao,
+        0x45 => word(blk.gas_limit),
+        0x46 => word(blk.chain_id),
+        0x48 => blk.base_fee,
+        // 0x4a, the last opcode `ctx_step` sends here.
+        _ => blk.blob_base_fee,
+    }
+}
+
+/// BLOCKHASH: zero for the current block, later blocks, blocks more than 256 back, and
+/// blocks whose hash the host did not supply.
+pub fn ctx_block_hash(blk: BlockContext, number: U256) -> U256 {
+    if !vm_fits_u64(number) || number.l0 >= blk.number { return word(0) }
+    let at = ctx_block_distance(blk.number - number.l0)
+    if at >= CTX_BLOCK_WINDOW || at >= blk.block_hashes.len() { return word(0) }
+    blk.block_hashes[at]
+}
+
+/// BLOBHASH: zero at or past the number of blob hashes.
+pub fn ctx_blob_hash(frame: FrameContext, index: U256) -> U256 {
+    if !vm_fits_u64(index) || index.l0 >= frame.blob_hashes.len() { return word(0) }
+    frame.blob_hashes[index.l0]
+}
+
+/// BALANCE, EXTCODESIZE, EXTCODECOPY and EXTCODEHASH. Pays for and warms the account
+/// before reading it.
+priv fn ctx_op_account(mut vm: VmState, mut state: State, codes: CodeStore, op: u8) -> u8 {
+    let address = vm_pop(mut vm)
+    let gas = vm.gas
+    let access = state_access_account(mut state, address, gas)
+    vm.gas = access.gas
+    if access.status != VM_OK { return access.status }
+    let at = ctx_code_at(codes, address)
+    if op == 0x3c { return vm_op_copy(mut vm, codes.codes[at]) }
+    let value = word(0)
+    if op == 0x31 {
+        value = state_account(state, address).balance
+    } else if op == 0x3b {
+        value = word(codes.codes[at].len())
+    } else {
+        value = state_extcodehash(state_account(state, address))
+    }
+    vm_push(mut vm, value)
+    VM_RUNNING
+}
+
+/// LOG0..LOG4: pops offset, size and the topics. A static frame pays for the log before
+/// it is refused, as in the execution specs.
+priv fn ctx_op_log(mut vm: VmState, frame: FrameContext, mut logs: Vec<LogRecord>, op: u8) -> u8 {
+    let at = vm_pop(mut vm)
+    let size = vm_pop(mut vm)
+    let count = op - 0xa0
+    let topics: [U256; 4] = [word(0), word(0), word(0), word(0)]
+    for i in 0..count.to_u64() {
+        topics[i] = vm_pop(mut vm)
+    }
+    let .Some(end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    if !vm_touch(mut vm, end, ctx_log_data_gas(size.l0)) { return VM_OUT_OF_GAS }
+    if frame.read_only { return STATE_WRITE_PROTECTION }
+    // An empty range ends at 0 and ignores its offset.
+    let start: u64 = 0
+    if end > 0 {
+        start = at.l0
+    }
+    logs.push(LogRecord {
+        address: state_address(frame.address),
+        topic_count: count,
+        topics: topics,
+        data: vm.memory[start..end].to_vec(),
+    })
+    VM_RUNNING
+}

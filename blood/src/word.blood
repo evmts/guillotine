@@ -1,0 +1,171 @@
+namespace guillotine
+
+/// A 256-bit EVM word as four 64-bit limbs, least significant first.
+@derive(Copy, Eq)
+pub struct U256 {
+    l0: u64
+    l1: u64
+    l2: u64
+    l3: u64
+}
+
+/// A 512-bit product.
+@derive(Copy)
+pub struct WordWide {
+    lo: U256
+    hi: U256
+}
+
+/// Four accumulated limbs and the limb carried out of them.
+@derive(Copy)
+priv struct WordRow {
+    low: U256
+    carry: u64
+}
+
+/// Zero-extends `x`.
+pub fn word(x: u64) -> U256 {
+    U256 { l0: x, l1: 0, l2: 0, l3: 0 }
+}
+
+/// Reads a big-endian word. `bytes` must hold exactly 32 bytes.
+pub fn read_word(bytes: [u8]) -> U256 {
+    U256 {
+        l0: std.bytes.load_u64_be(bytes, 24),
+        l1: std.bytes.load_u64_be(bytes, 16),
+        l2: std.bytes.load_u64_be(bytes, 8),
+        l3: std.bytes.load_u64_be(bytes, 0),
+    }
+}
+
+/// Writes `x` big endian. `out` must hold exactly 32 bytes.
+pub fn write_word(x: U256, mut out: [u8]) {
+    std.bytes.store_u64_be_slice(mut out, 0, x.l3)
+    std.bytes.store_u64_be_slice(mut out, 8, x.l2)
+    std.bytes.store_u64_be_slice(mut out, 16, x.l1)
+    std.bytes.store_u64_be_slice(mut out, 24, x.l0)
+}
+
+pub fn word_from_bool(x: bool) -> U256 {
+    if x { word(1) } else { word(0) }
+}
+
+pub fn word_is_zero(x: U256) -> bool {
+    (x.l0 | x.l1 | x.l2 | x.l3) == 0
+}
+
+/// `a + b` modulo 2^256.
+pub fn word_add(a: U256, b: U256) -> U256 {
+    let r0 = a.l0.carrying_add(b.l0, false)
+    let r1 = a.l1.carrying_add(b.l1, r0.1)
+    let r2 = a.l2.carrying_add(b.l2, r1.1)
+    let r3 = a.l3.carrying_add(b.l3, r2.1)
+    U256 { l0: r0.0, l1: r1.0, l2: r2.0, l3: r3.0 }
+}
+
+/// `a - b` modulo 2^256.
+pub fn word_sub(a: U256, b: U256) -> U256 {
+    let r0 = a.l0.borrowing_sub(b.l0, false)
+    let r1 = a.l1.borrowing_sub(b.l1, r0.1)
+    let r2 = a.l2.borrowing_sub(b.l2, r1.1)
+    let r3 = a.l3.borrowing_sub(b.l3, r2.1)
+    U256 { l0: r0.0, l1: r1.0, l2: r2.0, l3: r3.0 }
+}
+
+/// Two's-complement negation.
+pub fn word_negate(x: U256) -> U256 {
+    word_sub(word(0), x)
+}
+
+/// Unsigned `a < b`: the borrow out of `a - b`.
+pub fn word_lt(a: U256, b: U256) -> bool {
+    let r0 = a.l0.borrowing_sub(b.l0, false)
+    let r1 = a.l1.borrowing_sub(b.l1, r0.1)
+    let r2 = a.l2.borrowing_sub(b.l2, r1.1)
+    let r3 = a.l3.borrowing_sub(b.l3, r2.1)
+    r3.1
+}
+
+pub fn word_is_negative(x: U256) -> bool {
+    x.l3 >> 63 == 1
+}
+
+/// Signed `a < b`: flipping both sign bits maps signed order onto unsigned order.
+pub fn word_slt(a: U256, b: U256) -> bool {
+    let sign: u64 = 0x8000000000000000
+    word_lt(U256 { l3: a.l3 ^ sign, ..a }, U256 { l3: b.l3 ^ sign, ..b })
+}
+
+pub fn word_and(a: U256, b: U256) -> U256 {
+    U256 { l0: a.l0 & b.l0, l1: a.l1 & b.l1, l2: a.l2 & b.l2, l3: a.l3 & b.l3 }
+}
+
+pub fn word_or(a: U256, b: U256) -> U256 {
+    U256 { l0: a.l0 | b.l0, l1: a.l1 | b.l1, l2: a.l2 | b.l2, l3: a.l3 | b.l3 }
+}
+
+pub fn word_xor(a: U256, b: U256) -> U256 {
+    U256 { l0: a.l0 ^ b.l0, l1: a.l1 ^ b.l1, l2: a.l2 ^ b.l2, l3: a.l3 ^ b.l3 }
+}
+
+pub fn word_not(x: U256) -> U256 {
+    U256 { l0: ~x.l0, l1: ~x.l1, l2: ~x.l2, l3: ~x.l3 }
+}
+
+/// Leading zero bits, 256 for zero.
+pub fn word_leading_zeros(x: U256) -> u64 {
+    if x.l3 != 0 { return x.l3.leading_zeros() }
+    if x.l2 != 0 { return 64 + x.l2.leading_zeros() }
+    if x.l1 != 0 { return 128 + x.l1.leading_zeros() }
+    if x.l0 != 0 { return 192 + x.l0.leading_zeros() }
+    256
+}
+
+/// `a * b + c + d` as (low, high). The sum is at most 2^128 - 1, so the high limb never wraps.
+priv fn word_mac(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let x = a.wrapping_mul(b).carrying_add(c, false)
+    let y = x.0.carrying_add(d, false)
+    let h = a.mul_hi(b).carrying_add(0, x.1)
+    let high = h.0.carrying_add(0, y.1)
+    (y.0, high.0)
+}
+
+/// `a * b` modulo 2^256.
+@overflow(wrap)
+pub fn word_mul(a: U256, b: U256) -> U256 {
+    let p0 = word_mac(a.l0, b.l0, 0, 0)
+    let p1 = word_mac(a.l0, b.l1, 0, p0.1)
+    let p2 = word_mac(a.l0, b.l2, 0, p1.1)
+    let q1 = word_mac(a.l1, b.l0, p1.0, 0)
+    let q2 = word_mac(a.l1, b.l1, p2.0, q1.1)
+    let r2 = word_mac(a.l2, b.l0, q2.0, 0)
+    let carries = p2.1 + q2.1 + r2.1
+    let top = a.l0 * b.l3 + a.l1 * b.l2 + a.l2 * b.l1 + a.l3 * b.l0
+    U256 { l0: p0.0, l1: q1.0, l2: r2.0, l3: top + carries }
+}
+
+/// `a * m + acc`.
+priv fn word_mul_row(a: U256, m: u64, acc: U256) -> WordRow {
+    let r0 = word_mac(a.l0, m, acc.l0, 0)
+    let r1 = word_mac(a.l1, m, acc.l1, r0.1)
+    let r2 = word_mac(a.l2, m, acc.l2, r1.1)
+    let r3 = word_mac(a.l3, m, acc.l3, r2.1)
+    WordRow { low: U256 { l0: r0.0, l1: r1.0, l2: r2.0, l3: r3.0 }, carry: r3.1 }
+}
+
+/// A row with its finished low limb dropped, ready to accumulate the next row.
+priv fn word_row_next(r: WordRow) -> U256 {
+    U256 { l0: r.low.l1, l1: r.low.l2, l2: r.low.l3, l3: r.carry }
+}
+
+/// The exact 512-bit product.
+pub fn word_mul_wide(a: U256, b: U256) -> WordWide {
+    let r0 = word_mul_row(a, b.l0, word(0))
+    let r1 = word_mul_row(a, b.l1, word_row_next(r0))
+    let r2 = word_mul_row(a, b.l2, word_row_next(r1))
+    let r3 = word_mul_row(a, b.l3, word_row_next(r2))
+    WordWide {
+        lo: U256 { l0: r0.low.l0, l1: r1.low.l0, l2: r2.low.l0, l3: r3.low.l0 },
+        hi: word_row_next(r3),
+    }
+}

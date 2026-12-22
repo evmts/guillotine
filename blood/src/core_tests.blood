@@ -1,0 +1,47 @@
+namespace guillotine
+
+test "memory gas is linear plus quadratic" {
+    assert memory_gas_cost(0) == 0
+    assert memory_gas_cost(1) == 3
+    assert memory_gas_cost(22) == 66
+    assert memory_gas_cost(23) == 70
+    assert memory_gas_cost(32) == 98
+    assert memory_gas_cost(524288) == 538443776
+}
+
+test "memory gas is exact past a 64-bit square, then saturates" {
+    assert memory_gas_cost(4294967296) == 36028809903865856
+    assert memory_gas_cost(std.u64.MAX) == std.u64.MAX
+    let last: u64 = 0
+    for bit in 0..64u64 {
+        let cost = memory_gas_cost(1u64 << bit)
+        assert cost >= last
+        last = cost
+    }
+    assert last == std.u64.MAX
+}
+
+test "word count rounds up without overflow" {
+    assert word_count(0) == 0
+    assert word_count(1) == 1
+    assert word_count(31) == 1
+    assert word_count(32) == 1
+    assert word_count(33) == 2
+    assert word_count(std.u64.MAX) == 576460752303423488
+}
+
+test "exp byte length" {
+    assert exp_bytes(word(0)) == 0
+    assert exp_bytes(word(1)) == 1
+    assert exp_bytes(word(255)) == 1
+    assert exp_bytes(word(256)) == 2
+    assert exp_bytes(U256 { l0: 0, l1: 1, l2: 0, l3: 0 }) == 9
+    assert exp_bytes(U256 { l0: 0, l1: 0, l2: 0, l3: 1u64 << 63 }) == 32
+}
+
+test "scalar exports run the production cores" {
+    for x in 0..1025u64 {
+        assert blood_memory_gas_cost(x) == memory_gas_cost(x)
+        assert blood_word_count(x) == word_count(x)
+    }
+}

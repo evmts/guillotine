@@ -1,0 +1,579 @@
+namespace guillotine
+
+// Calls `ctx_abi_execute`, the body of the exported context entry point, with the bytes a
+// C caller would pass. The one-line export itself needs a test through the built library.
+// Offsets and gas are written out by hand from CONTEXT.md and the Osaka schedule.
+
+priv const TEST_CTX_GAS: u64 = 100000
+
+priv fn test_ctx_abi_push_word(mut to: Vec<u8>, x: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(x, mut bytes)
+    for i in 0..32u64 {
+        to.push(bytes[i])
+    }
+}
+
+priv fn test_ctx_abi_push_uint(mut to: Vec<u8>, x: u64, width: u64) {
+    for i in 0..width {
+        to.push(((x >> ((width - 1 - i) * 8)) & 255).to_u8())
+    }
+}
+
+priv fn test_ctx_abi_push_bytes(mut to: Vec<u8>, from: [u8]) {
+    for i in 0..from.len() {
+        to.push(from[i])
+    }
+}
+
+/// Overwrites the word at `at`.
+priv fn test_ctx_abi_put_word(mut to: Vec<u8>, at: u64, x: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(x, mut bytes)
+    for i in 0..32u64 {
+        to[at + i] = bytes[i]
+    }
+}
+
+priv fn test_ctx_abi_self() -> U256 { test_limbs(0xa1, 0x11, 0xffffffff, 0) }
+
+priv fn test_ctx_abi_caller() -> U256 { test_limbs(0xa2, 0x12, 0x80000000, 0) }
+
+priv fn test_ctx_abi_origin() -> U256 { test_limbs(0xa3, 0x13, 0x33, 0) }
+
+priv fn test_ctx_abi_coinbase() -> U256 { test_limbs(0xa4, 0x14, 0x44, 0) }
+
+/// 337 bytes: everything before the block hash count. Each field has its own value.
+priv fn test_ctx_abi_head() -> Vec<u8> {
+    let cfg: Vec<u8> = []
+    for i in 0..16u64 {
+        cfg.push(7)
+    }
+    cfg.push(0)
+    test_ctx_abi_push_word(mut cfg, test_ctx_abi_self())
+    test_ctx_abi_push_word(mut cfg, test_ctx_abi_caller())
+    test_ctx_abi_push_word(mut cfg, test_ctx_abi_origin())
+    test_ctx_abi_push_word(mut cfg, test_limbs(1, 2, 3, 4))
+    test_ctx_abi_push_word(mut cfg, test_limbs(5, 6, 7, 8))
+    test_ctx_abi_push_uint(mut cfg, 1000, 8)
+    test_ctx_abi_push_uint(mut cfg, 0x1122334455667788, 8)
+    test_ctx_abi_push_uint(mut cfg, 30000000, 8)
+    test_ctx_abi_push_uint(mut cfg, 0xffffffffffffffff, 8)
+    test_ctx_abi_push_word(mut cfg, test_ctx_abi_coinbase())
+    test_ctx_abi_push_word(mut cfg, test_limbs(9, 10, 11, 12))
+    test_ctx_abi_push_word(mut cfg, test_limbs(13, 14, 15, 16))
+    test_ctx_abi_push_word(mut cfg, test_limbs(17, 18, 19, 20))
+    cfg
+}
+
+/// Two block hashes and two blob hashes: 469 bytes.
+priv fn test_ctx_abi_cfg() -> Vec<u8> {
+    let cfg = test_ctx_abi_head()
+    test_ctx_abi_push_uint(mut cfg, 2, 2)
+    test_ctx_abi_push_word(mut cfg, test_limbs(21, 22, 23, 24))
+    test_ctx_abi_push_word(mut cfg, test_limbs(25, 26, 27, 28))
+    test_ctx_abi_push_uint(mut cfg, 2, 2)
+    test_ctx_abi_push_word(mut cfg, test_limbs(29, 30, 31, 32))
+    test_ctx_abi_push_word(mut cfg, test_limbs(33, 34, 35, 36))
+    cfg
+}
+
+priv fn test_ctx_abi_push_account(mut to: Vec<u8>, address: U256, balance: U256, nonce: u64, code: [u8]) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(address, mut bytes)
+    for i in 12..32u64 {
+        to.push(bytes[i])
+    }
+    test_ctx_abi_push_word(mut to, balance)
+    test_ctx_abi_push_uint(mut to, nonce, 8)
+    test_ctx_abi_push_uint(mut to, code.len(), 4)
+    test_ctx_abi_push_bytes(mut to, code)
+}
+
+priv struct TestCtxAbiRun {
+    status: u8
+    slots: [u8; 64]
+    logs: [u8; 192]
+    out: [u8; 64]
+    meta: [u64; 5]
+}
+
+/// Slot 5 holds 9 on entry, calldata is 0x1122, and unwritten output bytes stay 7.
+priv fn test_ctx_abi_run(code: [u8], gas: u64, cfg: [u8], accounts: [u8]) -> TestCtxAbiRun {
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let logs: [u8; 192] = [7; 192]
+    let out: [u8; 64] = [7; 64]
+    let meta: [u64; 5] = [9; 5]
+    let input: Vec<u8> = b"\x11\x22"
+    let status = ctx_abi_execute(code, input, gas, cfg, accounts, mut slots, mut logs, mut out, mut meta)
+    TestCtxAbiRun { status: status, slots: slots, logs: logs, out: out, meta: meta }
+}
+
+/// PUSH32 `x`, then `op`: 3 gas plus the opcode.
+priv fn test_ctx_abi_query(x: U256, op: u8) -> Vec<u8> {
+    let code: Vec<u8> = [0x7f]
+    test_ctx_abi_push_word(mut code, x)
+    code.push(op)
+    code
+}
+
+/// Appends MSTORE(0, top); RETURN(0, 32): 13 gas from empty memory.
+priv fn test_ctx_abi_return_top(mut code: Vec<u8>) {
+    test_ctx_abi_push_bytes(mut code, b"\x5f\x52\x60\x20\x5f\xf3")
+}
+
+priv fn test_ctx_abi_top(run: TestCtxAbiRun) -> U256 {
+    read_word(run.out[0..32])
+}
+
+priv fn test_ctx_abi_meta_is_zero(meta: [u64]) -> bool {
+    for i in 0..meta.len() {
+        if meta[i] != 0 { return false }
+    }
+    true
+}
+
+/// A run refused with 8: zero `meta` and every other buffer as the caller left it.
+priv fn test_ctx_abi_refused(run: TestCtxAbiRun) -> bool {
+    if run.status != VM_INTERNAL_ERROR || !test_ctx_abi_meta_is_zero(run.meta) { return false }
+    if test_abi_key(run.slots, 0) != word(5) || test_abi_value(run.slots, 0) != word(9) { return false }
+    for i in 0..192u64 {
+        if run.logs[i] != 7 { return false }
+    }
+    for i in 0..64u64 {
+        if run.out[i] != 7 { return false }
+    }
+    true
+}
+
+test "vm context export maps every scalar config field to its opcode" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    assert cfg.len() == 469
+    let fields: Vec<(u8, U256)> = [
+        (0x30, test_ctx_abi_self()),
+        (0x32, test_ctx_abi_origin()),
+        (0x33, test_ctx_abi_caller()),
+        (0x34, test_limbs(1, 2, 3, 4)),
+        (0x3a, test_limbs(5, 6, 7, 8)),
+        (0x41, test_ctx_abi_coinbase()),
+        (0x42, word(0x1122334455667788)),
+        (0x43, word(1000)),
+        (0x44, test_limbs(13, 14, 15, 16)),
+        (0x45, word(30000000)),
+        (0x46, word(0xffffffffffffffff)),
+        (0x48, test_limbs(9, 10, 11, 12)),
+        (0x4a, test_limbs(17, 18, 19, 20)),
+    ]
+    for field in fields {
+        let code: Vec<u8> = [field.0]
+        test_ctx_abi_return_top(mut code)
+        // 2 for the opcode and 13 to return it.
+        let run = test_ctx_abi_run(code, 15, cfg, none)
+        assert run.status == VM_OK
+        assert test_ctx_abi_top(run) == field.1
+        assert run.out[32] == 7
+        assert run.meta[0] == 32
+        assert run.meta[1] == 0
+        assert run.meta[2] == 0
+        assert run.meta[3] == 0
+        assert run.meta[4] == 0
+    }
+}
+
+test "vm context export reads block hashes newest first and blob hashes in order" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let cases: Vec<(u8, u64, U256)> = [
+        (0x40, 999, test_limbs(21, 22, 23, 24)),
+        (0x40, 998, test_limbs(25, 26, 27, 28)),
+        (0x40, 1000, word(0)),
+        (0x49, 0, test_limbs(29, 30, 31, 32)),
+        (0x49, 1, test_limbs(33, 34, 35, 36)),
+        (0x49, 2, word(0)),
+    ]
+    for x in cases {
+        let code = test_ctx_abi_query(word(x.1), x.0)
+        test_ctx_abi_return_top(mut code)
+        let run = test_ctx_abi_run(code, TEST_CTX_GAS, cfg, none)
+        assert run.status == VM_OK
+        assert test_ctx_abi_top(run) == x.2
+        let price: u64 = if x.0 == 0x40 { 20 } else { 3 }
+        assert run.meta[1] == TEST_CTX_GAS - 3 - price - 13
+    }
+}
+
+test "vm context export passes calldata and runs storage at the frame address" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    // CALLDATALOAD(0)
+    let load: Vec<u8> = b"\x5f\x35"
+    test_ctx_abi_return_top(mut load)
+    let read = test_ctx_abi_run(load, TEST_CTX_GAS, cfg, none)
+    assert read.status == VM_OK
+    assert test_ctx_abi_top(read) == test_limbs(0, 0, 0, 0x1122000000000000)
+    // SSTORE(5, SLOAD(5) + 1)
+    let store = test_ctx_abi_run(b"\x60\x05\x54\x60\x01\x01\x60\x05\x55", TEST_CTX_GAS, cfg, none)
+    assert store.status == VM_OK
+    assert test_abi_value(store.slots, 0) == word(10)
+    assert store.meta[0] == 0
+    assert store.meta[1] == TEST_CTX_GAS - 5012
+}
+
+test "vm context export warms participants and Osaka precompiles only" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let warm: Vec<U256> = [
+        test_ctx_abi_self(),
+        test_ctx_abi_caller(),
+        test_ctx_abi_origin(),
+        test_ctx_abi_coinbase(),
+        word(0x100),
+    ]
+    for i in 1..=17u64 {
+        warm.push(word(i))
+    }
+    for x in warm {
+        let run = test_ctx_abi_run(test_ctx_abi_query(x, 0x31), 103, cfg, none)
+        assert run.status == VM_OK
+        assert run.meta[1] == 0
+    }
+    let cold: Vec<U256> = [word(0), word(18), word(0xff), word(0x101), word(0xa1)]
+    for x in cold {
+        let run = test_ctx_abi_run(test_ctx_abi_query(x, 0x31), 2603, cfg, none)
+        assert run.status == VM_OK
+        assert run.meta[1] == 0
+        assert test_ctx_abi_run(test_ctx_abi_query(x, 0x31), 2602, cfg, none).status == VM_OUT_OF_GAS
+    }
+}
+
+test "vm context export loads accounts" {
+    let none: Vec<u8> = []
+    let body: Vec<u8> = b"\x60\x01\x00"
+    let cfg = test_ctx_abi_cfg()
+    let contract = test_limbs(0xc0, 0xc1, 0xfffffff0, 0)
+    let used = word(0xd0)
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, contract, test_limbs(1, 2, 3, 4), 1, body)
+    test_ctx_abi_push_account(mut accounts, used, word(0), 6, none)
+    test_ctx_abi_push_account(mut accounts, word(0xd1), word(0), 0, none)
+    let cases: Vec<(U256, u8, U256)> = [
+        (contract, 0x31, test_limbs(1, 2, 3, 4)),
+        (contract, 0x3b, word(3)),
+        (contract, 0x3f, keccak256(body)),
+        (used, 0x31, word(0)),
+        (used, 0x3b, word(0)),
+        (used, 0x3f, state_empty_code_hash()),
+        (word(0xd1), 0x3f, word(0)),
+        (word(0xd2), 0x3f, word(0)),
+    ]
+    for x in cases {
+        let code = test_ctx_abi_query(x.0, x.1)
+        test_ctx_abi_return_top(mut code)
+        let run = test_ctx_abi_run(code, TEST_CTX_GAS, cfg, accounts)
+        assert run.status == VM_OK
+        assert test_ctx_abi_top(run) == x.2
+        assert run.meta[1] == TEST_CTX_GAS - 2603 - 13
+    }
+    // EXTCODECOPY(contract, 0, 0, 3); RETURN(0, 32)
+    let copy: Vec<u8> = b"\x60\x03\x5f\x5f"
+    test_ctx_abi_push_bytes(mut copy, test_ctx_abi_query(contract, 0x3c))
+    test_ctx_abi_push_bytes(mut copy, b"\x60\x20\x5f\xf3")
+    let run = test_ctx_abi_run(copy, TEST_CTX_GAS, cfg, accounts)
+    assert run.status == VM_OK
+    assert run.out[0] == 0x60
+    assert run.out[1] == 0x01
+    assert run.out[2] == 0x00
+}
+
+test "vm context export shows running code to EXTCODE only when it is listed" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    // EXTCODESIZE(ADDRESS)
+    let code: Vec<u8> = b"\x30\x3b"
+    test_ctx_abi_return_top(mut code)
+    let absent = test_ctx_abi_run(code, 115, cfg, none)
+    assert absent.status == VM_OK
+    assert test_ctx_abi_top(absent) == word(0)
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_self(), word(0), 1, code)
+    let listed = test_ctx_abi_run(code, 115, cfg, accounts)
+    assert listed.status == VM_OK
+    assert test_ctx_abi_top(listed) == word(8)
+}
+
+test "vm context export packs logs in order" {
+    let none: Vec<u8> = []
+    // MSTORE8(0, 0x2a); LOG2(0, 1, 6, 7); LOG0(0, 0)
+    let code: Vec<u8> = b"\x60\x2a\x5f\x53\x60\x07\x60\x06\x60\x01\x5f\xa2\x5f\x5f\xa0"
+    // 11 to store, 11 + 375 + 750 + 8 for LOG2, 4 + 375 for LOG0.
+    let run = test_ctx_abi_run(code, 1534, test_ctx_abi_cfg(), none)
+    assert run.status == VM_OK
+    assert run.meta[1] == 0
+    assert run.meta[3] == 90 + 25
+    assert run.meta[4] == 2
+    let address: [u8; 32] = [0; 32]
+    write_word(test_ctx_abi_self(), mut address)
+    for i in 0..20u64 {
+        assert run.logs[i] == address[12 + i]
+        assert run.logs[90 + i] == address[12 + i]
+    }
+    assert run.logs[20] == 2
+    assert read_word(run.logs[21..53]) == word(6)
+    assert read_word(run.logs[53..85]) == word(7)
+    assert run.logs[85] == 0
+    assert run.logs[88] == 1
+    assert run.logs[89] == 0x2a
+    for i in 110..115u64 {
+        assert run.logs[i] == 0
+    }
+    assert run.logs[115] == 7
+}
+
+test "vm context export reports the refund before the cap" {
+    let none: Vec<u8> = []
+    // SSTORE(5, 0)
+    let run = test_ctx_abi_run(b"\x5f\x60\x05\x55", 10000, test_ctx_abi_cfg(), none)
+    assert run.status == VM_OK
+    assert run.meta[1] == 10000 - 5005
+    assert run.meta[2] == 4800
+    assert test_abi_value(run.slots, 0) == word(0)
+}
+
+test "vm context export revert keeps gas and output but no logs or writes" {
+    let none: Vec<u8> = []
+    // MSTORE(0, 42); SSTORE(5, 0); LOG0(0, 0); REVERT(31, 1)
+    let code: Vec<u8> = b"\x60\x2a\x5f\x52\x5f\x60\x05\x55\x5f\x5f\xa0\x60\x01\x60\x1f\xfd"
+    let run = test_ctx_abi_run(code, 10000, test_ctx_abi_cfg(), none)
+    assert run.status == VM_REVERT
+    assert run.meta[0] == 1
+    assert run.meta[1] == 10000 - 11 - 5005 - 379 - 6
+    assert run.meta[2] == 0
+    assert run.meta[3] == 0
+    assert run.meta[4] == 0
+    assert run.out[0] == 42
+    assert run.out[1] == 7
+    assert run.logs[0] == 7
+    assert test_abi_value(run.slots, 0) == word(9)
+}
+
+test "vm context export exceptional halt clears meta and restores slots" {
+    let none: Vec<u8> = []
+    // SSTORE(5, 0); LOG0(0, 0); INVALID
+    let run = test_ctx_abi_run(b"\x5f\x60\x05\x55\x5f\x5f\xa0\xfe", 10000, test_ctx_abi_cfg(), none)
+    assert run.status == VM_INVALID_OPCODE
+    assert test_ctx_abi_meta_is_zero(run.meta)
+    assert run.logs[0] == 7
+    assert run.out[0] == 7
+    assert test_abi_value(run.slots, 0) == word(9)
+}
+
+test "vm context export static flag" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    cfg[16] = 1
+    assert test_ctx_abi_run(b"\x5f\x5f\xa0", 10000, cfg, none).status == STATE_WRITE_PROTECTION
+    assert test_ctx_abi_run(b"\x5f\x60\x05\x55", 10000, cfg, none).status == STATE_WRITE_PROTECTION
+    assert test_ctx_abi_run(b"\x60\x05\x54", 2103, cfg, none).status == VM_OK
+    cfg[16] = 2
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, none))
+    cfg[16] = 255
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, none))
+}
+
+test "vm context export rejects every truncated config and a trailing byte" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    assert test_ctx_abi_run(b"\x00", 5, cfg, none).status == VM_OK
+    for n in 0..cfg.len() {
+        assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg[0..n], none))
+    }
+    cfg.push(0)
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, none))
+}
+
+test "vm context export bounds the hash lists" {
+    let none: Vec<u8> = []
+    let bare = test_ctx_abi_head()
+    test_ctx_abi_push_uint(mut bare, 0, 4)
+    assert bare.len() == 341
+    assert test_ctx_abi_run(b"\x00", 5, bare, none).status == VM_OK
+    let full = test_ctx_abi_head()
+    test_ctx_abi_push_uint(mut full, 256, 2)
+    for i in 0..256u64 {
+        test_ctx_abi_push_word(mut full, word(5000 + i))
+    }
+    test_ctx_abi_push_uint(mut full, 0, 2)
+    // BLOCKHASH(1000 - 256)
+    let code = test_ctx_abi_query(word(744), 0x40)
+    test_ctx_abi_return_top(mut code)
+    let run = test_ctx_abi_run(code, TEST_CTX_GAS, full, none)
+    assert run.status == VM_OK
+    assert test_ctx_abi_top(run) == word(5255)
+    let over = test_ctx_abi_head()
+    test_ctx_abi_push_uint(mut over, 257, 2)
+    for i in 0..257u64 {
+        test_ctx_abi_push_word(mut over, word(i))
+    }
+    test_ctx_abi_push_uint(mut over, 0, 2)
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, over, none))
+    // A blob hash count with no hashes behind it.
+    let missing = test_ctx_abi_head()
+    test_ctx_abi_push_uint(mut missing, 0, 2)
+    test_ctx_abi_push_uint(mut missing, 0xffff, 2)
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, missing, none))
+}
+
+test "vm context export rejects addresses above 160 bits" {
+    let none: Vec<u8> = []
+    // address, caller, origin, coinbase
+    let offsets: Vec<u64> = [17, 49, 81, 209]
+    for at in offsets {
+        let cfg = test_ctx_abi_cfg()
+        test_ctx_abi_put_word(mut cfg, at, test_limbs(TEST_ONES, TEST_ONES, 0xffffffff, 0))
+        assert test_ctx_abi_run(b"\x00", 5, cfg, none).status == VM_OK
+        test_ctx_abi_put_word(mut cfg, at, test_limbs(0, 0, 0x100000000, 0))
+        assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, none))
+        test_ctx_abi_put_word(mut cfg, at, test_limbs(0, 0, 0, TEST_HIGH))
+        assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, none))
+    }
+}
+
+test "vm context export rejects malformed and repeated accounts" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let one: Vec<u8> = []
+    test_ctx_abi_push_account(mut one, word(0xd0), word(1), 1, b"\x60\x01\x00")
+    assert one.len() == 67
+    assert test_ctx_abi_run(b"\x00", 5, cfg, one).status == VM_OK
+    for n in 1..67u64 {
+        assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, one[0..n]))
+    }
+    one.push(0)
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, one))
+    // A code length far past the end.
+    let long: Vec<u8> = []
+    test_ctx_abi_push_account(mut long, word(0xd0), word(1), 1, none)
+    for i in 60..64u64 {
+        long[i] = 0xff
+    }
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, long))
+    // Empty accounts are not stored in the state, yet a repeat still counts.
+    let twice: Vec<u8> = []
+    test_ctx_abi_push_account(mut twice, word(0xd0), word(0), 0, none)
+    test_ctx_abi_push_account(mut twice, word(0xd1), word(1), 0, none)
+    assert test_ctx_abi_run(b"\x00", 5, cfg, twice).status == VM_OK
+    test_ctx_abi_push_account(mut twice, word(0xd0), word(0), 0, none)
+    assert test_ctx_abi_refused(test_ctx_abi_run(b"\x00", 5, cfg, twice))
+}
+
+test "vm context export rejects bad slot and meta lengths" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let logs: [u8; 1] = [7]
+    let out: [u8; 1] = [7]
+    let meta: [u64; 5] = [9; 5]
+    let cut: [u8; 63] = [0; 63]
+    assert ctx_abi_execute(b"\x00", none, 5, cfg, none, mut cut, mut logs, mut out, mut meta) == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    // Two records with key zero.
+    let twice: [u8; 128] = [0; 128]
+    assert ctx_abi_execute(b"\x00", none, 5, cfg, none, mut twice, mut logs, mut out, mut meta) == VM_INTERNAL_ERROR
+    // A `meta` of the wrong length is not written at all.
+    let slots: [u8; 0] = []
+    let small: [u64; 4] = [9; 4]
+    let large: [u64; 6] = [9; 6]
+    assert ctx_abi_execute(b"\x00", none, 5, cfg, none, mut slots, mut logs, mut out, mut small) == VM_INTERNAL_ERROR
+    assert ctx_abi_execute(b"\x00", none, 5, cfg, none, mut slots, mut logs, mut out, mut large) == VM_INTERNAL_ERROR
+    assert small[0] == 9
+    assert small[3] == 9
+    assert large[0] == 9
+    assert large[5] == 9
+    // Empty buffers are enough for a run that produces nothing.
+    let empty_logs: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    let status = ctx_abi_execute(b"\x00", none, 5, cfg, none, mut slots, mut empty_logs, mut empty_out, mut meta)
+    assert status == VM_OK
+    assert meta[1] == 5
+}
+
+test "vm context export with a small buffer changes nothing but meta" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    // SSTORE(5, 0); LOG0(0, 0); RETURN(0, 32)
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\x5f\x5f\xa0\x60\x20\x5f\xf3"
+    let slots: [u8; 64] = [0; 64]
+    test_abi_put(mut slots, 0, word(5), word(9))
+    let logs: [u8; 25] = [7; 25]
+    let out: [u8; 32] = [7; 32]
+    let short_logs: [u8; 24] = [7; 24]
+    let short_out: [u8; 31] = [7; 31]
+    let meta: [u64; 5] = [9; 5]
+    let no_log_room = ctx_abi_execute(code, none, 10000, cfg, none, mut slots, mut short_logs, mut out, mut meta)
+    assert no_log_room == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    assert short_logs[0] == 7
+    assert short_logs[20] == 7
+    assert out[0] == 7
+    assert test_abi_value(slots, 0) == word(9)
+    let no_out_room = ctx_abi_execute(code, none, 10000, cfg, none, mut slots, mut logs, mut short_out, mut meta)
+    assert no_out_room == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    assert short_out[0] == 7
+    assert logs[0] == 7
+    assert logs[20] == 7
+    assert test_abi_value(slots, 0) == word(9)
+    // The same run fits exactly.
+    assert ctx_abi_execute(code, none, 10000, cfg, none, mut slots, mut logs, mut out, mut meta) == VM_OK
+    assert meta[0] == 32
+    assert meta[1] == 10000 - 5392
+    assert meta[2] == 4800
+    assert meta[3] == 25
+    assert meta[4] == 1
+    assert logs[20] == 0
+    assert out[0] == 0
+    assert test_abi_value(slots, 0) == word(0)
+}
+
+test "vm context export result does not depend on the seed" (seed: u64) {
+    let rng = seed
+    let cfg = test_ctx_abi_cfg()
+    for i in 0..16u64 {
+        cfg[i] = (test_random(mut rng) & 255).to_u8()
+    }
+    let accounts: Vec<u8> = []
+    for i in 0..32u64 {
+        test_ctx_abi_push_account(mut accounts, word(0x1000 + i), word(i + 1), i, b"\x00")
+    }
+    // BALANCE(0x101f)
+    let code = test_ctx_abi_query(word(0x101f), 0x31)
+    test_ctx_abi_return_top(mut code)
+    let run = test_ctx_abi_run(code, TEST_CTX_GAS, cfg, accounts)
+    assert run.status == VM_OK
+    assert test_ctx_abi_top(run) == word(32)
+    assert run.meta[1] == TEST_CTX_GAS - 2603 - 13
+}
+
+test "vm context export survives random config and account bytes" (seed: u64) {
+    let rng = seed
+    for round in 0..200u64 {
+        let cfg = test_ctx_abi_cfg()
+        let accounts: Vec<u8> = []
+        test_ctx_abi_push_account(mut accounts, word(0xd0), word(1), 1, b"\x60\x01\x00")
+        test_ctx_abi_push_account(mut accounts, word(0xd1), word(1), 1, b"\x00")
+        for i in 0..3u64 {
+            let at = test_random(mut rng) % cfg.len()
+            cfg[at] = (test_random(mut rng) & 255).to_u8()
+            let spot = test_random(mut rng) % accounts.len()
+            accounts[spot] = (test_random(mut rng) & 255).to_u8()
+        }
+        // STOP either runs or is refused; no input traps or yields a third result.
+        let run = test_ctx_abi_run(b"\x00", 5, cfg, accounts)
+        if run.status == VM_OK {
+            assert run.meta[1] == 5
+        } else {
+            assert test_ctx_abi_refused(run)
+        }
+    }
+}

@@ -1,0 +1,566 @@
+namespace guillotine
+
+// Expected gas values are hand-computed from the Osaka schedule. A test that
+// ignores gas uses a round limit.
+
+test "vm empty code stops and keeps gas" {
+    let none: Vec<u8> = []
+    let vm = vm_run(none, none, 77)
+    assert vm.status == VM_OK
+    assert vm.gas == 77
+    assert vm.depth == 0
+    assert vm.out_len == 0
+}
+
+test "vm stop ends execution before later bytes" {
+    let none: Vec<u8> = []
+    let vm = vm_run(b"\x00\xfe", none, 5)
+    assert vm.status == VM_OK
+    assert vm.gas == 5
+}
+
+test "vm runs every arithmetic, comparison and bitwise opcode with exact gas" {
+    let none: Vec<u8> = []
+    // a = 7 (top), b = 2, c = 5: (opcode, low limb of the result, opcode gas)
+    let cases: Vec<(u8, u64, u64)> = [
+        (0x01, 9, 3),
+        (0x02, 14, 5),
+        (0x03, 5, 3),
+        (0x04, 3, 5),
+        (0x05, 3, 5),
+        (0x06, 1, 5),
+        (0x07, 1, 5),
+        (0x08, 4, 8),
+        (0x09, 4, 8),
+        (0x0a, 49, 60),
+        (0x0b, 2, 5),
+        (0x10, 0, 3),
+        (0x11, 1, 3),
+        (0x12, 0, 3),
+        (0x13, 1, 3),
+        (0x14, 0, 3),
+        (0x15, 0, 3),
+        (0x16, 2, 3),
+        (0x17, 7, 3),
+        (0x18, 5, 3),
+        (0x19, 18446744073709551608, 3),
+        (0x1a, 0, 3),
+        (0x1b, 256, 3),
+        (0x1c, 0, 3),
+        (0x1d, 0, 3),
+        (0x1e, 253, 5),
+    ]
+    for c in cases {
+        let code: Vec<u8> = b"\x60\x05\x60\x02\x60\x07"
+        code.push(c.0)
+        let vm = vm_run(code, none, 1000)
+        assert vm.status == VM_OK
+        assert vm.stack[vm.depth - 1].l0 == c.1
+        assert vm.gas == 1000 - 9 - c.2
+        assert vm.depth == 4 - vm_pops(c.0)
+    }
+}
+
+test "vm exp charges per exponent byte" {
+    let none: Vec<u8> = []
+    // 2 ** 0: no exponent bytes, so only the base 10 gas.
+    let zero = vm_run(b"\x5f\x60\x02\x0a", none, 1000)
+    assert zero.status == VM_OK
+    assert zero.stack[0].l0 == 1
+    assert zero.gas == 1000 - 15
+    // 1 ** 0x0100: two exponent bytes.
+    let two = vm_run(b"\x61\x01\x00\x60\x01\x0a", none, 1000)
+    assert two.status == VM_OK
+    assert two.stack[0].l0 == 1
+    assert two.gas == 1000 - 116
+    assert vm_run(b"\x61\x01\x00\x60\x01\x0a", none, 115).status == VM_OUT_OF_GAS
+    assert vm_run(b"\x61\x01\x00\x60\x01\x0a", none, 116).status == VM_OK
+}
+
+test "vm push widths, padding and limb order" {
+    let none: Vec<u8> = []
+    for n in 1..=32u64 {
+        let code: Vec<u8> = []
+        code.push((0x5f + n).to_u8())
+        for i in 1..n {
+            code.push(0)
+        }
+        code.push(n.to_u8())
+        code.push(0x58)
+        let vm = vm_run(code, none, 5)
+        assert vm.status == VM_OK
+        assert vm.gas == 0
+        assert vm.stack[0].l0 == n
+        assert vm.stack[0].l1 == 0
+        assert vm.stack[0].l2 == 0
+        assert vm.stack[0].l3 == 0
+        assert vm.stack[1].l0 == n + 1
+    }
+    let zero = vm_run(b"\x5f", none, 2)
+    assert zero.status == VM_OK
+    assert zero.depth == 1
+    assert zero.stack[0].l0 == 0
+    assert zero.gas == 0
+    let full = vm_run(
+        b"\x7f\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20",
+        none,
+        3,
+    )
+    assert full.status == VM_OK
+    assert full.stack[0].l3 == 0x0102030405060708
+    assert full.stack[0].l2 == 0x090a0b0c0d0e0f10
+    assert full.stack[0].l1 == 0x1112131415161718
+    assert full.stack[0].l0 == 0x191a1b1c1d1e1f20
+    // Code reads as zero past its end, so a cut-off PUSH2 0xab is 0xab00.
+    let cut = vm_run(b"\x61\xab", none, 3)
+    assert cut.status == VM_OK
+    assert cut.stack[0].l0 == 0xab00
+}
+
+test "vm dup and swap reach every depth" {
+    let none: Vec<u8> = []
+    for n in 1..=16u64 {
+        let base: Vec<u8> = []
+        for i in 1..=17u64 {
+            base.push(0x60)
+            base.push(i.to_u8())
+        }
+        let dup = base.clone()
+        dup.push((0x7f + n).to_u8())
+        let a = vm_run(dup, none, 54)
+        assert a.status == VM_OK
+        assert a.gas == 0
+        assert a.depth == 18
+        assert a.stack[17].l0 == 18 - n
+        let swap = base.clone()
+        swap.push((0x8f + n).to_u8())
+        let b = vm_run(swap, none, 54)
+        assert b.status == VM_OK
+        assert b.gas == 0
+        assert b.depth == 17
+        assert b.stack[16].l0 == 17 - n
+        assert b.stack[16 - n].l0 == 17
+    }
+}
+
+test "vm stack underflow is an error for every opcode that pops" {
+    let none: Vec<u8> = []
+    let checked: u64 = 0
+    for op in 0..256u64 {
+        let b = op.to_u8()
+        let pops = vm_pops(b)
+        if vm_support(b) == VM_OK && pops > 0 {
+            checked += 1
+            let code: Vec<u8> = []
+            for i in 1..pops {
+                code.push(0x5f)
+            }
+            code.push(b)
+            let vm = vm_run(code, none, 1000)
+            assert vm.status == VM_STACK_UNDERFLOW
+            assert vm.gas == 0
+        }
+    }
+    assert checked == 71
+}
+
+test "vm stack holds 1024 words and refuses the next" {
+    let none: Vec<u8> = []
+    let code: Vec<u8> = []
+    for i in 0..1024u64 {
+        code.push(0x5f)
+    }
+    let full = vm_run(code, none, 5000)
+    assert full.status == VM_OK
+    assert full.depth == 1024
+    let push = code.clone()
+    push.push(0x5f)
+    let over = vm_run(push, none, 5000)
+    assert over.status == VM_STACK_OVERFLOW
+    assert over.gas == 0
+    let dup = code.clone()
+    dup.push(0x80)
+    assert vm_run(dup, none, 5000).status == VM_STACK_OVERFLOW
+    // SWAP1 and ADD do not grow the stack.
+    let swap = code.clone()
+    swap.push(0x90)
+    swap.push(0x01)
+    let same = vm_run(swap, none, 5000)
+    assert same.status == VM_OK
+    assert same.depth == 1023
+}
+
+test "vm loop across blocks has exact gas" {
+    let none: Vec<u8> = []
+    // PUSH1 5; JUMPDEST; PUSH1 1; SWAP1; SUB; DUP1; PUSH1 2; JUMPI; STOP
+    let code: Vec<u8> = b"\x60\x05\x5b\x60\x01\x90\x03\x80\x60\x02\x57\x00"
+    let vm = vm_run(code, none, 1000)
+    assert vm.status == VM_OK
+    assert vm.depth == 1
+    assert vm.stack[0].l0 == 0
+    // 3 + 5 iterations of 26.
+    assert vm.gas == 867
+    assert vm_run(code, none, 133).status == VM_OK
+    let short = vm_run(code, none, 132)
+    assert short.status == VM_OUT_OF_GAS
+    assert short.gas == 0
+}
+
+test "vm endless loop runs out of gas" {
+    let none: Vec<u8> = []
+    let vm = vm_run(b"\x5b\x5f\x56", none, 10000)
+    assert vm.status == VM_OUT_OF_GAS
+    assert vm.gas == 0
+}
+
+test "vm jump targets" {
+    let none: Vec<u8> = []
+    let good = vm_run(b"\x60\x03\x56\x5b", none, 12)
+    assert good.status == VM_OK
+    assert good.gas == 0
+    // 0x5b at offset 4 is PUSH1 data.
+    let data = vm_run(b"\x60\x04\x56\x60\x5b\x00", none, 100)
+    assert data.status == VM_INVALID_JUMP
+    assert data.gas == 0
+    // Offset 0 is a PUSH1, not a JUMPDEST.
+    assert vm_run(b"\x60\x00\x56", none, 100).status == VM_INVALID_JUMP
+    // One past the end of the code.
+    assert vm_run(b"\x60\x03\x56", none, 100).status == VM_INVALID_JUMP
+    // 2 ** 64 + 11: the low limb alone would name the JUMPDEST at 11.
+    let wide = vm_run(b"\x68\x01\x00\x00\x00\x00\x00\x00\x00\x0b\x56\x5b", none, 100)
+    assert wide.status == VM_INVALID_JUMP
+}
+
+test "vm conditional jumps" {
+    let none: Vec<u8> = []
+    // Not taken: the target is never checked.
+    let skip = vm_run(b"\x60\x00\x60\xff\x57", none, 16)
+    assert skip.status == VM_OK
+    assert skip.gas == 0
+    assert skip.depth == 0
+    assert vm_run(b"\x60\x01\x60\xff\x57", none, 100).status == VM_INVALID_JUMP
+    // A condition of 2 ** 64 has a zero low limb and is still true.
+    let high = vm_run(b"\x68\x01\x00\x00\x00\x00\x00\x00\x00\x00\x60\x0e\x57\xfe\x5b\x00", none, 100)
+    assert high.status == VM_OK
+    assert high.gas == 100 - 17
+}
+
+test "vm pop, pc, msize and gas" {
+    let none: Vec<u8> = []
+    let vm = vm_run(b"\x5f\x50\x58\x59\x5a", none, 100)
+    assert vm.status == VM_OK
+    assert vm.depth == 3
+    assert vm.stack[0].l0 == 2
+    assert vm.stack[1].l0 == 0
+    // GAS reports what is left after its own charge.
+    assert vm.stack[2].l0 == 90
+    assert vm.gas == 90
+}
+
+test "vm memory stores, loads and expansion gas" {
+    let none: Vec<u8> = []
+    let word_store = vm_run(b"\x60\x2a\x60\x00\x52\x60\x00\x51", none, 18)
+    assert word_store.status == VM_OK
+    assert word_store.gas == 0
+    assert word_store.stack[0].l0 == 42
+    assert word_store.memory.len() == 32
+    assert word_store.memory[31] == 42
+    // MSTORE8 keeps only the low byte of 0x1234.
+    let byte_store = vm_run(b"\x61\x12\x34\x60\x01\x53\x60\x00\x51", none, 18)
+    assert byte_store.status == VM_OK
+    assert byte_store.gas == 0
+    assert byte_store.stack[0].l3 == 0x0034000000000000
+    assert byte_store.stack[0].l0 == 0
+    // An unaligned load touches two words, and MSIZE is a multiple of 32.
+    let load = vm_run(b"\x60\x01\x51\x59", none, 14)
+    assert load.status == VM_OK
+    assert load.gas == 0
+    assert load.stack[0].l0 == 0
+    assert load.stack[1].l0 == 64
+}
+
+test "vm memory expansion is quadratic" {
+    let none: Vec<u8> = []
+    // MSTORE8 at 0x7fff: 1024 words cost 3 * 1024 + 1024 * 1024 / 512 = 5120.
+    let code: Vec<u8> = b"\x60\x00\x61\x7f\xff\x53"
+    let exact = vm_run(code, none, 5129)
+    assert exact.status == VM_OK
+    assert exact.gas == 0
+    assert exact.memory.len() == 32768
+    let short = vm_run(code, none, 5128)
+    assert short.status == VM_OUT_OF_GAS
+    assert short.gas == 0
+    assert short.memory.len() == 0
+}
+
+test "vm memory limit" {
+    let none: Vec<u8> = []
+    // End 0x1000000 is one byte past the limit.
+    assert vm_run(b"\x5f\x62\xff\xff\xff\x53", none, 1000).status == VM_MEMORY_LIMIT
+    // End 0xffffff is allowed, so the price decides.
+    assert vm_run(b"\x5f\x62\xff\xff\xfe\x53", none, 1000).status == VM_OUT_OF_GAS
+    // Offsets near 2 ** 64 and past it must not wrap.
+    assert vm_run(b"\x67\xff\xff\xff\xff\xff\xff\xff\xff\x51", none, 1000).status == VM_MEMORY_LIMIT
+    assert vm_run(b"\x68\x01\x00\x00\x00\x00\x00\x00\x00\x00\x51", none, 1000).status == VM_MEMORY_LIMIT
+    assert vm_run(b"\x5f\x5f\x19\x52", none, 1000).status == VM_MEMORY_LIMIT
+    // RETURN of 2 ** 256 - 1 bytes.
+    let ret = vm_run(b"\x5f\x19\x5f\xf3", none, 1000)
+    assert ret.status == VM_MEMORY_LIMIT
+    assert ret.gas == 0
+    assert ret.out_len == 0
+}
+
+test "vm range end boundaries" {
+    let wide = U256 { l0: 0, l1: 1, l2: 0, l3: 0 }
+    let huge = U256 { l0: 0, l1: 0, l2: 0, l3: 1 }
+    assert (vm_range_end(huge, word(0)) ?? 99) == 0
+    assert (vm_range_end(word(VM_MEMORY_MAX - 32), word(32)) ?? 0) == VM_MEMORY_MAX
+    assert vm_range_end(word(VM_MEMORY_MAX - 31), word(32)).is_none()
+    assert vm_range_end(word(std.u64.MAX), word(std.u64.MAX)).is_none()
+    assert vm_range_end(word(0), wide).is_none()
+    assert vm_range_end(huge, word(1)).is_none()
+}
+
+test "vm mcopy" {
+    let none: Vec<u8> = []
+    // Store 0x01..0x20 at 0, then MCOPY(dest 1, src 0, len 31): the ranges overlap.
+    let up = vm_run(
+        b"\x7f\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x60\x00\x52\x60\x1f\x60\x00\x60\x01\x5e",
+        none,
+        27,
+    )
+    assert up.status == VM_OK
+    assert up.gas == 0
+    assert up.memory.len() == 32
+    assert up.memory[0] == 1
+    for i in 1..32u64 {
+        assert up.memory[i].to_u64() == i
+    }
+    // MCOPY(dest 0, src 1, len 31) moves the other way.
+    let down = vm_run(
+        b"\x7f\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20\x60\x00\x52\x60\x1f\x60\x01\x60\x00\x5e",
+        none,
+        27,
+    )
+    assert down.status == VM_OK
+    for i in 0..31u64 {
+        assert down.memory[i].to_u64() == i + 2
+    }
+    assert down.memory[31] == 32
+    // Length zero ignores both offsets, however large.
+    let zero = vm_run(b"\x5f\x5f\x19\x5f\x19\x5e", none, 15)
+    assert zero.status == VM_OK
+    assert zero.gas == 0
+    assert zero.memory.len() == 0
+    // The source range expands memory too: 2 words cost 6, one copied word costs 3.
+    let source = vm_run(b"\x60\x01\x60\x20\x5f\x5e", none, 20)
+    assert source.status == VM_OK
+    assert source.gas == 0
+    assert source.memory.len() == 64
+}
+
+test "vm calldata load and size" {
+    let none: Vec<u8> = []
+    let input: Vec<u8> = b"\x01\x02"
+    let vm = vm_run(b"\x5f\x35\x60\x01\x35\x60\x02\x35\x36", input, 100)
+    assert vm.status == VM_OK
+    assert vm.gas == 100 - 19
+    assert vm.stack[0].l3 == 0x0102000000000000
+    assert vm.stack[1].l3 == 0x0200000000000000
+    assert vm.stack[2].l3 == 0
+    assert vm.stack[3].l0 == 2
+    // An offset of 2 ** 64 reads zero, not the byte its low limb names.
+    let far = vm_run(b"\x68\x01\x00\x00\x00\x00\x00\x00\x00\x00\x35", input, 100)
+    assert far.status == VM_OK
+    assert far.stack[0].l3 == 0
+    // A whole word inside calldata.
+    let long: Vec<u8> = []
+    for i in 0..40u64 {
+        long.push(i.to_u8())
+    }
+    let whole = vm_run(b"\x60\x08\x35", long, 100)
+    assert whole.stack[0].l3 == 0x08090a0b0c0d0e0f
+    assert whole.stack[0].l0 == 0x2021222324252627
+    assert vm_run(b"\x36", none, 2).stack[0].l0 == 0
+}
+
+test "vm calldata copy zero-fills over old memory" {
+    let input: Vec<u8> = b"\x01\x02"
+    // Fill word 0 with 0xff, then CALLDATACOPY(dest 0, offset 1, len 4).
+    let vm = vm_run(b"\x5f\x19\x5f\x52\x60\x04\x60\x01\x5f\x37", input, 27)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.memory[0] == 2
+    assert vm.memory[1] == 0
+    assert vm.memory[2] == 0
+    assert vm.memory[3] == 0
+    assert vm.memory[4] == 255
+    // Length zero ignores a huge destination.
+    let zero = vm_run(b"\x5f\x5f\x5f\x19\x37", input, 12)
+    assert zero.status == VM_OK
+    assert zero.gas == 0
+    assert zero.memory.len() == 0
+}
+
+test "vm code copy and size" {
+    let none: Vec<u8> = []
+    let vm = vm_run(b"\x60\x05\x5f\x5f\x39\x38", none, 18)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    assert vm.memory[0] == 0x60
+    assert vm.memory[1] == 0x05
+    assert vm.memory[4] == 0x39
+    assert vm.memory[5] == 0
+    assert vm.stack[0].l0 == 6
+    // Source offset 2 ** 64 is past the code, so the copied byte is zero.
+    let far = vm_run(b"\x60\x01\x68\x01\x00\x00\x00\x00\x00\x00\x00\x00\x5f\x39", none, 100)
+    assert far.status == VM_OK
+    assert far.memory.len() == 32
+    assert far.memory[0] == 0
+}
+
+test "vm support table covers all 256 opcodes" {
+    let supported: u64 = 0
+    let unsupported: u64 = 0
+    let invalid: u64 = 0
+    for op in 0..256u64 {
+        let status = vm_support(op.to_u8())
+        if status == VM_OK {
+            supported += 1
+        }
+        if status == VM_UNSUPPORTED {
+            unsupported += 1
+        }
+        if status == VM_INVALID_OPCODE {
+            invalid += 1
+        }
+    }
+    assert supported == 111
+    assert unsupported == 38
+    assert invalid == 107
+}
+
+test "vm separates unsupported opcodes from invalid ones" {
+    let none: Vec<u8> = []
+    let stateful: Vec<u8> = b"\x30\x34\x3a\x3d\x3e\x40\x4a\x54\x55\x5c\x5d\xa0\xa4\xf0\xf1\xf2\xf4\xf5\xfa\xff"
+    for op in stateful {
+        let code: Vec<u8> = []
+        code.push(op)
+        let vm = vm_run(code, none, 100)
+        assert vm.status == VM_UNSUPPORTED
+        assert vm.gas == 0
+    }
+    let undefined: Vec<u8> = b"\x0c\x0f\x1f\x21\x4b\x4f\xa5\xef\xf6\xfb\xfe"
+    for op in undefined {
+        let code: Vec<u8> = []
+        code.push(op)
+        let vm = vm_run(code, none, 100)
+        assert vm.status == VM_INVALID_OPCODE
+        assert vm.gas == 0
+    }
+}
+
+test "vm export returns output and gas" {
+    let none: Vec<u8> = []
+    let out: [u8; 32] = [0; 32]
+    let meta: [u64; 2] = [9, 9]
+    // MSTORE(0, 42); RETURN(0, 32)
+    let status = blood_evm_exec_raw(b"\x60\x2a\x5f\x52\x60\x20\x5f\xf3", none, 100, mut out, mut meta)
+    assert status == VM_OK
+    assert meta[0] == 32
+    assert meta[1] == 100 - 16
+    assert out[31] == 42
+    assert out[0] == 0
+}
+
+test "vm export reverts with data and keeps gas" {
+    let none: Vec<u8> = []
+    let out: [u8; 4] = [7; 4]
+    let meta: [u64; 2] = [9, 9]
+    // MSTORE(0, 42); REVERT(31, 1)
+    let status = blood_evm_exec_raw(b"\x60\x2a\x5f\x52\x60\x01\x60\x1f\xfd", none, 100, mut out, mut meta)
+    assert status == VM_REVERT
+    assert meta[0] == 1
+    assert meta[1] == 100 - 17
+    assert out[0] == 42
+    // Bytes past the output are left alone.
+    assert out[1] == 7
+}
+
+test "vm return expands memory and allows an empty range anywhere" {
+    let none: Vec<u8> = []
+    // RETURN(0, 33): two words cost 6.
+    let grown = vm_run(b"\x60\x21\x5f\xf3", none, 11)
+    assert grown.status == VM_OK
+    assert grown.gas == 0
+    assert grown.out_len == 33
+    assert vm_run(b"\x60\x21\x5f\xf3", none, 10).status == VM_OUT_OF_GAS
+    let empty = vm_run(b"\x5f\x5f\x19\xf3", none, 7)
+    assert empty.status == VM_OK
+    assert empty.gas == 0
+    assert empty.out_len == 0
+    assert empty.memory.len() == 0
+}
+
+test "vm export rejects bad buffers" {
+    let none: Vec<u8> = []
+    let small: [u8; 31] = [7; 31]
+    let meta: [u64; 2] = [9, 9]
+    let full = blood_evm_exec_raw(b"\x60\x20\x5f\xf3", none, 100, mut small, mut meta)
+    assert full == VM_INTERNAL_ERROR
+    assert meta[0] == 0
+    assert meta[1] == 0
+    assert small[0] == 7
+    let short: [u64; 1] = [9]
+    let bad = blood_evm_exec_raw(b"\x00", none, 100, mut small, mut short)
+    assert bad == VM_INTERNAL_ERROR
+    assert short[0] == 9
+}
+
+test "vm export clears metadata on failure" {
+    let none: Vec<u8> = []
+    let out: [u8; 1] = [7]
+    let meta: [u64; 2] = [9, 9]
+    assert blood_evm_exec_raw(b"\xfe", none, 100, mut out, mut meta) == VM_INVALID_OPCODE
+    assert meta[0] == 0
+    assert meta[1] == 0
+    assert out[0] == 7
+}
+
+test "vm invariants hold on random bytecode" (seed: u64) {
+    let state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let input: Vec<u8> = b"\x11\x22\x33\x44"
+    for round in 0..200u64 {
+        let code: Vec<u8> = []
+        for i in 0..64u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let draw = state >> 33
+            // Half the bytes are PUSH1 or PUSH0 so programs get past the first opcode.
+            let pick = draw & 3
+            if pick == 0 {
+                code.push(0x60)
+            }
+            if pick == 1 {
+                code.push(0x5f)
+            }
+            if pick > 1 {
+                code.push(((draw >> 2) % 160).to_u8())
+            }
+        }
+        let limit = 20000u64
+        let vm = vm_run(code, input, limit)
+        let again = vm_run(code, input, limit)
+        assert vm.status == again.status
+        assert vm.gas == again.gas
+        assert vm.status <= VM_UNSUPPORTED
+        assert vm.status != VM_INTERNAL_ERROR
+        assert vm.gas <= limit
+        assert vm.depth <= VM_STACK_MAX
+        assert vm.memory.len() % 32 == 0
+        assert vm.out_len <= vm.memory.len()
+        if vm.status > VM_REVERT {
+            assert vm.gas == 0
+            assert vm.out_len == 0
+        }
+    }
+}

@@ -1,0 +1,191 @@
+/// Long division on 32-bit digits (Knuth, TAOCP volume 2, 4.3.1, Algorithm D).
+/// Each digit sits in a `u64`, so no step overflows and no step needs a 128-bit divide.
+namespace guillotine
+
+priv const WORD_BASE: u64 = 0x100000000
+priv const WORD_DIGIT: u64 = 0xffffffff
+
+/// The low 256 quotient bits and the remainder.
+@derive(Copy)
+pub struct WordDivision {
+    quotient: U256
+    remainder: U256
+}
+
+/// Writes the eight digits of `x` at `at`, least significant first.
+priv fn word_to_digits(x: U256, mut out: [u64], at: u64) {
+    out[at] = x.l0 & WORD_DIGIT
+    out[at + 1] = x.l0 >> 32
+    out[at + 2] = x.l1 & WORD_DIGIT
+    out[at + 3] = x.l1 >> 32
+    out[at + 4] = x.l2 & WORD_DIGIT
+    out[at + 5] = x.l2 >> 32
+    out[at + 6] = x.l3 & WORD_DIGIT
+    out[at + 7] = x.l3 >> 32
+}
+
+/// The word held in the first eight digits.
+priv fn word_from_digits(d: [u64]) -> U256 {
+    U256 {
+        l0: d[0] | (d[1] << 32),
+        l1: d[2] | (d[3] << 32),
+        l2: d[4] | (d[5] << 32),
+        l3: d[6] | (d[7] << 32),
+    }
+}
+
+/// How many digits remain once leading zeros are dropped.
+priv fn word_digit_count(d: [u64]) -> u64 {
+    let n = d.len()
+    while n > 0 && d[n - 1] == 0 {
+        n -= 1
+    }
+    n
+}
+
+/// Shifts the first `n` digits left by `s < 32` bits and returns the digit shifted out.
+priv fn word_digits_shl(mut d: [u64], n: u64, s: u64) -> u64 {
+    let carry: u64 = 0
+    for i in 0..n {
+        let x = (d[i] << s) | carry
+        d[i] = x & WORD_DIGIT
+        carry = x >> 32
+    }
+    carry
+}
+
+/// Divides `n` digits by one digit in place and returns the remainder.
+priv fn word_divide_digit(mut u: [u64], n: u64, d: u64) -> u64 {
+    let rem: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        let x = (rem << 32) | u[i]
+        u[i] = x / d
+        rem = x % d
+    }
+    rem
+}
+
+/// Quotient digit `j`, exact or one too large. `v` is normalized and has `n >= 2` digits.
+priv fn word_estimate(u: [u64], v: [u64], j: u64, n: u64) -> u64 {
+    let top = v[n - 1]
+    let next = v[n - 2]
+    let x = (u[j + n] << 32) | u[j + n - 1]
+    let q = x / top
+    let r = x % top
+    while r < WORD_BASE && (q >= WORD_BASE || q * next > ((r << 32) | u[j + n - 2])) {
+        q -= 1
+        r += top
+    }
+    q
+}
+
+/// Subtracts `q * v` from `u` at digit `j`. True when the result went negative.
+priv fn word_digits_sub(mut u: [u64], v: [u64], q: u64, j: u64, n: u64) -> bool {
+    let carry: u64 = 0
+    let borrow: u64 = 0
+    for i in 0..n {
+        let p = q * v[i] + carry
+        carry = p >> 32
+        let t = u[j + i] + WORD_BASE - (p & WORD_DIGIT) - borrow
+        u[j + i] = t & WORD_DIGIT
+        borrow = 1 - (t >> 32)
+    }
+    let t = u[j + n] + WORD_BASE - carry - borrow
+    u[j + n] = t & WORD_DIGIT
+    t >> 32 == 0
+}
+
+/// Adds `v` back to `u` at digit `j`, dropping the carry that cancels the earlier borrow.
+priv fn word_digits_add(mut u: [u64], v: [u64], j: u64, n: u64) {
+    let carry: u64 = 0
+    for i in 0..n {
+        let t = u[j + i] + v[i] + carry
+        u[j + i] = t & WORD_DIGIT
+        carry = t >> 32
+    }
+    u[j + n] = (u[j + n] + carry) & WORD_DIGIT
+}
+
+/// Divides `hi:lo` by `d`, which has at least two digits and is not above `hi:lo`.
+priv fn word_divide_long(hi: U256, lo: U256, d: U256) -> WordDivision {
+    let u = [0u64; 17]
+    let v = [0u64; 8]
+    let q = [0u64; 16]
+    word_to_digits(lo, mut u, 0)
+    word_to_digits(hi, mut u, 8)
+    word_to_digits(d, mut v, 0)
+    let n = word_digit_count(v)
+    let m = word_digit_count(u)
+    let s = v[n - 1].leading_zeros() - 32
+    // `s` is the divisor's own leading zeros, so its shift spills nothing.
+    let _ = word_digits_shl(mut v, n, s)
+    let spill = word_digits_shl(mut u, m, s)
+    u[m] = spill
+    let j = m - n + 1
+    while j > 0 {
+        j -= 1
+        let digit = word_estimate(u, v, j, n)
+        if word_digits_sub(mut u, v, digit, j, n) {
+            digit -= 1
+            word_digits_add(mut u, v, j, n)
+        }
+        q[j] = digit
+    }
+    WordDivision { quotient: word_from_digits(q), remainder: word_shr(word_from_digits(u), s) }
+}
+
+/// Divides `hi:lo` by a nonzero `d`.
+priv fn word_divide_wide(hi: U256, lo: U256, d: U256) -> WordDivision {
+    if word_is_zero(hi) {
+        if word_lt(lo, d) { return WordDivision { quotient: word(0), remainder: lo } }
+        if (lo.l1 | lo.l2 | lo.l3) == 0 {
+            return WordDivision { quotient: word(lo.l0 / d.l0), remainder: word(lo.l0 % d.l0) }
+        }
+    }
+    if (d.l1 | d.l2 | d.l3) != 0 || d.l0 > WORD_DIGIT {
+        return word_divide_long(hi, lo, d)
+    }
+    let u = [0u64; 16]
+    word_to_digits(lo, mut u, 0)
+    word_to_digits(hi, mut u, 8)
+    let rem = word_divide_digit(mut u, 16, d.l0)
+    WordDivision { quotient: word_from_digits(u), remainder: word(rem) }
+}
+
+/// Unsigned division. A zero divisor gives a zero quotient and remainder, as the EVM requires.
+pub fn word_div_rem(a: U256, b: U256) -> WordDivision {
+    if word_is_zero(b) { return WordDivision { quotient: word(0), remainder: word(0) } }
+    word_divide_wide(word(0), a, b)
+}
+
+priv fn word_abs(x: U256) -> U256 {
+    if word_is_negative(x) { word_negate(x) } else { x }
+}
+
+/// Signed quotient, truncated toward zero. `-2^255 / -1` wraps to `-2^255`.
+pub fn word_sdiv(a: U256, b: U256) -> U256 {
+    let q = word_div_rem(word_abs(a), word_abs(b)).quotient
+    if word_is_negative(a) != word_is_negative(b) { word_negate(q) } else { q }
+}
+
+/// Signed remainder, which takes the sign of `a`.
+pub fn word_smod(a: U256, b: U256) -> U256 {
+    let r = word_div_rem(word_abs(a), word_abs(b)).remainder
+    if word_is_negative(a) { word_negate(r) } else { r }
+}
+
+/// `(a + b) mod m` over the full 257-bit sum, zero when `m` is zero.
+pub fn word_addmod(a: U256, b: U256, m: U256) -> U256 {
+    if word_is_zero(m) { return word(0) }
+    let sum = word_add(a, b)
+    word_divide_wide(word_from_bool(word_lt(sum, a)), sum, m).remainder
+}
+
+/// `(a * b) mod m` over the full 512-bit product, zero when `m` is zero.
+pub fn word_mulmod(a: U256, b: U256, m: U256) -> U256 {
+    if word_is_zero(m) { return word(0) }
+    let p = word_mul_wide(a, b)
+    word_divide_wide(p.hi, p.lo, m).remainder
+}
