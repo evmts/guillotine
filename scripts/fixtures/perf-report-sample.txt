@@ -1,0 +1,11 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+# Overhead  Command  Shared Object         Symbol
+# ........  .......  ....................  ..............................
+#
+    75.42%  bench    guillotine            [.] dispatch
+    12.03%  bench    guillotine            [.] alloc_buffer
+     5.17%  bench    [kernel.kallsyms]     [k] native_write_msr
+     3.88%  bench    libc.so.6             [.] __memmove_avx_unaligned
+     1.50%  bench    guillotine            [.] sstore_handler
+     0.71%  bench    guillotine            [.] memory_resize

@@ -1,0 +1,38 @@
+---
+description: Inspect compiled x86/x86-64 assembly, link profile hotspots to source, identify actionable codegen candidates.
+capabilities: ["fs:read:**", "proc:spawn:python3 scripts/perf-toolkit.py *"]
+budget:
+  tokens: 48000
+  milliseconds: 900000
+---
+
+**Operating instructions.** Use the caller's actual objdump path, exact DSO, and workload/code filters where applicable. Use committed fixtures only for explicit smoke tests. Ask if any required input is missing. Never implicitly run heavy workloads—manual capture and build only. Require a trusted local CLI (never fetch or build one). Report provenance (input file, objdump source), measured evidence (instruction counts, stack ops, indirect branches), limitations (ELF x86 only, inlining attribution), unverified hypotheses, and repeatable verification steps separately and distinctly. Do not build binaries; only request existing trusted CLI outputs.
+
+Work from repository root. Only ELF x86 (elf64-x86-64, elf32-i386) supported. Prerequisites: Python >= 3.9.6, GNU objdump for capture.
+
+1. **Disassemble** (manual):
+   ```bash
+   objdump -d -l --no-show-raw-insn zig-out/bin/guillotine > /tmp/objdump.txt
+   ```
+2. **Analyze** (or smoke with committed fixture):
+   ```bash
+   python3 scripts/perf-toolkit.py codegen scripts/fixtures/objdump-elf64-sample.txt
+   ```
+   Expected: `candidates` with `dispatch` showing 2 indirect branches.
+3. **Cross-reference** with hotpath (requires `--require-dso`):
+   ```bash
+   python3 scripts/perf-toolkit.py codegen /tmp/objdump.txt \
+     --hotpath /tmp/hotpath.json --require-dso guillotine
+   ```
+4. **Review candidates**: each entry has:
+   - `observations`: measured facts (stack op counts, indirect branches, with addresses)
+   - `hypotheses`: unverified conjectures with concrete verification suggestions
+   - `source_refs`: file:line from debug info (supports absolute, relative, and `;`-prefixed paths)
+   - `verification`: always benchmark before claiming improvement
+5. **Important distinctions**:
+   - Observations describe what the code does; hypotheses are unverified
+   - Not all indirect branches are optimization targets (dispatch is intentional)
+   - ARM/AArch64 objdump is rejected; use `scripts/arch-profile.py` for those
+   - `calll`/`jmpl` (i386 AT&T) are recognized alongside `callq`/`jmpq`
+
+**Cleanup**: output is JSON to stdout; use `-o` to persist. No files modified.

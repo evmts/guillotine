@@ -1,0 +1,31 @@
+---
+description: Paired Guillotine trace and bench on the same bytecode with semantic parity validation and bounded overhead measurement.
+capabilities: ["fs:read:**", "proc:spawn:python3 scripts/perf-toolkit.py *"]
+budget:
+  tokens: 48000
+  milliseconds: 900000
+---
+
+**Operating instructions.** Use the caller's actual executable path, bytecode, and filters (--op, --pc) where applicable. Use committed fixtures only for explicit smoke tests. Ask if any required input is missing. Never implicitly run heavy workloads—manual capture and build only. Require a trusted local CLI; do not build one. The trace flow validates all seven parity fields: `success`, `reverted`, `output`, `logs`, `gas_used`, `chain`, and `hardfork`. Process overhead includes startup, CLI/serialization, and measurement noise—it is not per-op timing. Report provenance (executable revision, workload identifier, gas, rounds), measured evidence, limitations, unverified hypotheses, and repeatable verification steps separately and distinctly.
+
+Work from repository root. Requires a built trusted Guillotine CLI binary and Python >= 3.9.6.
+
+1. Confirm the supplied path points to an existing trusted Guillotine CLI.
+2. **Run** paired trace+bench with parity checking:
+   ```bash
+   python3 scripts/perf-toolkit.py tracebench \
+     --executable ./zig-out/bin/guillotine \
+     --code 0x600160020100 \
+     --gas 100000 \
+     --rounds 3
+   ```
+3. **Filter** to specific opcodes or PCs:
+   ```bash
+   python3 scripts/perf-toolkit.py tracebench \
+     --executable ./zig-out/bin/guillotine \
+     --code 0x600160020100 --rounds 3 --op ADD
+   ```
+4. The tool alternates sim-first and trace-first across rounds, collects process wall time via `perf_counter_ns`, and reports `paired_deltas_ns` (array of `trace_i - sim_i` per round) with `overhead_ns` = median of paired deltas. Parity is validated every round for `success`, `reverted`, `output`, `logs`, `gas_used`, `chain`, `hardfork` between sim and trace, and cross-round. Bench must report `deterministic_gas: true`.
+5. **Interpret**: `overhead_ns` is the tracing overhead. `bench.median_ns_per_op` is per full EVM call. Never equate gas_cost with wall-clock opcode time.
+
+**Guarantees**: fails on missing fields, parity mismatch, non-deterministic gas, malformed JSON, timeout, or subprocess error. No raw output, logs, stderr, or bytecode in report.

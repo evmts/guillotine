@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance engineering toolkit (`scripts/perf-toolkit.py`)
+
+- **New `perf-toolkit.py` v2** — four composable subcommands (pure stdlib Python >= 3.9.6, JSON artifact I/O):
+  - `hotpath`: parses single-event `LC_ALL=C perf report --stdio --no-children --no-call-graph --sort comm,dso,symbol`, exact DSO filtering, rejects empty results and multi-event reports.
+  - `cache --mode hardware`: parses `perf stat -x ';'` for `{cache-references,cache-misses}`, computes misses-per-reference only with both events present, full 100% coverage, nonzero refs, and misses <= refs; null rate + warning for multiplexing, unsupported, malformed, or any anomaly. `--mode software`: consumes application-level JSON `{name, definition, hits, misses}` with strict validation (non-blank strings, exact non-negative integers excluding booleans), computes hit_rate/miss_rate (null for zero total).
+  - `tracebench`: bounded `subprocess.run` with timeout/check invoking trusted Guillotine executable for `sim`, `trace --tracer struct --stack-items 0 --max-steps 256`, and `bench --warmup 1 --iters 3` on the same bytecode, alternating order. Reports `paired_deltas_ns` (array of `trace_i - sim_i`) and `overhead_ns` = median of paired deltas. Validates parity every round and cross-round. Requires `struct_logs`, `total_steps`, `truncated`, `median_ns_per_op`. No raw output/logs/stderr/bytecode in report or errors. Fails closed on missing fields, malformed JSON, timeout.
+  - `codegen`: GNU `objdump -d -l --no-show-raw-insn` parser, only `elf64-x86-64`/`elf32-i386`. Recognizes `calll`/`jmpl` (i386 AT&T) and `callq`/`jmpq`. Source refs for absolute, relative, and `;`-prefixed paths. `--require-dso` required with `--hotpath`; filters hotpath by DSO before join; handles duplicate symbols. Rejects empty objdump. Reports address+insn even without source info. Separates observations from hypotheses with concrete verification suggestions.
+- **4 Smithers flows**: `hotpath-profile`, `cache-analysis`, `trace-bench-pair`, `codegen-inspect` (manual, no automated triggers).
+- **Tests** (`scripts/test_perf_toolkit.py`): 40+ cases including negative/rejection (multi-event, missing fields, malformed JSON, timeout, bool-as-int, blank name, --top 0, ARM rejection), CLI end-to-end, mocked subprocess, deterministic seeded property tests. Integrated into `test-devx-scripts` in `.smithers/PACKAGE.ts`.
+- **Fixtures** (`scripts/fixtures/`): committed `perf-report-sample.txt`, `perf-stat-hw-sample.txt`, `sw-cache-sample.json`, `objdump-elf64-sample.txt` for offline smoke testing.
+
 ### Dynamic `JUMP` return-address prefetch (Tier 1 and x86-64 Tier 2)
 
 Measured on the 1,000-block mainnet replay (`26,498,000`–`26,498,999`, `298,346 / 298,346` receipts exact in every run), `AMD EPYC 7443P`, base `6b2d6502`, base and candidate run concurrently on two idle cores swapped every round, best-pass process CPU time:

@@ -914,7 +914,7 @@ export const Package = S.Package({
     "check-observability": checkObservability,
     "test-devx-scripts": S.Shell.Test({
       bin: S.Host.bin("python3"),
-      args: ["-m", "unittest", "scripts/test_arch_profile.py", "scripts/test_check_observability.py"],
+      args: ["-m", "unittest", "scripts/test_arch_profile.py", "scripts/test_check_observability.py", "scripts/test_perf_toolkit.py"],
       sandbox: "none",
       timeout: "2m",
       data: [
@@ -922,7 +922,13 @@ export const Package = S.Package({
         S.file("//scripts/bench-gen.py"),
         S.file("//scripts/check-observability.py"),
         S.file("//scripts/test_arch_profile.py"),
-        S.file("//scripts/test_check_observability.py")
+        S.file("//scripts/test_check_observability.py"),
+        S.file("//scripts/perf-toolkit.py"),
+        S.file("//scripts/test_perf_toolkit.py"),
+        S.file("//scripts/fixtures/perf-report-sample.txt"),
+        S.file("//scripts/fixtures/perf-stat-hw-sample.txt"),
+        S.file("//scripts/fixtures/sw-cache-sample.json"),
+        S.file("//scripts/fixtures/objdump-elf64-sample.txt")
       ]
     }),
     bench: S.Shell.Run({

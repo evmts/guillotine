@@ -1,0 +1,31 @@
+---
+description: Profile actual workloads with perf report and rank real hot paths with sampling limitations.
+capabilities: ["fs:read:**", "proc:spawn:python3 scripts/perf-toolkit.py *"]
+budget:
+  tokens: 32000
+  milliseconds: 600000
+---
+
+**Operating instructions.** Use the caller's actual input paths and exact DSO name (e.g. `--dso guillotine`). Use committed fixtures only for explicit smoke tests, not as a substitute for real profiling data. Ask the caller if any required input is missing. Never implicitly run heavy workloads—manual capture and build only. Require a trusted local CLI (never fetch or build one). Report provenance (input file, capture command, host), measured evidence, limitations, unverified hypotheses, and repeatable verification steps separately and distinctly. Do not build binaries; only request existing trusted CLI outputs.
+
+Work from repository root. Prerequisites: Python >= 3.9.6, Linux `perf` for capture (analysis works anywhere).
+
+1. **Capture** (optional, manual, Linux only):
+   ```bash
+   LC_ALL=C perf record -e cycles:u -o /tmp/perf.data -- ./zig-out/bin/guillotine bench --code 0x600160020100 --iters 1000
+   LC_ALL=C perf report --stdio --no-children --no-call-graph --sort comm,dso,symbol -i /tmp/perf.data > /tmp/perf-report.txt
+   ```
+2. **Parse** a report (or use the committed fixture for offline smoke):
+   ```bash
+   python3 scripts/perf-toolkit.py hotpath scripts/fixtures/perf-report-sample.txt --dso guillotine --top 5
+   ```
+   Expected: JSON with `symbols[0].symbol == "dispatch"`, `overhead_pct == 75.42`.
+3. **Review**: symbols sorted by overhead. Low-overhead symbols (<1%) may be statistical noise.
+4. **Cross-reference** with codegen:
+   ```bash
+   python3 scripts/perf-toolkit.py hotpath /tmp/perf-report.txt --dso guillotine -o /tmp/hotpath.json
+   python3 scripts/perf-toolkit.py codegen /tmp/objdump.txt --hotpath /tmp/hotpath.json --require-dso guillotine
+   ```
+5. Report the top 5 symbols, overhead, and whether source-level DWARF info was available.
+
+**Limitations**: single-event reports only (multi-event rejected). Sampling error means low-count symbols are noisy. Inlined functions attributed to caller without DWARF.

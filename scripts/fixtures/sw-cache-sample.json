@@ -1,0 +1,4 @@
+[
+  {"name": "dispatch", "definition": "one lookup per block", "hits": 8, "misses": 2},
+  {"name": "allocator", "definition": "slab pool alloc", "hits": 0, "misses": 0}
+]

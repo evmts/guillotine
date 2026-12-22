@@ -1,0 +1,23 @@
+zig-out/bin/guillotine:     file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000401000 <dispatch>:
+/home/user/src/dispatch.zig:42
+  401000:	pushq	%rbp
+  401001:	movq	%rsp, %rbp
+  401003:	subq	$0x20, %rsp
+  401006:	callq	*%rax
+  40100a:	callq	*%rcx
+  40100e:	popq	%rbp
+  40100f:	retq
+
+0000000000402000 <alloc_buffer>:
+/home/user/src/allocator.zig:10
+  402000:	pushq	%rbx
+  402001:	movq	%rdi, %rsi
+  402004:	popq	%rbx
+  402005:	retq
+
+0000000000403000 <tiny_leaf>:
+  403000:	retq
