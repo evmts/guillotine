@@ -1,0 +1,167 @@
+namespace guillotine
+
+// The model tracks balances in plain integers and prices each program by hand, so it
+// shares no fee or journal code with `tx_run`. A failing seed replays.
+
+priv const TEST_TXMODEL_WEI: u64 = 1000000000000
+
+/// Program `kind`: 0xd0 + kind holds kinds 0 to 3, and kinds 4 to 6 are init code.
+priv fn test_txmodel_code(kind: u64) -> Vec<u8> {
+    let codes: Vec<Vec<u8>> = [
+        [],
+        b"\x5b\x5b\x5b",
+        b"\x5f\x5f\xfd",
+        b"\xfe",
+        // RETURN(0, 1), REVERT(0, 0), SELFDESTRUCT(ADDRESS)
+        b"\x60\x01\x5f\xf3",
+        b"\x5f\x5f\xfd",
+        b"\x30\xff",
+    ]
+    codes[kind].clone()
+}
+
+/// (status, gas of the root frame with its deposit). The gas of kind 3 is not used.
+priv fn test_txmodel_run(kind: u64) -> (u8, u64) {
+    let endings: Vec<(u8, u64)> = [
+        (VM_OK, 0),
+        (VM_OK, 3),
+        (VM_REVERT, 4),
+        (VM_INVALID_OPCODE, 0),
+        (VM_OK, 208),
+        (VM_REVERT, 4),
+        (VM_OK, 5002),
+    ]
+    endings[kind]
+}
+
+/// Gas used by a transaction without storage writes: the larger of what it spent and the
+/// EIP-7623 floor, or all of it after a halt.
+priv fn test_txmodel_used(kind: u64, input: [u8], limit: u64) -> u64 {
+    if kind == 3 { return limit }
+    let tokens: u64 = 0
+    for i in 0..input.len() {
+        let weight: u64 = if input[i] == 0 { 1 } else { 4 }
+        tokens += weight
+    }
+    let spent = 21000 + tokens * 4 + test_txmodel_run(kind).1
+    if kind >= 4 {
+        spent += 32002
+    }
+    let floor = 21000 + tokens * 10
+    if spent < floor { floor } else { spent }
+}
+
+priv fn test_txmodel_world(seed: u8) -> TestTxWorld {
+    let state = state_new([seed; 16])
+    let codes = ctx_codes([seed; 16])
+    let sender = StateAccount { balance: word(TEST_TXMODEL_WEI), nonce: 0, code_hash: word(0) }
+    assert state_load_account(mut state, word(0x5e), sender) == VM_OK
+    for kind in 0..4u64 {
+        let code = test_txmodel_code(kind)
+        let target = StateAccount { balance: word(0), nonce: 1, code_hash: keccak256(code) }
+        assert state_load_account(mut state, word(0xd0 + kind), target) == VM_OK
+        assert ctx_add_code(mut codes, word(0xd0 + kind), code)
+    }
+    TestTxWorld { state: move state, journal: call_journal_new([seed; 16], move codes) }
+}
+
+test "tx run random sequences match an integer model of balances" (seed: u64) {
+    let rng = seed
+    let w = test_txmodel_world(1)
+    // Another hash seed must not change any result.
+    let twin = test_txmodel_world(2)
+    let sender = TEST_TXMODEL_WEI
+    let coinbase: u64 = 0
+    let held: Vec<u64> = [0, 0, 0, 0]
+    for nonce in 0..40u64 {
+        let kind = test_random(mut rng) % 7
+        let value = test_random(mut rng) % 1000
+        let tip = test_random(mut rng) % 5
+        let limit = 60000 + test_random(mut rng) % 100000
+        let tx = test_txrun_tx(0xd0 + kind, value, limit)
+        tx.has_to = kind < 4
+        tx.nonce = nonce
+        tx.max_priority_fee_per_gas = word(tip)
+        let input = test_txmodel_code(kind)
+        if kind < 4 {
+            input = []
+            for i in 0..test_random(mut rng) % 200 {
+                input.push((test_random(mut rng) % 3).to_u8())
+            }
+        }
+        // The cap of 10 leaves at most 3 above the base fee of 7.
+        let earned: u64 = if tip < 3 { tip } else { 3 }
+        let used = test_txmodel_used(kind, input, limit)
+        let status = test_txmodel_run(kind).0
+
+        let r = test_txrun_go(mut w, tx, input)
+        assert r.status == status
+        assert r.gas_used == used
+        assert r.gas_left == limit - used
+        assert r.refund_applied == 0
+        let made = call_rlp_create_addr(word(0x5e), nonce)
+        let creates = kind == 4 || kind == 6
+        assert r.created_flag == (if creates { 1u64 } else { 0u64 })
+        assert r.created_addr == (if creates { made } else { word(0) })
+
+        sender -= used * (7 + earned)
+        coinbase += used * earned
+        if status == VM_OK {
+            sender -= value
+            if kind < 4 {
+                held[kind] += value
+            }
+        }
+        let _ = tx_run_finish(mut w.state, mut w.journal)
+        assert state_account(w.state, word(0x5e)).balance == word(sender)
+        assert state_account(w.state, word(0x5e)).nonce == nonce + 1
+        assert state_account(w.state, word(0xc0)).balance == word(coinbase)
+        for i in 0..4u64 {
+            assert state_account(w.state, word(0xd0 + i)).balance == word(held[i])
+        }
+        // Kind 6 burns the value it was given.
+        let left = state_account(w.state, made)
+        assert left.balance == (if kind == 4 { word(value) } else { word(0) })
+        assert left.nonce == (if kind == 4 { 1u64 } else { 0u64 })
+
+        let s = test_txrun_go(mut twin, tx, input)
+        assert s.status == r.status
+        assert s.gas_used == r.gas_used
+        let _ = tx_run_finish(mut twin.state, mut twin.journal)
+        assert state_account(twin.state, word(0x5e)) == state_account(w.state, word(0x5e))
+        assert state_account(twin.state, word(0xc0)) == state_account(w.state, word(0xc0))
+        assert state_account(twin.state, made) == left
+    }
+}
+
+test "tx run random refusals leave no trace" (seed: u64) {
+    let rng = seed
+    let w = test_txrun_world(b"\x60\x07\x60\x01\x55")
+    for round in 0..60u64 {
+        let tx = test_txrun_tx(0xb1, test_random(mut rng) % 1000, 21000 + test_random(mut rng) % 100000)
+        let want = TX_REJECT_INVALID
+        let kind = test_random(mut rng) % 7
+        let x = test_random(mut rng)
+        if kind == 0 {
+            tx.nonce = 4 + x % 100
+        } else if kind == 1 {
+            tx.gas_limit = x % 21000
+        } else if kind == 2 {
+            tx.max_fee_per_gas = word(x % 7)
+        } else if kind == 3 {
+            tx.value = word(TEST_TXRUN_WEI + x % 100)
+        } else if kind == 4 {
+            tx.max_priority_fee_per_gas = word(11 + x % 100)
+        } else if kind == 5 {
+            tx.to = word(1 + x % 17)
+            want = VM_UNSUPPORTED
+        } else {
+            tx.tx_type = (4 + x % 252).to_u8()
+            want = VM_UNSUPPORTED
+        }
+        let r = test_txrun_go(mut w, tx, b"")
+        assert test_txrun_untouched(w, r, want)
+        assert test_txrun_balance(w, 0x5e) == word(TEST_TXRUN_WEI)
+        assert state_account(w.state, word(0x5e)).nonce == 3
+    }
+}

@@ -1,0 +1,227 @@
+namespace guillotine
+
+// Byte layouts for `blood_evm_exec_tx`. TX.md describes them for callers.
+
+/// Output length, gas used, gas left, refund applied, log bytes, log count, account bytes,
+/// slot bytes and created flag.
+pub const TX_ABI_META: u64 = 9
+/// Exact length of `created_out`.
+pub const TX_ABI_CREATED: u64 = 20
+/// A `block` without block hashes; the hash count is its last two bytes.
+pub const TX_ABI_BLOCK_MIN: u64 = 166
+/// Offset of the data in `tx`; the data length is the four bytes before it.
+pub const TX_ABI_DATA: u64 = 166
+/// The shortest `tx`: no data and no access list.
+pub const TX_ABI_TX_MIN: u64 = 170
+/// An access list entry before its keys: address and key count.
+pub const TX_ABI_ACCESS: u64 = 24
+/// Bits of the flag byte.
+pub const TX_ABI_FLAG_CREATE: u8 = 1
+pub const TX_ABI_FLAG_CHAIN: u8 = 2
+
+/// A parsed `block`.
+pub struct TxAbiBlock {
+    seed: [u8; 16]
+    context: BlockContext
+}
+
+/// A parsed `tx`. Its data stays in the buffer, `data_len` bytes from `TX_ABI_DATA`.
+/// `chain_id` is zero when `has_chain_id` is false.
+pub struct TxAbiRequest {
+    envelope: TxEnvelope
+    has_chain_id: bool
+    chain_id: u64
+    data_len: u64
+}
+
+/// Parses `block`, or returns `.None` for a wrong length or too many block hashes.
+pub fn tx_abi_block(block: [u8]) -> Option<TxAbiBlock> {
+    if block.len() < TX_ABI_BLOCK_MIN { return .None }
+    let hashes = ctx_abi_uint(block, 164, 2)
+    if hashes > CTX_BLOCK_WINDOW || block.len() != TX_ABI_BLOCK_MIN + hashes * 32 { return .None }
+    let seed: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        seed[i] = block[i]
+    }
+    let context = BlockContext {
+        number: ctx_abi_uint(block, 16, 8),
+        timestamp: ctx_abi_uint(block, 24, 8),
+        gas_limit: ctx_abi_uint(block, 32, 8),
+        chain_id: ctx_abi_uint(block, 40, 8),
+        coinbase: ctx_abi_address(block, 48),
+        base_fee: ctx_abi_word(block, 68),
+        prev_randao: ctx_abi_word(block, 100),
+        blob_base_fee: ctx_abi_word(block, 132),
+        block_hashes: ctx_abi_words(block, TX_ABI_BLOCK_MIN, hashes),
+    }
+    .Some(TxAbiBlock { seed: seed, context: move context })
+}
+
+/// Parses `count` access list entries from `start`, or returns `.None` unless they end
+/// exactly where `tx` does. `start` is at most `tx.len()`. Every entry takes bytes, so the
+/// length of `tx` bounds the work whatever `count` says.
+priv fn tx_abi_access(tx: [u8], start: u64, count: u64) -> Option<Vec<TxAccessEntry>> {
+    let entries: Vec<TxAccessEntry> = []
+    let at = start
+    for i in 0..count {
+        if tx.len() - at < TX_ABI_ACCESS { return .None }
+        let keys = ctx_abi_uint(tx, at + 20, 4)
+        let address = ctx_abi_address(tx, at)
+        at += TX_ABI_ACCESS
+        if keys * 32 > tx.len() - at { return .None }
+        entries.push(TxAccessEntry { address: address, slots: ctx_abi_words(tx, at, keys) })
+        at += keys * 32
+    }
+    if at != tx.len() { return .None }
+    .Some(move entries)
+}
+
+/// Whether the type is 0 to 2 and the flags, recipient, chain ID and tip cap agree with it.
+/// `tx` has at least `TX_ABI_TX_MIN` bytes.
+priv fn tx_abi_head_valid(tx: [u8]) -> bool {
+    let flags = tx[1]
+    if tx[0] > 2 || flags > (TX_ABI_FLAG_CREATE | TX_ABI_FLAG_CHAIN) { return false }
+    if (flags & TX_ABI_FLAG_CREATE) != 0 && !word_is_zero(ctx_abi_address(tx, 22)) { return false }
+    if (flags & TX_ABI_FLAG_CHAIN) == 0 && (tx[0] != 0 || ctx_abi_uint(tx, 58, 8) != 0) { return false }
+    // One price serves as both caps for types 0 and 1.
+    tx[0] == 2 || ctx_abi_word(tx, 98) == ctx_abi_word(tx, 130)
+}
+
+/// Parses `tx`, or returns `.None` when it does not follow the layout. Whether the
+/// transaction is valid is for `tx_run` and the chain ID check to decide.
+pub fn tx_abi_request(tx: [u8]) -> Option<TxAbiRequest> {
+    if tx.len() < TX_ABI_TX_MIN || !tx_abi_head_valid(tx) { return .None }
+    let size = ctx_abi_uint(tx, 162, 4)
+    if size > tx.len() - TX_ABI_TX_MIN { return .None }
+    let count = ctx_abi_uint(tx, TX_ABI_DATA + size, 4)
+    if tx[0] == 0 && count != 0 { return .None }
+    let .Some(entries) = tx_abi_access(tx, TX_ABI_TX_MIN + size, count) else { return .None }
+    let dynamic = tx[0] == 2
+    let cap = ctx_abi_word(tx, 98)
+    let envelope = TxEnvelope {
+        tx_type: tx[0],
+        from: ctx_abi_address(tx, 2),
+        has_to: (tx[1] & TX_ABI_FLAG_CREATE) == 0,
+        to: ctx_abi_address(tx, 22),
+        nonce: ctx_abi_uint(tx, 42, 8),
+        gas_limit: ctx_abi_uint(tx, 50, 8),
+        gas_price: if dynamic { word(0) } else { cap },
+        max_fee_per_gas: if dynamic { cap } else { word(0) },
+        max_priority_fee_per_gas: ctx_abi_word(tx, 130),
+        max_fee_per_blob_gas: word(0),
+        value: ctx_abi_word(tx, 66),
+        access_list: move entries,
+        blob_hashes: [],
+    }
+    .Some(TxAbiRequest {
+        envelope: move envelope,
+        has_chain_id: (tx[1] & TX_ABI_FLAG_CHAIN) != 0,
+        chain_id: ctx_abi_uint(tx, 58, 8),
+        data_len: size,
+    })
+}
+
+/// C entry point: validates, runs and settles one Osaka transaction of type 0, 1 or 2.
+/// Each slice is a pointer then a `size_t`, and the buffers must not overlap. TX.md gives
+/// the byte layouts.
+///
+/// - `block`: hash seed and block context.
+/// - `tx`: the transaction with its recovered sender, data and access list.
+/// - `accounts`, `slots`: the prestate, as in `blood_evm_exec_tx_frame`.
+/// - `slots_out`, `accounts_out`: receive the poststate, as there, but also when the
+///   transaction reverts or halts.
+/// - `logs_out`: receives the packed logs, as in `blood_evm_exec_ctx`.
+/// - `out`: receives the RETURN or REVERT data, nothing for a successful creation.
+/// - `created_out`: exactly 20 bytes; receives the address of a successful creation.
+/// - `meta`: exactly nine words, listed at `TX_ABI_META`.
+///
+/// Returns `VM_OK`, `VM_REVERT` or another ending of the first frame for a transaction that
+/// belongs in a block. Otherwise returns 8 for malformed input, a balance above 2^256 - 1
+/// or a result that does not fit its buffer, 9 for something unsupported, or 11 for an
+/// invalid transaction. Those three leave `meta` zero and every other buffer unchanged. A
+/// `meta` of the wrong length is not written.
+@export("blood_evm_exec_tx")
+pub fn blood_evm_exec_tx(
+    block: [u8],
+    tx: [u8],
+    accounts: [u8],
+    slots: [u8],
+    mut slots_out: [u8],
+    mut accounts_out: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut created_out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    tx_abi_execute(
+        block, tx, accounts, slots,
+        mut slots_out, mut accounts_out, mut logs_out, mut out, mut created_out, mut meta)
+}
+
+/// The whole of `blood_evm_exec_tx`, callable from Blood code and tests.
+pub fn tx_abi_execute(
+    block: [u8],
+    tx: [u8],
+    accounts: [u8],
+    slots: [u8],
+    mut slots_out: [u8],
+    mut accounts_out: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut created_out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    if meta.len() != TX_ABI_META { return VM_INTERNAL_ERROR }
+    for i in 0..TX_ABI_META {
+        meta[i] = 0
+    }
+    if created_out.len() != TX_ABI_CREATED || slots.len() % CALL_ABI_SLOT != 0 { return VM_INTERNAL_ERROR }
+    let .Some(env) = tx_abi_block(block) else { return VM_INTERNAL_ERROR }
+    if tx.len() == 0 { return VM_INTERNAL_ERROR }
+    // The layout has no room for blob hashes or authorizations.
+    if tx[0] == 3 || tx[0] == 4 { return VM_UNSUPPORTED }
+    let .Some(request) = tx_abi_request(tx) else { return VM_INTERNAL_ERROR }
+    let state = state_new(env.seed)
+    let codes = ctx_codes(env.seed)
+    if !ctx_abi_load_accounts(mut state, mut codes, accounts) { return VM_INTERNAL_ERROR }
+    let journal = call_journal_new(env.seed, move codes)
+    if !call_abi_load_slots(mut state, mut journal, env.seed, slots) { return VM_INTERNAL_ERROR }
+    if request.has_chain_id && request.chain_id != env.context.chain_id { return TX_REJECT_INVALID }
+    let done = tx_run(
+        mut state, mut journal, request.envelope, env.context, tx[TX_ABI_DATA..TX_ABI_DATA + request.data_len])
+    if done.status == TX_REJECT_INVALID || call_is_fatal(done.status) { return done.status }
+    // Fees are settled, so finalizing sees every change. It ends the transaction.
+    let logs = std.mem.take(mut journal.logs)
+    let report = call_abi_finalize(mut state, mut journal, env.seed, accounts, slots)
+    // Every size is checked before the first write to a caller's buffer.
+    let logs_size = ctx_abi_logs_size(logs)
+    let accounts_size = call_abi_accounts_size(journal, report.accounts)
+    let slots_size = report.slots.len() * CALL_ABI_SLOT
+    if done.out.len() > out.len() || logs_size > logs_out.len() { return VM_INTERNAL_ERROR }
+    if accounts_size > accounts_out.len() || slots_size > slots_out.len() { return VM_INTERNAL_ERROR }
+    ctx_abi_store_logs(logs, mut logs_out)
+    call_abi_store_accounts(state, journal, report.accounts, mut accounts_out)
+    call_abi_store_slots(state, report.slots, mut slots_out)
+    tx_abi_store_result(done, mut out, mut created_out, mut meta)
+    meta[4] = logs_size
+    meta[5] = logs.len()
+    meta[6] = accounts_size
+    meta[7] = slots_size
+    done.status
+}
+
+/// Writes the output, the created address and the `meta` words that come from `done`. `out`
+/// holds at least `done.out.len()` bytes.
+priv fn tx_abi_store_result(done: TxRunResult, mut out: [u8], mut created_out: [u8], mut meta: [u64]) {
+    for i in 0..done.out.len() {
+        out[i] = done.out[i]
+    }
+    if done.created_flag == 1 {
+        ctx_abi_store_tail(done.created_addr, TX_ABI_CREATED, mut created_out, 0)
+    }
+    meta[0] = done.out.len()
+    meta[1] = done.gas_used
+    meta[2] = done.gas_left
+    meta[3] = done.refund_applied
+    meta[8] = done.created_flag
+}

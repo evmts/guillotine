@@ -1,0 +1,177 @@
+namespace guillotine
+
+// The oracles compute in 256 bits, or bit by bit, and clamp only at the end. A failing
+// seed replays.
+
+/// `x`, or `u64.MAX` when it does not fit.
+priv fn test_txrules_clamp(x: U256) -> u64 {
+    if (x.l1 | x.l2 | x.l3) != 0 { return TEST_ONES }
+    x.l0
+}
+
+/// Mostly small, sometimes a boundary or a full-width value.
+priv fn test_txrules_count(mut rng: u64) -> u64 {
+    let kind = test_random(mut rng) % 4
+    let x = test_random_limb(mut rng)
+    if kind == 0 { x } else { x % 100000 }
+}
+
+/// A price of 1 to 4 limbs, so that costs land on both sides of 2^256.
+priv fn test_txrules_price(mut rng: u64) -> U256 {
+    let kind = test_random(mut rng) % 4
+    let x = test_random_word(mut rng)
+    match kind {
+        0 => word(x.l0),
+        1 => test_limbs(x.l0, x.l1, 0, 0),
+        2 => test_limbs(x.l0, x.l1, x.l2, x.l3 & 0xffffffff),
+        _ => x,
+    }
+}
+
+/// `a + b`, and whether it reached 2^256. `over` carries an earlier overflow through.
+priv fn test_txrules_slow_add(a: U256, b: U256, over: bool) -> (U256, bool) {
+    let sum = word_add(a, b)
+    (sum, over || word_lt(sum, a))
+}
+
+/// `a * n` by doubling and adding, and whether it reached 2^256.
+priv fn test_txrules_slow_mul(a: U256, n: u64) -> (U256, bool) {
+    let total = word(0)
+    let over = false
+    for i in 0..64u64 {
+        let twice = test_txrules_slow_add(total, total, over)
+        total = twice.0
+        over = twice.1
+        if (n >> (63 - i)) & 1 == 1 {
+            let more = test_txrules_slow_add(total, a, over)
+            total = more.0
+            over = more.1
+        }
+    }
+    (total, over)
+}
+
+/// `gas * price + blobs * 131072 * blob_price + value`, and whether it reached 2^256.
+priv fn test_txrules_slow_cost(gas: u64, price: U256, blobs: u64, blob_price: U256, value: U256) -> (U256, bool) {
+    let gas_cost = test_txrules_slow_mul(price, gas)
+    let blob_cost = test_txrules_slow_mul(blob_price, blobs * 131072)
+    let fees = test_txrules_slow_add(gas_cost.0, blob_cost.0, gas_cost.1 || blob_cost.1)
+    test_txrules_slow_add(fees.0, value, fees.1)
+}
+
+test "tx rules schedule matches exact arithmetic clamped to 64 bits" (seed: u64) {
+    let rng = seed
+    for round in 0..2000u64 {
+        let is_create = test_random(mut rng) & 1 == 1
+        let input_len = test_txrules_count(mut rng)
+        let tokens = test_txrules_count(mut rng)
+        let addrs = test_txrules_count(mut rng)
+        let slots = test_txrules_count(mut rng)
+        let want = word_add(word(21000), word_mul(word(tokens), word(4)))
+        want = word_add(want, word_mul(word(addrs), word(2400)))
+        want = word_add(want, word_mul(word(slots), word(1900)))
+        if is_create {
+            let words = word_shr(word_add(word(input_len), word(31)), 5)
+            want = word_add(want, word_add(word(32000), word_mul(words, word(2))))
+        }
+        let floor = word_add(word(21000), word_mul(word(tokens), word(10)))
+        let got = tx_gas_schedule(is_create, input_len, tokens, addrs, slots)
+        assert got.intrinsic == test_txrules_clamp(want)
+        assert got.floor == test_txrules_clamp(floor)
+        assert tx_data_floor(tokens) == got.floor
+    }
+}
+
+test "tx rules tokens match separate zero and nonzero counts" (seed: u64) {
+    let rng = seed
+    for round in 0..100u64 {
+        let input: Vec<u8> = []
+        let zeros: u64 = 0
+        let others: u64 = 0
+        let size = test_random(mut rng) % 80
+        for i in 0..size {
+            let x = test_random(mut rng)
+            if x & 256 == 0 {
+                input.push(0)
+                zeros += 1
+            } else {
+                input.push(((x % 255) + 1).to_u8())
+                others += 1
+            }
+        }
+        assert tx_calldata_tokens(input) == zeros + 4 * others
+    }
+}
+
+test "tx rules settlement conserves gas and takes the largest allowed refund" (seed: u64) {
+    let rng = seed
+    for round in 0..2000u64 {
+        let limit = test_txrules_count(mut rng)
+        let left = test_txrules_count(mut rng)
+        let raw = test_txrules_count(mut rng)
+        let floor = test_txrules_count(mut rng)
+        let got = tx_settle_gas(limit, left, raw, floor)
+        assert got.gas_used <= limit
+        assert got.gas_left == limit - got.gas_used
+
+        let spent: u64 = if left > limit { 0 } else { limit - left }
+        let applied = word(got.refund_applied)
+        assert got.refund_applied <= raw
+        assert !word_lt(word(spent), word_mul(applied, word(5)))
+        // One more gas would pass the counter or the fifth.
+        let next = word_mul(word_add(applied, word(1)), word(5))
+        assert got.refund_applied == raw || word_lt(word(spent), next)
+
+        let net = spent - got.refund_applied
+        if floor <= net {
+            assert got.gas_used == net
+        } else {
+            assert got.gas_used == floor || (floor > limit && got.gas_used == limit)
+        }
+    }
+}
+
+test "tx rules dynamic price matches the capped sum" (seed: u64) {
+    let rng = seed
+    for round in 0..2000u64 {
+        let tx = test_txrules_tx(2)
+        tx.max_fee_per_gas = test_txrules_price(mut rng)
+        tx.max_priority_fee_per_gas = test_txrules_price(mut rng)
+        let base = test_txrules_price(mut rng)
+        let cap = tx.max_fee_per_gas
+        if word_lt(cap, base) || word_lt(cap, tx.max_priority_fee_per_gas) {
+            assert tx_effective_gas_price(tx, base) is .None
+        } else {
+            let sum = test_txrules_slow_add(base, tx.max_priority_fee_per_gas, false)
+            let want = if sum.1 || word_lt(cap, sum.0) { cap } else { sum.0 }
+            assert test_txrules_price_is(tx, base, want)
+        }
+    }
+}
+
+test "tx rules upfront costs match bit by bit products" (seed: u64) {
+    let rng = seed
+    for round in 0..500u64 {
+        let tx = test_txrules_tx(3)
+        tx.gas_limit = test_txrules_count(mut rng)
+        tx.max_fee_per_gas = test_txrules_price(mut rng)
+        tx.max_fee_per_blob_gas = test_txrules_price(mut rng)
+        tx.value = test_txrules_price(mut rng)
+        let blobs = test_random(mut rng) % 7
+        tx.blob_hashes = Vec.filled(blobs, test_txrules_hash())
+        // Prices at or below their caps, as after admission.
+        let price = word_shr(tx.max_fee_per_gas, test_random(mut rng) % 256)
+        let blob_price = word_shr(tx.max_fee_per_blob_gas, test_random(mut rng) % 256)
+
+        let most = test_txrules_slow_cost(tx.gas_limit, tx.max_fee_per_gas, blobs, tx.max_fee_per_blob_gas, tx.value)
+        let charged = test_txrules_slow_cost(tx.gas_limit, price, blobs, blob_price, word(0))
+        let got = tx_upfront_costs(tx, price, blob_price)
+        if most.1 {
+            assert got is .None
+        } else {
+            assert !charged.1
+            assert !word_lt(most.0, charged.0)
+            assert test_txrules_costs_are(got, most.0, charged.0)
+        }
+    }
+}

@@ -1,0 +1,303 @@
+namespace guillotine
+
+/// Outcome of `tx_run`. `gas_used + gas_left` is the gas limit once the transaction was
+/// admitted; every other field but `status` is empty when it was not. `out` holds RETURN
+/// or REVERT data and stays empty for a successful creation. `created_flag` is 1 and
+/// `created_addr` is set only for a successful creation.
+pub struct TxRunResult {
+    status: u8
+    gas_used: u64
+    gas_left: u64
+    refund_applied: u64
+    created_flag: u64
+    created_addr: U256
+    out: Vec<u8>
+}
+
+/// What admission decided. Every field but `status` is meaningful only for `VM_OK`.
+@derive(Copy)
+priv struct TxRunPlan {
+    status: u8
+    price: U256
+    upfront: U256
+    exec_gas: u64
+    floor: u64
+}
+
+/// How the root frame ended, after the deposit for a creation.
+priv struct TxRunEnd {
+    status: u8
+    gas: u64
+    out: Vec<u8>
+}
+
+priv fn tx_run_refused(status: u8) -> TxRunResult {
+    TxRunResult {
+        status: status,
+        gas_used: 0,
+        gas_left: 0,
+        refund_applied: 0,
+        created_flag: 0,
+        created_addr: word(0),
+        out: [],
+    }
+}
+
+priv fn tx_run_plan_refused(status: u8) -> TxRunPlan {
+    TxRunPlan { status: status, price: word(0), upfront: word(0), exec_gas: 0, floor: 0 }
+}
+
+/// An ending that leaves no gas and no output.
+priv fn tx_run_halted(status: u8) -> TxRunEnd {
+    TxRunEnd { status: status, gas: 0, out: [] }
+}
+
+/// Whether both belong to a transaction that has not begun.
+priv fn tx_run_is_fresh(state: State, j: CallJournal) -> bool {
+    if state_has_changes(state) || state.refund != 0 { return false }
+    if j.logs.len() != 0 || j.code_undo.len() != 0 { return false }
+    j.created_log.len() == 0 && j.destroyed_log.len() == 0
+}
+
+priv fn tx_run_schedule(tx: TxEnvelope, input: [u8]) -> TxGasSchedule {
+    let slots: u64 = 0
+    for i in 0..tx.access_list.len() {
+        slots += tx.access_list[i].slots.len()
+    }
+    tx_gas_schedule(!tx.has_to, input.len(), tx_calldata_tokens(input), tx.access_list.len(), slots)
+}
+
+/// The sender rules: no code but an EIP-7702 delegation (EIP-3607), the next nonce, room
+/// to raise it (EIP-2681) and enough wei for the worst case.
+priv fn tx_run_sender_valid(state: State, j: CallJournal, tx: TxEnvelope, max_upfront: U256) -> bool {
+    let sender = state_account(state, tx.from)
+    if !word_is_zero(sender.code_hash) && !call_is_delegated(j, tx.from) { return false }
+    if sender.nonce != tx.nonce || sender.nonce == std.u64.MAX { return false }
+    !word_lt(sender.balance, max_upfront)
+}
+
+/// Valid on Osaka but not runnable here: a delegated sender, or a target that is a
+/// precompile or delegates.
+priv fn tx_run_is_unsupported(j: CallJournal, tx: TxEnvelope) -> bool {
+    if call_is_delegated(j, tx.from) { return true }
+    tx.has_to && (call_is_precompile(tx.to) || call_is_delegated(j, tx.to))
+}
+
+/// Checks everything that needs no change to the state. An invalid transaction reports
+/// `TX_REJECT_INVALID` even when it also needs something unsupported, except that an
+/// unknown type cannot be judged.
+priv fn tx_run_admit(state: State, j: CallJournal, tx: TxEnvelope, blk: BlockContext, input: [u8]) -> TxRunPlan {
+    let shape = tx_validate_envelope(tx, input.len(), blk)
+    if shape != VM_OK { return tx_run_plan_refused(shape) }
+    let .Some(price) = tx_effective_gas_price(tx, blk.base_fee) else {
+        return tx_run_plan_refused(TX_REJECT_INVALID)
+    }
+    let gas = tx_run_schedule(tx, input)
+    if tx.gas_limit < gas.intrinsic || tx.gas_limit < gas.floor { return tx_run_plan_refused(TX_REJECT_INVALID) }
+    let .Some(costs) = tx_upfront_costs(tx, price, blk.blob_base_fee) else {
+        return tx_run_plan_refused(TX_REJECT_INVALID)
+    }
+    if !tx_run_sender_valid(state, j, tx, costs.max_upfront) { return tx_run_plan_refused(TX_REJECT_INVALID) }
+    if tx_run_is_unsupported(j, tx) { return tx_run_plan_refused(VM_UNSUPPORTED) }
+    TxRunPlan {
+        status: VM_OK,
+        price: price,
+        upfront: costs.actual_upfront,
+        exec_gas: tx.gas_limit - gas.intrinsic,
+        floor: gas.floor,
+    }
+}
+
+/// The root frame's context. A creation runs at the address it creates.
+priv fn tx_run_frame(tx: TxEnvelope, price: U256) -> FrameContext {
+    let from = state_address(tx.from)
+    let target = if tx.has_to { state_address(tx.to) } else { call_rlp_create_addr(from, tx.nonce) }
+    FrameContext {
+        address: target,
+        caller: from,
+        origin: from,
+        call_value: tx.value,
+        gas_price: price,
+        read_only: false,
+        blob_hashes: tx.blob_hashes.clone(),
+    }
+}
+
+/// The effects that outlive a failed root frame: the fee debit, the nonce and the warm
+/// addresses and slots. Admission checked the balance and the nonce.
+priv fn tx_run_begin(mut state: State, tx: TxEnvelope, frame: FrameContext, blk: BlockContext, upfront: U256) {
+    let sender = state_account(state, frame.caller)
+    let left = word_sub(sender.balance, upfront)
+    state_set_account(mut state, frame.caller, StateAccount { balance: left, nonce: sender.nonce + 1, ..sender })
+    ctx_abi_warm(mut state, frame, blk)
+    for i in 0..tx.access_list.len() {
+        let address = tx.access_list[i].address
+        state_warm_account(mut state, address)
+        for k in 0..tx.access_list[i].slots.len() {
+            let slot = tx.access_list[i].slots[k]
+            state_warm_slot(mut state, address, slot)
+        }
+    }
+}
+
+/// Turns a finished root VM into an ending. Any status but `VM_OK` also undoes `body`,
+/// which holds the value transfer that came before the frame.
+priv fn tx_run_close(mut state: State, mut j: CallJournal, body: CallSnapshot, vm: VmState) -> TxRunEnd {
+    if vm.status != VM_OK && call_revert(mut state, mut j, body) != VM_OK {
+        return tx_run_halted(VM_INTERNAL_ERROR)
+    }
+    let out = vm.memory[vm.out_at..vm.out_at + vm.out_len].to_vec()
+    TxRunEnd { status: vm.status, gas: vm.gas, out: move out }
+}
+
+priv fn tx_run_call(
+    mut state: State,
+    mut j: CallJournal,
+    frame: FrameContext,
+    blk: BlockContext,
+    input: [u8],
+    gas: u64,
+) -> TxRunEnd {
+    let body = call_snapshot(state, j)
+    // The sender can pay, so this fails only if the receiver would exceed 2^256 - 1 wei.
+    if !state_transfer(mut state, frame.caller, frame.address, frame.call_value) {
+        return tx_run_halted(VM_INTERNAL_ERROR)
+    }
+    let at = ctx_code_at(j.codes, frame.address)
+    let code = j.codes.codes[at].clone()
+    let vm = call_run_tx_frame(mut state, mut j, frame, blk, code, input, gas)
+    tx_run_close(mut state, mut j, body, vm)
+}
+
+/// Runs `init` at the new address. A collision (EIP-7610) and refused code both burn all
+/// the gas and report `VM_OUT_OF_GAS`.
+priv fn tx_run_create(
+    mut state: State,
+    mut j: CallJournal,
+    frame: FrameContext,
+    blk: BlockContext,
+    init: [u8],
+    gas: u64,
+) -> TxRunEnd {
+    let target = frame.address
+    if call_create_collides(state, j, target) { return tx_run_halted(VM_OUT_OF_GAS) }
+    let body = call_snapshot(state, j)
+    let there = state_account(state, target)
+    state_set_account(mut state, target, StateAccount { nonce: 1, ..there })
+    // As in `tx_run_call`, only a receiver above 2^256 - 1 wei fails.
+    if !state_transfer(mut state, frame.caller, target, frame.call_value) {
+        return tx_run_halted(VM_INTERNAL_ERROR)
+    }
+    call_mark_created(mut j, target)
+    let none: Vec<u8> = []
+    let vm = call_run_tx_frame(mut state, mut j, frame, blk, init, none, gas)
+    let ended = tx_run_close(mut state, mut j, body, vm)
+    if ended.status != VM_OK { return ended }
+    tx_run_deploy(mut state, mut j, body, target, move ended)
+}
+
+/// Stores what the init code returned as the code of `target`, under EIP-170, the deposit
+/// price and EIP-3541. A refusal undoes `body`.
+priv fn tx_run_deploy(
+    mut state: State,
+    mut j: CallJournal,
+    body: CallSnapshot,
+    target: U256,
+    move ended: TxRunEnd,
+) -> TxRunEnd {
+    let size = ended.out.len()
+    let cost = call_deploy_gas(size)
+    let rejected = size > CALL_CODE_MAX || cost > ended.gas
+    if size > 0 && ended.out[0] == 0xef {
+        rejected = true
+    }
+    if rejected {
+        if call_revert(mut state, mut j, body) != VM_OK { return tx_run_halted(VM_INTERNAL_ERROR) }
+        return tx_run_halted(VM_OUT_OF_GAS)
+    }
+    let account = state_account(state, target)
+    // `state_set_account` stores the hash of empty code as zero.
+    state_set_account(mut state, target, StateAccount { code_hash: keccak256(ended.out), ..account })
+    call_set_code(mut j, target, ended.out)
+    TxRunEnd { status: VM_OK, gas: ended.gas - cost, out: [] }
+}
+
+/// Adds `gas * price` wei. Returns false and changes nothing if the balance would wrap.
+/// Admission checked that the gas limit times the price fits, and `gas` is no larger.
+priv fn tx_run_credit(mut state: State, address: U256, gas: u64, price: U256) -> bool {
+    let amount = word_mul(price, word(gas))
+    let account = state_account(state, address)
+    let sum = word_add(account.balance, amount)
+    if word_lt(sum, amount) { return false }
+    state_set_account(mut state, address, StateAccount { balance: sum, ..account })
+    true
+}
+
+/// Undoes the whole transaction and reports `status`.
+priv fn tx_run_abort(mut state: State, mut j: CallJournal, start: CallSnapshot, status: u8) -> TxRunResult {
+    if call_revert(mut state, mut j, start) != VM_OK { return tx_run_refused(VM_INTERNAL_ERROR) }
+    tx_run_refused(status)
+}
+
+/// Admits, runs and settles one Osaka transaction. `state` and `j` hold the prestate, and
+/// neither may carry an unfinished transaction. `tx.from` is the recovered sender.
+///
+/// - `VM_OK`, `VM_REVERT` or another ending of the root frame: the nonce, the fee and the
+///   coinbase tip are in `state`. The transaction is still open, so the caller can read
+///   its undo logs, and has to end it with `call_finalize_tx` or `tx_run_finish`. The
+///   accounts in `j.destroyed_log` are still present until then.
+/// - `TX_REJECT_INVALID`: the transaction may not enter a block.
+/// - `VM_UNSUPPORTED`: it needs a precompile, delegated code or an unknown type.
+/// - `VM_INTERNAL_ERROR`: a balance would exceed 2^256 - 1 wei, or `state` or `j` was
+///   not fresh.
+///
+/// The last three leave `state` and `j` as they were.
+pub fn tx_run(mut state: State, mut j: CallJournal, tx: TxEnvelope, blk: BlockContext, input: [u8]) -> TxRunResult {
+    if !tx_run_is_fresh(state, j) { return tx_run_refused(VM_INTERNAL_ERROR) }
+    let plan = tx_run_admit(state, j, tx, blk, input)
+    if plan.status != VM_OK { return tx_run_refused(plan.status) }
+    let start = call_snapshot(state, j)
+    let frame = tx_run_frame(tx, plan.price)
+    tx_run_begin(mut state, tx, frame, blk, plan.upfront)
+    let ended = if tx.has_to {
+        tx_run_call(mut state, mut j, frame, blk, input, plan.exec_gas)
+    } else {
+        tx_run_create(mut state, mut j, frame, blk, input, plan.exec_gas)
+    }
+    if call_is_fatal(ended.status) { return tx_run_abort(mut state, mut j, start, ended.status) }
+    // A failed root frame has already taken the refund counter back to zero.
+    let bill = tx_settle_gas(tx.gas_limit, ended.gas, state.refund, plan.floor)
+    let tip = word_sub(plan.price, blk.base_fee)
+    let paid = tx_run_credit(mut state, frame.caller, bill.gas_left, plan.price)
+    if !paid || !tx_run_credit(mut state, blk.coinbase, bill.gas_used, tip) {
+        return tx_run_abort(mut state, mut j, start, VM_INTERNAL_ERROR)
+    }
+    let created = !tx.has_to && ended.status == VM_OK
+    TxRunResult {
+        status: ended.status,
+        gas_used: bill.gas_used,
+        gas_left: bill.gas_left,
+        refund_applied: bill.refund_applied,
+        created_flag: if created { 1u64 } else { 0u64 },
+        created_addr: if created { frame.address } else { word(0) },
+        out: move ended.out,
+    }
+}
+
+/// Ends the transaction `tx_run` left open and returns its logs. Afterwards the same
+/// `state` and `j` can run the next transaction. `j.pre_storage` keeps its entries, so it
+/// still describes storage from before the first one.
+pub fn tx_run_finish(mut state: State, mut j: CallJournal) -> Vec<LogRecord> {
+    call_finalize_tx(mut state, mut j)
+    for i in 0..j.created_log.len() {
+        let key = call_key_at(j.created_log, i)
+        let _ = j.created.remove(key)
+    }
+    for i in 0..j.destroyed_log.len() {
+        let key = call_key_at(j.destroyed_log, i)
+        let _ = j.destroyed.remove(key)
+    }
+    j.created_log.clear()
+    j.destroyed_log.clear()
+    std.mem.take(mut j.logs)
+}

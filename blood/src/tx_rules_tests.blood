@@ -1,0 +1,289 @@
+namespace guillotine
+
+/// A versioned hash: the top byte is 1.
+priv fn test_txrules_hash() -> U256 { test_limbs(7, 0, 0, 0x0100000000000000) }
+
+/// Base fee 4078, blob base fee 187, gas limit 30 million.
+priv fn test_txrules_block() -> BlockContext {
+    let blk = test_ctxvm_block()
+    blk.gas_limit = 30000000
+    blk
+}
+
+/// A valid call of type `kind`, sending 7 wei with 21000 gas.
+priv fn test_txrules_tx(kind: u8) -> TxEnvelope {
+    let hashes: Vec<U256> = []
+    if kind == 3 {
+        hashes.push(test_txrules_hash())
+    }
+    let dynamic = kind >= 2
+    TxEnvelope {
+        tx_type: kind,
+        from: word(0xca),
+        has_to: true,
+        to: word(0xaa),
+        nonce: 0,
+        gas_limit: 21000,
+        gas_price: if dynamic { word(0) } else { word(5000) },
+        max_fee_per_gas: if dynamic { word(6000) } else { word(0) },
+        max_priority_fee_per_gas: if dynamic { word(1000) } else { word(0) },
+        max_fee_per_blob_gas: if kind == 3 { word(200) } else { word(0) },
+        value: word(7),
+        access_list: [],
+        blob_hashes: move hashes,
+    }
+}
+
+priv fn test_txrules_entry() -> TxAccessEntry {
+    TxAccessEntry { address: word(0xbb), slots: [word(1)] }
+}
+
+priv fn test_txrules_status(tx: TxEnvelope) -> u8 {
+    tx_validate_envelope(tx, 0, test_txrules_block())
+}
+
+priv fn test_txrules_price_is(tx: TxEnvelope, base_fee: U256, want: U256) -> bool {
+    match tx_effective_gas_price(tx, base_fee) {
+        .Some(price) => price == want,
+        .None => false,
+    }
+}
+
+priv fn test_txrules_costs_are(got: Option<TxCosts>, max: U256, actual: U256) -> bool {
+    match got {
+        .Some(costs) => costs.max_upfront == max && costs.actual_upfront == actual,
+        .None => false,
+    }
+}
+
+test "tx rules accept types 0 to 3 and leave the rest unsupported" {
+    for kind in 0..4u64 {
+        assert test_txrules_status(test_txrules_tx(kind.to_u8())) == VM_OK
+    }
+    for kind in 4..256u64 {
+        assert test_txrules_status(test_txrules_tx(kind.to_u8())) == VM_UNSUPPORTED
+    }
+}
+
+test "tx rules gas limit stops at the block limit and at 2^24" {
+    let tx = test_txrules_tx(0)
+    let blk = test_txrules_block()
+    tx.gas_limit = 16777216
+    assert tx_validate_envelope(tx, 0, blk) == VM_OK
+    blk.gas_limit = 16777216
+    assert tx_validate_envelope(tx, 0, blk) == VM_OK
+    blk.gas_limit = 16777215
+    assert tx_validate_envelope(tx, 0, blk) == TX_REJECT_INVALID
+    blk.gas_limit = TEST_ONES
+    tx.gas_limit = 16777217
+    assert tx_validate_envelope(tx, 0, blk) == TX_REJECT_INVALID
+    tx.gas_limit = TEST_ONES
+    assert tx_validate_envelope(tx, 0, blk) == TX_REJECT_INVALID
+}
+
+test "tx rules init code limit applies only to a creation" {
+    let tx = test_txrules_tx(2)
+    let blk = test_txrules_block()
+    assert tx_validate_envelope(tx, 49153, blk) == VM_OK
+    tx.has_to = false
+    assert tx_validate_envelope(tx, 49152, blk) == VM_OK
+    assert tx_validate_envelope(tx, 49153, blk) == TX_REJECT_INVALID
+    assert tx_validate_envelope(tx, TEST_ONES, blk) == TX_REJECT_INVALID
+}
+
+test "tx rules reject fields a type does not have" {
+    for kind in 0..4u64 {
+        let listed = test_txrules_tx(kind.to_u8())
+        listed.access_list.push(test_txrules_entry())
+        let want: u8 = if kind == 0 { TX_REJECT_INVALID } else { VM_OK }
+        assert test_txrules_status(listed) == want
+    }
+    for kind in 0..2u64 {
+        let capped = test_txrules_tx(kind.to_u8())
+        capped.max_fee_per_gas = test_limbs(0, 0, 0, 1)
+        assert test_txrules_status(capped) == TX_REJECT_INVALID
+    }
+    for kind in 0..3u64 {
+        let hashed = test_txrules_tx(kind.to_u8())
+        hashed.blob_hashes.push(test_txrules_hash())
+        assert test_txrules_status(hashed) == TX_REJECT_INVALID
+        let capped = test_txrules_tx(kind.to_u8())
+        capped.max_fee_per_blob_gas = word(200)
+        assert test_txrules_status(capped) == TX_REJECT_INVALID
+    }
+}
+
+test "tx rules blob count is 1 to 6" {
+    let tx = test_txrules_tx(3)
+    tx.blob_hashes = []
+    assert test_txrules_status(tx) == TX_REJECT_INVALID
+    for count in 1..9u64 {
+        tx.blob_hashes.push(test_txrules_hash())
+        let want: u8 = if count <= 6 { VM_OK } else { TX_REJECT_INVALID }
+        assert test_txrules_status(tx) == want
+    }
+}
+
+test "tx rules blob transaction needs a target, version 1 hashes and the blob base fee" {
+    let create = test_txrules_tx(3)
+    create.has_to = false
+    assert test_txrules_status(create) == TX_REJECT_INVALID
+
+    let versions: Vec<u64> = [0, 0x0200000000000000, 0x8100000000000000, 1]
+    for top in versions {
+        let tx = test_txrules_tx(3)
+        tx.blob_hashes.push(test_limbs(7, 0, 0, top))
+        assert test_txrules_status(tx) == TX_REJECT_INVALID
+    }
+
+    let fee = test_txrules_tx(3)
+    fee.max_fee_per_blob_gas = word(187)
+    assert test_txrules_status(fee) == VM_OK
+    fee.max_fee_per_blob_gas = word(186)
+    assert test_txrules_status(fee) == TX_REJECT_INVALID
+}
+
+test "tx rules single price must cover the base fee" {
+    for kind in 0..2u64 {
+        let tx = test_txrules_tx(kind.to_u8())
+        assert test_txrules_price_is(tx, word(0), word(5000))
+        assert test_txrules_price_is(tx, word(5000), word(5000))
+        assert tx_effective_gas_price(tx, word(5001)) is .None
+        assert tx_effective_gas_price(tx, test_limbs(0, 0, 0, 1)) is .None
+    }
+}
+
+test "tx rules dynamic price is the base fee plus the tip up to the cap" {
+    let tx = test_txrules_tx(2)
+    assert test_txrules_price_is(tx, word(4078), word(5078))
+    assert test_txrules_price_is(tx, word(5000), word(6000))
+    assert test_txrules_price_is(tx, word(5001), word(6000))
+    assert test_txrules_price_is(tx, word(6000), word(6000))
+    assert tx_effective_gas_price(tx, word(6001)) is .None
+
+    tx.max_priority_fee_per_gas = word(6000)
+    assert test_txrules_price_is(tx, word(0), word(6000))
+    tx.max_priority_fee_per_gas = word(6001)
+    assert tx_effective_gas_price(tx, word(0)) is .None
+
+    // Base fee plus tip is above 2^256 here.
+    tx.max_fee_per_gas = test_max()
+    tx.max_priority_fee_per_gas = test_max()
+    assert test_txrules_price_is(tx, word(1), test_max())
+    assert test_txrules_price_is(tx, test_max(), test_max())
+}
+
+test "tx rules unsupported type has no price" {
+    assert tx_effective_gas_price(test_txrules_tx(4), word(0)) is .None
+}
+
+test "tx rules calldata tokens" {
+    assert tx_calldata_tokens(b"") == 0
+    assert tx_calldata_tokens(b"\x00") == 1
+    assert tx_calldata_tokens(b"\x01") == 4
+    assert tx_calldata_tokens(b"\x00\xff\x00\x80\x00") == 11
+}
+
+test "tx rules data floor saturates" {
+    assert tx_data_floor(0) == 21000
+    assert tx_data_floor(1) == 21010
+    assert tx_data_floor(400) == 25000
+    // 1844674407370953061 is the last token count whose floor fits.
+    assert tx_data_floor(1844674407370953060) == 18446744073709551600
+    assert tx_data_floor(1844674407370953061) == 18446744073709551610
+    assert tx_data_floor(1844674407370953062) == TEST_ONES
+    assert tx_data_floor(TEST_ONES) == TEST_ONES
+}
+
+test "tx rules gas schedule vectors" {
+    assert tx_gas_schedule(false, 0, 0, 0, 0) == TxGasSchedule { intrinsic: 21000, floor: 21000 }
+    // 100 nonzero bytes, as in the tx_runner.zig test.
+    assert tx_gas_schedule(false, 100, 400, 0, 0) == TxGasSchedule { intrinsic: 22600, floor: 25000 }
+    assert tx_gas_schedule(false, 0, 0, 2, 3) == TxGasSchedule { intrinsic: 31500, floor: 21000 }
+    // A creation pays for init code words, and its floor has no creation cost.
+    assert tx_gas_schedule(true, 0, 0, 0, 0) == TxGasSchedule { intrinsic: 53000, floor: 21000 }
+    assert tx_gas_schedule(true, 32, 32, 0, 0) == TxGasSchedule { intrinsic: 53130, floor: 21320 }
+    assert tx_gas_schedule(true, 33, 132, 0, 0) == TxGasSchedule { intrinsic: 53532, floor: 22320 }
+}
+
+test "tx rules gas schedule saturates on every input" {
+    assert tx_gas_schedule(false, 0, TEST_ONES, 0, 0) == TxGasSchedule { intrinsic: TEST_ONES, floor: TEST_ONES }
+    assert tx_gas_schedule(false, 0, 0, TEST_ONES, 0).intrinsic == TEST_ONES
+    assert tx_gas_schedule(false, 0, 0, 0, TEST_ONES).intrinsic == TEST_ONES
+    assert tx_gas_schedule(true, TEST_ONES, 0, 0, 0).intrinsic == 1152921504606899976
+    assert tx_gas_schedule(true, TEST_ONES, TEST_ONES, TEST_ONES, TEST_ONES).intrinsic == TEST_ONES
+}
+
+test "tx rules upfront costs of a single price" {
+    let costs = tx_upfront_costs(test_txrules_tx(0), word(5000), word(187))
+    assert test_txrules_costs_are(costs, word(105000007), word(105000000))
+}
+
+test "tx rules upfront costs of a blob transaction" {
+    // Caps: 21000 * 6000 + 131072 * 200 + 7. Charged: 21000 * 5078 + 131072 * 187.
+    let costs = tx_upfront_costs(test_txrules_tx(3), word(5078), word(187))
+    assert test_txrules_costs_are(costs, word(152214407), word(131148464))
+}
+
+test "tx rules upfront costs above 2^256 are refused" {
+    let tx = test_txrules_tx(2)
+    tx.value = word(0)
+    tx.gas_limit = 1
+    tx.max_fee_per_gas = test_max()
+    assert test_txrules_costs_are(tx_upfront_costs(tx, word(9), word(0)), test_max(), word(9))
+    tx.value = word(1)
+    assert tx_upfront_costs(tx, word(9), word(0)) is .None
+    tx.value = word(0)
+    tx.gas_limit = 2
+    assert tx_upfront_costs(tx, word(9), word(0)) is .None
+
+    let blob = test_txrules_tx(3)
+    blob.max_fee_per_blob_gas = test_limbs(0, 0, 0, 0x0000800000000000)
+    assert tx_upfront_costs(blob, word(5078), word(187)) is .None
+    blob.max_fee_per_blob_gas = word(200)
+    blob.value = test_max()
+    assert tx_upfront_costs(blob, word(5078), word(187)) is .None
+}
+
+test "tx rules upfront costs refuse a price above its cap" {
+    assert tx_upfront_costs(test_txrules_tx(0), word(5001), word(0)) is .None
+    assert tx_upfront_costs(test_txrules_tx(2), word(6001), word(0)) is .None
+    assert tx_upfront_costs(test_txrules_tx(3), word(5078), word(201)) is .None
+}
+
+test "tx rules refund cap is a fifth" {
+    assert tx_refund_cap(0) == 0
+    assert tx_refund_cap(4) == 0
+    assert tx_refund_cap(5) == 1
+    assert tx_refund_cap(60000) == 12000
+    assert tx_refund_cap(TEST_ONES) == 3689348814741910323
+}
+
+test "tx rules settlement vectors" {
+    // (100000 limit, 40000 left): 60000 used before refunds.
+    let plain = tx_settle_gas(100000, 40000, 0, 21000)
+    assert plain == TxSettlement { gas_used: 60000, gas_left: 40000, refund_applied: 0 }
+    let below = tx_settle_gas(100000, 40000, 5000, 21000)
+    assert below == TxSettlement { gas_used: 55000, gas_left: 45000, refund_applied: 5000 }
+    let capped = TxSettlement { gas_used: 48000, gas_left: 52000, refund_applied: 12000 }
+    assert tx_settle_gas(100000, 40000, 12000, 21000) == capped
+    assert tx_settle_gas(100000, 40000, 12001, 21000) == capped
+    assert tx_settle_gas(100000, 40000, TEST_ONES, 21000) == capped
+}
+
+test "tx rules settlement floor applies after the refund" {
+    assert tx_settle_gas(100000, 40000, 12000, 48000).gas_used == 48000
+    let raised = tx_settle_gas(100000, 40000, 12000, 48001)
+    assert raised == TxSettlement { gas_used: 48001, gas_left: 51999, refund_applied: 12000 }
+    let whole = tx_settle_gas(100000, 40000, 0, 100000)
+    assert whole == TxSettlement { gas_used: 100000, gas_left: 0, refund_applied: 0 }
+}
+
+test "tx rules settlement never uses more than the limit" {
+    let whole = tx_settle_gas(100000, 0, 0, TEST_ONES)
+    assert whole == TxSettlement { gas_used: 100000, gas_left: 0, refund_applied: 0 }
+    let unused = tx_settle_gas(100000, TEST_ONES, 9, 0)
+    assert unused == TxSettlement { gas_used: 0, gas_left: 100000, refund_applied: 0 }
+    assert tx_settle_gas(0, 0, 0, 0) == TxSettlement { gas_used: 0, gas_left: 0, refund_applied: 0 }
+    assert tx_settle_gas(TEST_ONES, 0, TEST_ONES, 0).refund_applied == 3689348814741910323
+}

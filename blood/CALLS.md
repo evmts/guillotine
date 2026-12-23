@@ -101,4 +101,4 @@ As with the other exports, check the runtime trap record after each call before 
 
 ## Tests
 
-[call_abi_tests.blood](src/call_abi_tests.blood) covers the layouts, refusals, rollback, creation, destruction and unlisted poststate through `call_abi_execute`. The exported C symbol needs a separate test through the built library.
+[call_abi_tests.blood](src/call_abi_tests.blood) covers the layouts, refusals, rollback, creation, destruction and unlisted poststate through `call_abi_execute`. The [differential harness](fuzz/CALLS.md) calls the exported symbol through the built library.

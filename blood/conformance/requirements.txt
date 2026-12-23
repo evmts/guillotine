@@ -1,0 +1,8 @@
+# Oracles for eest.py: Keccak-256, RLP, the Merkle Patricia trie and secp256k1 recovery.
+# None of them shares code with Blood or Zig.
+eth-hash[pycryptodome]==0.7.1
+eth-keys==0.7.0
+eth-utils==5.3.0
+pycryptodome==3.23.0
+rlp==4.1.0
+trie==3.1.0

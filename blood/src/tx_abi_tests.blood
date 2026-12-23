@@ -1,0 +1,814 @@
+namespace guillotine
+
+// Calls `tx_abi_execute`, the body of the exported transaction entry point, with the bytes
+// a C caller would pass. Offsets, gas and balances are written out by hand from TX.md and
+// the Osaka schedule. The one-line export itself needs a test through the built library.
+//
+// Unless a test says otherwise: gas limit 100000, base fee 10, fee cap 12, sender balance
+// 10^9 and value 5. Types 0 and 1 then pay 12 per gas, 2 of it to the coinbase. Type 2
+// has tip cap 1, so it pays 11, 1 of it to the coinbase.
+
+priv fn test_txabi_put_uint(mut to: Vec<u8>, at: u64, x: u64, width: u64) {
+    for i in 0..width {
+        to[at + i] = ((x >> ((width - 1 - i) * 8)) & 255).to_u8()
+    }
+}
+
+priv fn test_txabi_push_address(mut to: Vec<u8>, address: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(address, mut bytes)
+    for i in 12..32u64 {
+        to.push(bytes[i])
+    }
+}
+
+/// Block 1000 of chain 1 with two block hashes: 230 bytes.
+priv fn test_txabi_block() -> Vec<u8> {
+    let block: Vec<u8> = []
+    for i in 0..16u64 {
+        block.push(7)
+    }
+    test_ctx_abi_push_uint(mut block, 1000, 8)
+    test_ctx_abi_push_uint(mut block, 0x1122334455667788, 8)
+    test_ctx_abi_push_uint(mut block, 30000000, 8)
+    test_ctx_abi_push_uint(mut block, 1, 8)
+    test_txabi_push_address(mut block, test_ctx_abi_coinbase())
+    test_ctx_abi_push_word(mut block, word(10))
+    test_ctx_abi_push_word(mut block, test_limbs(13, 14, 15, 16))
+    test_ctx_abi_push_word(mut block, test_limbs(17, 18, 19, 20))
+    test_ctx_abi_push_uint(mut block, 2, 2)
+    test_ctx_abi_push_word(mut block, test_limbs(21, 22, 23, 24))
+    test_ctx_abi_push_word(mut block, test_limbs(25, 26, 27, 28))
+    block
+}
+
+/// A transaction with an empty access list: 170 bytes and the data.
+priv fn test_txabi_build(kind: u8, flags: u8, sender: U256, to: U256, nonce: u64, data: [u8]) -> Vec<u8> {
+    let tx: Vec<u8> = [kind, flags]
+    test_txabi_push_address(mut tx, sender)
+    test_txabi_push_address(mut tx, to)
+    test_ctx_abi_push_uint(mut tx, nonce, 8)
+    test_ctx_abi_push_uint(mut tx, 100000, 8)
+    test_ctx_abi_push_uint(mut tx, 1, 8)
+    test_ctx_abi_push_word(mut tx, word(5))
+    test_ctx_abi_push_word(mut tx, word(12))
+    test_ctx_abi_push_word(mut tx, if kind == 2 { word(1) } else { word(12) })
+    test_ctx_abi_push_uint(mut tx, data.len(), 4)
+    test_ctx_abi_push_bytes(mut tx, data)
+    test_ctx_abi_push_uint(mut tx, 0, 4)
+    tx
+}
+
+/// A call from the origin, at nonce 3, to the callee.
+priv fn test_txabi_call(kind: u8, data: [u8]) -> Vec<u8> {
+    test_txabi_build(kind, 2, test_ctx_abi_origin(), test_call_abi_callee(), 3, data)
+}
+
+/// A type 2 creation from the published CREATE vector, at nonce 1.
+priv fn test_txabi_create(init: [u8]) -> Vec<u8> {
+    test_txabi_build(2, 3, test_call_abi_creator(), word(0), 1, init)
+}
+
+/// A type 1 call without data whose access list is the callee with keys 5 and 5, then the
+/// callee again with no keys: 170 + 88 + 24 bytes.
+priv fn test_txabi_listed_call() -> Vec<u8> {
+    let none: Vec<u8> = []
+    let tx = test_txabi_call(1, none)
+    tx.truncate(166)
+    test_ctx_abi_push_uint(mut tx, 2, 4)
+    test_txabi_push_address(mut tx, test_call_abi_callee())
+    test_ctx_abi_push_uint(mut tx, 2, 4)
+    test_ctx_abi_push_word(mut tx, word(5))
+    test_ctx_abi_push_word(mut tx, word(5))
+    test_txabi_push_address(mut tx, test_call_abi_callee())
+    test_ctx_abi_push_uint(mut tx, 0, 4)
+    tx
+}
+
+/// The origin with nonce 3, then the callee with nonce 1 and no balance.
+priv fn test_txabi_accounts(callee: [u8]) -> Vec<u8> {
+    let none: Vec<u8> = []
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_origin(), word(1000000000), 3, none)
+    test_ctx_abi_push_account(mut accounts, test_call_abi_callee(), word(0), 1, callee)
+    accounts
+}
+
+priv fn test_txabi_create_accounts() -> Vec<u8> {
+    let none: Vec<u8> = []
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_call_abi_creator(), word(1000000000), 1, none)
+    accounts
+}
+
+priv fn test_txabi_designator() -> Vec<u8> {
+    let code: Vec<u8> = b"\xef\x01\x00"
+    for i in 0..20u64 {
+        code.push(0x11)
+    }
+    code
+}
+
+priv struct TestTxAbiRun {
+    status: u8
+    slots: Vec<u8>
+    accounts: Vec<u8>
+    logs: Vec<u8>
+    out: Vec<u8>
+    created: [u8; 20]
+    meta: [u64; 9]
+}
+
+priv fn test_txabi_sevens(count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..count {
+        bytes.push(7)
+    }
+    bytes
+}
+
+/// `room` holds the sizes of `slots_out`, `accounts_out`, `logs_out` and `out`. Bytes that
+/// the entry point does not write stay 7.
+priv fn test_txabi_run_in(block: [u8], tx: [u8], accounts: [u8], before: [u8], room: [u64; 4]) -> TestTxAbiRun {
+    let slots = test_txabi_sevens(room[0])
+    let after = test_txabi_sevens(room[1])
+    let logs = test_txabi_sevens(room[2])
+    let out = test_txabi_sevens(room[3])
+    let created: [u8; 20] = [7; 20]
+    let meta: [u64; 9] = [9; 9]
+    let status = tx_abi_execute(
+        block, tx, accounts, before,
+        mut slots.view_of_mut(), mut after.view_of_mut(), mut logs.view_of_mut(), mut out.view_of_mut(),
+        mut created, mut meta)
+    TestTxAbiRun {
+        status: status,
+        slots: move slots,
+        accounts: move after,
+        logs: move logs,
+        out: move out,
+        created: created,
+        meta: meta,
+    }
+}
+
+priv fn test_txabi_run(block: [u8], tx: [u8], accounts: [u8], before: [u8]) -> TestTxAbiRun {
+    test_txabi_run_in(block, tx, accounts, before, [1008, 512, 64, 64])
+}
+
+/// Runs a call of type `kind` without data to a callee with `code`.
+priv fn test_txabi_run_code(kind: u8, code: [u8]) -> TestTxAbiRun {
+    let none: Vec<u8> = []
+    test_txabi_run(test_txabi_block(), test_txabi_call(kind, none), test_txabi_accounts(code), test_call_abi_slots())
+}
+
+/// A run that never entered a block: zero `meta`, and every buffer as the caller left it.
+priv fn test_txabi_refused(run: TestTxAbiRun, status: u8) -> bool {
+    if run.status != status || !test_ctx_abi_meta_is_zero(run.meta) { return false }
+    if !test_call_abi_untouched(run.slots, 0) || !test_call_abi_untouched(run.accounts, 0) { return false }
+    if !test_call_abi_untouched(run.logs, 0) || !test_call_abi_untouched(run.out, 0) { return false }
+    test_call_abi_untouched(run.created, 0)
+}
+
+/// Compares `meta` word by word: output length, gas used, gas left, refund, log bytes, log
+/// count, account bytes, slot bytes and created flag.
+priv fn test_txabi_meta_is(run: TestTxAbiRun, want: [u64; 9]) -> bool {
+    for i in 0..9u64 {
+        if run.meta[i] != want[i] { return false }
+    }
+    true
+}
+
+/// Checks a finished call: the origin's balance at nonce 4, the callee's balance and the
+/// coinbase's tip, in that order and with nothing after them.
+priv fn test_txabi_paid(run: TestTxAbiRun, code: [u8], origin: u64, callee: u64, tip: u64) -> bool {
+    let none: Vec<u8> = []
+    if !test_call_abi_record(run.accounts, 0, test_ctx_abi_origin(), word(origin), 4, none) { return false }
+    if !test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(callee), 1, code) { return false }
+    let at = 128 + code.len()
+    if !test_call_abi_record(run.accounts, at, test_ctx_abi_coinbase(), word(tip), 0, none) { return false }
+    run.meta[6] == at + 64 && test_call_abi_untouched(run.accounts, at + 64)
+}
+
+test "tx abi legacy call moves value, writes storage and pays the coinbase" {
+    // SSTORE(5, SLOAD(5) + 1): 5012 gas.
+    let code: Vec<u8> = b"\x60\x05\x54\x60\x01\x01\x60\x05\x55"
+    let run = test_txabi_run_code(0, code)
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [0, 26012, 73988, 0, 0, 0, 201, 252, 0])
+    // 10^9 - 5 - 26012 * 12
+    assert test_txabi_paid(run, code, 999687851, 5, 52024)
+    assert test_call_abi_slot_is(run.slots, 0, test_ctx_abi_self(), word(5), word(9))
+    assert test_call_abi_slot_is(run.slots, 1, test_call_abi_callee(), word(5), word(4))
+    assert test_call_abi_slot_is(run.slots, 2, test_call_abi_callee(), word(6), word(0))
+    assert test_call_abi_untouched(run.slots, 252)
+    assert test_call_abi_untouched(run.logs, 0)
+    assert test_call_abi_untouched(run.out, 0)
+    assert test_call_abi_untouched(run.created, 0)
+}
+
+test "tx abi legacy transaction may leave out the chain id" {
+    let none: Vec<u8> = []
+    let tx = test_txabi_call(0, none)
+    tx[1] = 0
+    test_txabi_put_uint(mut tx, 58, 0, 8)
+    let run = test_txabi_run(test_txabi_block(), tx, test_txabi_accounts(none), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[1] == 21000
+}
+
+test "tx abi dynamic fee is the base fee plus the tip" {
+    // GASPRICE, then return it: 15 gas.
+    let code: Vec<u8> = b"\x3a"
+    test_ctx_abi_return_top(mut code)
+    let run = test_txabi_run_code(2, code)
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [32, 21015, 78985, 0, 0, 0, 199, 252, 0])
+    assert read_word(run.out[0..32]) == word(11)
+    assert test_call_abi_untouched(run.out, 32)
+    // 10^9 - 5 - 21015 * 11
+    assert test_txabi_paid(run, code, 999768830, 5, 21015)
+}
+
+test "tx abi block and transaction fields reach their opcodes" {
+    let block = test_txabi_block()
+    let accounts = test_txabi_accounts(b"\x00")
+    let fields: Vec<(u8, U256)> = [
+        (0x30, test_call_abi_callee()),
+        (0x32, test_ctx_abi_origin()),
+        (0x33, test_ctx_abi_origin()),
+        (0x34, word(5)),
+        (0x36, word(3)),
+        (0x41, test_ctx_abi_coinbase()),
+        (0x42, word(0x1122334455667788)),
+        (0x43, word(1000)),
+        (0x44, test_limbs(13, 14, 15, 16)),
+        (0x45, word(30000000)),
+        (0x46, word(1)),
+        (0x48, word(10)),
+        (0x4a, test_limbs(17, 18, 19, 20)),
+    ]
+    let slots = test_call_abi_slots()
+    for field in fields {
+        let code: Vec<u8> = [field.0]
+        test_ctx_abi_return_top(mut code)
+        accounts = test_txabi_accounts(code)
+        let run = test_txabi_run(block, test_txabi_call(2, b"\x01\x02\x03"), accounts, slots)
+        assert run.status == VM_OK
+        assert read_word(run.out[0..32]) == field.1
+    }
+    // BLOCKHASH(999) and BLOCKHASH(998)
+    let hashes: Vec<(u64, U256)> = [(999, test_limbs(21, 22, 23, 24)), (998, test_limbs(25, 26, 27, 28))]
+    for x in hashes {
+        let code = test_ctx_abi_query(word(x.0), 0x40)
+        test_ctx_abi_return_top(mut code)
+        assert read_word(test_txabi_run_code(0, code).out[0..32]) == x.1
+    }
+}
+
+test "tx abi access list warms its entries and charges repeats" {
+    // SLOAD(5) at a warm slot: 103 gas. The list costs 2 * 2400 + 2 * 1900.
+    let code: Vec<u8> = b"\x60\x05\x54"
+    let run = test_txabi_run(
+        test_txabi_block(), test_txabi_listed_call(), test_txabi_accounts(code), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [0, 29703, 70297, 0, 0, 0, 195, 252, 0])
+    // 10^9 - 5 - 29703 * 12
+    assert test_txabi_paid(run, code, 999643559, 5, 59406)
+}
+
+test "tx abi applies the refund and packs logs" {
+    // SSTORE(5, 0); LOG0(0, 0): 5384 gas and 4800 refunded, below the cap of 5276.
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\x5f\x5f\xa0"
+    let run = test_txabi_run_code(0, code)
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [0, 21584, 78416, 4800, 25, 1, 199, 252, 0])
+    // 10^9 - 5 - 21584 * 12
+    assert test_txabi_paid(run, code, 999740987, 5, 43168)
+    assert test_call_abi_value(run.slots, 1) == word(0)
+    let address: Vec<u8> = []
+    test_txabi_push_address(mut address, test_call_abi_callee())
+    for i in 0..20u64 {
+        assert run.logs[i] == address[i]
+    }
+    for i in 20..25u64 {
+        assert run.logs[i] == 0
+    }
+    assert test_call_abi_untouched(run.logs, 25)
+}
+
+test "tx abi revert keeps the fee and nonce and drops everything else" {
+    // SSTORE(5, 0); LOG0(0, 0); MSTORE8(0, 42); REVERT(0, 1): 5005 + 379 + 11 + 5 gas.
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\x5f\x5f\xa0\x60\x2a\x5f\x53\x60\x01\x5f\xfd"
+    let run = test_txabi_run_code(0, code)
+    assert run.status == VM_REVERT
+    assert test_txabi_meta_is(run, [1, 26400, 73600, 0, 0, 0, 207, 252, 0])
+    // 10^9 - 26400 * 12
+    assert test_txabi_paid(run, code, 999683200, 0, 52800)
+    assert run.out[0] == 42
+    assert test_call_abi_untouched(run.out, 1)
+    assert test_call_abi_value(run.slots, 1) == word(3)
+    assert test_call_abi_untouched(run.slots, 252)
+    assert test_call_abi_untouched(run.logs, 0)
+}
+
+test "tx abi halt uses all gas and still reports the poststate" {
+    // SSTORE(5, 0); INVALID
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\xfe"
+    let run = test_txabi_run_code(0, code)
+    assert run.status == VM_INVALID_OPCODE
+    assert test_txabi_meta_is(run, [0, 100000, 0, 0, 0, 0, 197, 252, 0])
+    assert test_txabi_paid(run, code, 998800000, 0, 200000)
+    assert test_call_abi_value(run.slots, 1) == word(3)
+    assert test_call_abi_untouched(run.out, 0)
+    assert test_call_abi_untouched(run.logs, 0)
+}
+
+test "tx abi calldata floor decides admission and gas used" {
+    // 100 nonzero bytes: intrinsic gas 22600, floor 25000.
+    let data: Vec<u8> = []
+    for i in 0..100u64 {
+        data.push(0xff)
+    }
+    let tx = test_txabi_call(0, data)
+    let code: Vec<u8> = b"\x00"
+    let accounts = test_txabi_accounts(code)
+    let run = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[1] == 25000
+    assert run.meta[2] == 75000
+    test_txabi_put_uint(mut tx, 50, 25000, 8)
+    let exact = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert exact.status == VM_OK
+    assert exact.meta[2] == 0
+    // 10^9 - 5 - 25000 * 12
+    assert test_txabi_paid(exact, code, 999699995, 5, 50000)
+    test_txabi_put_uint(mut tx, 50, 24999, 8)
+    let short = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert test_txabi_refused(short, TX_REJECT_INVALID)
+}
+
+test "tx abi creation deploys code and returns the address" {
+    let none: Vec<u8> = []
+    // RETURN(0, 1): intrinsic 53066, 8 to run and 200 to deposit one zero byte.
+    let run = test_txabi_run(
+        test_txabi_block(), test_txabi_create(b"\x60\x01\x5f\xf3"),
+        test_txabi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [0, 53274, 46726, 0, 0, 0, 193, 252, 1])
+    let address: Vec<u8> = []
+    test_txabi_push_address(mut address, test_call_abi_created())
+    for i in 0..20u64 {
+        assert run.created[i] == address[i]
+    }
+    assert test_call_abi_untouched(run.out, 0)
+    // 10^9 - 5 - 53274 * 11. The new account is warmed before the coinbase.
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(999413981), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_created(), word(5), 1, b"\x00")
+    assert test_call_abi_record(run.accounts, 129, test_ctx_abi_coinbase(), word(53274), 0, none)
+    assert test_call_abi_untouched(run.accounts, 193)
+}
+
+test "tx abi creation reports storage its init code wrote" {
+    // SSTORE(1, 2)
+    let run = test_txabi_run(
+        test_txabi_block(), test_txabi_create(b"\x60\x02\x60\x01\x55"),
+        test_txabi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[7] == 336
+    assert test_call_abi_slot_is(run.slots, 3, test_call_abi_created(), word(1), word(2))
+}
+
+test "tx abi creation that reverts has no address" {
+    let none: Vec<u8> = []
+    // MSTORE8(0, 42); REVERT(0, 1): intrinsic 53002 + 8 * 16, then 16 gas.
+    let run = test_txabi_run(
+        test_txabi_block(), test_txabi_create(b"\x60\x2a\x5f\x53\x60\x01\x5f\xfd"),
+        test_txabi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_REVERT
+    assert test_txabi_meta_is(run, [1, 53146, 46854, 0, 0, 0, 128, 252, 0])
+    assert run.out[0] == 42
+    assert test_call_abi_untouched(run.created, 0)
+    // 10^9 - 53146 * 11
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(999415394), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_ctx_abi_coinbase(), word(53146), 0, none)
+}
+
+test "tx abi creation at a used address burns all gas" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_create_accounts()
+    test_ctx_abi_push_account(mut accounts, test_call_abi_created(), word(0), 1, none)
+    let run = test_txabi_run(test_txabi_block(), test_txabi_create(b"\x00"), accounts, test_call_abi_slots())
+    assert run.status == VM_OUT_OF_GAS
+    assert test_txabi_meta_is(run, [0, 100000, 0, 0, 0, 0, 192, 252, 0])
+    assert test_call_abi_untouched(run.created, 0)
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(998900000), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_created(), word(0), 1, none)
+}
+
+test "tx abi creation that destroys itself leaves no account" {
+    let none: Vec<u8> = []
+    // SELFDESTRUCT(CALLER): intrinsic 53034, then 5002 gas.
+    let run = test_txabi_run(
+        test_txabi_block(), test_txabi_create(b"\x33\xff"),
+        test_txabi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert test_txabi_meta_is(run, [0, 58036, 41964, 0, 0, 0, 128, 252, 1])
+    // The 5 wei come back: 10^9 - 58036 * 11.
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(999361604), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_ctx_abi_coinbase(), word(58036), 0, none)
+}
+
+test "tx abi init code stops at 49152 bytes" {
+    let init: Vec<u8> = []
+    for i in 0..49152u64 {
+        init.push(0)
+    }
+    let tx = test_txabi_create(init)
+    test_txabi_put_uint(mut tx, 50, 600000, 8)
+    let accounts = test_txabi_create_accounts()
+    let run = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    // The floor: 21000 + 10 * 49152.
+    assert run.meta[1] == 512520
+    assert run.meta[8] == 1
+    init.push(0)
+    let long = test_txabi_create(init)
+    test_txabi_put_uint(mut long, 50, 600000, 8)
+    let over = test_txabi_run(test_txabi_block(), long, accounts, test_call_abi_slots())
+    assert test_txabi_refused(over, TX_REJECT_INVALID)
+}
+
+test "tx abi refuses invalid transactions with 11" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_accounts(none)
+    let slots = test_call_abi_slots()
+    // Offset and value of an 8-byte field, or of the low 8 bytes of a word.
+    let cases: Vec<(u64, u64)> = [
+        (42, 2),
+        (42, 4),
+        (50, 20999),
+        (50, 16777217),
+        (58, 2),
+        (90, 1000000000),
+        (122, 9),
+        (154, 13),
+    ]
+    for x in cases {
+        let tx = test_txabi_call(2, none)
+        test_txabi_put_uint(mut tx, x.0, x.1, 8)
+        assert test_txabi_refused(test_txabi_run(test_txabi_block(), tx, accounts, slots), TX_REJECT_INVALID)
+    }
+    let tx = test_txabi_call(2, none)
+    let block = test_txabi_block()
+    test_txabi_put_uint(mut block, 32, 100000, 8)
+    assert test_txabi_run(block, tx, accounts, slots).status == VM_OK
+    test_txabi_put_uint(mut block, 32, 99999, 8)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots), TX_REJECT_INVALID)
+}
+
+test "tx abi sender must be able to pay the fee cap and the value" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_accounts(none)
+    let tx = test_txabi_call(2, none)
+    // 100000 * 12 + 5, although only 11 per gas is charged.
+    test_ctx_abi_put_word(mut accounts, 20, word(1200005))
+    let run = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert test_txabi_paid(run, none, 1200005 - 5 - 231000, 5, 21000)
+    test_ctx_abi_put_word(mut accounts, 20, word(1200004))
+    let poor = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert test_txabi_refused(poor, TX_REJECT_INVALID)
+}
+
+test "tx abi sender at the last nonce or with code is invalid" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_accounts(none)
+    let tx = test_txabi_call(2, none)
+    test_txabi_put_uint(mut accounts, 52, TEST_ONES, 8)
+    test_txabi_put_uint(mut tx, 42, TEST_ONES, 8)
+    let last = test_txabi_run(test_txabi_block(), tx, accounts, test_call_abi_slots())
+    assert test_txabi_refused(last, TX_REJECT_INVALID)
+    let coded: Vec<u8> = []
+    test_ctx_abi_push_account(mut coded, test_ctx_abi_origin(), word(1000000000), 3, b"\x00")
+    let code = test_txabi_run(test_txabi_block(), test_txabi_call(2, none), coded, test_call_abi_slots())
+    assert test_txabi_refused(code, TX_REJECT_INVALID)
+}
+
+test "tx abi types 3 and 4 are unsupported whatever follows the type" {
+    let none: Vec<u8> = []
+    let slots = test_call_abi_slots()
+    for kind in 3..5u64 {
+        let tx = test_txabi_call(kind.to_u8(), none)
+        assert test_txabi_refused(test_txabi_run(test_txabi_block(), tx, none, slots), VM_UNSUPPORTED)
+        assert test_txabi_refused(test_txabi_run(test_txabi_block(), tx[0..1], none, slots), VM_UNSUPPORTED)
+    }
+    for kind in 5..256u64 {
+        let tx = test_txabi_call(kind.to_u8(), none)
+        assert test_txabi_refused(test_txabi_run(test_txabi_block(), tx, none, slots), VM_INTERNAL_ERROR)
+    }
+}
+
+test "tx abi precompiles and delegated accounts are unsupported" {
+    let none: Vec<u8> = []
+    let slots = test_call_abi_slots()
+    let block = test_txabi_block()
+    let targets: Vec<U256> = [word(1), word(17), word(0x100)]
+    for to in targets {
+        let tx = test_txabi_build(2, 2, test_ctx_abi_origin(), to, 3, none)
+        assert test_txabi_refused(test_txabi_run(block, tx, test_txabi_accounts(none), slots), VM_UNSUPPORTED)
+        // An invalid transaction is invalid whatever its target.
+        test_txabi_put_uint(mut tx, 42, 4, 8)
+        assert test_txabi_refused(test_txabi_run(block, tx, test_txabi_accounts(none), slots), TX_REJECT_INVALID)
+    }
+    assert test_txabi_refused(test_txabi_run_code(2, test_txabi_designator()), VM_UNSUPPORTED)
+    let sender: Vec<u8> = []
+    test_ctx_abi_push_account(mut sender, test_ctx_abi_origin(), word(1000000000), 3, test_txabi_designator())
+    let run = test_txabi_run(block, test_txabi_call(2, none), sender, slots)
+    assert test_txabi_refused(run, VM_UNSUPPORTED)
+    // SSTORE(5, 0), then a nested call to 0x01.
+    let nested: Vec<u8> = b"\x5f\x60\x05\x55"
+    test_call_abi_push_call(mut nested, word(1), 0)
+    assert test_txabi_refused(test_txabi_run_code(2, nested), VM_UNSUPPORTED)
+}
+
+test "tx abi refuses every truncated transaction and a trailing byte" {
+    let accounts = test_txabi_accounts(b"\x00")
+    let slots = test_call_abi_slots()
+    let block = test_txabi_block()
+    let tx = test_txabi_listed_call()
+    assert tx.len() == 282
+    assert test_txabi_run(block, tx, accounts, slots).status == VM_OK
+    for n in 0..tx.len() {
+        assert test_txabi_refused(test_txabi_run(block, tx[0..n], accounts, slots), VM_INTERNAL_ERROR)
+    }
+    tx.push(0)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots), VM_INTERNAL_ERROR)
+    // Data length, entry count and slot count far past the end.
+    let counts: Vec<u64> = [162, 166, 190]
+    for at in counts {
+        let long = test_txabi_listed_call()
+        test_txabi_put_uint(mut long, at, 0xffffffff, 4)
+        assert test_txabi_refused(test_txabi_run(block, long, accounts, slots), VM_INTERNAL_ERROR)
+    }
+}
+
+test "tx abi refuses fields that contradict the type or flags" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_accounts(none)
+    let slots = test_call_abi_slots()
+    let block = test_txabi_block()
+    let bad: Vec<Vec<u8>> = []
+    for kind in 1..3u64 {
+        // No chain ID on a type that has one.
+        let tx = test_txabi_call(kind.to_u8(), none)
+        tx[1] = 0
+        test_txabi_put_uint(mut tx, 58, 0, 8)
+        bad.push(move tx)
+    }
+    // A chain ID without its flag.
+    let chain = test_txabi_call(0, none)
+    chain[1] = 0
+    bad.push(move chain)
+    // An unknown flag.
+    let flag = test_txabi_call(0, none)
+    flag[1] = 6
+    bad.push(move flag)
+    // A creation with a recipient.
+    let target = test_txabi_call(0, none)
+    target[1] = 3
+    bad.push(move target)
+    // A legacy access list.
+    let listed = test_txabi_listed_call()
+    listed[0] = 0
+    bad.push(move listed)
+    for kind in 0..2u64 {
+        // A tip cap that differs from the gas price.
+        let tx = test_txabi_call(kind.to_u8(), none)
+        test_ctx_abi_put_word(mut tx, 130, word(11))
+        bad.push(move tx)
+    }
+    for i in 0..bad.len() {
+        assert test_txabi_refused(test_txabi_run(block, bad[i], accounts, slots), VM_INTERNAL_ERROR)
+    }
+}
+
+test "tx abi refuses a malformed block" {
+    let none: Vec<u8> = []
+    let accounts = test_txabi_accounts(none)
+    let slots = test_call_abi_slots()
+    let tx = test_txabi_call(2, none)
+    let block = test_txabi_block()
+    assert block.len() == 230
+    for n in 0..block.len() {
+        assert test_txabi_refused(test_txabi_run(block[0..n], tx, accounts, slots), VM_INTERNAL_ERROR)
+    }
+    block.push(0)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots), VM_INTERNAL_ERROR)
+    let full = test_txabi_block()
+    full.truncate(164)
+    test_ctx_abi_push_uint(mut full, 256, 2)
+    for i in 0..256u64 {
+        test_ctx_abi_push_word(mut full, word(i))
+    }
+    assert test_txabi_run(full, tx, accounts, slots).status == VM_OK
+    test_txabi_put_uint(mut full, 164, 257, 2)
+    test_ctx_abi_push_word(mut full, word(256))
+    assert test_txabi_refused(test_txabi_run(full, tx, accounts, slots), VM_INTERNAL_ERROR)
+}
+
+test "tx abi refuses malformed state even for an invalid transaction" {
+    let none: Vec<u8> = []
+    let block = test_txabi_block()
+    let accounts = test_txabi_accounts(none)
+    let slots = test_call_abi_slots()
+    let tx = test_txabi_call(2, none)
+    test_txabi_put_uint(mut tx, 58, 2, 8)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots), TX_REJECT_INVALID)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts[0..127], slots), VM_INTERNAL_ERROR)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots[0..251]), VM_INTERNAL_ERROR)
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_origin(), word(1), 0, none)
+    assert test_txabi_refused(test_txabi_run(block, tx, accounts, slots), VM_INTERNAL_ERROR)
+    test_call_abi_put(mut slots, 2, test_ctx_abi_self(), word(5), word(1))
+    let twice = test_txabi_run(block, tx, test_txabi_accounts(none), slots)
+    assert test_txabi_refused(twice, VM_INTERNAL_ERROR)
+}
+
+test "tx abi refuses bad meta and created lengths" {
+    let none: Vec<u8> = []
+    let block = test_txabi_block()
+    let tx = test_txabi_call(2, none)
+    let accounts = test_txabi_accounts(none)
+    let slots: [u8; 0] = []
+    let after: [u8; 192] = [7; 192]
+    let logs: [u8; 0] = []
+    let out: [u8; 0] = []
+    let created: [u8; 20] = [7; 20]
+    let small: [u64; 8] = [9; 8]
+    let large: [u64; 10] = [9; 10]
+    let few = tx_abi_execute(
+        block, tx, accounts, none, mut slots, mut after, mut logs, mut out, mut created, mut small)
+    assert few == VM_INTERNAL_ERROR
+    let many = tx_abi_execute(
+        block, tx, accounts, none, mut slots, mut after, mut logs, mut out, mut created, mut large)
+    assert many == VM_INTERNAL_ERROR
+    // A `meta` of the wrong length is not written at all.
+    for i in 0..8u64 {
+        assert small[i] == 9
+    }
+    for i in 0..10u64 {
+        assert large[i] == 9
+    }
+    let meta: [u64; 9] = [9; 9]
+    let short: [u8; 19] = [7; 19]
+    let long: [u8; 32] = [7; 32]
+    let cut = tx_abi_execute(
+        block, tx, accounts, none, mut slots, mut after, mut logs, mut out, mut short, mut meta)
+    assert cut == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    let wide = tx_abi_execute(
+        block, tx, accounts, none, mut slots, mut after, mut logs, mut out, mut long, mut meta)
+    assert wide == VM_INTERNAL_ERROR
+    assert test_call_abi_untouched(after, 0)
+    let fits = tx_abi_execute(
+        block, tx, accounts, none, mut slots, mut after, mut logs, mut out, mut created, mut meta)
+    assert fits == VM_OK
+    assert meta[6] == 192
+    assert meta[7] == 0
+}
+
+test "tx abi with a small buffer changes nothing but meta" {
+    let none: Vec<u8> = []
+    let block = test_txabi_block()
+    let tx = test_txabi_call(0, none)
+    let slots = test_call_abi_slots()
+    // SSTORE(5, 0); LOG0(0, 0); RETURN(0, 1)
+    let accounts = test_txabi_accounts(b"\x5f\x60\x05\x55\x5f\x5f\xa0\x60\x01\x5f\xf3")
+    let fits = test_txabi_run_in(block, tx, accounts, slots, [252, 203, 25, 1])
+    assert fits.status == VM_OK
+    assert test_txabi_meta_is(fits, [1, 21592, 78408, 4800, 25, 1, 203, 252, 0])
+    for i in 0..4u64 {
+        let room: [u64; 4] = [252, 203, 25, 1]
+        room[i] -= 1
+        assert test_txabi_refused(test_txabi_run_in(block, tx, accounts, slots, room), VM_INTERNAL_ERROR)
+    }
+    // A failed transaction reports its poststate, so it needs room too. REVERT(0, 1)
+    let failing = test_txabi_accounts(b"\x60\x01\x5f\xfd")
+    let reverted = test_txabi_run_in(block, tx, failing, slots, [252, 196, 0, 1])
+    assert reverted.status == VM_REVERT
+    let rooms: Vec<[u64; 4]> = [[251, 196, 0, 1], [252, 195, 0, 1], [252, 196, 0, 0]]
+    for room in rooms {
+        assert test_txabi_refused(test_txabi_run_in(block, tx, failing, slots, room), VM_INTERNAL_ERROR)
+    }
+}
+
+test "tx abi output is the prestate of the next transaction" {
+    let none: Vec<u8> = []
+    // SSTORE(5, SLOAD(5) + 1)
+    let code: Vec<u8> = b"\x60\x05\x54\x60\x01\x01\x60\x05\x55"
+    let first = test_txabi_run_code(0, code)
+    assert first.status == VM_OK
+    let tx = test_txabi_call(0, none)
+    test_txabi_put_uint(mut tx, 42, 4, 8)
+    let next = test_txabi_run(
+        test_txabi_block(), tx, first.accounts[0..first.meta[6]], first.slots[0..first.meta[7]])
+    assert next.status == VM_OK
+    // The slot is cold again, so the gas is the same.
+    assert test_txabi_meta_is(next, [0, 26012, 73988, 0, 0, 0, 201, 252, 0])
+    assert test_call_abi_value(next.slots, 1) == word(5)
+    assert test_call_abi_record(next.accounts, 0, test_ctx_abi_origin(), word(999375702), 5, none)
+    assert test_call_abi_record(next.accounts, 64, test_call_abi_callee(), word(10), 1, code)
+    assert test_call_abi_record(next.accounts, 137, test_ctx_abi_coinbase(), word(104048), 0, none)
+}
+
+test "tx abi result does not depend on the seed" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    let block = test_txabi_block()
+    let tx = test_txabi_call(0, none)
+    test_txabi_put_uint(mut tx, 50, 1000000, 8)
+    let accounts = test_txabi_accounts(test_call_abi_spread_code())
+    let slots = test_call_abi_slots()
+    let room: [u64; 4] = [1008, 1024, 0, 0]
+    let first = test_txabi_run_in(block, tx, accounts, slots, room)
+    assert first.status == VM_OK
+    for round in 0..8u64 {
+        for i in 0..16u64 {
+            block[i] = (test_random(mut rng) & 255).to_u8()
+        }
+        let again = test_txabi_run_in(block, tx, accounts, slots, room)
+        assert again.status == VM_OK
+        assert test_txabi_meta_is(again, first.meta)
+        for i in 0..1008u64 {
+            assert again.slots[i] == first.slots[i]
+        }
+        for i in 0..1024u64 {
+            assert again.accounts[i] == first.accounts[i]
+        }
+    }
+}
+
+test "tx abi fees and value add up however the call ends" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    let block = test_txabi_block()
+    // STOP, REVERT(0, 0) and INVALID
+    let codes: Vec<Vec<u8>> = [b"\x00", b"\x5f\x5f\xfd", b"\xfe"]
+    for round in 0..32u64 {
+        let kind = test_random(mut rng) % 3
+        let ending = test_random(mut rng) % 3
+        let value = test_random(mut rng) & 0xffff
+        let cap = 10 + test_random(mut rng) % 100
+        let tip = test_random(mut rng) % (cap + 1)
+        let dynamic = kind == 2
+        let tx = test_txabi_call(kind.to_u8(), none)
+        test_ctx_abi_put_word(mut tx, 66, word(value))
+        test_ctx_abi_put_word(mut tx, 98, word(cap))
+        test_ctx_abi_put_word(mut tx, 130, if dynamic { word(tip) } else { word(cap) })
+        let price: u64 = if dynamic && 10 + tip < cap { 10 + tip } else { cap }
+        let run = test_txabi_run(block, tx, test_txabi_accounts(codes[ending]), test_call_abi_slots())
+        let want: u8 = if ending == 0 { VM_OK } else if ending == 1 { VM_REVERT } else { VM_INVALID_OPCODE }
+        assert run.status == want
+        let used: u64 = if ending == 0 { 21000 } else if ending == 1 { 21004 } else { 100000 }
+        assert run.meta[1] == used
+        assert run.meta[2] == 100000 - used
+        let moved: u64 = if ending == 0 { value } else { 0 }
+        let left = 1000000000 - moved - used * price
+        assert test_call_abi_record(run.accounts, 0, test_ctx_abi_origin(), word(left), 4, none)
+        assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(moved), 1, codes[ending])
+        let at = 128 + codes[ending].len()
+        if price == 10 {
+            // Without a tip the coinbase stays empty and is not reported.
+            assert run.meta[6] == at
+        } else {
+            assert run.meta[6] == at + 64
+            assert test_call_abi_record(
+                run.accounts, at, test_ctx_abi_coinbase(), word(used * (price - 10)), 0, none)
+        }
+    }
+}
+
+test "tx abi survives random block, transaction and account bytes" (seed: u64) {
+    let rng = seed
+    let slots = test_call_abi_slots()
+    for round in 0..100u64 {
+        let block = test_txabi_block()
+        let tx = test_txabi_listed_call()
+        let accounts = test_txabi_accounts(b"\x60\x01\x00")
+        let at = test_random(mut rng) % block.len()
+        block[at] = (test_random(mut rng) & 255).to_u8()
+        let place = test_random(mut rng) % tx.len()
+        tx[place] = (test_random(mut rng) & 255).to_u8()
+        let spot = test_random(mut rng) % accounts.len()
+        accounts[spot] = (test_random(mut rng) & 255).to_u8()
+        let run = test_txabi_run(block, tx, accounts, slots)
+        if run.status == VM_INTERNAL_ERROR || run.status == VM_UNSUPPORTED || run.status == TX_REJECT_INVALID {
+            assert test_txabi_refused(run, run.status)
+        } else {
+            // Admitted: the gas adds up to the limit in the transaction.
+            assert run.status <= STATE_WRITE_PROTECTION
+            assert run.meta[1] + run.meta[2] == ctx_abi_uint(tx, 50, 8)
+            assert run.meta[6] >= accounts.len()
+            assert run.meta[7] == 252
+        }
+    }
+}

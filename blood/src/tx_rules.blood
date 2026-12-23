@@ -1,0 +1,209 @@
+namespace guillotine
+
+/// Largest gas limit of one transaction (EIP-7825): 2^24.
+pub const TX_GAS_CAP_OSAKA: u64 = 16777216
+pub const TX_BASE_GAS: u64 = 21000
+pub const TX_CREATE_GAS: u64 = 32000
+pub const TX_ACCESS_ADDR_GAS: u64 = 2400
+pub const TX_ACCESS_SLOT_GAS: u64 = 1900
+/// Gas per calldata token, and per token in the EIP-7623 floor.
+pub const TX_TOKEN_GAS: u64 = 4
+pub const TX_FLOOR_TOKEN_GAS: u64 = 10
+pub const TX_BLOB_GAS_PER_BLOB: u64 = 131072
+/// Most blobs in one transaction (EIP-7594). Every Osaka blob schedule allows a block more.
+pub const TX_MAX_BLOBS: u64 = 6
+/// The transaction may not enter a block. Nothing ran and no state changed.
+pub const TX_REJECT_INVALID: u8 = 11
+
+pub struct TxAccessEntry {
+    address: U256
+    slots: Vec<U256>
+}
+
+/// `tx_type` is 0 for legacy, 1 for EIP-2930, 2 for EIP-1559 and 3 for EIP-4844. Types 0
+/// and 1 pay `gas_price` and must leave both `max_fee` fields zero; their
+/// `max_priority_fee_per_gas` is not read. Types 2 and 3 do not read `gas_price`.
+/// `to` is not read when `has_to` is false.
+pub struct TxEnvelope {
+    tx_type: u8
+    from: U256
+    has_to: bool
+    to: U256
+    nonce: u64
+    gas_limit: u64
+    gas_price: U256
+    max_fee_per_gas: U256
+    max_priority_fee_per_gas: U256
+    max_fee_per_blob_gas: U256
+    value: U256
+    access_list: Vec<TxAccessEntry>
+    blob_hashes: Vec<U256>
+}
+
+/// The gas limit must cover both.
+@derive(Copy, Eq)
+pub struct TxGasSchedule {
+    intrinsic: u64
+    floor: u64
+}
+
+/// `gas_used + gas_left` is the gas limit. `refund_applied` is the capped refund, even
+/// when the floor then raises `gas_used`.
+@derive(Copy, Eq)
+pub struct TxSettlement {
+    gas_used: u64
+    gas_left: u64
+    refund_applied: u64
+}
+
+/// `max_upfront` is the balance the sender must hold: gas and blobs at their fee caps,
+/// plus the value. `actual_upfront` is what to debit before execution: gas and blobs at
+/// the prices charged. It leaves out the value, which the root frame transfers.
+@derive(Copy, Eq)
+pub struct TxCosts {
+    max_upfront: U256
+    actual_upfront: U256
+}
+
+priv fn tx_has_blob_fields(tx: TxEnvelope) -> bool {
+    tx.blob_hashes.len() != 0 || !word_is_zero(tx.max_fee_per_blob_gas)
+}
+
+/// EIP-4844 and EIP-7594 rules of a type 3 transaction.
+priv fn tx_blobs_valid(tx: TxEnvelope, blob_base_fee: U256) -> bool {
+    let count = tx.blob_hashes.len()
+    if !tx.has_to || count == 0 || count > TX_MAX_BLOBS { return false }
+    if word_lt(tx.max_fee_per_blob_gas, blob_base_fee) { return false }
+    for i in 0..count {
+        // The top byte of a versioned hash is its version.
+        if tx.blob_hashes[i].l3 >> 56 != 1 { return false }
+    }
+    true
+}
+
+/// Whether the fields present suit the type, which is at most 3.
+priv fn tx_fields_valid(tx: TxEnvelope, blob_base_fee: U256) -> bool {
+    if tx.tx_type == 0 && tx.access_list.len() != 0 { return false }
+    if tx.tx_type < 2 && !word_is_zero(tx.max_fee_per_gas) { return false }
+    if tx.tx_type == 3 { return tx_blobs_valid(tx, blob_base_fee) }
+    !tx_has_blob_fields(tx)
+}
+
+/// Checks that need neither state nor calldata bytes: `VM_OK`, `TX_REJECT_INVALID` or
+/// `VM_UNSUPPORTED`. The caller still has to check the price with
+/// `tx_effective_gas_price`, the gas limit against `tx_gas_schedule`, and the sender.
+pub fn tx_validate_envelope(tx: TxEnvelope, input_len: u64, blk: BlockContext) -> u8 {
+    if tx.tx_type > 3 { return VM_UNSUPPORTED }
+    if !tx_fields_valid(tx, blk.blob_base_fee) { return TX_REJECT_INVALID }
+    if tx.gas_limit > TX_GAS_CAP_OSAKA || tx.gas_limit > blk.gas_limit { return TX_REJECT_INVALID }
+    if !tx.has_to && input_len > CALL_INITCODE_MAX { return TX_REJECT_INVALID }
+    VM_OK
+}
+
+/// The most the sender agreed to pay per gas.
+priv fn tx_price_cap(tx: TxEnvelope) -> U256 {
+    if tx.tx_type < 2 { tx.gas_price } else { tx.max_fee_per_gas }
+}
+
+/// Price per gas (EIP-1559), or `.None` when the transaction is invalid: its cap is below
+/// the base fee, its tip is above its cap, or its type is unsupported.
+pub fn tx_effective_gas_price(tx: TxEnvelope, base_fee: U256) -> Option<U256> {
+    if tx.tx_type > 3 { return .None }
+    let cap = tx_price_cap(tx)
+    if word_lt(cap, base_fee) { return .None }
+    if tx.tx_type < 2 { return .Some(cap) }
+    let tip = tx.max_priority_fee_per_gas
+    if word_lt(cap, tip) { return .None }
+    // Comparing with the room below the cap avoids a sum that could wrap.
+    if word_lt(word_sub(cap, base_fee), tip) { return .Some(cap) }
+    .Some(word_add(base_fee, tip))
+}
+
+/// EIP-7623 tokens: 1 per zero byte and 4 per nonzero byte.
+pub fn tx_calldata_tokens(input: [u8]) -> u64 {
+    let nonzero: u64 = 0
+    for i in 0..input.len() {
+        if input[i] != 0 {
+            nonzero += 1
+        }
+    }
+    input.len() + 3 * nonzero
+}
+
+/// Least gas a transaction with `tokens` calldata tokens pays (EIP-7623), `u64.MAX` when
+/// the sum does not fit.
+pub fn tx_data_floor(tokens: u64) -> u64 {
+    if tokens > (std.u64.MAX - TX_BASE_GAS) / TX_FLOOR_TOKEN_GAS { return std.u64.MAX }
+    TX_BASE_GAS + tokens * TX_FLOOR_TOKEN_GAS
+}
+
+/// `access_addrs` counts access list entries and `access_slots` the slots in all of them,
+/// repeats included. A sum that does not fit is `u64.MAX`, above every valid gas limit.
+pub fn tx_gas_schedule(
+    is_create: bool,
+    input_len: u64,
+    tokens: u64,
+    access_addrs: u64,
+    access_slots: u64,
+) -> TxGasSchedule {
+    // At most 2^60 + 32000. EIP-3860 charges 2 per init code word.
+    let create: u64 = if is_create { TX_CREATE_GAS + word_count(input_len) * 2 } else { 0 }
+    let data = std.u64.saturating_mul(tokens, TX_TOKEN_GAS)
+    let addrs = std.u64.saturating_mul(access_addrs, TX_ACCESS_ADDR_GAS)
+    let slots = std.u64.saturating_mul(access_slots, TX_ACCESS_SLOT_GAS)
+    let base = std.u64.saturating_add(TX_BASE_GAS + create, data)
+    let access = std.u64.saturating_add(addrs, slots)
+    TxGasSchedule { intrinsic: std.u64.saturating_add(base, access), floor: tx_data_floor(tokens) }
+}
+
+priv fn tx_checked_add(a: U256, b: U256) -> Option<U256> {
+    let sum = word_add(a, b)
+    if word_lt(sum, a) { return .None }
+    .Some(sum)
+}
+
+priv fn tx_checked_mul(a: U256, b: U256) -> Option<U256> {
+    let product = word_mul_wide(a, b)
+    if !word_is_zero(product.hi) { return .None }
+    .Some(product.lo)
+}
+
+/// `gas * price + blob_gas * blob_price`, or `.None` from 2^256 on.
+priv fn tx_fee_total(gas: u64, price: U256, blob_gas: U256, blob_price: U256) -> Option<U256> {
+    let .Some(gas_fee) = tx_checked_mul(price, word(gas)) else { return .None }
+    let .Some(blob_fee) = tx_checked_mul(blob_price, blob_gas) else { return .None }
+    tx_checked_add(gas_fee, blob_fee)
+}
+
+/// `.None` means no sender can pay: a total reaches 2^256, or a price is above the cap the
+/// sender signed. So `actual_upfront <= max_upfront` holds for every result.
+pub fn tx_upfront_costs(tx: TxEnvelope, effective_price: U256, blob_base_fee: U256) -> Option<TxCosts> {
+    let cap = tx_price_cap(tx)
+    if word_lt(cap, effective_price) { return .None }
+    let blobs = tx.blob_hashes.len()
+    if blobs != 0 && word_lt(tx.max_fee_per_blob_gas, blob_base_fee) { return .None }
+    // A product of two u64 values always fits 256 bits.
+    let blob_gas = word_mul(word(blobs), word(TX_BLOB_GAS_PER_BLOB))
+    let .Some(most) = tx_fee_total(tx.gas_limit, cap, blob_gas, tx.max_fee_per_blob_gas) else { return .None }
+    let .Some(max_upfront) = tx_checked_add(most, tx.value) else { return .None }
+    let .Some(actual) = tx_fee_total(tx.gas_limit, effective_price, blob_gas, blob_base_fee) else { return .None }
+    .Some(TxCosts { max_upfront: max_upfront, actual_upfront: actual })
+}
+
+/// The most gas refunded when `gas_used` was spent before refunds (EIP-3529).
+pub fn tx_refund_cap(gas_used: u64) -> u64 {
+    gas_used / 5
+}
+
+/// Splits `gas_limit` after execution. `exec_gas_left` is what the root frame returned and
+/// `refund_raw` the refund counter, 0 when the root frame failed. The floor applies after
+/// the refund. Admission guarantees `floor <= gas_limit`; without it all gas is used.
+pub fn tx_settle_gas(gas_limit: u64, exec_gas_left: u64, refund_raw: u64, floor: u64) -> TxSettlement {
+    let spent: u64 = if exec_gas_left < gas_limit { gas_limit - exec_gas_left } else { 0 }
+    let cap = tx_refund_cap(spent)
+    let refund: u64 = if refund_raw < cap { refund_raw } else { cap }
+    let net = spent - refund
+    let charged: u64 = if net < floor { floor } else { net }
+    let used: u64 = if charged < gas_limit { charged } else { gas_limit }
+    TxSettlement { gas_used: used, gas_left: gas_limit - used, refund_applied: refund }
+}
