@@ -323,6 +323,142 @@ test "tx run refuses a broken code position of the sender or the target" {
     }
 }
 
+test "call loop that jumps and calls in turn has its exact price" {
+    // PUSH1 3; JUMPDEST; POP(STATICCALL(all gas, 0xb2)); subtract 1; JUMPI to 2 until zero
+    let w = test_callvm_world(
+        b"\x60\x03\x5b\x5f\x5f\x5f\x5f\x60\xb2\x5a\xfa\x50\x60\x01\x90\x03\x80\x60\x02\x57", b"\x5b\x00",
+    )
+    let none: Vec<u8> = []
+    // 41 gas per round without the account access, and 1 in the callee. The first run builds
+    // the map between two calls and finds 0xb2 cold. The second starts with both ready.
+    let prices: Vec<u64> = [3 + 3 * 42 + 2600 + 2 * 100, 3 + 3 * 42 + 3 * 100]
+    for price in prices {
+        let vm = call_run_stored_frame(
+            mut w.state, mut w.journal, test_ctxvm_frame(), test_ctxvm_block(), 1, none, price + 5000,
+        )
+        assert vm.status == VM_OK
+        assert vm.gas == 5000
+        assert vm.depth == 1
+        assert vm.stack[0] == word(0)
+        assert w.journal.codes.dests[1].len() == 20
+        // The callee never jumps.
+        assert w.journal.codes.dests[2].len() == 0
+    }
+}
+
+test "call endless jump loop ends when its gas is spent" {
+    // JUMPDEST; JUMP(0): 11 gas per round.
+    let w = test_callvm_world(b"\x5b\x5f\x56", b"\x00")
+    let none: Vec<u8> = []
+    for gas in 1100..1112u64 {
+        let vm = call_run_stored_frame(
+            mut w.state, mut w.journal, test_ctxvm_frame(), test_ctxvm_block(), 1, none, gas,
+        )
+        assert vm.status == VM_OUT_OF_GAS
+        assert vm.gas == 0
+    }
+    assert test_callcode_maps_hold(w.journal.codes)
+}
+
+test "call map of the wrong length is rebuilt before a jump" {
+    let w = test_callvm_world(b"\x60\x04\x56\xfe\x5b", b"\x00")
+    let short: Vec<u8> = [1]
+    w.journal.codes.dests[1] = move short
+    let none: Vec<u8> = []
+    let vm = call_run_stored_frame(
+        mut w.state, mut w.journal, test_ctxvm_frame(), test_ctxvm_block(), 1, none, 1000,
+    )
+    assert vm.status == VM_OK
+    assert test_callcode_maps_hold(w.journal.codes)
+}
+
+priv fn test_callcode_append(mut code: Vec<u8>, part: [u8]) {
+    for i in 0..part.len() {
+        code.push(part[i])
+    }
+}
+
+/// Random code that mixes jumps with storage, logs and account reads, and with calls to
+/// 0xb2 when `calls` is set.
+priv fn test_callcode_mixed(mut rng: u64, calls: bool) -> Vec<u8> {
+    let ops: Vec<u8> = b"\x5b\x5b\x5b\x56\x57\x5f\x50\x80\x54\x5c\x47\x5a"
+    let store: Vec<u8> = b"\x5a\x60\x01\x55"
+    let log: Vec<u8> = b"\x5f\x5f\xa0"
+    let size: Vec<u8> = b"\x60\xb2\x3b"
+    let call: Vec<u8> = b"\x5f\x5f\x5f\x5f\x60\xb2\x61\x03\xe8\xfa"
+    let code: Vec<u8> = []
+    while code.len() < 50 {
+        let kind = test_random(mut rng) % 8
+        if kind < 3 {
+            code.push(0x60)
+            code.push((test_random(mut rng) % 56).to_u8())
+            if kind == 0 {
+                code.push(0x56)
+            }
+        } else if kind == 3 {
+            test_callcode_append(mut code, store)
+        } else if kind == 4 {
+            test_callcode_append(mut code, log)
+        } else if kind == 5 && calls {
+            test_callcode_append(mut code, call)
+        } else if kind == 5 {
+            test_callcode_append(mut code, size)
+        } else {
+            code.push(ops[test_random(mut rng) % 12])
+        }
+    }
+    code
+}
+
+test "call straight runs match the context vm and owned code" (seed: u64) {
+    let rng = seed
+    let none: Vec<u8> = []
+    let callee: Vec<u8> = b"\x60\x04\x56\xfe\x5b"
+    for round in 0..60u64 {
+        let calls = round % 2 == 1
+        let code = test_callcode_mixed(mut rng, calls)
+        let base = test_callvm_world(code, callee)
+        let logs: Vec<LogRecord> = []
+        // `vm_run_ctx` has its own loop but no calls, so code with calls is held to an owned run.
+        let want = if calls {
+            test_callvm_run(mut base, code, 40000)
+        } else {
+            vm_run_ctx(
+                mut base.state, test_ctxvm_frame(), test_ctxvm_block(), base.journal.codes, code, none, 40000, mut logs,
+            )
+        }
+        let logged = logs.len() + base.journal.logs.len()
+        // Owned code, stored code without a map, then stored code with one.
+        for pass in 0..3u64 {
+            let w = test_callvm_world(code, callee)
+            if pass == 2 {
+                assert ctx_map_code(mut w.journal.codes, 1)
+            }
+            let vm = if pass == 0 {
+                test_callvm_run(mut w, code, 40000)
+            } else {
+                call_run_stored_frame(
+                    mut w.state, mut w.journal, test_ctxvm_frame(), test_ctxvm_block(), 1, none, 40000,
+                )
+            }
+            assert vm.status == want.status
+            assert vm.gas == want.gas
+            assert vm.pc == want.pc
+            assert vm.depth == want.depth
+            for i in 0..want.depth {
+                assert vm.stack[i] == want.stack[i]
+            }
+            assert w.journal.logs.len() == logged
+            assert w.state.refund == base.state.refund
+            assert w.state.slot_undo.len() == base.state.slot_undo.len()
+            assert w.state.account_undo.len() == base.state.account_undo.len()
+            let one = word(1)
+            assert state_storage(w.state, word(0xaa), one) == state_storage(base.state, word(0xaa), one)
+            assert test_callcode_maps_hold(w.journal.codes)
+        }
+    }
+}
+
 /// Random code that jumps often. Every opcode in it also runs in `vm_run`.
 priv fn test_callcode_random(mut rng: u64) -> Vec<u8> {
     let ops: Vec<u8> = b"\x5b\x5b\x5b\x56\x57\x5f\x03\x38\x58\x50\x80\x00"

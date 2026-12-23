@@ -186,19 +186,66 @@ priv fn call_next_op(f: CallFrame, j: CallJournal) -> u8 {
     j.codes.codes[at][pc]
 }
 
-/// Runs an opcode that neither calls nor creates. The first JUMP or JUMPI in stored code
-/// builds its jump map, and no other opcode reads the map.
-priv fn call_step_plain(mut f: CallFrame, mut state: State, mut j: CallJournal, blk: BlockContext, op: u8) -> u8 {
-    if ctx_is_op(op) { return ctx_step(mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs, op) }
-    if host_is_storage_op(op) {
-        return host_step_storage(mut f.vm, mut state, f.ctx.address, f.ctx.read_only, op)
+priv fn call_is_jump(op: u8) -> bool {
+    op == 0x56 || op == 0x57
+}
+
+/// Runs opcodes until one halts the frame, and returns its status. Returns `VM_RUNNING`
+/// with `pc` at the next opcode when that calls or creates, or is a jump while `mapped` is
+/// false. `dests` is the jump map of `code` when `mapped` holds, and is not read otherwise.
+///
+/// None of these opcodes changes `codes`, so `code` and `dests` are looked up once for the
+/// whole run, jumps included. Each one costs gas or halts, so the gas left bounds the loop.
+priv fn call_run_straight(
+    mut vm: VmState,
+    mut state: State,
+    ctx: FrameContext,
+    blk: BlockContext,
+    codes: CodeStore,
+    mut logs: Vec<LogRecord>,
+    code: [u8],
+    input: [u8],
+    dests: [u8],
+    mapped: bool,
+) -> u8 {
+    let status = VM_RUNNING
+    while status == VM_RUNNING {
+        // Past the end of the code the opcode is STOP.
+        let op: u8 = if vm.pc < code.len() { code[vm.pc] } else { 0x00 }
+        if call_is_create_op(op) || call_is_call_op(op) { return VM_RUNNING }
+        if !mapped && call_is_jump(op) { return VM_RUNNING }
+        if ctx_is_op(op) {
+            status = ctx_step(mut vm, mut state, ctx, blk, codes, mut logs, op)
+        } else if host_is_storage_op(op) {
+            status = host_step_storage(mut vm, mut state, ctx.address, ctx.read_only, op)
+        } else {
+            status = vm_step(mut vm, code, input, dests)
+        }
     }
+    status
+}
+
+/// Runs the frame until it halts, or returns `VM_RUNNING` with `pc` at an opcode that calls
+/// or creates. The first jump in stored code interrupts the run once to build the map.
+priv fn call_run_plain(mut f: CallFrame, mut state: State, mut j: CallJournal, blk: BlockContext) -> u8 {
     let at = f.code_at
-    if at == 0 { return vm_step(mut f.vm, f.code, f.input, f.dests) }
-    if op == 0x56 || op == 0x57 {
-        if !ctx_map_code(mut j.codes, at) { return VM_INTERNAL_ERROR }
+    if at == 0 {
+        return call_run_straight(
+            mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs, f.code, f.input, f.dests, true,
+        )
     }
-    vm_step(mut f.vm, j.codes.codes[at], f.input, j.codes.dests[at])
+    // A map is as long as its code.
+    let mapped = j.codes.dests[at].len() == j.codes.codes[at].len()
+    let status = call_run_straight(
+        mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs,
+        j.codes.codes[at], f.input, j.codes.dests[at], mapped,
+    )
+    if mapped || status != VM_RUNNING || !call_is_jump(call_next_op(f, j)) { return status }
+    if !ctx_map_code(mut j.codes, at) { return VM_INTERNAL_ERROR }
+    call_run_straight(
+        mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs,
+        j.codes.codes[at], f.input, j.codes.dests[at], true,
+    )
 }
 
 /// Closes a frame, undoing its effects unless it succeeded. Returns `VM_RUNNING`, or
@@ -269,12 +316,12 @@ priv fn call_run_frames(mut state: State, mut j: CallJournal, blk: BlockContext,
     let f = move first
     let parents: Vec<CallFrame> = []
     while true {
-        let op = call_next_op(f, j)
-        let status = VM_RUNNING
-        let creates = call_is_create_op(op)
-        if creates || call_is_call_op(op) {
+        let status = call_run_plain(mut f, mut state, mut j, blk)
+        if status == VM_RUNNING {
+            // The frame stopped at an opcode that calls or creates.
+            let op = call_next_op(f, j)
             let depth = parents.len() + 1
-            let step = if creates {
+            let step = if call_is_create_op(op) {
                 call_step_create(mut f, mut state, mut j, depth, op)
             } else {
                 call_step_call(mut f, mut state, mut j, depth, op)
@@ -289,8 +336,6 @@ priv fn call_run_frames(mut state: State, mut j: CallJournal, blk: BlockContext,
                 f = move child
                 continue
             }
-        } else {
-            status = call_step_plain(mut f, mut state, mut j, blk, op)
         }
         if status == VM_RUNNING { continue }
         if !call_is_fatal(status) {
