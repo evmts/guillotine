@@ -1,0 +1,115 @@
+namespace guillotine
+
+/// Deepest frame, counting the root as 0, so at most 1025 frames are active. A call or
+/// create fails softly when the active frames, the root included, exceed this.
+pub const CALL_MAX_DEPTH: u64 = 1024
+
+pub const CALL_KIND_ROOT: u8 = 0
+/// Any of CALL, CALLCODE, DELEGATECALL and STATICCALL.
+pub const CALL_KIND_CALL: u8 = 1
+/// CREATE or CREATE2.
+pub const CALL_KIND_CREATE: u8 = 2
+
+/// The frame goes on with its next opcode.
+pub const CALL_ACT_CONTINUE: u8 = 0
+/// The driver suspends the frame and runs `child`.
+pub const CALL_ACT_PUSH: u8 = 1
+/// The frame is over with `status`.
+pub const CALL_ACT_HALT: u8 = 2
+
+/// Gas CALL and CALLCODE charge for a nonzero value, and what the callee gets of it.
+pub const CALL_VALUE_GAS: u64 = 9000
+pub const CALL_STIPEND: u64 = 2300
+/// Gas for sending value to an account that is empty under EIP-161.
+pub const CALL_NEW_ACCOUNT_GAS: u64 = 25000
+
+/// One frame with everything it needs to resume. It owns its buffers, so a suspended
+/// frame stays valid while its children run, and dropping a frame frees them.
+pub struct CallFrame {
+    vm: VmState
+    ctx: FrameContext
+    code: Vec<u8>
+    /// `vm_jumpdests(code)`.
+    dests: Vec<u8>
+    input: Vec<u8>
+    /// Output of the last call or create this frame made.
+    return_data: Vec<u8>
+    /// Taken just before the frame's first reversible effect.
+    snap: CallSnapshot
+    kind: u8
+    /// Where the output of this frame goes in the memory of its parent.
+    ret_at: u64
+    ret_len: u64
+    /// The new address when `kind` is `CALL_KIND_CREATE`.
+    created_addr: U256
+}
+
+/// Result of a call or create opcode. `status` is `VM_RUNNING` unless `action` is
+/// `CALL_ACT_HALT`, and `child` is set only for `CALL_ACT_PUSH`.
+pub struct CallStep {
+    action: u8
+    status: u8
+    child: Option<CallFrame>
+}
+
+pub fn call_frame_new(
+    kind: u8,
+    move ctx: FrameContext,
+    move code: Vec<u8>,
+    move input: Vec<u8>,
+    gas: u64,
+    move snap: CallSnapshot,
+) -> CallFrame {
+    let dests = vm_jumpdests(code)
+    CallFrame {
+        vm: vm_new(gas),
+        ctx: move ctx,
+        code: move code,
+        dests: move dests,
+        input: move input,
+        return_data: [],
+        snap: move snap,
+        kind: kind,
+        ret_at: 0,
+        ret_len: 0,
+        created_addr: word(0),
+    }
+}
+
+/// The most gas a frame may pass on: all but one 64th (EIP-150).
+pub fn call_gas_cap(available: u64) -> u64 {
+    available - available / 64
+}
+
+/// Gas passed to a callee when the CALL operand asks for `requested`, before the stipend.
+pub fn call_gas_forwarded(available: u64, requested: U256) -> u64 {
+    let cap = call_gas_cap(available)
+    if !vm_fits_u64(requested) || requested.l0 > cap { return cap }
+    requested.l0
+}
+
+/// Records how a frame ended. A status above `VM_REVERT` leaves no gas and no output.
+pub fn call_close_vm(mut vm: VmState, status: u8) {
+    vm.status = status
+    if status > VM_REVERT {
+        vm.gas = 0
+        vm.out_at = 0
+        vm.out_len = 0
+    }
+}
+
+/// Resumes `parent` after a closed `CALL_KIND_CALL` child: returns the gas left, fills
+/// the output window, keeps the whole output as return data and pushes the success flag.
+/// The call opcode has already grown the memory and freed the stack word.
+pub fn call_settle(mut parent: CallFrame, move child: CallFrame) {
+    let from = child.vm.out_at
+    let size = child.vm.out_len
+    let output = child.vm.memory[from..from + size].to_vec()
+    let copied: u64 = if child.ret_len < size { child.ret_len } else { size }
+    if copied > 0 {
+        parent.vm.memory.copy_from_slice(child.ret_at, output, 0, copied)
+    }
+    parent.vm.gas += child.vm.gas
+    vm_push(mut parent.vm, word_from_bool(child.vm.status == VM_OK))
+    parent.return_data = move output
+}

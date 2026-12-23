@@ -131,6 +131,7 @@ PROOF_TARGETS = (
     *PRODUCTION,
     "word_add", "word_sub", "word_lt", "word_and", "word_or", "word_xor", "word_not", "word_is_zero", "word_is_negative",
     "state_sstore_price", "vm_keccak_gas", "ctx_log_data_gas", "ctx_block_distance", "state_address",
+    "call_deploy_gas", "call_gas_cap",
 )  # fmt: skip
 
 

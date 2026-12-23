@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_ir as v  # noqa: E402
 import verify_w2  # noqa: E402
 import verify_w2b_ir  # noqa: E402
+import verify_w3  # noqa: E402
 import verify_words  # noqa: E402
 
 SOLVER = v.Solver("z3", 60)
@@ -828,7 +829,8 @@ class BuildTest(unittest.TestCase):
 
     def test_capture_checks_every_other_proof_target(self):
         main, _ = self.split_build()
-        targets = {*verify_words.SPECS, *verify_w2.SPECS, *verify_w2b_ir.SCALARS, *verify_w2b_ir.WORDS}
+        targets = {*verify_words.SPECS, *verify_w2.SPECS, *verify_w2b_ir.SCALARS, *verify_w2b_ir.WORDS,
+                   *verify_w3.SPECS}
         self.assertEqual(set(v.PROOF_TARGETS), targets | v.PRODUCTION.keys())
         for name in sorted(targets - v.PRODUCTION.keys()):
             symbol = f"@blood$guillotine_guillotine.{name}${'a' * 32}"

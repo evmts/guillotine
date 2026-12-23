@@ -1,0 +1,297 @@
+namespace guillotine
+
+// Byte layouts for `blood_evm_exec_tx_frame`. CALLS.md describes them for callers.
+
+/// A storage record: a 20-byte address, a 32-byte key and a 32-byte value.
+pub const CALL_ABI_SLOT: u64 = 84
+/// Output length, gas left, refund, log bytes, log count, account bytes and slot bytes.
+pub const CALL_ABI_META: u64 = 7
+
+/// What a finished transaction must report. Neither list repeats an entry.
+pub struct CallAbiReport {
+    accounts: Vec<U256>
+    slots: Vec<StateKey>
+}
+
+/// Loads the records as pre-transaction storage, and flags each address that has a
+/// nonzero value so that creation there collides (EIP-7610). Returns false on a repeated
+/// address and key. The set is separate from `state`, which does not store zero values.
+/// `slots.len()` is a multiple of `CALL_ABI_SLOT`.
+pub fn call_abi_load_slots(mut state: State, mut j: CallJournal, seed: [u8; 16], slots: [u8]) -> bool {
+    let seen = std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed))
+    for i in 0..slots.len() / CALL_ABI_SLOT {
+        let at = i * CALL_ABI_SLOT
+        let address = ctx_abi_address(slots, at)
+        let slot = ctx_abi_word(slots, at + 20)
+        let value = ctx_abi_word(slots, at + 52)
+        seen.insert(state_slot_key(address, slot), true)
+        if seen.len() != i + 1 { return false }
+        if state_load_slot(mut state, address, slot, value) != VM_OK { return false }
+        if !word_is_zero(value) {
+            j.pre_storage.insert(state_account_key(address), true)
+        }
+    }
+    true
+}
+
+/// Packs the current value of each slot in the layout `call_abi_load_slots` reads. `out`
+/// holds at least `keys.len() * CALL_ABI_SLOT` bytes.
+pub fn call_abi_store_slots(state: State, keys: [StateKey], mut out: [u8]) {
+    for i in 0..keys.len() {
+        let at = i * CALL_ABI_SLOT
+        let key = keys[i]
+        ctx_abi_store_tail(key.address, 20, mut out, at)
+        ctx_abi_store_tail(key.slot, 32, mut out, at + 20)
+        ctx_abi_store_tail(state_storage(state, key.address, key.slot), 32, mut out, at + 52)
+    }
+}
+
+/// True for the 23-byte EIP-7702 designator, 0xef0100 and an address.
+pub fn call_abi_is_designator(code: [u8]) -> bool {
+    code.len() == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00
+}
+
+/// True when running `code` as ordinary code at `address` would give a wrong result: the
+/// address is a precompile, or its account delegates and the delegate would start cold.
+priv fn call_abi_is_unsupported(j: CallJournal, address: U256, code: [u8]) -> bool {
+    call_is_precompile(address) || call_is_delegated(j, address) || call_abi_is_designator(code)
+}
+
+/// The key of every account record in the undo log, oldest first. Keys can repeat.
+priv fn call_abi_touched_accounts(state: State) -> Vec<StateKey> {
+    let keys: Vec<StateKey> = []
+    for i in 0..state.account_undo.len() {
+        keys.push(state.account_undo[i].key)
+    }
+    keys
+}
+
+/// The key of every slot record in the undo log, oldest first. Keys can repeat.
+priv fn call_abi_touched_slots(state: State) -> Vec<StateKey> {
+    let keys: Vec<StateKey> = []
+    for i in 0..state.slot_undo.len() {
+        keys.push(state.slot_undo[i].key)
+    }
+    keys
+}
+
+/// Every listed address in input order, then every other touched account that is not
+/// empty. The set only answers membership, so `seed` cannot affect the order.
+priv fn call_abi_reported_accounts(
+    state: State,
+    seed: [u8; 16],
+    accounts: [u8],
+    touched: [StateKey],
+) -> Vec<U256> {
+    let found: Vec<U256> = []
+    let seen = std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed))
+    let at: u64 = 0
+    while at < accounts.len() {
+        let address = ctx_abi_address(accounts, at)
+        found.push(address)
+        seen.insert(state_account_key(address), true)
+        at += CTX_ABI_ACCOUNT + ctx_abi_uint(accounts, at + 60, 4)
+    }
+    for i in 0..touched.len() {
+        let key = touched[i]
+        if !seen.contains(key) {
+            seen.insert(key, true)
+            if state_account(state, key.address) != state_empty_account() {
+                found.push(key.address)
+            }
+        }
+    }
+    found
+}
+
+/// Every listed slot in input order, then every other touched slot that is not zero.
+priv fn call_abi_reported_slots(
+    state: State,
+    seed: [u8; 16],
+    slots: [u8],
+    touched: [StateKey],
+) -> Vec<StateKey> {
+    let found: Vec<StateKey> = []
+    let seen = std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed))
+    for i in 0..slots.len() / CALL_ABI_SLOT {
+        let at = i * CALL_ABI_SLOT
+        let key = state_slot_key(ctx_abi_address(slots, at), ctx_abi_word(slots, at + 20))
+        found.push(key)
+        seen.insert(key, true)
+    }
+    for i in 0..touched.len() {
+        let key = touched[i]
+        if !seen.contains(key) {
+            seen.insert(key, true)
+            if !word_is_zero(state_storage(state, key.address, key.slot)) {
+                found.push(key)
+            }
+        }
+    }
+    found
+}
+
+/// Ends a successful transaction with `call_finalize_tx` and returns what to report, so
+/// that no nonzero state the transaction left behind is missing. Take the refund first,
+/// and make every state change, fees included, before this call.
+///
+/// Each list starts with the input records in input order, changed or not. Then come the
+/// unlisted entries that are not empty, in the order of their oldest undo record, which
+/// can be a warming. `accounts` and `slots` have been loaded into `state`, so
+/// their records are well formed and distinct.
+///
+/// The undo logs name every changed entry, because a revert drops only the records it
+/// undoes. Finalizing clears them, so the keys are copied before it. It changes only
+/// entries that the logs already name, so the copy is complete.
+pub fn call_abi_finalize(
+    mut state: State,
+    mut j: CallJournal,
+    seed: [u8; 16],
+    accounts: [u8],
+    slots: [u8],
+) -> CallAbiReport {
+    let touched_accounts = call_abi_touched_accounts(state)
+    let touched_slots = call_abi_touched_slots(state)
+    call_finalize_tx(mut state, mut j)
+    CallAbiReport {
+        accounts: call_abi_reported_accounts(state, seed, accounts, touched_accounts),
+        slots: call_abi_reported_slots(state, seed, slots, touched_slots),
+    }
+}
+
+/// Bytes that `call_abi_store_accounts` writes.
+pub fn call_abi_accounts_size(j: CallJournal, addresses: [U256]) -> u64 {
+    let size: u64 = 0
+    for i in 0..addresses.len() {
+        let code = ctx_code_at(j.codes, addresses[i])
+        size += CTX_ABI_ACCOUNT + j.codes.codes[code].len()
+    }
+    size
+}
+
+/// Packs the accounts in the layout `ctx_abi_load_accounts` reads. `out` holds at least
+/// `call_abi_accounts_size(j, addresses)` bytes.
+pub fn call_abi_store_accounts(state: State, j: CallJournal, addresses: [U256], mut out: [u8]) {
+    let at: u64 = 0
+    for i in 0..addresses.len() {
+        let account = state_account(state, addresses[i])
+        let code = ctx_code_at(j.codes, addresses[i])
+        let size = j.codes.codes[code].len()
+        ctx_abi_store_tail(addresses[i], 20, mut out, at)
+        ctx_abi_store_tail(account.balance, 32, mut out, at + 20)
+        ctx_abi_store_tail(word(account.nonce), 8, mut out, at + 52)
+        ctx_abi_store_tail(word(size), 4, mut out, at + 60)
+        at += CTX_ABI_ACCOUNT
+        for k in 0..size {
+            out[at + k] = j.codes.codes[code][k]
+        }
+        at += size
+    }
+}
+
+/// Copies the RETURN or REVERT data. `out` holds at least `vm.out_len` bytes.
+pub fn call_abi_store_out(vm: VmState, mut out: [u8]) {
+    for i in 0..vm.out_len {
+        out[i] = vm.memory[vm.out_at + i]
+    }
+}
+
+/// C entry point: runs `code` as the first frame of a fresh transaction, with nested
+/// calls, contract creation and SELFDESTRUCT. Each slice is a pointer then a `size_t`,
+/// and the buffers must not overlap. CALLS.md gives the byte layouts.
+///
+/// - `cfg`, `accounts`: as in `blood_evm_exec_ctx`.
+/// - `slots`: the storage prestate, `CALL_ABI_SLOT`-byte records with distinct address and
+///   key pairs.
+/// - `slots_out`: receives the listed slots, then every other touched slot that is not zero.
+/// - `accounts_out`: receives the listed accounts, then every other touched account that is
+///   not empty.
+/// - `logs_out`: receives the packed logs, as in `blood_evm_exec_ctx`.
+/// - `out`: receives the RETURN or REVERT data.
+/// - `meta`: exactly seven words: output length, gas left, refund counter before the
+///   EIP-3529 cap, log bytes, log count, account bytes and slot bytes.
+///
+/// Returns a `VM_*` status, or 10 for a write in a static frame. Returns 8 for malformed
+/// input or a result that does not fit its buffer, and 9 when any frame reaches a
+/// precompile, delegated code or an unsupported opcode. Any status above `VM_REVERT`
+/// leaves `meta` zero and the other buffers unchanged, and `VM_REVERT` writes only `out`
+/// and the first two `meta` words. A `meta` of the wrong length is not written.
+@export("blood_evm_exec_tx_frame")
+pub fn blood_evm_exec_tx_frame(
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    cfg: [u8],
+    accounts: [u8],
+    slots: [u8],
+    mut slots_out: [u8],
+    mut accounts_out: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    call_abi_execute(
+        code, input, gas_limit, cfg, accounts, slots,
+        mut slots_out, mut accounts_out, mut logs_out, mut out, mut meta)
+}
+
+/// The whole of `blood_evm_exec_tx_frame`, callable from Blood code and tests.
+pub fn call_abi_execute(
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+    cfg: [u8],
+    accounts: [u8],
+    slots: [u8],
+    mut slots_out: [u8],
+    mut accounts_out: [u8],
+    mut logs_out: [u8],
+    mut out: [u8],
+    mut meta: [u64],
+) -> u8 {
+    if meta.len() != CALL_ABI_META { return VM_INTERNAL_ERROR }
+    for i in 0..CALL_ABI_META {
+        meta[i] = 0
+    }
+    if slots.len() % CALL_ABI_SLOT != 0 { return VM_INTERNAL_ERROR }
+    let .Some(config) = ctx_abi_config(cfg) else { return VM_INTERNAL_ERROR }
+    let state = state_new(config.seed)
+    let codes = ctx_codes(config.seed)
+    // Loading comes first: the state refuses it once warming has been logged.
+    if !ctx_abi_load_accounts(mut state, mut codes, accounts) { return VM_INTERNAL_ERROR }
+    let journal = call_journal_new(config.seed, move codes)
+    if !call_abi_load_slots(mut state, mut journal, config.seed, slots) { return VM_INTERNAL_ERROR }
+    if call_abi_is_unsupported(journal, config.frame.address, code) { return VM_UNSUPPORTED }
+    ctx_abi_warm(mut state, config.frame, config.block)
+    let vm = call_run_tx_frame(mut state, mut journal, config.frame, config.block, code, input, gas_limit)
+    if vm.status > VM_REVERT { return vm.status }
+    if vm.out_len > out.len() { return VM_INTERNAL_ERROR }
+    if vm.status == VM_REVERT {
+        call_abi_store_out(vm, mut out)
+        meta[0] = vm.out_len
+        meta[1] = vm.gas
+        return VM_REVERT
+    }
+    // Finalizing ends the transaction, so take the refund and the logs before it.
+    let refund = state.refund
+    let logs = std.mem.take(mut journal.logs)
+    let report = call_abi_finalize(mut state, mut journal, config.seed, accounts, slots)
+    // Every size is checked before the first write to a caller's buffer.
+    let logs_size = ctx_abi_logs_size(logs)
+    let accounts_size = call_abi_accounts_size(journal, report.accounts)
+    let slots_size = report.slots.len() * CALL_ABI_SLOT
+    if logs_size > logs_out.len() || accounts_size > accounts_out.len() { return VM_INTERNAL_ERROR }
+    if slots_size > slots_out.len() { return VM_INTERNAL_ERROR }
+    call_abi_store_out(vm, mut out)
+    ctx_abi_store_logs(logs, mut logs_out)
+    call_abi_store_accounts(state, journal, report.accounts, mut accounts_out)
+    call_abi_store_slots(state, report.slots, mut slots_out)
+    meta[0] = vm.out_len
+    meta[1] = vm.gas
+    meta[2] = refund
+    meta[3] = logs_size
+    meta[4] = logs.len()
+    meta[5] = accounts_size
+    meta[6] = slots_size
+    VM_OK
+}

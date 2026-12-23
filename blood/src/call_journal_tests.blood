@@ -1,0 +1,260 @@
+namespace guillotine
+
+priv fn test_journal_new() -> CallJournal {
+    let codes = ctx_codes([5u8; 16])
+    call_journal_new([5u8; 16], move codes)
+}
+
+priv fn test_journal_code_is(j: CallJournal, address: U256, want: [u8]) -> bool {
+    let at = ctx_code_at(j.codes, address)
+    if j.codes.codes[at].len() != want.len() { return false }
+    for i in 0..want.len() {
+        if j.codes.codes[at][i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn test_journal_log(mut j: CallJournal, address: U256) {
+    let topics: [U256; 4] = [word(0), word(0), word(0), word(0)]
+    j.logs.push(LogRecord { address: address, topic_count: 0, topics: topics, data: [] })
+}
+
+test "journal revert restores code that was replaced" {
+    let a = word(0xaa)
+    let first: Vec<u8> = [1, 2, 3]
+    let second: Vec<u8> = [4]
+    let third: Vec<u8> = [5, 6]
+    let s = state_new([5u8; 16])
+    let codes = ctx_codes([5u8; 16])
+    assert ctx_add_code(mut codes, a, first)
+    let j = call_journal_new([5u8; 16], move codes)
+    let outer = call_snapshot(s, j)
+    call_set_code(mut j, a, second)
+    assert test_journal_code_is(j, a, second)
+    let inner = call_snapshot(s, j)
+    // Two replacements in one frame must unwind newest first.
+    call_set_code(mut j, a, third)
+    call_set_code(mut j, a, first)
+    assert test_journal_code_is(j, a, first)
+    assert call_revert(mut s, mut j, inner) == VM_OK
+    assert test_journal_code_is(j, a, second)
+    assert j.codes.codes.len() == 3
+    assert call_revert(mut s, mut j, outer) == VM_OK
+    assert test_journal_code_is(j, a, first)
+    assert j.codes.codes.len() == 2
+    assert j.code_undo.len() == 0
+}
+
+test "journal revert removes the entry of code that was new" {
+    let a = word(0xaa)
+    let code: Vec<u8> = [1, 2, 3]
+    let none: Vec<u8> = []
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    let start = call_snapshot(s, j)
+    call_set_code(mut j, a, code)
+    assert call_revert(mut s, mut j, start) == VM_OK
+    assert ctx_code_at(j.codes, a) == 0
+    assert j.codes.index.len() == 0
+    assert j.codes.codes.len() == 1
+    // Empty code is an entry too, and the next code must not land on a stale position.
+    call_set_code(mut j, a, none)
+    assert ctx_code_at(j.codes, a) == 1
+    assert test_journal_code_is(j, a, none)
+    assert call_revert(mut s, mut j, start) == VM_OK
+    call_set_code(mut j, word(0xbb), code)
+    assert test_journal_code_is(j, a, none)
+    assert test_journal_code_is(j, word(0xbb), code)
+}
+
+test "journal code is live for EXTCODESIZE before and after a revert" {
+    let code: Vec<u8> = [1, 2, 3, 4, 5]
+    // PUSH1 0xcc EXTCODESIZE
+    let query: Vec<u8> = [0x60, 0xcc, 0x3b]
+    let none: Vec<u8> = []
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    let logs: Vec<LogRecord> = []
+    let start = call_snapshot(s, j)
+    call_set_code(mut j, word(0xcc), code)
+    let live = vm_run_ctx(mut s, test_ctxvm_frame(), test_ctxvm_block(), j.codes, query, none, 10000, mut logs)
+    assert live.status == VM_OK
+    assert live.stack[0] == word(5)
+    assert call_revert(mut s, mut j, start) == VM_OK
+    let gone = vm_run_ctx(mut s, test_ctxvm_frame(), test_ctxvm_block(), j.codes, query, none, 10000, mut logs)
+    assert gone.status == VM_OK
+    assert gone.stack[0] == word(0)
+}
+
+test "journal nested revert covers state, logs and account marks" {
+    let a = word(1)
+    let b = word(2)
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    let outer = call_snapshot(s, j)
+    call_mark_created(mut j, a)
+    call_mark_destroyed(mut j, a)
+    test_journal_log(mut j, a)
+    assert state_sstore(mut s, a, word(7), word(8), 100000, false).status == VM_OK
+    let inner = call_snapshot(s, j)
+    // A repeated mark belongs to the frame that made it first.
+    call_mark_created(mut j, a)
+    call_mark_destroyed(mut j, a)
+    call_mark_created(mut j, b)
+    call_mark_destroyed(mut j, b)
+    test_journal_log(mut j, b)
+    assert state_sstore(mut s, a, word(7), word(9), 100000, false).status == VM_OK
+    state_warm_account(mut s, b)
+    assert j.created_log.len() == 2
+    assert j.destroyed_log.len() == 2
+    assert call_revert(mut s, mut j, inner) == VM_OK
+    assert call_was_created(j, a)
+    assert !call_was_created(j, b)
+    assert j.destroyed.contains(state_account_key(a))
+    assert !j.destroyed.contains(state_account_key(b))
+    assert j.logs.len() == 1
+    assert j.logs[0].address == a
+    assert state_storage(s, a, word(7)) == word(8)
+    assert !state_account_is_warm(s, b)
+    assert call_revert(mut s, mut j, outer) == VM_OK
+    assert !call_was_created(j, a)
+    assert j.created.len() == 0
+    assert j.destroyed.len() == 0
+    assert j.created_log.len() == 0
+    assert j.destroyed_log.len() == 0
+    assert j.logs.len() == 0
+    assert s.slots.len() == 0
+}
+
+test "journal marks use the low 160 bits of an address" {
+    let j = test_journal_new()
+    call_mark_created(mut j, test_limbs(1, 2, 0xffffffff00000003, TEST_ONES))
+    assert call_was_created(j, test_limbs(1, 2, 3, 0))
+    assert !call_was_created(j, test_limbs(1, 2, 0x80000003, 0))
+}
+
+test "journal revert refuses a snapshot it cannot honor and changes nothing" {
+    let a = word(1)
+    let code: Vec<u8> = [1]
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    let start = call_snapshot(s, j)
+    state_warm_account(mut s, a)
+    let warmed = call_snapshot(s, j)
+    // Each snapshot lies past exactly one of the journal's own logs.
+    assert call_revert(mut s, mut j, CallSnapshot { logs: 1, ..start }) == VM_INTERNAL_ERROR
+    assert call_revert(mut s, mut j, CallSnapshot { codes_len: 2, ..start }) == VM_INTERNAL_ERROR
+    assert call_revert(mut s, mut j, CallSnapshot { code_undo: 1, ..start }) == VM_INTERNAL_ERROR
+    assert call_revert(mut s, mut j, CallSnapshot { created: 1, ..start }) == VM_INTERNAL_ERROR
+    assert call_revert(mut s, mut j, CallSnapshot { destroyed: 1, ..start }) == VM_INTERNAL_ERROR
+    assert state_account_is_warm(s, a)
+    assert call_revert(mut s, mut j, start) == VM_OK
+    // Now the state refuses, so the journal must keep its code.
+    call_set_code(mut j, a, code)
+    assert call_revert(mut s, mut j, warmed) == VM_INTERNAL_ERROR
+    assert test_journal_code_is(j, a, code)
+    call_finalize_tx(mut s, mut j)
+    assert call_revert(mut s, mut j, start) == VM_INTERNAL_ERROR
+    assert test_journal_code_is(j, a, code)
+}
+
+test "journal knows the eighteen Osaka precompiles" {
+    let count: u64 = 0
+    for i in 0..0x300u64 {
+        if call_is_precompile(word(i)) {
+            count += 1
+        }
+    }
+    assert count == 18
+    assert !call_is_precompile(word(0))
+    assert call_is_precompile(word(1))
+    assert call_is_precompile(word(0x11))
+    assert !call_is_precompile(word(0x12))
+    assert !call_is_precompile(word(0xff))
+    assert call_is_precompile(word(0x100))
+    assert !call_is_precompile(word(0x101))
+    // Bits inside the address count, bits above it do not.
+    assert !call_is_precompile(test_limbs(1, 1, 0, 0))
+    assert !call_is_precompile(test_limbs(1, 0, 0x80000000, 0))
+    assert call_is_precompile(test_limbs(1, 0, 0x100000000, 1))
+}
+
+test "journal recognizes only exact delegation designators" {
+    let a = word(1)
+    let j = test_journal_new()
+    assert !call_is_delegated(j, a)
+    let code: Vec<u8> = Vec.filled(23, 0x77u8)
+    code[0] = 0xef
+    code[1] = 0x01
+    code[2] = 0x00
+    call_set_code(mut j, a, code)
+    assert call_is_delegated(j, a)
+    for i in 0..3u64 {
+        let wrong = code.clone()
+        wrong[i] = 0x02
+        call_set_code(mut j, a, wrong)
+        assert !call_is_delegated(j, a)
+    }
+    call_set_code(mut j, a, code[0..22])
+    assert !call_is_delegated(j, a)
+    code.push(0x77)
+    call_set_code(mut j, a, code)
+    assert !call_is_delegated(j, a)
+}
+
+test "journal storage check sees nonzero persistent slots of one address" {
+    let a = word(1)
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    assert state_load_slot(mut s, word(2), word(0), word(9)) == VM_OK
+    assert !call_has_storage(s, j, a)
+    // Warmth and transient storage are not storage.
+    state_warm_slot(mut s, a, word(3))
+    assert state_tstore(mut s, a, word(3), word(4), 100, false).status == VM_OK
+    assert !call_has_storage(s, j, a)
+    let start = call_snapshot(s, j)
+    assert state_sstore(mut s, a, test_max(), word(1), 100000, false).status == VM_OK
+    assert call_has_storage(s, j, a)
+    assert call_has_storage(s, j, test_limbs(1, 0, 0x500000000, 6))
+    assert call_revert(mut s, mut j, start) == VM_OK
+    assert !call_has_storage(s, j, a)
+    // The host may know of storage that it did not load.
+    j.pre_storage.insert(state_account_key(a), true)
+    assert call_has_storage(s, j, a)
+    assert !call_has_storage(s, j, word(3))
+}
+
+test "journal finalize removes destroyed accounts and commits the rest" {
+    let a = word(1)
+    let b = word(2)
+    let code: Vec<u8> = [1, 2]
+    let none: Vec<u8> = []
+    let s = state_new([5u8; 16])
+    let j = test_journal_new()
+    let account = StateAccount { balance: word(6), nonce: 1, code_hash: word(77) }
+    for i in 1..3u64 {
+        call_mark_created(mut j, word(i))
+        call_set_code(mut j, word(i), code)
+        state_set_account(mut s, word(i), account)
+        assert state_sstore(mut s, word(i), word(3), word(4), 100000, false).status == VM_OK
+        assert state_sstore(mut s, word(i), word(5), word(6), 100000, false).status == VM_OK
+    }
+    call_mark_destroyed(mut j, a)
+    test_journal_log(mut j, a)
+    call_finalize_tx(mut s, mut j)
+    assert state_account(s, a) == state_empty_account()
+    assert state_storage(s, a, word(3)) == word(0)
+    assert state_storage(s, a, word(5)) == word(0)
+    assert test_journal_code_is(j, a, none)
+    assert state_account(s, b) == account
+    assert state_original(s, b, word(3)) == word(4)
+    assert test_journal_code_is(j, b, code)
+    // Only the survivor is left, and the transaction is closed.
+    assert s.accounts.len() == 1
+    assert s.slots.len() == 2
+    assert s.slot_undo.len() == 0
+    // The caller still reads these.
+    assert j.created_log.len() == 2
+    assert j.destroyed_log.len() == 1
+    assert j.logs.len() == 1
+}

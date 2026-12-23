@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=120, help="seconds per solver query")
     args = parser.parse_args(argv)
 
+    args.report.unlink(missing_ok=True)
     solver = v.Solver(args.z3, args.timeout)
     report: dict = {"passed": False, "functions": {}}
     try:

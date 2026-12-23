@@ -1,6 +1,6 @@
 # Guillotine in Blood
 
-This experimental package executes one EVM frame. Callers supply its inputs and any initial state. Keep the existing Guillotine build as the reference for validation.
+This experimental package executes EVM frames under Osaka rules. Callers supply its inputs and any initial state. Keep the existing Guillotine build as the reference for validation.
 
 ## Scope
 
@@ -18,7 +18,7 @@ The [raw opcode table](src/vm_opcodes.blood) covers 111 opcode bytes under Osaka
 | 9 | Valid opcode outside the selected entry point |
 | 10 | Write protection in a static frame |
 
-Status 9 means the run cannot be used as an EVM result. The [storage frame](src/host.blood) adds SLOAD, SSTORE, TLOAD and TSTORE. The [context frame](CONTEXT.md) adds 25 account, block, transaction and log opcodes, bringing its total to 140. The remaining nine opcode bytes are RETURNDATASIZE, RETURNDATACOPY, CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL and SELFDESTRUCT. There is no automatic switch to Zig. The raw frame cannot test transaction rollback or fee settlement.
+Status 9 means the run cannot be used as an EVM result. The [storage frame](src/host.blood) adds SLOAD, SSTORE, TLOAD and TSTORE. The [context frame](CONTEXT.md) adds 25 account, block, transaction and log opcodes, bringing its total to 140. The [nested entry point](CALLS.md) adds the remaining nine opcode bytes, RETURNDATASIZE, RETURNDATACOPY, CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL and SELFDESTRUCT. It refuses precompiles and delegated execution with status 9. There is no automatic switch to Zig. The raw frame cannot test transaction rollback or fee settlement.
 
 ## Build and test
 

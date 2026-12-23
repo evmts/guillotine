@@ -1,0 +1,654 @@
+namespace guillotine
+
+// Gas values are hand-computed from EIP-150, EIP-1014, EIP-2929 and EIP-3860. CREATE2
+// addresses are the EIP-1014 examples.
+
+priv const TEST_CREATE_GAS: u64 = 1000000
+
+priv struct TestCreateWorld {
+    state: State
+    journal: CallJournal
+}
+
+/// The accounts of `test_ctxvm_state`: 0xaa runs with 500 wei and nonce 1.
+priv fn test_create_world() -> TestCreateWorld {
+    let codes = test_ctxvm_codes()
+    TestCreateWorld { state: test_ctxvm_state(), journal: call_journal_new([7u8; 16], move codes) }
+}
+
+/// A root frame at 0xaa holding one stale byte of return data.
+priv fn test_create_root(w: TestCreateWorld, gas: u64) -> CallFrame {
+    CallFrame {
+        vm: vm_new(gas),
+        ctx: test_ctxvm_frame(),
+        code: [],
+        dests: [],
+        input: [],
+        return_data: [9u8],
+        snap: call_snapshot(w.state, w.journal),
+        kind: CALL_KIND_ROOT,
+        ret_at: 0,
+        ret_len: 0,
+        created_addr: word(0),
+    }
+}
+
+/// Runs a creation whose init code already sits in paid memory. CREATE2 uses salt 5.
+priv fn test_create_step(
+    mut f: CallFrame,
+    mut w: TestCreateWorld,
+    depth: u64,
+    op: u8,
+    value: u64,
+    init: [u8],
+) -> CallStep {
+    f.vm.memory = init.to_vec()
+    f.vm.memory.resize_u8(word_count(init.len()) << 5, 0)
+    if op == 0xf5 {
+        vm_push(mut f.vm, word(5))
+    }
+    vm_push(mut f.vm, word(init.len()))
+    vm_push(mut f.vm, word(0))
+    vm_push(mut f.vm, word(value))
+    call_step_create(mut f, mut w.state, mut w.journal, depth, op)
+}
+
+/// The address of the first creation by 0xaa.
+priv fn test_create_target() -> U256 { call_rlp_create_addr(word(0xaa), 1) }
+
+priv fn test_create_selfdestruct(mut f: CallFrame, mut w: TestCreateWorld, to: U256) -> CallStep {
+    vm_push(mut f.vm, to)
+    call_step_create(mut f, mut w.state, mut w.journal, 1, 0xff)
+}
+
+/// Ends `child` the way the driver does: sets its result and unwinds any failure.
+priv fn test_create_end(mut child: CallFrame, mut w: TestCreateWorld, status: u8, gas: u64, out: [u8]) {
+    child.vm.status = status
+    child.vm.gas = gas
+    child.vm.memory = out.to_vec()
+    child.vm.out_at = 0
+    child.vm.out_len = out.len()
+    if status != VM_OK {
+        assert call_revert(mut w.state, mut w.journal, child.snap) == VM_OK
+    }
+}
+
+test "create opcode set is exactly CREATE, CREATE2 and SELFDESTRUCT" {
+    for i in 0..256u64 {
+        assert call_is_create_op(i.to_u8()) == (i == 0xf0 || i == 0xf5 || i == 0xff)
+    }
+}
+
+test "create addresses match known mainnet-style vectors" {
+    let sender = ctx_abi_address(b"\x6a\xc7\xea\x33\xf8\x83\x1e\xa9\xdc\xc5\x33\x93\xaa\xa8\x8b\x25\xa7\x85\xdb\xf0", 0)
+    let first = ctx_abi_address(b"\xcd\x23\x4a\x47\x1b\x72\xba\x2f\x1c\xcf\x0a\x70\xfc\xab\xa6\x48\xa5\xee\xcd\x8d", 0)
+    let second = ctx_abi_address(b"\x34\x3c\x43\xa3\x7d\x37\xdf\xf0\x8a\xe8\xc4\xa1\x15\x44\xc7\x18\xab\xb4\xfc\xf8", 0)
+    let third = ctx_abi_address(b"\xf7\x78\xb8\x6f\xa7\x4e\x84\x6c\x4f\x0a\x1f\xbd\x13\x35\xfe\x81\xc0\x0a\x0c\x91", 0)
+    assert call_rlp_create_addr(sender, 0) == first
+    assert call_rlp_create_addr(sender, 1) == second
+    assert call_rlp_create_addr(sender, 2) == third
+    // Bits above 160 are not part of an address.
+    assert call_rlp_create_addr(U256 { l3: 7, ..sender }, 0) == first
+}
+
+/// Address from an RLP encoder built on division, sharing no code with the one it checks.
+priv fn test_create_slow_addr(sender: U256, nonce: u64) -> U256 {
+    let digits: Vec<u8> = []
+    let rest = nonce
+    while rest > 0 {
+        digits.push((rest % 256).to_u8())
+        rest = rest / 256
+    }
+    let body: Vec<u8> = [0x94u8]
+    for i in 0..20u64 {
+        body.push((word_shr(sender, 8 * (19 - i)).l0 % 256).to_u8())
+    }
+    if nonce == 0 || nonce > 127 {
+        body.push((128 + digits.len()).to_u8())
+    }
+    for i in 0..digits.len() {
+        body.push(digits[digits.len() - 1 - i])
+    }
+    let list: Vec<u8> = [(192 + body.len()).to_u8()]
+    for i in 0..body.len() {
+        list.push(body[i])
+    }
+    state_address(keccak256(list))
+}
+
+test "create address agrees with a second encoder at every nonce width" {
+    let sender = test_limbs(0x1122334455667788, 0x99, 0xffffffff, 0)
+    let edges: Vec<u64> = [0, 1, 127, 128, 255, 256, 65535, 65536, TEST_ONES - 1, TEST_ONES]
+    for nonce in edges {
+        assert call_rlp_create_addr(sender, nonce) == test_create_slow_addr(sender, nonce)
+    }
+    for bits in 1..64u64 {
+        let nonce = 1u64 << bits
+        assert call_rlp_create_addr(sender, nonce) == test_create_slow_addr(sender, nonce)
+        assert call_rlp_create_addr(sender, nonce - 1) == test_create_slow_addr(sender, nonce - 1)
+    }
+}
+
+test "create address agrees with a second encoder on random input" (seed: u64) {
+    let rng = seed
+    for round in 0..40u64 {
+        let sender = state_address(test_random_word(mut rng))
+        let shift = test_random(mut rng) & 63
+        let nonce = test_random(mut rng) >> shift
+        assert call_rlp_create_addr(sender, nonce) == test_create_slow_addr(sender, nonce)
+    }
+}
+
+test "create2 addresses match the EIP-1014 examples" {
+    let none: Vec<u8> = []
+    let zero = word(0)
+    let stop = keccak256(b"\x00")
+    let beef = keccak256(b"\xde\xad\xbe\xef")
+    let high = test_limbs(0, 0, 0xdeadbeef, 0)
+    let a1 = ctx_abi_address(b"\x4d\x1a\x2e\x2b\xb4\xf8\x8f\x02\x50\xf2\x6f\xff\xf0\x98\xb0\xb3\x0b\x26\xbf\x38", 0)
+    let a2 = ctx_abi_address(b"\xb9\x28\xf6\x9b\xb1\xd9\x1c\xd6\x52\x74\xe3\xc7\x9d\x89\x86\x36\x29\x84\xfd\xa3", 0)
+    let a3 = ctx_abi_address(b"\xd0\x41\x16\xcd\xd1\x7b\xeb\xe5\x65\xeb\x24\x22\xf2\x49\x7e\x06\xcc\x1c\x98\x33", 0)
+    let a4 = ctx_abi_address(b"\x70\xf2\xb2\x91\x4a\x2a\x4b\x78\x3f\xae\xfb\x75\xf4\x59\xa5\x80\x61\x6f\xcb\x5e", 0)
+    let a5 = ctx_abi_address(b"\x60\xf3\xf6\x40\xa8\x50\x8f\xc6\xa8\x6d\x45\xdf\x05\x19\x62\x66\x8e\x1e\x8a\xc7", 0)
+    let a7 = ctx_abi_address(b"\xe3\x3c\x0c\x7f\x7d\xf4\x80\x90\x55\xc3\xeb\xa6\xc0\x9c\xfe\x4b\xaf\x1b\xd9\xe0", 0)
+    assert call_create2_addr(zero, zero, stop) == a1
+    assert call_create2_addr(high, zero, stop) == a2
+    assert call_create2_addr(high, test_limbs(0, 0, 0xfeed0000, 0), stop) == a3
+    assert call_create2_addr(zero, zero, beef) == a4
+    assert call_create2_addr(word(0xdeadbeef), word(0xcafebabe), beef) == a5
+    assert call_create2_addr(zero, zero, keccak256(none)) == a7
+}
+
+test "create gas helpers at word and overflow boundaries" {
+    // (length, CREATE, CREATE2)
+    let cases: Vec<(u64, u64, u64)> = [
+        (0, 32000, 32000), (1, 32002, 32008), (32, 32002, 32008), (33, 32004, 32016), (49152, 35072, 44288),
+    ]
+    for c in cases {
+        assert call_initcode_gas(c.0, false) == c.1
+        assert call_initcode_gas(c.0, true) == c.2
+    }
+    assert call_deploy_gas(0) == 0
+    assert call_deploy_gas(1) == 200
+    assert call_deploy_gas(24576) == 4915200
+    // The largest exact product, then saturation.
+    assert call_deploy_gas(92233720368547758) == 18446744073709551600
+    assert call_deploy_gas(92233720368547759) == TEST_ONES
+    assert call_deploy_gas(TEST_ONES) == TEST_ONES
+}
+
+test "create pushes a child with 63/64 of the gas left after its exact price" {
+    // 33 bytes of init code are two words.
+    let init: Vec<u8> = []
+    for i in 0..33u64 {
+        init.push(i.to_u8())
+    }
+    let ops: Vec<(u8, u64)> = [(0xf0, 32004), (0xf5, 32016)]
+    for c in ops {
+        let w = test_create_world()
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let step = test_create_step(mut f, mut w, 1, c.0, 200, init)
+        assert step.action == CALL_ACT_PUSH
+        assert step.status == VM_RUNNING
+        let target = test_create_target()
+        if c.0 == 0xf5 {
+            target = call_create2_addr(word(0xaa), word(5), keccak256(init))
+        }
+        let left = TEST_CREATE_GAS - c.1
+        assert f.vm.gas == left / 64
+        assert f.vm.pc == 1
+        assert f.vm.depth == 0
+        assert f.return_data.len() == 0
+        let .Some(child) = move step.child else { assert false; return }
+        assert child.vm.gas == left - left / 64
+        assert child.kind == CALL_KIND_CREATE
+        assert child.created_addr == target
+        assert child.ctx.address == target
+        assert child.ctx.caller == word(0xaa)
+        assert child.ctx.origin == word(0x0e)
+        assert child.ctx.call_value == word(200)
+        assert child.ctx.gas_price == word(0x99)
+        assert child.ctx.blob_hashes.len() == 2
+        assert !child.ctx.read_only
+        assert child.input.len() == 0
+        assert child.code.len() == 33
+        assert child.code[32] == 32
+        assert child.dests.len() == vm_jumpdests(init).len()
+        let creator = state_account(w.state, word(0xaa))
+        assert creator.nonce == 2
+        assert creator.balance == word(300)
+        let created = state_account(w.state, target)
+        assert created.nonce == 1
+        assert created.balance == word(200)
+        assert call_was_created(w.journal, target)
+        // Undoing the child keeps the nonce and the warm address, which precede it.
+        assert call_revert(mut w.state, mut w.journal, child.snap) == VM_OK
+        assert state_account(w.state, word(0xaa)) == StateAccount { balance: word(500), nonce: 2, code_hash: word(0) }
+        assert state_account(w.state, target) == state_empty_account()
+        assert state_account_is_warm(w.state, target)
+        assert !call_was_created(w.journal, target)
+        // The exact price is enough, and one gas less is not.
+        let exact = test_create_world()
+        let paid = test_create_root(exact, c.1)
+        assert test_create_step(mut paid, mut exact, 1, c.0, 0, init).action == CALL_ACT_PUSH
+        assert paid.vm.gas == 0
+        let short = test_create_world()
+        let poor = test_create_root(short, c.1 - 1)
+        let failed = test_create_step(mut poor, mut short, 1, c.0, 0, init)
+        assert failed.action == CALL_ACT_HALT
+        assert failed.status == VM_OUT_OF_GAS
+        assert state_account(short.state, word(0xaa)).nonce == 1
+    }
+}
+
+test "create keeps a balance that was sent to the address earlier" {
+    let w = test_create_world()
+    let target = test_create_target()
+    let funded = StateAccount { balance: word(11), nonce: 0, code_hash: word(0) }
+    assert state_load_account(mut w.state, target, funded) == VM_OK
+    let f = test_create_root(w, TEST_CREATE_GAS)
+    assert test_create_step(mut f, mut w, 1, 0xf0, 4, b"\x00").action == CALL_ACT_PUSH
+    assert state_account(w.state, target) == StateAccount { balance: word(15), nonce: 1, code_hash: word(0) }
+}
+
+test "create refusals push zero, return all gas and leave the nonce" {
+    // (active frames, value, creator nonce)
+    let cases: Vec<(u64, u64, u64)> = [(1025, 0, 1), (1, 501, 1), (1, 0, TEST_ONES)]
+    for c in cases {
+        let w = test_create_world()
+        let creator = StateAccount { balance: word(500), nonce: c.2, code_hash: word(0) }
+        assert state_load_account(mut w.state, word(0xaa), creator) == VM_OK
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let step = test_create_step(mut f, mut w, c.0, 0xf0, c.1, b"\x00")
+        assert step.action == CALL_ACT_CONTINUE
+        assert step.status == VM_RUNNING
+        assert f.vm.gas == TEST_CREATE_GAS - 32002
+        assert f.vm.depth == 1
+        assert f.vm.stack[0] == word(0)
+        assert f.return_data.len() == 0
+        assert state_account(w.state, word(0xaa)) == creator
+        assert !state_account_is_warm(w.state, call_rlp_create_addr(word(0xaa), c.2))
+    }
+    // Each limit itself is allowed.
+    let w = test_create_world()
+    let creator = StateAccount { balance: word(500), nonce: TEST_ONES - 1, code_hash: word(0) }
+    assert state_load_account(mut w.state, word(0xaa), creator) == VM_OK
+    let f = test_create_root(w, TEST_CREATE_GAS)
+    assert test_create_step(mut f, mut w, 1024, 0xf0, 500, b"\x00").action == CALL_ACT_PUSH
+    assert state_account(w.state, word(0xaa)).nonce == TEST_ONES
+}
+
+test "create and create2 may start frame 1025 but not frame 1026" {
+    // (opcode, price of one word of init code)
+    let cases: Vec<(u8, u64)> = [(0xf0, 32002), (0xf5, 32008)]
+    for c in cases {
+        let w = test_create_world()
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let last = test_create_step(mut f, mut w, 1024, c.0, 0, b"\x00")
+        assert last.action == CALL_ACT_PUSH
+        assert last.child.is_some()
+        assert state_account(w.state, word(0xaa)).nonce == 2
+        let x = test_create_world()
+        let g = test_create_root(x, TEST_CREATE_GAS)
+        let refused = test_create_step(mut g, mut x, 1025, c.0, 0, b"\x00")
+        assert refused.action == CALL_ACT_CONTINUE
+        assert refused.child.is_none()
+        assert g.vm.gas == TEST_CREATE_GAS - c.1
+        assert g.vm.stack[0] == word(0)
+        assert state_account(x.state, word(0xaa)).nonce == 1
+    }
+}
+
+test "create collision burns the forwarded gas and keeps the nonce and warmth" {
+    // 0: nonce, 1: code, 2: storage only
+    for kind in 0..3u64 {
+        let w = test_create_world()
+        let target = test_create_target()
+        let there = state_empty_account()
+        if kind == 0 {
+            there.nonce = 1
+        }
+        if kind == 1 {
+            there.code_hash = word(77)
+        }
+        assert state_load_account(mut w.state, target, there) == VM_OK
+        if kind == 2 {
+            assert state_load_slot(mut w.state, target, word(3), word(4)) == VM_OK
+        }
+        // `call_has_storage` may learn of storage from the journal, so ask it first.
+        assert call_has_storage(w.state, w.journal, target) == (kind == 2)
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let step = test_create_step(mut f, mut w, 1, 0xf0, 200, b"\x00")
+        assert step.action == CALL_ACT_CONTINUE
+        assert f.vm.gas == (TEST_CREATE_GAS - 32002) / 64
+        assert f.vm.stack[0] == word(0)
+        assert f.return_data.len() == 0
+        assert state_account(w.state, target) == there
+        assert state_account_is_warm(w.state, target)
+        assert !call_was_created(w.journal, target)
+        let creator = state_account(w.state, word(0xaa))
+        assert creator.nonce == 2
+        assert creator.balance == word(500)
+    }
+}
+
+test "create operand limits halt the frame" {
+    // (offset, size, gas, status). 49152 bytes cost 9216 of memory and 3072 of words.
+    let cases: Vec<(U256, U256, u64, u8)> = [
+        (word(0), word(49153), TEST_CREATE_GAS, VM_OUT_OF_GAS),
+        (word(0), test_limbs(0, 1, 0, 0), TEST_CREATE_GAS, VM_OUT_OF_GAS),
+        (test_max(), word(1), TEST_CREATE_GAS, VM_MEMORY_LIMIT),
+        (word(0), word(49152), 44287, VM_OUT_OF_GAS),
+    ]
+    for c in cases {
+        let w = test_create_world()
+        let f = test_create_root(w, c.2)
+        vm_push(mut f.vm, c.1)
+        vm_push(mut f.vm, c.0)
+        vm_push(mut f.vm, word(0))
+        let step = call_step_create(mut f, mut w.state, mut w.journal, 1, 0xf0)
+        assert step.action == CALL_ACT_HALT
+        assert step.status == c.3
+    }
+    let w = test_create_world()
+    let f = test_create_root(w, 44288)
+    vm_push(mut f.vm, word(49152))
+    vm_push(mut f.vm, word(0))
+    vm_push(mut f.vm, word(0))
+    assert call_step_create(mut f, mut w.state, mut w.journal, 1, 0xf0).action == CALL_ACT_PUSH
+    assert f.vm.gas == 0
+    // Empty init code ignores its offset and grows nothing.
+    let e = test_create_world()
+    let empty = test_create_root(e, 32000)
+    vm_push(mut empty.vm, word(0))
+    vm_push(mut empty.vm, test_max())
+    vm_push(mut empty.vm, word(0))
+    assert call_step_create(mut empty, mut e.state, mut e.journal, 1, 0xf0).action == CALL_ACT_PUSH
+    assert empty.vm.memory.len() == 0
+}
+
+test "create opcodes check for missing operands first" {
+    let cases: Vec<(u8, u64)> = [(0xf0, 3), (0xf5, 4), (0xff, 1)]
+    for c in cases {
+        let w = test_create_world()
+        let f = test_create_root(w, 0)
+        for i in 0..c.1 - 1 {
+            vm_push(mut f.vm, word(0))
+        }
+        assert call_step_create(mut f, mut w.state, mut w.journal, 1, c.0).status == VM_STACK_UNDERFLOW
+        vm_push(mut f.vm, word(0))
+        assert call_step_create(mut f, mut w.state, mut w.journal, 1, c.0).status == VM_OUT_OF_GAS
+    }
+}
+
+test "create and selfdestruct are refused in a static frame" {
+    let ops: Vec<u8> = b"\xf0\xf5"
+    for op in ops {
+        let w = test_create_world()
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        f.ctx.read_only = true
+        let step = test_create_step(mut f, mut w, 1, op, 0, b"\x00")
+        assert step.action == CALL_ACT_HALT
+        assert step.status == STATE_WRITE_PROTECTION
+        assert state_account(w.state, word(0xaa)).nonce == 1
+    }
+    let w = test_create_world()
+    let f = test_create_root(w, 5000)
+    f.ctx.read_only = true
+    assert test_create_selfdestruct(mut f, mut w, word(0xee)).status == STATE_WRITE_PROTECTION
+    assert state_account(w.state, word(0xaa)).balance == word(500)
+}
+
+test "create deploys code, charges the deposit and pushes the address" {
+    let w = test_create_world()
+    let f = test_create_root(w, TEST_CREATE_GAS)
+    let step = test_create_step(mut f, mut w, 1, 0xf0, 200, b"\x00")
+    let .Some(child) = move step.child else { assert false; return }
+    test_create_end(mut child, mut w, VM_OK, 1000, b"\x60\x01\x00")
+    let before = f.vm.gas
+    assert call_finish_create(mut f, move child, mut w.state, mut w.journal) == VM_RUNNING
+    let target = test_create_target()
+    assert f.vm.gas == before + 400
+    assert f.vm.depth == 1
+    assert f.vm.stack[0] == target
+    assert f.return_data.len() == 0
+    let hash = keccak256(b"\x60\x01\x00")
+    assert state_account(w.state, target) == StateAccount { balance: word(200), nonce: 1, code_hash: hash }
+    let at = ctx_code_at(w.journal.codes, target)
+    assert w.journal.codes.codes[at].len() == 3
+    assert w.journal.codes.codes[at][1] == 1
+    // The creating frame failing later undoes the deployment as well.
+    assert call_revert(mut w.state, mut w.journal, f.snap) == VM_OK
+    assert state_account(w.state, target) == state_empty_account()
+    assert state_account(w.state, word(0xaa)) == StateAccount { balance: word(500), nonce: 1, code_hash: word(0) }
+    assert w.journal.codes.codes[ctx_code_at(w.journal.codes, target)].len() == 0
+    assert !call_was_created(w.journal, target)
+}
+
+test "create with empty output makes an account without code" {
+    let w = test_create_world()
+    let f = test_create_root(w, TEST_CREATE_GAS)
+    let step = test_create_step(mut f, mut w, 1, 0xf0, 0, b"\x00")
+    let .Some(child) = move step.child else { assert false; return }
+    let none: Vec<u8> = []
+    test_create_end(mut child, mut w, VM_OK, 0, none)
+    assert call_finish_create(mut f, move child, mut w.state, mut w.journal) == VM_RUNNING
+    assert f.vm.stack[0] == test_create_target()
+    let made = state_account(w.state, test_create_target())
+    assert made == StateAccount { balance: word(0), nonce: 1, code_hash: word(0) }
+    assert w.journal.codes.codes[ctx_code_at(w.journal.codes, test_create_target())].len() == 0
+}
+
+test "create deposit rules reject code and undo everything the init code did" {
+    // (code length, first byte, child gas, deployed)
+    let cases: Vec<(u64, u8, u64, bool)> = [
+        (1, 0xef, 100000, false),
+        (1, 0xee, 200, true),
+        (1, 0xee, 199, false),
+        (24576, 0x00, 4915200, true),
+        (24576, 0x00, 4915199, false),
+        (24577, 0x00, 9000000, false),
+    ]
+    for c in cases {
+        let w = test_create_world()
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let step = test_create_step(mut f, mut w, 1, 0xf0, 200, b"\x00")
+        let .Some(child) = move step.child else { assert false; return }
+        let target = test_create_target()
+        assert state_sstore(mut w.state, target, word(1), word(9), 50000, false).status == VM_OK
+        state_warm_account(mut w.state, word(0xee))
+        w.journal.logs.push(LogRecord {
+            address: target,
+            topic_count: 0,
+            topics: [word(0), word(0), word(0), word(0)],
+            data: [],
+        })
+        let code: Vec<u8> = Vec.filled(c.0, 0u8)
+        code[0] = c.1
+        test_create_end(mut child, mut w, VM_OK, c.2, code)
+        let before = f.vm.gas
+        assert call_finish_create(mut f, move child, mut w.state, mut w.journal) == VM_RUNNING
+        assert f.return_data.len() == 0
+        assert state_account(w.state, word(0xaa)).nonce == 2
+        assert state_account_is_warm(w.state, target)
+        assert state_account_is_warm(w.state, word(0xee)) == c.3
+        assert call_was_created(w.journal, target) == c.3
+        if c.3 {
+            assert f.vm.stack[0] == target
+            assert f.vm.gas == before + c.2 - 200 * c.0
+            assert state_storage(w.state, target, word(1)) == word(9)
+            assert w.journal.logs.len() == 1
+        } else {
+            assert f.vm.stack[0] == word(0)
+            assert f.vm.gas == before
+            assert state_storage(w.state, target, word(1)) == word(0)
+            assert w.journal.logs.len() == 0
+            assert state_account(w.state, target) == state_empty_account()
+            assert state_account(w.state, word(0xaa)).balance == word(500)
+        }
+    }
+}
+
+test "create failed init code returns gas and data only on revert" {
+    // (status, result of the parent step)
+    let cases: Vec<(u8, u8)> = [
+        (VM_REVERT, VM_RUNNING),
+        (VM_OUT_OF_GAS, VM_RUNNING),
+        (VM_INVALID_OPCODE, VM_RUNNING),
+        (STATE_WRITE_PROTECTION, VM_RUNNING),
+        (VM_INTERNAL_ERROR, VM_INTERNAL_ERROR),
+        (VM_UNSUPPORTED, VM_UNSUPPORTED),
+        (VM_RUNNING, VM_INTERNAL_ERROR),
+    ]
+    for c in cases {
+        let w = test_create_world()
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let step = test_create_step(mut f, mut w, 1, 0xf0, 200, b"\x00")
+        let .Some(child) = move step.child else { assert false; return }
+        test_create_end(mut child, mut w, c.0, 1000, b"\xef\x02")
+        let before = f.vm.gas
+        assert call_finish_create(mut f, move child, mut w.state, mut w.journal) == c.1
+        if c.1 != VM_RUNNING {
+            assert f.vm.depth == 0
+            continue
+        }
+        assert f.vm.stack[0] == word(0)
+        assert state_account(w.state, test_create_target()) == state_empty_account()
+        assert state_account(w.state, word(0xaa)).nonce == 2
+        if c.0 == VM_REVERT {
+            assert f.vm.gas == before + 1000
+            assert f.return_data.len() == 2
+            assert f.return_data[0] == 0xef
+        } else {
+            assert f.vm.gas == before
+            assert f.return_data.len() == 0
+        }
+    }
+}
+
+test "create random endings conserve wei and gas" (seed: u64) {
+    let rng = seed
+    let statuses: Vec<u8> = [VM_OK, VM_OK, VM_REVERT, VM_OUT_OF_GAS]
+    let w = test_create_world()
+    let nonce: u64 = 1
+    let spent: u64 = 0
+    for round in 0..40u64 {
+        let f = test_create_root(w, TEST_CREATE_GAS)
+        let value = test_random(mut rng) % 20
+        let step = test_create_step(mut f, mut w, 1, 0xf0, value, b"\x00")
+        let refused = value > 500 - spent
+        assert (step.action == CALL_ACT_CONTINUE) == refused
+        if refused { continue }
+        let .Some(child) = move step.child else { assert false; return }
+        let target = call_rlp_create_addr(word(0xaa), nonce)
+        assert child.created_addr == target
+        nonce += 1
+        let status = statuses[test_random(mut rng) % 4]
+        let size = test_random(mut rng) % 5
+        let gas = test_random(mut rng) % 1200
+        let code: Vec<u8> = Vec.filled(size, 0xeeu8)
+        let prefixed = size > 0 && test_random(mut rng) % 3 == 0
+        if prefixed {
+            code[0] = 0xef
+        }
+        let lives = status == VM_OK && !prefixed && gas >= 200 * size
+        test_create_end(mut child, mut w, status, gas, code)
+        let before = f.vm.gas
+        assert call_finish_create(mut f, move child, mut w.state, mut w.journal) == VM_RUNNING
+        let back: u64 = 0
+        if lives {
+            back = gas - 200 * size
+            spent += value
+        }
+        if status == VM_REVERT {
+            back = gas
+        }
+        assert f.vm.gas == before + back
+        let creator = state_account(w.state, word(0xaa))
+        assert creator.nonce == nonce
+        assert creator.balance == word(500 - spent)
+        let made = state_account(w.state, target)
+        assert made.nonce == (if lives { 1u64 } else { 0u64 })
+        assert made.balance == (if lives { word(value) } else { word(0) })
+        assert call_was_created(w.journal, target) == lives
+    }
+}
+
+test "selfdestruct prices cold and new beneficiaries exactly" {
+    // (beneficiary, warm, balance of the frame, gas). 0xee exists and 0xdd does not.
+    let cases: Vec<(u64, bool, u64, u64)> = [
+        (0xee, false, 500, 7600),
+        (0xee, true, 500, 5000),
+        (0xdd, false, 500, 32600),
+        (0xdd, true, 500, 30000),
+        (0xdd, false, 0, 7600),
+        (0xdd, true, 0, 5000),
+        (0xcc, true, 500, 5000),
+    ]
+    for c in cases {
+        for missing in 0..2u64 {
+            let w = test_create_world()
+            let owner = StateAccount { balance: word(c.2), nonce: 1, code_hash: word(0) }
+            assert state_load_account(mut w.state, word(0xaa), owner) == VM_OK
+            if c.1 {
+                state_warm_account(mut w.state, word(c.0))
+            }
+            let f = test_create_root(w, c.3 - missing)
+            let had = state_account(w.state, word(c.0)).balance
+            // Bits above 160 of the beneficiary are ignored.
+            let step = test_create_selfdestruct(mut f, mut w, test_limbs(c.0, 0, 0, 9))
+            assert step.action == CALL_ACT_HALT
+            if missing == 1 {
+                assert step.status == VM_OUT_OF_GAS
+                assert state_account(w.state, word(0xaa)) == owner
+                assert state_account_is_warm(w.state, word(c.0)) == c.1
+                continue
+            }
+            assert step.status == VM_OK
+            assert f.vm.gas == 0
+            assert f.vm.out_len == 0
+            assert state_account_is_warm(w.state, word(c.0))
+            assert state_account(w.state, word(0xaa)).balance == word(0)
+            assert state_account(w.state, word(c.0)).balance == word_add(had, word(c.2))
+            // 0xaa existed before the transaction, so EIP-6780 keeps it.
+            assert w.journal.destroyed_log.len() == 0
+        }
+    }
+}
+
+test "selfdestruct to itself burns wei only in the creating transaction" {
+    let w = test_create_world()
+    let f = test_create_root(w, 7600)
+    assert test_create_selfdestruct(mut f, mut w, word(0xaa)).status == VM_OK
+    assert state_account(w.state, word(0xaa)).balance == word(500)
+    assert w.journal.destroyed_log.len() == 0
+    let n = test_create_world()
+    let g = test_create_root(n, 7600)
+    call_mark_created(mut n.journal, word(0xaa))
+    assert test_create_selfdestruct(mut g, mut n, word(0xaa)).status == VM_OK
+    assert state_account(n.state, word(0xaa)).balance == word(0)
+    assert n.journal.destroyed_log.len() == 1
+}
+
+test "selfdestruct of a new contract is undone by revert and final at the end" {
+    let w = test_create_world()
+    let f = test_create_root(w, TEST_CREATE_GAS)
+    let step = test_create_step(mut f, mut w, 1, 0xf0, 200, b"\x00")
+    let .Some(child) = move step.child else { assert false; return }
+    let target = test_create_target()
+    let inner = call_snapshot(w.state, w.journal)
+    assert test_create_selfdestruct(mut child, mut w, word(0xee)).status == VM_OK
+    assert state_account(w.state, word(0xee)).balance == word(201)
+    assert w.journal.destroyed_log.len() == 1
+    assert call_revert(mut w.state, mut w.journal, inner) == VM_OK
+    assert state_account(w.state, target).balance == word(200)
+    assert state_account(w.state, word(0xee)).balance == word(1)
+    assert w.journal.destroyed_log.len() == 0
+    // Destroy it again, let it receive wei, then finish the transaction.
+    assert test_create_selfdestruct(mut child, mut w, word(0xee)).status == VM_OK
+    assert state_transfer(mut w.state, word(0xaa), target, word(5))
+    call_finalize_tx(mut w.state, mut w.journal)
+    assert state_account(w.state, target) == state_empty_account()
+    assert state_account(w.state, word(0xee)).balance == word(201)
+    assert state_account(w.state, word(0xaa)).balance == word(295)
+}

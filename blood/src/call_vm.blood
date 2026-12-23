@@ -1,0 +1,274 @@
+namespace guillotine
+
+/// Operands of a call opcode. `value` is zero for DELEGATECALL and STATICCALL.
+@derive(Copy)
+priv struct CallArgs {
+    gas: U256
+    to: U256
+    value: U256
+    in_at: U256
+    in_size: U256
+    out_at: U256
+    out_size: U256
+}
+
+/// RETURNDATASIZE, RETURNDATACOPY, CALL, CALLCODE, DELEGATECALL and STATICCALL.
+pub fn call_is_call_op(op: u8) -> bool {
+    if op == 0x3d || op == 0x3e { return true }
+    op == 0xf1 || op == 0xf2 || op == 0xf4 || op == 0xfa
+}
+
+/// Runs one opcode for which `call_is_call_op(op)` holds. `depth` counts the active
+/// frames, `f` included.
+pub fn call_step_call(mut f: CallFrame, mut state: State, mut j: CallJournal, depth: u64, op: u8) -> CallStep {
+    if op == 0x3d { return call_step_done(call_op_return_size(mut f)) }
+    if op == 0x3e { return call_step_done(call_op_return_copy(mut f)) }
+    call_op_message(mut f, mut state, j, depth, op)
+}
+
+/// A step without a child.
+priv fn call_step_done(status: u8) -> CallStep {
+    let action = if status == VM_RUNNING { CALL_ACT_CONTINUE } else { CALL_ACT_HALT }
+    CallStep { action: action, status: status, child: .None }
+}
+
+priv fn call_op_return_size(mut f: CallFrame) -> u8 {
+    if f.vm.depth >= VM_STACK_MAX { return VM_STACK_OVERFLOW }
+    if !vm_charge(mut f.vm, 2) { return VM_OUT_OF_GAS }
+    f.vm.pc += 1
+    let size = f.return_data.len()
+    vm_push(mut f.vm, word(size))
+    VM_RUNNING
+}
+
+/// Unlike the other copies, reading past the end halts, even for an empty range (EIP-211).
+priv fn call_op_return_copy(mut f: CallFrame) -> u8 {
+    if f.vm.depth < 3 { return VM_STACK_UNDERFLOW }
+    if !vm_charge(mut f.vm, 3) { return VM_OUT_OF_GAS }
+    f.vm.pc += 1
+    let at = vm_pop(mut f.vm)
+    let from = vm_pop(mut f.vm)
+    let size = vm_pop(mut f.vm)
+    let .Some(end) = vm_range_end(at, size) else { return VM_MEMORY_LIMIT }
+    let held = f.return_data.len()
+    if !vm_fits_u64(from) || from.l0 > held || size.l0 > held - from.l0 { return VM_OUT_OF_GAS }
+    if end == 0 { return VM_RUNNING }
+    if !vm_touch(mut f.vm, end, vm_copy_gas(size.l0)) { return VM_OUT_OF_GAS }
+    vm_copy_in(mut f.vm, f.return_data, at.l0, from, size.l0)
+    VM_RUNNING
+}
+
+/// The caller has checked that the stack holds six words, or seven when `pays`.
+priv fn call_pop_args(mut vm: VmState, pays: bool) -> CallArgs {
+    let gas = vm_pop(mut vm)
+    let to = state_address(vm_pop(mut vm))
+    let value = word(0)
+    if pays {
+        value = vm_pop(mut vm)
+    }
+    let in_at = vm_pop(mut vm)
+    let in_size = vm_pop(mut vm)
+    let out_at = vm_pop(mut vm)
+    let out_size = vm_pop(mut vm)
+    CallArgs {
+        gas: gas,
+        to: to,
+        value: value,
+        in_at: in_at,
+        in_size: in_size,
+        out_at: out_at,
+        out_size: out_size,
+    }
+}
+
+/// Warms the target and charges everything but the forwarded gas: memory for both
+/// ranges, the account access and the value surcharges.
+priv fn call_charge(mut vm: VmState, mut state: State, args: CallArgs, op: u8) -> u8 {
+    let .Some(in_end) = vm_range_end(args.in_at, args.in_size) else { return VM_MEMORY_LIMIT }
+    let .Some(out_end) = vm_range_end(args.out_at, args.out_size) else { return VM_MEMORY_LIMIT }
+    let end: u64 = if in_end > out_end { in_end } else { out_end }
+    let cost: u64 = if state_account_is_warm(state, args.to) { STATE_WARM } else { STATE_COLD_ACCOUNT }
+    state_warm_account(mut state, args.to)
+    if !word_is_zero(args.value) {
+        cost += CALL_VALUE_GAS
+        // CALLCODE pays the caller itself, so only CALL can bring an account to life.
+        if op == 0xf1 && state_account(state, args.to) == state_empty_account() {
+            cost += CALL_NEW_ACCOUNT_GAS
+        }
+    }
+    if !vm_touch(mut vm, end, cost) { return VM_OUT_OF_GAS }
+    VM_RUNNING
+}
+
+/// CALL, CALLCODE, DELEGATECALL and STATICCALL. The order is stack bounds, unsupported
+/// targets, memory range, gas, write protection, then the soft failures.
+priv fn call_op_message(mut f: CallFrame, mut state: State, j: CallJournal, depth: u64, op: u8) -> CallStep {
+    let pays = op == 0xf1 || op == 0xf2
+    let pops: u64 = if pays { 7 } else { 6 }
+    if f.vm.depth < pops { return call_step_done(VM_STACK_UNDERFLOW) }
+    f.vm.pc += 1
+    let args = call_pop_args(mut f.vm, pays)
+    // EIP-7702 also charges for the delegate, which `call_charge` does not, so its verdict
+    // on gas would be wrong for these targets.
+    if call_is_precompile(args.to) || call_is_delegated(j, args.to) { return call_step_done(VM_UNSUPPORTED) }
+    let charged = call_charge(mut f.vm, mut state, args, op)
+    if charged != VM_RUNNING { return call_step_done(charged) }
+    let sends = !word_is_zero(args.value)
+    if op == 0xf1 && sends && f.ctx.read_only { return call_step_done(STATE_WRITE_PROTECTION) }
+
+    let available = f.vm.gas
+    let forwarded = call_gas_forwarded(available, args.gas)
+    f.vm.gas = available - forwarded
+    // A call with value has just paid 9000, so adding the stipend cannot overflow.
+    let given: u64 = if sends { forwarded + CALL_STIPEND } else { forwarded }
+    f.return_data = []
+    let own = f.ctx.address
+    if depth > CALL_MAX_DEPTH || word_lt(state_account(state, own).balance, args.value) {
+        f.vm.gas += given
+        vm_push(mut f.vm, word(0))
+        return call_step_done(VM_RUNNING)
+    }
+
+    let snap = call_snapshot(state, j)
+    // The balance is enough, so this fails only if the receiver would exceed 2^256 - 1 wei.
+    if op == 0xf1 && !state_transfer(mut state, own, args.to, args.value) {
+        return call_step_done(VM_INTERNAL_ERROR)
+    }
+    let at = ctx_code_at(j.codes, args.to)
+    let code = j.codes.codes[at].clone()
+    let input = call_input(f.vm, args)
+    let ctx = call_child_context(f.ctx, args, op)
+    let child = call_frame_new(CALL_KIND_CALL, move ctx, move code, move input, given, move snap)
+    if !word_is_zero(args.out_size) {
+        child.ret_at = args.out_at.l0
+        child.ret_len = args.out_size.l0
+    }
+    CallStep { action: CALL_ACT_PUSH, status: VM_RUNNING, child: .Some(move child) }
+}
+
+/// Copies the input range, which `call_charge` has checked and covered with memory.
+priv fn call_input(vm: VmState, args: CallArgs) -> Vec<u8> {
+    if word_is_zero(args.in_size) { return [] }
+    let at = args.in_at.l0
+    vm.memory[at..at + args.in_size.l0].to_vec()
+}
+
+priv fn call_child_context(parent: FrameContext, args: CallArgs, op: u8) -> FrameContext {
+    let ctx = parent.clone()
+    // DELEGATECALL keeps the address, caller and value of its parent.
+    if op == 0xf4 { return ctx }
+    ctx.caller = parent.address
+    ctx.call_value = args.value
+    // CALLCODE runs foreign code at the caller's own address.
+    if op != 0xf2 {
+        ctx.address = args.to
+    }
+    if op == 0xfa {
+        ctx.read_only = true
+    }
+    ctx
+}
+
+/// Statuses that end the transaction instead of failing one frame.
+priv fn call_is_fatal(status: u8) -> bool {
+    status == VM_INTERNAL_ERROR || status == VM_UNSUPPORTED
+}
+
+/// Runs an opcode that neither calls nor creates.
+priv fn call_step_plain(mut f: CallFrame, mut state: State, mut j: CallJournal, blk: BlockContext, op: u8) -> u8 {
+    if ctx_is_op(op) { return ctx_step(mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs, op) }
+    if host_is_storage_op(op) {
+        return host_step_storage(mut f.vm, mut state, f.ctx.address, f.ctx.read_only, op)
+    }
+    vm_step(mut f.vm, f.code, f.input, f.dests)
+}
+
+/// Closes a frame, undoing its effects unless it succeeded. Returns `VM_RUNNING`, or
+/// `VM_INTERNAL_ERROR` when the journal refuses the snapshot.
+priv fn call_halt(mut f: CallFrame, mut state: State, mut j: CallJournal, status: u8) -> u8 {
+    if status != VM_OK && call_revert(mut state, mut j, f.snap) != VM_OK { return VM_INTERNAL_ERROR }
+    call_close_vm(mut f.vm, status)
+    VM_RUNNING
+}
+
+/// Undoes the whole transaction and closes `f` with a fatal status.
+priv fn call_abort(mut f: CallFrame, mut state: State, mut j: CallJournal, root: CallSnapshot, status: u8) {
+    if call_revert(mut state, mut j, root) != VM_OK {
+        call_close_vm(mut f.vm, VM_INTERNAL_ERROR)
+        return
+    }
+    call_close_vm(mut f.vm, status)
+}
+
+/// Runs `code` as the first frame of a transaction, with nested calls and creates. The
+/// caller has moved `ctx.call_value` and warmed the starting addresses, as for
+/// `vm_run_ctx`.
+///
+/// Every failed frame undoes its own effects. `VM_INTERNAL_ERROR` and `VM_UNSUPPORTED`
+/// in any frame undo the whole transaction and become its status. On success the
+/// journal stays open, so the caller reads the refund and then runs `call_finalize_tx`.
+///
+/// Suspended frames wait in a vector, so EVM depth never uses native stack. Each opcode
+/// costs gas or halts, so `gas_limit` bounds the loop.
+pub fn call_run_tx_frame(
+    mut state: State,
+    mut j: CallJournal,
+    ctx: FrameContext,
+    blk: BlockContext,
+    code: [u8],
+    input: [u8],
+    gas_limit: u64,
+) -> VmState {
+    let root = call_snapshot(state, j)
+    let first = call_snapshot(state, j)
+    let f = call_frame_new(CALL_KIND_ROOT, ctx.clone(), code.to_vec(), input.to_vec(), gas_limit, move first)
+    let parents: Vec<CallFrame> = []
+    while true {
+        // Past the end of the code the opcode is STOP.
+        let op: u8 = if f.vm.pc < f.code.len() { f.code[f.vm.pc] } else { 0x00 }
+        let status = VM_RUNNING
+        let creates = call_is_create_op(op)
+        if creates || call_is_call_op(op) {
+            let depth = parents.len() + 1
+            let step = if creates {
+                call_step_create(mut f, mut state, mut j, depth, op)
+            } else {
+                call_step_call(mut f, mut state, mut j, depth, op)
+            }
+            status = step.status
+            if step.action == CALL_ACT_PUSH {
+                let .Some(child) = move step.child else {
+                    call_abort(mut f, mut state, mut j, root, VM_INTERNAL_ERROR)
+                    break
+                }
+                parents.push(move f)
+                f = move child
+                continue
+            }
+        } else {
+            status = call_step_plain(mut f, mut state, mut j, blk, op)
+        }
+        if status == VM_RUNNING { continue }
+        if !call_is_fatal(status) {
+            status = call_halt(mut f, mut state, mut j, status)
+        }
+        if status != VM_RUNNING {
+            call_abort(mut f, mut state, mut j, root, status)
+            break
+        }
+        // The root has no parent and is closed.
+        let parent = parents.pop() ?? break
+        if f.kind == CALL_KIND_CREATE {
+            status = call_finish_create(mut parent, move f, mut state, mut j)
+        } else {
+            call_settle(mut parent, move f)
+        }
+        f = move parent
+        if status != VM_RUNNING {
+            call_abort(mut f, mut state, mut j, root, status)
+            break
+        }
+    }
+    let CallFrame { vm, .. } = move f
+    vm
+}

@@ -1,0 +1,264 @@
+namespace guillotine
+
+/// Longest init code (EIP-3860) and longest deployed code (EIP-170).
+pub const CALL_INITCODE_MAX: u64 = 49152
+pub const CALL_CODE_MAX: u64 = 24576
+pub const CALL_CREATE_GAS: u64 = 32000
+pub const CALL_DEPLOY_BYTE_GAS: u64 = 200
+pub const CALL_SELFDESTRUCT_GAS: u64 = 5000
+/// SELFDESTRUCT that sends wei to an empty account (EIP-161).
+pub const CALL_SELFDESTRUCT_NEW_GAS: u64 = 25000
+
+/// CREATE, CREATE2 and SELFDESTRUCT.
+pub fn call_is_create_op(op: u8) -> bool {
+    op == 0xf0 || op == 0xf5 || op == 0xff
+}
+
+/// CREATE address: the low 160 bits of `keccak256(rlp([sender, nonce]))`.
+pub fn call_rlp_create_addr(sender: U256, nonce: u64) -> U256 {
+    // An integer below 128 is its own encoding, except that zero is the empty string.
+    let width = (71 - nonce.leading_zeros()) >> 3
+    let single = nonce != 0 && nonce < 128
+    let tail: u64 = if single { 1 } else { width + 1 }
+    let bytes: [u8; 32] = [0; 32]
+    write_word(sender, mut bytes)
+    let list: Vec<u8> = []
+    // At most 30 bytes follow, so the list always has a one-byte header.
+    list.push((0xc0 + 21 + tail).to_u8())
+    list.push(0x94)
+    for i in 12..32u64 {
+        list.push(bytes[i])
+    }
+    if !single {
+        list.push((0x80 + width).to_u8())
+    }
+    for i in 0..width {
+        list.push(((nonce >> ((width - 1 - i) * 8)) & 255).to_u8())
+    }
+    state_address(keccak256(list))
+}
+
+/// CREATE2 address (EIP-1014): the low 160 bits of
+/// `keccak256(0xff ++ sender ++ salt ++ init_hash)`.
+pub fn call_create2_addr(sender: U256, salt: U256, init_hash: U256) -> U256 {
+    let from: [u8; 32] = [0; 32]
+    let salted: [u8; 32] = [0; 32]
+    let hashed: [u8; 32] = [0; 32]
+    write_word(sender, mut from)
+    write_word(salt, mut salted)
+    write_word(init_hash, mut hashed)
+    let bytes: [u8; 85] = [0; 85]
+    bytes[0] = 0xff
+    for i in 0..20u64 {
+        bytes[1 + i] = from[12 + i]
+    }
+    for i in 0..32u64 {
+        bytes[21 + i] = salted[i]
+        bytes[53 + i] = hashed[i]
+    }
+    state_address(keccak256(bytes))
+}
+
+/// Gas of a creation before memory growth: 2 per init code word (EIP-3860), and 6 more
+/// for the hash CREATE2 takes. Exact for every `u64`.
+pub fn call_initcode_gas(len: u64, is_create2: bool) -> u64 {
+    let rate: u64 = if is_create2 { 8 } else { 2 }
+    CALL_CREATE_GAS + word_count(len) * rate
+}
+
+/// Gas to store `len` bytes of code, `u64.MAX` when the product does not fit.
+pub fn call_deploy_gas(len: u64) -> u64 {
+    if len > std.u64.MAX / CALL_DEPLOY_BYTE_GAS { return std.u64.MAX }
+    len * CALL_DEPLOY_BYTE_GAS
+}
+
+priv fn call_create_halt(status: u8) -> CallStep {
+    CallStep { action: CALL_ACT_HALT, status: status, child: .None }
+}
+
+/// The creation did not start: the frame sees address zero and goes on.
+priv fn call_create_refused(mut f: CallFrame) -> CallStep {
+    vm_push(mut f.vm, word(0))
+    CallStep { action: CALL_ACT_CONTINUE, status: VM_RUNNING, child: .None }
+}
+
+/// Runs CREATE, CREATE2 or SELFDESTRUCT; `call_is_create_op(op)` holds. `depth` counts
+/// the active frames, this one included. The order for a creation is stack, init code
+/// size, memory range, gas, write protection, then the checks that only push zero.
+pub fn call_step_create(
+    mut f: CallFrame,
+    mut state: State,
+    mut j: CallJournal,
+    depth: u64,
+    op: u8,
+) -> CallStep {
+    if op == 0xff { return call_create_halt(call_op_selfdestruct(mut f, mut state, mut j)) }
+    let is_create2 = op == 0xf5
+    let pops: u64 = if is_create2 { 4 } else { 3 }
+    if f.vm.depth < pops { return call_create_halt(VM_STACK_UNDERFLOW) }
+    f.vm.pc += 1
+    let value = vm_pop(mut f.vm)
+    let at = vm_pop(mut f.vm)
+    let size = vm_pop(mut f.vm)
+    let salt = word(0)
+    if is_create2 {
+        salt = vm_pop(mut f.vm)
+    }
+    if !vm_fits_u64(size) || size.l0 > CALL_INITCODE_MAX { return call_create_halt(VM_OUT_OF_GAS) }
+    let .Some(end) = vm_range_end(at, size) else { return call_create_halt(VM_MEMORY_LIMIT) }
+    if !vm_touch(mut f.vm, end, call_initcode_gas(size.l0, is_create2)) {
+        return call_create_halt(VM_OUT_OF_GAS)
+    }
+    if f.ctx.read_only { return call_create_halt(STATE_WRITE_PROTECTION) }
+    f.return_data.clear()
+    // An empty range ends at 0 and ignores its offset.
+    let start: u64 = 0
+    if end > 0 {
+        start = at.l0
+    }
+    let init = f.vm.memory[start..end].to_vec()
+    let creator = state_address(f.ctx.address)
+    let account = state_account(state, creator)
+    if depth > CALL_MAX_DEPTH || word_lt(account.balance, value) || account.nonce == std.u64.MAX {
+        return call_create_refused(mut f)
+    }
+    let target = if is_create2 {
+        call_create2_addr(creator, salt, keccak256(init))
+    } else {
+        call_rlp_create_addr(creator, account.nonce)
+    }
+    // Both outlive a failed creation, so they come before the child's snapshot.
+    state_set_account(mut state, creator, StateAccount { nonce: account.nonce + 1, ..account })
+    state_warm_account(mut state, target)
+    let available = f.vm.gas
+    let forwarded = call_gas_cap(available)
+    f.vm.gas = available - forwarded
+    // A collision burns the forwarded gas.
+    if call_create_collides(state, j, target) { return call_create_refused(mut f) }
+    call_create_enter(f, mut state, mut j, target, value, move init, forwarded)
+}
+
+/// EIP-7610: an address with a nonce, code or storage cannot be created again.
+priv fn call_create_collides(state: State, j: CallJournal, target: U256) -> bool {
+    let there = state_account(state, target)
+    there.nonce != 0 || !word_is_zero(there.code_hash) || call_has_storage(state, j, target)
+}
+
+/// Takes the child's snapshot, sets up the new account and builds the init code frame.
+priv fn call_create_enter(
+    f: CallFrame,
+    mut state: State,
+    mut j: CallJournal,
+    target: U256,
+    value: U256,
+    move init: Vec<u8>,
+    gas: u64,
+) -> CallStep {
+    let creator = state_address(f.ctx.address)
+    let snap = call_snapshot(state, j)
+    let fresh = state_account(state, target)
+    state_set_account(mut state, target, StateAccount { nonce: 1, ..fresh })
+    // The balance was checked, so this fails only if the wei supply exceeds 2^256.
+    if !state_transfer(mut state, creator, target, value) { return call_create_halt(VM_INTERNAL_ERROR) }
+    call_mark_created(mut j, target)
+    let dests = vm_jumpdests(init)
+    let child = CallFrame {
+        vm: vm_new(gas),
+        ctx: FrameContext {
+            address: target,
+            caller: creator,
+            origin: f.ctx.origin,
+            call_value: value,
+            gas_price: f.ctx.gas_price,
+            read_only: false,
+            blob_hashes: f.ctx.blob_hashes.clone(),
+        },
+        code: move init,
+        dests: move dests,
+        input: [],
+        return_data: [],
+        snap: move snap,
+        kind: CALL_KIND_CREATE,
+        ret_at: 0,
+        ret_len: 0,
+        created_addr: target,
+    }
+    CallStep { action: CALL_ACT_PUSH, status: VM_RUNNING, child: .Some(move child) }
+}
+
+/// Settles a finished init code frame into the frame that created it. `child.vm.status`
+/// holds how it ended, and the driver has already unwound any status but `VM_OK`.
+/// Returns `VM_RUNNING`, or a status that must abort the whole transaction.
+pub fn call_finish_create(
+    mut parent: CallFrame,
+    move child: CallFrame,
+    mut state: State,
+    mut j: CallJournal,
+) -> u8 {
+    let status = child.vm.status
+    if status == VM_INTERNAL_ERROR || status == VM_UNSUPPORTED { return status }
+    // A child that never halted is a driver error.
+    if status == VM_RUNNING { return VM_INTERNAL_ERROR }
+    parent.return_data.clear()
+    let start = child.vm.out_at
+    let size = child.vm.out_len
+    if status == VM_REVERT {
+        parent.return_data = child.vm.memory[start..start + size].to_vec()
+        parent.vm.gas += child.vm.gas
+    }
+    if status != VM_OK {
+        vm_push(mut parent.vm, word(0))
+        return VM_RUNNING
+    }
+    let cost = call_deploy_gas(size)
+    // EIP-170, the deposit price, then EIP-3541.
+    let rejected = size > CALL_CODE_MAX || cost > child.vm.gas
+    if size > 0 && child.vm.memory[start] == 0xef {
+        rejected = true
+    }
+    if rejected {
+        if call_revert(mut state, mut j, child.snap) != VM_OK { return VM_INTERNAL_ERROR }
+        vm_push(mut parent.vm, word(0))
+        return VM_RUNNING
+    }
+    let target = child.created_addr
+    let code = child.vm.memory[start..start + size].to_vec()
+    let account = state_account(state, target)
+    // `state_set_account` stores the hash of empty code as zero.
+    state_set_account(mut state, target, StateAccount { code_hash: keccak256(code), ..account })
+    call_set_code(mut j, target, code)
+    parent.vm.gas += child.vm.gas - cost
+    vm_push(mut parent.vm, target)
+    VM_RUNNING
+}
+
+/// SELFDESTRUCT: sends the whole balance to the beneficiary and halts. The account goes
+/// away only if this transaction created it (EIP-6780).
+priv fn call_op_selfdestruct(mut f: CallFrame, mut state: State, mut j: CallJournal) -> u8 {
+    if f.vm.depth < 1 { return VM_STACK_UNDERFLOW }
+    if !vm_charge(mut f.vm, CALL_SELFDESTRUCT_GAS) { return VM_OUT_OF_GAS }
+    if f.ctx.read_only { return STATE_WRITE_PROTECTION }
+    f.vm.pc += 1
+    let to = state_address(vm_pop(mut f.vm))
+    let own = state_address(f.ctx.address)
+    let balance = state_account(state, own).balance
+    let extra: u64 = 0
+    // A warm beneficiary is free, unlike in the other account opcodes.
+    if !state_account_is_warm(state, to) {
+        extra += STATE_COLD_ACCOUNT
+    }
+    if !word_is_zero(balance) && state_account(state, to) == state_empty_account() {
+        extra += CALL_SELFDESTRUCT_NEW_GAS
+    }
+    if !vm_charge(mut f.vm, extra) { return VM_OUT_OF_GAS }
+    state_warm_account(mut state, to)
+    // Fails only if the wei supply exceeds 2^256.
+    if !state_transfer(mut state, own, to, balance) { return VM_INTERNAL_ERROR }
+    if call_was_created(j, own) {
+        // Naming itself as beneficiary burns the balance.
+        let account = state_account(state, own)
+        state_set_account(mut state, own, StateAccount { balance: word(0), ..account })
+        call_mark_destroyed(mut j, own)
+    }
+    VM_OK
+}

@@ -12,6 +12,8 @@ The [storage frame](blood/src/host.blood) borrows a [State](blood/src/state_jour
 
 The [context export](blood/src/ctx_abi.blood) owns per-call vectors of block and blob hashes, a keyed code index, account code copies, and log records. Each log owns a copy of its data. Frame rollback truncates the log vector to its length on entry. The export checks record lengths and both output capacities before writing account storage, logs or returned bytes. All views into these collections end before the call returns.
 
+The [nested interpreter](blood/src/call_vm.blood) moves suspended frames into a vector. Each frame owns its stack, memory, input, code, jump map and return data. The maximum is 1,025 active frames including the root. Gas limits execution, but callers must bound gas and input sizes to control peak memory. The [call journal](blood/src/call_journal.blood) owns code, logs, snapshots of code indices, and sets and ordered lists of created and destroyed accounts. Rollback restores indices and truncates vectors. The [nested export](blood/src/call_abi.blood) copies touched keys before clearing the undo logs, deduplicates them in execution order and checks all result capacities before copying the final state. The caller owns all ABI buffers. Blood drops the temporary vectors and maps on scope exit.
+
 ## Executive Summary
 
 | Metric | Audited & Enforced Count |

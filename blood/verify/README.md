@@ -104,7 +104,7 @@ A function with no such product skips the abstract step. The report records the 
 - Code without a model (unknown calls, traps, other memory access) must be proved unreachable.
 - Memory is limited to stack slots of an integer or `{ i64, i64 }`, at constant offsets. Bounds, alignment and
   uninitialized bytes are checked. A pointer that reaches a call fails the proof.
-- Loops, recursion, unknown header attributes and undefined names are rejected.
+- Loops, recursion and undefined names are rejected. The scalar verifier rejects `noreturn` but trusts the compiler for other function attributes after the parameter list.
 - A solver timeout, error or `unknown` is a failure.
 - After each proof, the exact model must refute a specification that is off by one.
 - `--mutants` changes one instruction at a time in the normalized IR and requires a counterexample for each. A mutant

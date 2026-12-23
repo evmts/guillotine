@@ -259,6 +259,17 @@ class W2Test(unittest.TestCase):
             code, report = self.run_main(text)
             self.assertEqual((code, report["passed"]), (1, False))
 
+    def test_interrupted_proof_cannot_leave_an_old_pass(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            ir, report = (Path(folder) / name for name in ("w2.ll", "report.json"))
+            ir.write_text(IR)
+            report.write_text('{"passed": true}')
+            with patch.object(w.v, "Solver", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                w.main([str(ir), "--report", str(report)])
+            self.assertFalse(report.exists())
+
     def test_ir_must_match_the_pins(self):
         for pin in ('{"verify_ir": {"ir_sha256": "00"}}', "{}", "[]", "not json"):
             with self.subTest(pin=pin):

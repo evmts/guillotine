@@ -1,0 +1,622 @@
+namespace guillotine
+
+// Expected gas is hand-computed from the Osaka schedule, EIP-150 and EIP-2929. The root
+// frame runs at 0xaa with 500 wei. 0xb1 and 0xb2 hold the callee code of each test.
+
+priv struct TestCallWorld {
+    state: State
+    journal: CallJournal
+}
+
+priv fn test_callvm_world(b1: [u8], b2: [u8]) -> TestCallWorld {
+    let state = state_new([9u8; 16])
+    let codes = ctx_codes([9u8; 16])
+    let root = StateAccount { balance: word(500), nonce: 1, code_hash: word(0) }
+    let first = StateAccount { balance: word(0), nonce: 1, code_hash: keccak256(b1) }
+    let second = StateAccount { balance: word(0), nonce: 1, code_hash: keccak256(b2) }
+    assert state_load_account(mut state, word(0xaa), root) == VM_OK
+    assert state_load_account(mut state, word(0xb1), first) == VM_OK
+    assert state_load_account(mut state, word(0xb2), second) == VM_OK
+    assert ctx_add_code(mut codes, word(0xb1), b1)
+    assert ctx_add_code(mut codes, word(0xb2), b2)
+    TestCallWorld { state: move state, journal: call_journal_new([9u8; 16], move codes) }
+}
+
+priv fn test_callvm_run(mut w: TestCallWorld, code: [u8], gas: u64) -> VmState {
+    let none: Vec<u8> = []
+    call_run_tx_frame(mut w.state, mut w.journal, test_ctxvm_frame(), test_ctxvm_block(), code, none, gas)
+}
+
+priv fn test_callvm_static(mut w: TestCallWorld, code: [u8], gas: u64) -> VmState {
+    let none: Vec<u8> = []
+    let frame = test_ctxvm_frame()
+    frame.read_only = true
+    call_run_tx_frame(mut w.state, mut w.journal, frame, test_ctxvm_block(), code, none, gas)
+}
+
+/// Appends a call with empty input: 21 gas of pushes with a value operand, else 18.
+priv fn test_callvm_call(mut code: Vec<u8>, op: u8, gas: U256, to: u64, value: u64, out_size: u64) {
+    test_ctxvm_push(mut code, word(out_size))
+    for i in 0..3u64 {
+        test_ctxvm_push(mut code, word(0))
+    }
+    if op == 0xf1 || op == 0xf2 {
+        test_ctxvm_push(mut code, word(value))
+    }
+    test_ctxvm_push(mut code, word(to))
+    test_ctxvm_push(mut code, gas)
+    code.push(op)
+}
+
+/// Appends RETURNDATACOPY.
+priv fn test_callvm_copy(mut code: Vec<u8>, at: U256, from: U256, size: U256) {
+    test_ctxvm_push(mut code, size)
+    test_ctxvm_push(mut code, from)
+    test_ctxvm_push(mut code, at)
+    code.push(0x3e)
+}
+
+priv fn test_callvm_memory_word(vm: VmState, at: u64) -> U256 {
+    read_word(vm.memory[at..at + 32])
+}
+
+test "call exactly six opcodes are handled" {
+    let count: u64 = 0
+    for i in 0..256u64 {
+        let op = i.to_u8()
+        if call_is_call_op(op) {
+            count += 1
+            assert vm_support(op) == VM_UNSUPPORTED
+            assert !ctx_is_op(op)
+            assert !host_is_storage_op(op)
+            assert !call_is_create_op(op)
+        }
+    }
+    assert count == 6
+    let ops: Vec<u8> = b"\x3d\x3e\xf1\xf2\xf4\xfa"
+    for op in ops {
+        assert call_is_call_op(op)
+    }
+}
+
+test "call without calls behaves as the context vm" {
+    let codes: Vec<Vec<u8>> = [
+        b"\x60\x07\x60\x01\x55\x60\x01\x54\x47\x5f\x5f\xa0",
+        b"\x60\x2a\x5f\x52\x60\x20\x5f\xfd",
+        b"\x5b\x5f\x56",
+        b"\x01",
+        b"\xfe",
+        [],
+    ]
+    let none: Vec<u8> = []
+    for code in codes {
+        let w = test_callvm_world(b"\x00", b"\x00")
+        let vm = test_callvm_run(mut w, code, 30000)
+        let other = test_callvm_world(b"\x00", b"\x00")
+        let logs: Vec<LogRecord> = []
+        let want = vm_run_ctx(
+            mut other.state, test_ctxvm_frame(), test_ctxvm_block(), test_ctxvm_codes(), code, none, 30000, mut logs,
+        )
+        assert vm.status == want.status
+        assert vm.gas == want.gas
+        assert vm.depth == want.depth
+        assert vm.out_len == want.out_len
+        assert w.journal.logs.len() == logs.len()
+        assert w.state.refund == other.state.refund
+        assert state_storage(w.state, word(0xaa), word(1)) == state_storage(other.state, word(0xaa), word(1))
+    }
+}
+
+test "call returns data at its exact price" {
+    // MSTORE(0, 0x2a); RETURN(0, 32): 16 gas.
+    let w = test_callvm_world(b"\x60\x2a\x5f\x52\x60\x20\x5f\xf3", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(1000), 0xb1, 0, 32)
+    code.push(0x3d)
+    // Pushes, cold access, one word of memory, the callee, RETURNDATASIZE.
+    let used: u64 = 21 + 2600 + 3 + 16 + 2
+    let vm = test_callvm_run(mut w, code, 10000)
+    assert vm.status == VM_OK
+    assert vm.gas == 10000 - used
+    assert vm.depth == 2
+    assert vm.stack[0] == word(1)
+    assert vm.stack[1] == word(32)
+    assert test_callvm_memory_word(vm, 0) == word(0x2a)
+    // The caller cannot pay the access and memory.
+    let short = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut short, code, 21 + 2603 - 1).status == VM_OUT_OF_GAS
+    assert !state_account_is_warm(short.state, word(0xb1))
+    // A second call finds the account warm.
+    let again = test_callvm_world(b"\x00", b"\x00")
+    let twice: Vec<u8> = []
+    test_callvm_call(mut twice, 0xfa, word(0), 0xb1, 0, 0)
+    test_callvm_call(mut twice, 0xf4, word(0), 0xb1, 0, 0)
+    let both = test_callvm_run(mut again, twice, 10000)
+    assert both.status == VM_OK
+    assert both.gas == 10000 - 18 - 2600 - 18 - 100
+}
+
+test "call passes its input to the callee" {
+    // MSTORE(0, CALLDATALOAD(0)); MSTORE(32, CALLDATASIZE); RETURN(0, 64)
+    let w = test_callvm_world(b"\x5f\x35\x5f\x52\x36\x60\x20\x52\x60\x40\x5f\xf3", b"\x00")
+    // MSTORE(0, 0x1234); STATICCALL(all gas, 0xb1, 30, 2, 64, 64)
+    let code: Vec<u8> = b"\x61\x12\x34\x5f\x52\x60\x40\x60\x40\x60\x02\x60\x1e\x60\xb1\x5a\xfa"
+    let vm = test_callvm_run(mut w, code, 10000)
+    assert vm.status == VM_OK
+    assert vm.stack[0] == word(1)
+    assert test_callvm_memory_word(vm, 64) == test_limbs(0, 0, 0, 0x1234000000000000)
+    assert test_callvm_memory_word(vm, 96) == word(2)
+}
+
+test "call reverted child gives back gas and data and undoes its writes" {
+    // SSTORE(1, 7); LOG0(0, 0); REVERT(0, 1)
+    let w = test_callvm_world(b"\x60\x07\x60\x01\x55\x5f\x5f\xa0\x60\x01\x5f\xfd", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(50000), 0xb1, 0, 0)
+    code.push(0x3d)
+    let child: u64 = 22106 + 4 + 375 + 5 + 3
+    let vm = test_callvm_run(mut w, code, 100000)
+    assert vm.status == VM_OK
+    assert vm.gas == 100000 - 21 - 2600 - child - 2
+    assert vm.stack[0] == word(0)
+    assert vm.stack[1] == word(1)
+    assert word_is_zero(state_storage(w.state, word(0xb1), word(1)))
+    assert !state_slot_is_warm(w.state, word(0xb1), word(1))
+    assert w.journal.logs.len() == 0
+    // The caller warmed the callee before the child's snapshot.
+    assert state_account_is_warm(w.state, word(0xb1))
+}
+
+test "call failed child burns only the gas it was given" {
+    let w = test_callvm_world(b"\xfe", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(1000), 0xb1, 0, 32)
+    code.push(0x3d)
+    let vm = test_callvm_run(mut w, code, 10000)
+    assert vm.status == VM_OK
+    assert vm.gas == 10000 - 21 - 2603 - 1000 - 2
+    assert vm.stack[0] == word(0)
+    assert vm.stack[1] == word(0)
+    // A request above the cap forwards 63/64 of what is left.
+    let all = test_callvm_world(b"\xfe", b"\x00")
+    let greedy: Vec<u8> = []
+    test_callvm_call(mut greedy, 0xf1, test_max(), 0xb1, 0, 0)
+    let rest = test_callvm_run(mut all, greedy, 2621 + 6400)
+    assert rest.status == VM_OK
+    assert rest.gas == 100
+}
+
+test "call value moves with the stipend and new account price" {
+    // (callee, price besides pushes and cold access)
+    let cases: Vec<(u64, u64)> = [(0xb1, 9000), (0xdd, 34000)]
+    for c in cases {
+        let w = test_callvm_world(b"\x00", b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, 0xf1, word(0), c.0, 5, 0)
+        let vm = test_callvm_run(mut w, code, 50000)
+        assert vm.status == VM_OK
+        assert vm.stack[0] == word(1)
+        // The callee stops at once and returns the whole stipend.
+        assert vm.gas == 50000 - 21 - 2600 - c.1 + 2300
+        assert state_account(w.state, word(0xaa)).balance == word(495)
+        assert state_account(w.state, word(c.0)).balance == word(5)
+    }
+    // Zero value to an absent account has no surcharge and creates nothing.
+    let w = test_callvm_world(b"\x00", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(0), 0xdd, 0, 0)
+    assert test_callvm_run(mut w, code, 50000).gas == 50000 - 2621
+    assert state_account(w.state, word(0xdd)) == state_empty_account()
+}
+
+test "call value the caller lacks fails softly" {
+    let ops: Vec<u8> = b"\xf1\xf2"
+    for op in ops {
+        let w = test_callvm_world(b"\x60\x07\x60\x01\x55", b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, op, word(3000), 0xb1, 501, 0)
+        code.push(0x3d)
+        let vm = test_callvm_run(mut w, code, 50000)
+        assert vm.status == VM_OK
+        assert vm.stack[0] == word(0)
+        assert vm.stack[1] == word(0)
+        assert vm.gas == 50000 - 21 - 2600 - 9000 + 2300 - 2
+        assert state_account(w.state, word(0xaa)).balance == word(500)
+        assert word_is_zero(state_account(w.state, word(0xb1)).balance)
+    }
+}
+
+test "call value returns when the callee fails" {
+    let w = test_callvm_world(b"\xfe", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(0), 0xb1, 5, 0)
+    let vm = test_callvm_run(mut w, code, 50000)
+    assert vm.status == VM_OK
+    assert vm.stack[0] == word(0)
+    assert vm.gas == 50000 - 21 - 2600 - 9000
+    assert state_account(w.state, word(0xaa)).balance == word(500)
+    assert word_is_zero(state_account(w.state, word(0xb1)).balance)
+}
+
+test "call kinds give the callee its address, caller and value" {
+    // Returns ADDRESS, CALLER and CALLVALUE.
+    let callee: Vec<u8> = b"\x30\x5f\x52\x33\x60\x20\x52\x34\x60\x40\x52\x60\x60\x5f\xf3"
+    // (opcode, address, caller, value)
+    let cases: Vec<(u8, u64, u64, u64)> = [
+        (0xf1, 0xb1, 0xaa, 3),
+        (0xf2, 0xaa, 0xaa, 3),
+        (0xf4, 0xaa, 0xca, 0x77),
+        (0xfa, 0xb1, 0xaa, 0),
+    ]
+    for c in cases {
+        let w = test_callvm_world(callee, b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, c.0, word(1000), 0xb1, 3, 96)
+        let vm = test_callvm_run(mut w, code, 50000)
+        assert vm.status == VM_OK
+        assert vm.stack[0] == word(1)
+        assert test_callvm_memory_word(vm, 0) == word(c.1)
+        assert test_callvm_memory_word(vm, 32) == word(c.2)
+        assert test_callvm_memory_word(vm, 64) == word(c.3)
+        // Only CALL moves the value.
+        let moved: u64 = if c.0 == 0xf1 { 3 } else { 0 }
+        assert state_account(w.state, word(0xb1)).balance == word(moved)
+        assert state_account(w.state, word(0xaa)).balance == word(500 - moved)
+    }
+}
+
+test "call kinds write to the storage of their frame address" {
+    // (opcode, storage owner)
+    let cases: Vec<(u8, u64)> = [(0xf1, 0xb1), (0xf2, 0xaa), (0xf4, 0xaa)]
+    for c in cases {
+        let w = test_callvm_world(b"\x60\x07\x60\x01\x55", b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, c.0, word(30000), 0xb1, 0, 0)
+        let vm = test_callvm_run(mut w, code, 50000)
+        assert vm.status == VM_OK
+        assert vm.stack[0] == word(1)
+        for i in 0..2u64 {
+            let owner: u64 = if i == 0 { 0xaa } else { 0xb1 }
+            let want: u64 = if owner == c.1 { 7 } else { 0 }
+            assert state_storage(w.state, word(owner), word(1)) == word(want)
+        }
+    }
+}
+
+test "call static mode reaches every descendant" {
+    // 0xb1 writes storage. 0xb2 calls it with DELEGATECALL and returns the success flag.
+    let relay: Vec<u8> = []
+    test_callvm_call(mut relay, 0xf4, word(30000), 0xb1, 0, 0)
+    let tail: Vec<u8> = b"\x5f\x52\x60\x20\x5f\xf3"
+    for b in tail {
+        relay.push(b)
+    }
+    let w = test_callvm_world(b"\x60\x07\x60\x01\x55", relay)
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xfa, word(60000), 0xb2, 0, 32)
+    let vm = test_callvm_run(mut w, code, 100000)
+    assert vm.status == VM_OK
+    assert vm.stack[0] == word(1)
+    assert word_is_zero(test_callvm_memory_word(vm, 0))
+    assert word_is_zero(state_storage(w.state, word(0xb2), word(1)))
+    // The same relay writes outside static mode.
+    let free = test_callvm_world(b"\x60\x07\x60\x01\x55", relay)
+    let open: Vec<u8> = []
+    test_callvm_call(mut open, 0xf1, word(60000), 0xb2, 0, 32)
+    let wrote = test_callvm_run(mut free, open, 100000)
+    assert test_callvm_memory_word(wrote, 0) == word(1)
+    assert state_storage(free.state, word(0xb2), word(1)) == word(7)
+}
+
+test "call with value in a static frame is refused after its gas" {
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xf1, word(0), 0xb1, 5, 0)
+    let w = test_callvm_world(b"\x00", b"\x00")
+    let vm = test_callvm_static(mut w, code, 11621)
+    assert vm.status == STATE_WRITE_PROTECTION
+    assert vm.gas == 0
+    let short = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_static(mut short, code, 11620).status == VM_OUT_OF_GAS
+    // CALLCODE with value moves nothing, so it is allowed.
+    let own: Vec<u8> = []
+    test_callvm_call(mut own, 0xf2, word(0), 0xb1, 5, 0)
+    let third = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_static(mut third, own, 11621).status == VM_OK
+}
+
+test "call operand checks" {
+    let ops: Vec<u8> = b"\xf1\xf2\xf4\xfa\x3e"
+    for op in ops {
+        let need: u64 = if op == 0x3e { 3 } else if op < 0xf4 { 7 } else { 6 }
+        let code: Vec<u8> = []
+        for i in 0..need - 1 {
+            code.push(0x5f)
+        }
+        code.push(op)
+        let w = test_callvm_world(b"\x00", b"\x00")
+        assert test_callvm_run(mut w, code, 50000).status == VM_STACK_UNDERFLOW
+    }
+    // Input or output past the memory limit.
+    let far: Vec<u8> = b"\x5f\x5f\x5f\x19\x5f\x5f\x60\xb1\x5f\xf1"
+    let w = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut w, far, 50000).status == VM_MEMORY_LIMIT
+    let wide: Vec<u8> = b"\x5f\x19\x5f\x5f\x5f\x60\xb1\x5f\xfa"
+    let x = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut x, wide, 50000).status == VM_MEMORY_LIMIT
+}
+
+test "call returndatasize needs a free stack word" {
+    let code: Vec<u8> = []
+    for i in 0..1024u64 {
+        code.push(0x3d)
+    }
+    let w = test_callvm_world(b"\x00", b"\x00")
+    let vm = test_callvm_run(mut w, code, 2048)
+    assert vm.status == VM_OK
+    assert vm.gas == 0
+    code.push(0x3d)
+    let x = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut x, code, 50000).status == VM_STACK_OVERFLOW
+}
+
+test "call returndatacopy stays inside the return data" {
+    // The callee returns 32 bytes ending in 0x2a.
+    let callee: Vec<u8> = b"\x60\x2a\x5f\x52\x60\x20\x5f\xf3"
+    let big = test_limbs(0, 1, 0, 0)
+    // (destination, source, size, status)
+    let cases: Vec<(U256, U256, U256, u8)> = [
+        (word(0), word(0), word(32), VM_OK),
+        (word(0), word(31), word(1), VM_OK),
+        (word(0), word(32), word(0), VM_OK),
+        (test_max(), word(0), word(0), VM_OK),
+        (word(0), word(1), word(32), VM_OUT_OF_GAS),
+        (word(0), word(33), word(0), VM_OUT_OF_GAS),
+        (word(0), big, word(0), VM_OUT_OF_GAS),
+        (word(0), test_max(), word(1), VM_OUT_OF_GAS),
+        (test_max(), word(0), word(1), VM_MEMORY_LIMIT),
+        (word(0), word(0), test_max(), VM_MEMORY_LIMIT),
+    ]
+    for c in cases {
+        let w = test_callvm_world(callee, b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, 0xfa, word(1000), 0xb1, 0, 0)
+        test_callvm_copy(mut code, c.0, c.1, c.2)
+        let vm = test_callvm_run(mut w, code, 50000)
+        assert vm.status == c.3
+        if c.3 == VM_OK && !word_is_zero(c.2) {
+            // Pushes, opcode, one word copied, one word of memory.
+            assert vm.gas == 50000 - 18 - 2600 - 16 - 9 - 3 - 3 - 3
+            assert vm.memory[c.2.l0 - 1] == 0x2a
+        }
+    }
+    // Before any call the buffer is empty.
+    let w = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut w, b"\x5f\x5f\x5f\x3e", 9).status == VM_OK
+    let x = test_callvm_world(b"\x00", b"\x00")
+    assert test_callvm_run(mut x, b"\x5f\x60\x01\x5f\x3e", 50000).status == VM_OUT_OF_GAS
+}
+
+test "call each call replaces the return data" {
+    let w = test_callvm_world(b"\x60\x20\x5f\xf3", b"\x00")
+    let code: Vec<u8> = []
+    test_callvm_call(mut code, 0xfa, word(1000), 0xb1, 0, 0)
+    code.push(0x3d)
+    test_callvm_call(mut code, 0xfa, word(1000), 0xb2, 0, 0)
+    code.push(0x3d)
+    let vm = test_callvm_run(mut w, code, 50000)
+    assert vm.status == VM_OK
+    assert vm.stack[1] == word(32)
+    assert vm.stack[3] == word(0)
+}
+
+test "call unsupported targets abort the whole transaction from any depth" {
+    // (target of the nested call)
+    let targets: Vec<u64> = [0x01, 0x11, 0x100, 0xb2]
+    // 0xb2 holds an EIP-7702 delegation to address zero.
+    let delegation: Vec<u8> = b"\xef\x01\x00"
+    for i in 0..20u64 {
+        delegation.push(0)
+    }
+    for target in targets {
+        // 0xb1 writes storage, then calls the target.
+        let nested: Vec<u8> = b"\x60\x07\x60\x01\x55"
+        test_callvm_call(mut nested, 0xfa, word(1000), target, 0, 0)
+        let w = test_callvm_world(nested, delegation)
+        let code: Vec<u8> = b"\x60\x07\x60\x01\x55\x5f\x5f\xa0"
+        test_callvm_call(mut code, 0xf1, word(60000), 0xb1, 5, 0)
+        let vm = test_callvm_run(mut w, code, 200000)
+        assert vm.status == VM_UNSUPPORTED
+        assert vm.gas == 0
+        assert vm.out_len == 0
+        assert word_is_zero(state_storage(w.state, word(0xaa), word(1)))
+        assert word_is_zero(state_storage(w.state, word(0xb1), word(1)))
+        assert state_account(w.state, word(0xaa)).balance == word(500)
+        assert w.journal.logs.len() == 0
+        assert w.state.slot_undo.len() == 0
+        assert w.state.account_undo.len() == 0
+    }
+}
+
+test "call a failed root undoes a child that succeeded" {
+    let endings: Vec<Vec<u8>> = [b"\x5f\x5f\xfd", b"\xfe"]
+    for ending in endings {
+        // SSTORE(1, 7); LOG0(0, 0)
+        let w = test_callvm_world(b"\x60\x07\x60\x01\x55\x5f\x5f\xa0", b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, 0xf1, word(60000), 0xb1, 5, 0)
+        for b in ending {
+            code.push(b)
+        }
+        let vm = test_callvm_run(mut w, code, 200000)
+        assert vm.status == VM_REVERT || vm.status == VM_INVALID_OPCODE
+        assert word_is_zero(state_storage(w.state, word(0xb1), word(1)))
+        assert state_account(w.state, word(0xaa)).balance == word(500)
+        assert w.journal.logs.len() == 0
+        assert w.state.slot_undo.len() == 0
+        assert w.state.account_undo.len() == 0
+    }
+}
+
+/// A frame about to run call opcode `op` with value zero, 1000 gas and empty ranges.
+priv fn test_callvm_ready(w: TestCallWorld, op: u8, to: u64, gas: u64) -> CallFrame {
+    let none: Vec<u8> = []
+    let code: Vec<u8> = [op]
+    let start = call_snapshot(w.state, w.journal)
+    let f = call_frame_new(CALL_KIND_ROOT, test_ctxvm_frame(), move code, move none, gas, move start)
+    let zeros: u64 = if op == 0xf1 || op == 0xf2 { 5 } else { 4 }
+    for i in 0..zeros {
+        vm_push(mut f.vm, word(0))
+    }
+    vm_push(mut f.vm, word(to))
+    vm_push(mut f.vm, word(1000))
+    f
+}
+
+test "call unsupported targets are refused before any gas is charged" {
+    // 0xb1 holds an EIP-7702 delegation to address zero.
+    let delegation: Vec<u8> = b"\xef\x01\x00"
+    for i in 0..20u64 {
+        delegation.push(0)
+    }
+    let ops: Vec<u8> = b"\xf1\xf2\xf4\xfa"
+    let targets: Vec<u64> = [0x01, 0x11, 0x100, 0xb1]
+    // Too little for a warm access, then one gas short of a cold one.
+    let gases: Vec<u64> = [0, 99, 2599]
+    for op in ops {
+        for t in 0..targets.len() {
+            for g in 0..gases.len() {
+                let w = test_callvm_world(delegation, b"\x00")
+                let was_warm = state_account_is_warm(w.state, word(targets[t]))
+                let f = test_callvm_ready(w, op, targets[t], gases[g])
+                let step = call_step_call(mut f, mut w.state, mut w.journal, 1, op)
+                assert step.action == CALL_ACT_HALT
+                assert step.status == VM_UNSUPPORTED
+                assert step.child.is_none()
+                assert f.vm.gas == gases[g]
+                assert state_account_is_warm(w.state, word(targets[t])) == was_warm
+            }
+        }
+        // A supported target still runs out of gas.
+        let w = test_callvm_world(delegation, b"\x00")
+        let f = test_callvm_ready(w, op, 0xb2, 2599)
+        assert call_step_call(mut f, mut w.state, mut w.journal, 1, op).status == VM_OUT_OF_GAS
+    }
+    // The whole run reports it too, with gas for the pushes only.
+    for t in 0..targets.len() {
+        let w = test_callvm_world(delegation, b"\x00")
+        let code: Vec<u8> = []
+        test_callvm_call(mut code, 0xf1, word(1000), targets[t], 0, 0)
+        let vm = test_callvm_run(mut w, code, 21)
+        assert vm.status == VM_UNSUPPORTED
+        assert vm.gas == 0
+    }
+}
+
+test "call step fails softly past the depth limit" {
+    let ops: Vec<u8> = b"\xf1\xf2\xf4\xfa"
+    for op in ops {
+        // 1024 active frames may add one more, and 1025 may not.
+        for depth in 1024..1026u64 {
+            let w = test_callvm_world(b"\x00", b"\x00")
+            let f = test_callvm_ready(w, op, 0xb1, 9000)
+            f.return_data.push(1)
+            let step = call_step_call(mut f, mut w.state, mut w.journal, depth, op)
+            assert step.status == VM_RUNNING
+            assert f.vm.pc == 1
+            assert f.return_data.len() == 0
+            if depth == 1024 {
+                assert step.action == CALL_ACT_PUSH
+                assert step.child.is_some()
+                assert f.vm.gas == 9000 - 2600 - 1000
+                assert f.vm.depth == 0
+            } else {
+                assert step.action == CALL_ACT_CONTINUE
+                assert step.child.is_none()
+                assert f.vm.gas == 9000 - 2600
+                assert f.vm.depth == 1
+                assert f.vm.stack[0] == word(0)
+            }
+        }
+    }
+}
+
+test "call recursion runs 1025 frames without growing the native stack" {
+    // SSTORE(0, SLOAD(0) + 1); DELEGATECALL(all gas, 0xb1)
+    let code: Vec<u8> = b"\x60\x01\x5f\x54\x01\x5f\x55\x5f\x5f\x5f\x5f\x60\xb1\x5a\xf4"
+    let w = test_callvm_world(code, b"\x00")
+    // 2^44 gas. The 63/64 rule leaves over a million for frame 1025, which needs under
+    // 3000, so only the depth limit can end the recursion.
+    let vm = test_callvm_run(mut w, code, 17592186044416)
+    assert vm.status == VM_OK
+    assert vm.stack[0] == word(1)
+    // Every frame adds one, the root included.
+    assert state_storage(w.state, word(0xaa), word(0)) == word(1025)
+}
+
+test "call random sequences match a model of storage" (seed: u64) {
+    // Both callees store calldata word 1 at the slot in word 0; 0xb2 then reverts.
+    let keeps: Vec<u8> = b"\x60\x20\x35\x5f\x35\x55"
+    let drops: Vec<u8> = b"\x60\x20\x35\x5f\x35\x55\x5f\x5f\xfd"
+    let rng = seed
+    for round in 0..20u64 {
+        let w = test_callvm_world(keeps, drops)
+        // Slots 0..4 of 0xaa, then slots 0..4 of 0xb1.
+        let model: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+        let flags: Vec<u64> = []
+        let code: Vec<u8> = []
+        for i in 0..12u64 {
+            let slot = test_random(mut rng) % 4
+            let value = test_random(mut rng) % 3
+            let own = test_random(mut rng) % 2 == 0
+            let keep = test_random(mut rng) % 2 == 0
+            // MSTORE(0, slot); MSTORE(32, value)
+            code.push(0x60)
+            code.push(slot.to_u8())
+            code.push(0x5f)
+            code.push(0x52)
+            code.push(0x60)
+            code.push(value.to_u8())
+            code.push(0x60)
+            code.push(0x20)
+            code.push(0x52)
+            // DELEGATECALL or CALL with the 64 input bytes and all gas.
+            let head: Vec<u8> = b"\x5f\x5f\x60\x40\x5f"
+            for b in head {
+                code.push(b)
+            }
+            if !own {
+                code.push(0x5f)
+            }
+            let target: u8 = if keep { 0xb1 } else { 0xb2 }
+            let op: u8 = if own { 0xf4 } else { 0xf1 }
+            let flag: u64 = if keep { 1 } else { 0 }
+            code.push(0x60)
+            code.push(target)
+            code.push(0x5a)
+            code.push(op)
+            flags.push(flag)
+            if keep {
+                let base: u64 = if own { 0 } else { 4 }
+                model[base + slot] = value
+            }
+        }
+        let fails = test_random(mut rng) % 3 == 0
+        if fails {
+            code.push(0xfe)
+        }
+        let vm = test_callvm_run(mut w, code, 2000000)
+        let ended: u8 = if fails { VM_INVALID_OPCODE } else { VM_OK }
+        assert vm.status == ended
+        for i in 0..8u64 {
+            let owner: u64 = if i < 4 { 0xaa } else { 0xb1 }
+            let want: u64 = if fails { 0 } else { model[i] }
+            assert state_storage(w.state, word(owner), word(i % 4)) == word(want)
+            assert word_is_zero(state_storage(w.state, word(0xb2), word(i % 4)))
+        }
+        if !fails {
+            for i in 0..flags.len() {
+                assert vm.stack[i] == word(flags[i])
+            }
+        }
+    }
+}

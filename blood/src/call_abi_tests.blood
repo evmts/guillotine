@@ -1,0 +1,836 @@
+namespace guillotine
+
+// Calls `call_abi_execute`, the body of the exported nested call entry point, with the
+// bytes a C caller would pass. Offsets and gas are written out by hand from CALLS.md and
+// the Osaka schedule. The one-line export itself needs a test through the built library.
+
+priv const TEST_CALL_ABI_GAS: u64 = 200000
+
+priv fn test_call_abi_callee() -> U256 { test_limbs(0xc0de, 0x15, 0x55, 0) }
+
+/// A published CREATE vector: 0x6ac7ea33f8831ea9dcc53393aaa88b25a785dbf0 with nonce 1
+/// creates 0x343c43a37d37dff08ae8c4a11544c718abb4fcf8.
+priv fn test_call_abi_creator() -> U256 {
+    test_limbs(0xaaa88b25a785dbf0, 0xf8831ea9dcc53393, 0x6ac7ea33, 0)
+}
+
+priv fn test_call_abi_created() -> U256 {
+    test_limbs(0x1544c718abb4fcf8, 0x7d37dff08ae8c4a1, 0x343c43a3, 0)
+}
+
+/// Writes slot record `i`: 20 address bytes, 32 key bytes, 32 value bytes.
+priv fn test_call_abi_put(mut slots: [u8], i: u64, address: U256, key: U256, value: U256) {
+    let bytes: [u8; 32] = [0; 32]
+    write_word(address, mut bytes)
+    for j in 0..20u64 {
+        slots[i * 84 + j] = bytes[12 + j]
+    }
+    write_word(key, mut bytes)
+    for j in 0..32u64 {
+        slots[i * 84 + 20 + j] = bytes[j]
+    }
+    write_word(value, mut bytes)
+    for j in 0..32u64 {
+        slots[i * 84 + 52 + j] = bytes[j]
+    }
+}
+
+priv fn test_call_abi_value(slots: [u8], i: u64) -> U256 {
+    read_word(slots[i * 84 + 52..i * 84 + 84])
+}
+
+/// Frame slot 5 holds 9; callee slot 5 holds 3 and its slot 6 holds zero.
+priv fn test_call_abi_slots() -> [u8; 252] {
+    let slots: [u8; 252] = [0; 252]
+    test_call_abi_put(mut slots, 0, test_ctx_abi_self(), word(5), word(9))
+    test_call_abi_put(mut slots, 1, test_call_abi_callee(), word(5), word(3))
+    test_call_abi_put(mut slots, 2, test_call_abi_callee(), word(6), word(0))
+    slots
+}
+
+/// What a run wrote. `slots` is `slots_out`, with room for 12 records.
+priv struct TestCallAbiRun {
+    status: u8
+    slots: [u8; 1008]
+    accounts: [u8; 512]
+    logs: [u8; 64]
+    out: [u8; 64]
+    meta: [u64; 7]
+}
+
+/// Bytes that the entry point does not write stay 7.
+priv fn test_call_abi_run(code: [u8], gas: u64, cfg: [u8], accounts: [u8], before: [u8]) -> TestCallAbiRun {
+    let slots: [u8; 1008] = [7; 1008]
+    let after: [u8; 512] = [7; 512]
+    let logs: [u8; 64] = [7; 64]
+    let out: [u8; 64] = [7; 64]
+    let meta: [u64; 7] = [9; 7]
+    let none: Vec<u8> = []
+    let status = call_abi_execute(
+        code, none, gas, cfg, accounts, before, mut slots, mut after, mut logs, mut out, mut meta)
+    TestCallAbiRun { status: status, slots: slots, accounts: after, logs: logs, out: out, meta: meta }
+}
+
+/// True when all bytes from `at` on are still 7.
+priv fn test_call_abi_untouched(bytes: [u8], at: u64) -> bool {
+    for i in at..bytes.len() {
+        if bytes[i] != 7 { return false }
+    }
+    true
+}
+
+/// A run that ended with `status`: zero `meta`, and every buffer as the caller left it.
+priv fn test_call_abi_failed(run: TestCallAbiRun, status: u8) -> bool {
+    if run.status != status || !test_ctx_abi_meta_is_zero(run.meta) { return false }
+    if !test_call_abi_untouched(run.slots, 0) || !test_call_abi_untouched(run.accounts, 0) { return false }
+    test_call_abi_untouched(run.logs, 0) && test_call_abi_untouched(run.out, 0)
+}
+
+/// Compares slot record `i` with one built by the test's own encoder.
+priv fn test_call_abi_slot_is(slots: [u8], i: u64, address: U256, key: U256, value: U256) -> bool {
+    let want: [u8; 84] = [0; 84]
+    test_call_abi_put(mut want, 0, address, key, value)
+    for j in 0..84u64 {
+        if slots[i * 84 + j] != want[j] { return false }
+    }
+    true
+}
+
+/// An address that no fixture lists.
+priv fn test_call_abi_stranger() -> U256 { test_limbs(0xbeef, 0x16, 0x66, 0) }
+
+/// Compares the record at `at` with bytes built by the test's own encoder.
+priv fn test_call_abi_record(
+    bytes: [u8],
+    at: u64,
+    address: U256,
+    balance: U256,
+    nonce: u64,
+    code: [u8],
+) -> bool {
+    let want: Vec<u8> = []
+    test_ctx_abi_push_account(mut want, address, balance, nonce, code)
+    for i in 0..want.len() {
+        if bytes[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// CALL(gas, target, value, 0, 0, 0, 0): 16 gas for the operands, then the call.
+priv fn test_call_abi_push_call(mut code: Vec<u8>, target: U256, value: u8) {
+    test_ctx_abi_push_bytes(mut code, b"\x5f\x5f\x5f\x5f\x60")
+    code.push(value)
+    code.push(0x7f)
+    test_ctx_abi_push_word(mut code, target)
+    test_ctx_abi_push_bytes(mut code, b"\x5a\xf1")
+}
+
+/// Calls the callee and returns the success flag.
+priv fn test_call_abi_caller_code(value: u8) -> Vec<u8> {
+    let code: Vec<u8> = []
+    test_call_abi_push_call(mut code, test_call_abi_callee(), value)
+    test_ctx_abi_return_top(mut code)
+    code
+}
+
+/// The frame account with balance 100 and nonce 1, then the callee with no balance.
+priv fn test_call_abi_accounts(callee: [u8]) -> Vec<u8> {
+    let none: Vec<u8> = []
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_self(), word(100), 1, none)
+    test_ctx_abi_push_account(mut accounts, test_call_abi_callee(), word(0), 1, callee)
+    accounts
+}
+
+/// `cfg` with the frame at the creator of the CREATE vector.
+priv fn test_call_abi_create_cfg() -> Vec<u8> {
+    let cfg = test_ctx_abi_cfg()
+    test_ctx_abi_put_word(mut cfg, 17, test_call_abi_creator())
+    cfg
+}
+
+priv fn test_call_abi_create_accounts() -> Vec<u8> {
+    let none: Vec<u8> = []
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_call_abi_creator(), word(100), 1, none)
+    accounts
+}
+
+/// MSTORE(0, 0x60015ff3); CREATE(5, 28, 4); return the address. The init code is
+/// RETURN(0, 1), so the runtime code is one zero byte.
+priv fn test_call_abi_create_code() -> Vec<u8> {
+    let code: Vec<u8> = b"\x63\x60\x01\x5f\xf3\x5f\x52\x60\x04\x60\x1c\x60\x05\xf0"
+    test_ctx_abi_return_top(mut code)
+    code
+}
+
+/// MSTORE(0, 0x33ff); CREATE(5, 30, 2); return the address. The init code is
+/// SELFDESTRUCT(CALLER).
+priv fn test_call_abi_destroy_code() -> Vec<u8> {
+    let code: Vec<u8> = b"\x61\x33\xff\x5f\x52\x60\x02\x60\x1e\x60\x05\xf0"
+    test_ctx_abi_return_top(mut code)
+    code
+}
+
+test "call abi export reports storage and balances of every listed account" {
+    let none: Vec<u8> = []
+    // SSTORE(5, SLOAD(5) + 1): 5012 gas.
+    let callee: Vec<u8> = b"\x60\x05\x54\x60\x01\x01\x60\x05\x55"
+    let run = test_call_abi_run(
+        test_call_abi_caller_code(7), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        test_call_abi_accounts(callee), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == word(1)
+    assert run.out[32] == 7
+    assert run.meta[0] == 32
+    // Operands 16, cold access 2600, value 9000, callee 5012 less the 2300 stipend, return 13.
+    assert run.meta[1] == TEST_CALL_ABI_GAS - 14341
+    assert run.meta[2] == 0
+    assert run.meta[3] == 0
+    assert run.meta[4] == 0
+    assert run.meta[5] == 64 + 73
+    assert run.meta[6] == 252
+    assert test_call_abi_slot_is(run.slots, 0, test_ctx_abi_self(), word(5), word(9))
+    assert test_call_abi_slot_is(run.slots, 1, test_call_abi_callee(), word(5), word(4))
+    assert test_call_abi_slot_is(run.slots, 2, test_call_abi_callee(), word(6), word(0))
+    assert test_call_abi_untouched(run.slots, 252)
+    assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(93), 1, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(7), 1, callee)
+    assert test_call_abi_untouched(run.accounts, 137)
+}
+
+test "call abi export reports the nested refund and packs nested logs" {
+    // SSTORE(5, 0); LOG0(0, 0)
+    let run = test_call_abi_run(
+        test_call_abi_caller_code(0), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        test_call_abi_accounts(b"\x5f\x60\x05\x55\x5f\x5f\xa0"), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[2] == 4800
+    assert run.meta[3] == 25
+    assert run.meta[4] == 1
+    let address: [u8; 32] = [0; 32]
+    write_word(test_call_abi_callee(), mut address)
+    for i in 0..20u64 {
+        assert run.logs[i] == address[12 + i]
+    }
+    for i in 20..25u64 {
+        assert run.logs[i] == 0
+    }
+    assert test_call_abi_untouched(run.logs, 25)
+    assert test_call_abi_value(run.slots, 1) == word(0)
+}
+
+test "call abi export drops the effects of a reverted child" {
+    let none: Vec<u8> = []
+    // SSTORE(5, 0); LOG0(0, 0); REVERT(0, 0)
+    let callee: Vec<u8> = b"\x5f\x60\x05\x55\x5f\x5f\xa0\x5f\x5f\xfd"
+    let run = test_call_abi_run(
+        test_call_abi_caller_code(7), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        test_call_abi_accounts(callee), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == word(0)
+    assert run.meta[2] == 0
+    assert run.meta[3] == 0
+    assert run.meta[4] == 0
+    assert test_call_abi_untouched(run.logs, 0)
+    assert test_call_abi_value(run.slots, 1) == word(3)
+    assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(100), 1, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(0), 1, callee)
+}
+
+test "call abi export root revert returns data and gas only" {
+    // The callee clears its slot, then the root reverts one byte of its success flag.
+    let code: Vec<u8> = []
+    test_call_abi_push_call(mut code, test_call_abi_callee(), 7)
+    test_ctx_abi_push_bytes(mut code, b"\x5f\x52\x60\x01\x60\x1f\xfd")
+    let run = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        test_call_abi_accounts(b"\x5f\x60\x05\x55"), test_call_abi_slots())
+    assert run.status == VM_REVERT
+    assert run.meta[0] == 1
+    // 16 + 2600 + 9000 + 5005 - 2300 for the call, 8 to store the flag, 6 to revert.
+    assert run.meta[1] == TEST_CALL_ABI_GAS - 14335
+    for i in 2..7u64 {
+        assert run.meta[i] == 0
+    }
+    assert run.out[0] == 1
+    assert test_call_abi_untouched(run.out, 1)
+    assert test_call_abi_untouched(run.accounts, 0)
+    assert test_call_abi_untouched(run.logs, 0)
+    assert test_call_abi_untouched(run.slots, 0)
+}
+
+test "call abi export root halt changes nothing but meta" {
+    let before = test_call_abi_slots()
+    let code: Vec<u8> = []
+    test_call_abi_push_call(mut code, test_call_abi_callee(), 7)
+    code.push(0xfe)
+    let accounts = test_call_abi_accounts(b"\x5f\x60\x05\x55")
+    let run = test_call_abi_run(code, TEST_CALL_ABI_GAS, test_ctx_abi_cfg(), accounts, before)
+    assert test_call_abi_failed(run, VM_INVALID_OPCODE)
+}
+
+test "call abi export emits a created account after the listed ones" {
+    let none: Vec<u8> = []
+    let run = test_call_abi_run(
+        test_call_abi_create_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(),
+        test_call_abi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == test_call_abi_created()
+    assert run.meta[5] == 64 + 65
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(95), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_created(), word(5), 1, b"\x00")
+    assert test_call_abi_untouched(run.accounts, 129)
+}
+
+test "call abi export emits a listed address once when it is created" {
+    let none: Vec<u8> = []
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_call_abi_created(), word(3), 0, none)
+    test_ctx_abi_push_account(mut accounts, test_call_abi_creator(), word(100), 1, none)
+    let run = test_call_abi_run(
+        test_call_abi_create_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(),
+        accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == test_call_abi_created()
+    assert run.meta[5] == 65 + 64
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_created(), word(8), 1, b"\x00")
+    assert test_call_abi_record(run.accounts, 65, test_call_abi_creator(), word(95), 2, none)
+    assert test_call_abi_untouched(run.accounts, 129)
+}
+
+test "call abi export omits an account created and destroyed in the transaction" {
+    let none: Vec<u8> = []
+    let run = test_call_abi_run(
+        test_call_abi_destroy_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(),
+        test_call_abi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == test_call_abi_created()
+    assert run.meta[5] == 64
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(100), 2, none)
+    assert test_call_abi_untouched(run.accounts, 64)
+}
+
+test "call abi export reports a listed destroyed account as empty" {
+    let none: Vec<u8> = []
+    let accounts = test_call_abi_create_accounts()
+    test_ctx_abi_push_account(mut accounts, test_call_abi_created(), word(3), 0, none)
+    let run = test_call_abi_run(
+        test_call_abi_destroy_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(),
+        accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[5] == 128
+    assert test_call_abi_record(run.accounts, 0, test_call_abi_creator(), word(103), 2, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_created(), word(0), 0, none)
+}
+
+test "call abi export listed storage blocks creation only when it is nonzero" {
+    let none: Vec<u8> = []
+    let accounts = test_call_abi_create_accounts()
+    let used = test_call_abi_slots()
+    test_call_abi_put(mut used, 2, test_call_abi_created(), word(6), word(1))
+    let blocked = test_call_abi_run(
+        test_call_abi_create_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(), accounts, used)
+    assert blocked.status == VM_OK
+    assert read_word(blocked.out[0..32]) == word(0)
+    assert blocked.meta[5] == 64
+    assert test_call_abi_record(blocked.accounts, 0, test_call_abi_creator(), word(100), 2, none)
+    assert test_call_abi_value(blocked.slots, 2) == word(1)
+    test_call_abi_put(mut used, 2, test_call_abi_created(), word(6), word(0))
+    let open = test_call_abi_run(
+        test_call_abi_create_code(), TEST_CALL_ABI_GAS, test_call_abi_create_cfg(), accounts, used)
+    assert open.status == VM_OK
+    assert read_word(open.out[0..32]) == test_call_abi_created()
+}
+
+test "call abi export refuses a precompile or delegated frame address" {
+    let none: Vec<u8> = []
+    let before = test_call_abi_slots()
+    let targets: Vec<U256> = [word(1), word(17), word(0x100)]
+    for x in targets {
+        let cfg = test_ctx_abi_cfg()
+        test_ctx_abi_put_word(mut cfg, 17, x)
+        assert test_call_abi_failed(test_call_abi_run(none, 5, cfg, none, before), VM_UNSUPPORTED)
+    }
+    let plain: Vec<U256> = [word(0), word(18), word(0xff), word(0x101)]
+    for x in plain {
+        let cfg = test_ctx_abi_cfg()
+        test_ctx_abi_put_word(mut cfg, 17, x)
+        assert test_call_abi_run(none, 5, cfg, none, before).status == VM_OK
+    }
+    // The 23-byte designator as code to run, then as the listed code of the frame address.
+    let designator: Vec<u8> = b"\xef\x01\x00"
+    for i in 0..20u64 {
+        designator.push(0x11)
+    }
+    let cfg = test_ctx_abi_cfg()
+    let direct = test_call_abi_run(designator, 5, cfg, none, before)
+    assert test_call_abi_failed(direct, VM_UNSUPPORTED)
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_self(), word(1), 1, designator)
+    let listed = test_call_abi_run(b"\x00", 5, cfg, accounts, before)
+    assert test_call_abi_failed(listed, VM_UNSUPPORTED)
+    // One byte short is ordinary code that starts with an invalid opcode.
+    let short = test_call_abi_run(designator[0..22], 5, cfg, none, before)
+    assert test_call_abi_failed(short, VM_INVALID_OPCODE)
+}
+
+test "call abi export aborts when a nested call reaches a precompile" {
+    let before = test_call_abi_slots()
+    let cfg = test_ctx_abi_cfg()
+    // The root and the callee both write before the callee calls 0x01.
+    let callee: Vec<u8> = b"\x5f\x60\x05\x55"
+    test_call_abi_push_call(mut callee, word(1), 0)
+    let code: Vec<u8> = b"\x5f\x60\x05\x55"
+    test_call_abi_push_call(mut code, test_call_abi_callee(), 7)
+    let run = test_call_abi_run(code, TEST_CALL_ABI_GAS, cfg, test_call_abi_accounts(callee), before)
+    assert test_call_abi_failed(run, VM_UNSUPPORTED)
+}
+
+test "call abi export static flag reaches nested frames" {
+    let before = test_call_abi_slots()
+    let cfg = test_ctx_abi_cfg()
+    cfg[16] = 1
+    let direct = test_call_abi_run(
+        b"\x5f\x60\x05\x55", TEST_CALL_ABI_GAS, cfg, test_call_abi_accounts(b"\x00"), before)
+    assert test_call_abi_failed(direct, STATE_WRITE_PROTECTION)
+    let nested = test_call_abi_run(
+        test_call_abi_caller_code(0), TEST_CALL_ABI_GAS, cfg,
+        test_call_abi_accounts(b"\x5f\x60\x05\x55"), before)
+    assert nested.status == VM_OK
+    assert read_word(nested.out[0..32]) == word(0)
+    assert test_call_abi_value(nested.slots, 1) == word(3)
+}
+
+test "call abi export rejects malformed config and accounts" {
+    let none: Vec<u8> = []
+    let before = test_call_abi_slots()
+    let cfg = test_ctx_abi_cfg()
+    let accounts = test_call_abi_accounts(b"\x00")
+    assert test_call_abi_run(b"\x00", 5, cfg, accounts, before).status == VM_OK
+    for n in 0..cfg.len() {
+        let run = test_call_abi_run(b"\x00", 5, cfg[0..n], accounts, before)
+        assert test_call_abi_failed(run, VM_INTERNAL_ERROR)
+    }
+    // 64 is the end of the first record, so that prefix is well formed.
+    for n in 1..accounts.len() {
+        if n != 64 {
+            let run = test_call_abi_run(b"\x00", 5, cfg, accounts[0..n], before)
+            assert test_call_abi_failed(run, VM_INTERNAL_ERROR)
+        }
+    }
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_self(), word(0), 0, none)
+    let twice = test_call_abi_run(b"\x00", 5, cfg, accounts, before)
+    assert test_call_abi_failed(twice, VM_INTERNAL_ERROR)
+    cfg[16] = 2
+    let flag = test_call_abi_run(b"\x00", 5, cfg, none, before)
+    assert test_call_abi_failed(flag, VM_INTERNAL_ERROR)
+}
+
+test "call abi export rejects a repeated slot but not a shared key" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    // The fixture already uses key 5 at two addresses.
+    let slots = test_call_abi_slots()
+    assert test_call_abi_run(b"\x00", 5, cfg, none, slots).status == VM_OK
+    test_call_abi_put(mut slots, 2, test_ctx_abi_self(), word(5), word(9))
+    let same = test_call_abi_run(b"\x00", 5, cfg, none, slots)
+    assert test_call_abi_failed(same, VM_INTERNAL_ERROR)
+    // Zero values are not stored in the state, yet a repeat still counts.
+    test_call_abi_put(mut slots, 1, test_call_abi_callee(), word(8), word(0))
+    test_call_abi_put(mut slots, 2, test_call_abi_callee(), word(8), word(0))
+    let zeros = test_call_abi_run(b"\x00", 5, cfg, none, slots)
+    assert test_call_abi_failed(zeros, VM_INTERNAL_ERROR)
+}
+
+test "call abi export rejects bad slot and meta lengths" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let slots: [u8; 0] = []
+    let after: [u8; 0] = []
+    let logs: [u8; 0] = []
+    let out: [u8; 0] = []
+    let meta: [u64; 7] = [9; 7]
+    let cut: [u8; 83] = [0; 83]
+    let extra: [u8; 85] = [0; 85]
+    let short = call_abi_execute(
+        b"\x00", none, 5, cfg, none, cut, mut slots, mut after, mut logs, mut out, mut meta)
+    assert short == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    let long = call_abi_execute(
+        b"\x00", none, 5, cfg, none, extra, mut slots, mut after, mut logs, mut out, mut meta)
+    assert long == VM_INTERNAL_ERROR
+    // A `meta` of the wrong length is not written at all.
+    let small: [u64; 6] = [9; 6]
+    let large: [u64; 8] = [9; 8]
+    let few = call_abi_execute(
+        b"\x00", none, 5, cfg, none, none, mut slots, mut after, mut logs, mut out, mut small)
+    assert few == VM_INTERNAL_ERROR
+    for i in 0..6u64 {
+        assert small[i] == 9
+    }
+    let many = call_abi_execute(
+        b"\x00", none, 5, cfg, none, none, mut slots, mut after, mut logs, mut out, mut large)
+    assert many == VM_INTERNAL_ERROR
+    for i in 0..8u64 {
+        assert large[i] == 9
+    }
+    // Empty buffers are enough for a run that produces nothing.
+    let bare = call_abi_execute(
+        b"\x00", none, 5, cfg, none, none, mut slots, mut after, mut logs, mut out, mut meta)
+    assert bare == VM_OK
+    assert meta[1] == 5
+    assert meta[5] == 0
+    assert meta[6] == 0
+}
+
+test "call abi export with a small buffer changes nothing but meta" {
+    let none: Vec<u8> = []
+    let cfg = test_ctx_abi_cfg()
+    let accounts: Vec<u8> = []
+    test_ctx_abi_push_account(mut accounts, test_ctx_abi_self(), word(100), 1, b"\x00\x01")
+    // SSTORE(5, 0); SSTORE(6, 1); LOG0(0, 0); RETURN(0, 32). Slot 6 is not listed.
+    let code: Vec<u8> = b"\x5f\x60\x05\x55\x60\x01\x60\x06\x55\x5f\x5f\xa0\x60\x20\x5f\xf3"
+    let slots: [u8; 84] = [0; 84]
+    test_call_abi_put(mut slots, 0, test_ctx_abi_self(), word(5), word(9))
+    let stored: [u8; 168] = [7; 168]
+    let after: [u8; 66] = [7; 66]
+    let logs: [u8; 25] = [7; 25]
+    let out: [u8; 32] = [7; 32]
+    let short_stored: [u8; 167] = [7; 167]
+    let short_after: [u8; 65] = [7; 65]
+    let short_logs: [u8; 24] = [7; 24]
+    let short_out: [u8; 31] = [7; 31]
+    let meta: [u64; 7] = [9; 7]
+    let no_slots = call_abi_execute(
+        code, none, 40000, cfg, accounts, slots,
+        mut short_stored, mut after, mut logs, mut out, mut meta)
+    assert no_slots == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    let no_accounts = call_abi_execute(
+        code, none, 40000, cfg, accounts, slots,
+        mut stored, mut short_after, mut logs, mut out, mut meta)
+    assert no_accounts == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    let no_logs = call_abi_execute(
+        code, none, 40000, cfg, accounts, slots,
+        mut stored, mut after, mut short_logs, mut out, mut meta)
+    assert no_logs == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    let no_out = call_abi_execute(
+        code, none, 40000, cfg, accounts, slots,
+        mut stored, mut after, mut logs, mut short_out, mut meta)
+    assert no_out == VM_INTERNAL_ERROR
+    assert test_ctx_abi_meta_is_zero(meta)
+    assert test_call_abi_untouched(short_stored, 0)
+    assert test_call_abi_untouched(short_after, 0)
+    assert test_call_abi_untouched(short_logs, 0)
+    assert test_call_abi_untouched(short_out, 0)
+    assert test_call_abi_untouched(stored, 0)
+    assert test_call_abi_untouched(after, 0)
+    assert test_call_abi_untouched(logs, 0)
+    assert test_call_abi_untouched(out, 0)
+    // The same run fits exactly.
+    let fits = call_abi_execute(
+        code, none, 40000, cfg, accounts, slots,
+        mut stored, mut after, mut logs, mut out, mut meta)
+    assert fits == VM_OK
+    assert meta[0] == 32
+    // 5005 to clear slot 5, 22106 to set cold slot 6, 379 to log, 8 to return.
+    assert meta[1] == 40000 - 27498
+    assert meta[2] == 4800
+    assert meta[3] == 25
+    assert meta[4] == 1
+    assert meta[5] == 66
+    assert meta[6] == 168
+    assert test_call_abi_record(after, 0, test_ctx_abi_self(), word(100), 1, b"\x00\x01")
+    assert test_call_abi_slot_is(stored, 0, test_ctx_abi_self(), word(5), word(0))
+    assert test_call_abi_slot_is(stored, 1, test_ctx_abi_self(), word(6), word(1))
+}
+
+test "call abi export reports an unlisted address that a call pays" {
+    let none: Vec<u8> = []
+    let code: Vec<u8> = []
+    test_call_abi_push_call(mut code, test_call_abi_stranger(), 7)
+    test_ctx_abi_return_top(mut code)
+    let run = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        test_call_abi_accounts(b"\x00"), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == word(1)
+    // Operands 16, cold access 2600, value 9000, new account 25000, less the 2300 stipend
+    // that an account without code hands back, return 13.
+    assert run.meta[1] == TEST_CALL_ABI_GAS - 34329
+    assert run.meta[5] == 64 + 65 + 64
+    assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(93), 1, none)
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(0), 1, b"\x00")
+    assert test_call_abi_record(run.accounts, 129, test_call_abi_stranger(), word(7), 0, none)
+    assert test_call_abi_untouched(run.accounts, 193)
+}
+
+test "call abi export reports an unlisted address that SELFDESTRUCT pays" {
+    let none: Vec<u8> = []
+    // A precompile starts warm, so its first undo record is older than the payment.
+    let targets: Vec<U256> = [test_call_abi_stranger(), word(1)]
+    for to in targets {
+        // The callee existed before, so it survives with no balance (EIP-6780).
+        let callee = test_ctx_abi_query(to, 0xff)
+        let run = test_call_abi_run(
+            test_call_abi_caller_code(7), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+            test_call_abi_accounts(callee), test_call_abi_slots())
+        assert run.status == VM_OK
+        assert read_word(run.out[0..32]) == word(1)
+        assert run.meta[5] == 64 + 98 + 64
+        assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(93), 1, none)
+        assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(0), 1, callee)
+        assert test_call_abi_record(run.accounts, 162, to, word(7), 0, none)
+        assert test_call_abi_untouched(run.accounts, 226)
+    }
+}
+
+test "call abi export reports unlisted slots and storage of a created contract" {
+    let none: Vec<u8> = []
+    // SSTORE(8, 3); MSTORE(0, init); CREATE(5, 27, 5). The init code is SSTORE(1, 2), and
+    // it deploys no code.
+    let code: Vec<u8> = b"\x60\x03\x60\x08\x55\x64\x60\x02\x60\x01\x55\x5f\x52\x60\x05\x60\x1b\x60\x05\xf0"
+    test_ctx_abi_return_top(mut code)
+    let run = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_call_abi_create_cfg(),
+        test_call_abi_create_accounts(), test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == test_call_abi_created()
+    assert run.meta[6] == 5 * 84
+    assert test_call_abi_slot_is(run.slots, 0, test_ctx_abi_self(), word(5), word(9))
+    assert test_call_abi_slot_is(run.slots, 1, test_call_abi_callee(), word(5), word(3))
+    assert test_call_abi_slot_is(run.slots, 2, test_call_abi_callee(), word(6), word(0))
+    assert test_call_abi_slot_is(run.slots, 3, test_call_abi_creator(), word(8), word(3))
+    assert test_call_abi_slot_is(run.slots, 4, test_call_abi_created(), word(1), word(2))
+    assert test_call_abi_untouched(run.slots, 420)
+    assert run.meta[5] == 128
+    assert test_call_abi_record(run.accounts, 64, test_call_abi_created(), word(5), 1, none)
+}
+
+test "call abi export omits storage of a contract destroyed in its transaction" {
+    // MSTORE(0, init); CREATE(5, 25, 7). The init code is SSTORE(1, 2); SELFDESTRUCT(CALLER).
+    let code: Vec<u8> = b"\x66\x60\x02\x60\x01\x55\x33\xff\x5f\x52\x60\x07\x60\x19\x60\x05\xf0"
+    test_ctx_abi_return_top(mut code)
+    let slots = test_call_abi_slots()
+    let run = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_call_abi_create_cfg(), test_call_abi_create_accounts(), slots)
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == test_call_abi_created()
+    assert run.meta[5] == 64
+    assert run.meta[6] == 252
+    assert test_call_abi_untouched(run.slots, 252)
+    // A listed slot is still reported, as zero.
+    test_call_abi_put(mut slots, 2, test_call_abi_created(), word(1), word(0))
+    let listed = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_call_abi_create_cfg(), test_call_abi_create_accounts(), slots)
+    assert listed.status == VM_OK
+    assert listed.meta[6] == 252
+    assert test_call_abi_slot_is(listed.slots, 2, test_call_abi_created(), word(1), word(0))
+}
+
+test "call abi export leaves out unlisted state that ends empty" {
+    // BALANCE(stranger); CALL(stranger) with no value; SLOAD(77).
+    let code = test_ctx_abi_query(test_call_abi_stranger(), 0x31)
+    test_call_abi_push_call(mut code, test_call_abi_stranger(), 0)
+    test_ctx_abi_push_bytes(mut code, b"\x60\x4d\x54")
+    // SSTORE(8, 3); SSTORE(8, 0); TSTORE(9, 1).
+    test_ctx_abi_push_bytes(mut code, b"\x60\x03\x60\x08\x55\x5f\x60\x08\x55\x60\x01\x60\x09\x5d")
+    let accounts = test_call_abi_accounts(b"\x00")
+    let run = test_call_abi_run(
+        code, TEST_CALL_ABI_GAS, test_ctx_abi_cfg(), accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[5] == accounts.len()
+    assert run.meta[6] == 252
+    assert test_call_abi_untouched(run.accounts, accounts.len())
+    assert test_call_abi_untouched(run.slots, 252)
+}
+
+test "call abi export leaves out unlisted state of a reverted child" {
+    // SSTORE(8, 3); CALL(stranger, 3); REVERT(0, 0)
+    let callee: Vec<u8> = b"\x60\x03\x60\x08\x55"
+    test_call_abi_push_call(mut callee, test_call_abi_stranger(), 3)
+    test_ctx_abi_push_bytes(mut callee, b"\x5f\x5f\xfd")
+    let accounts = test_call_abi_accounts(callee)
+    let run = test_call_abi_run(
+        test_call_abi_caller_code(7), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+        accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert read_word(run.out[0..32]) == word(0)
+    assert run.meta[5] == accounts.len()
+    assert run.meta[6] == 252
+    assert test_call_abi_untouched(run.accounts, accounts.len())
+    assert test_call_abi_untouched(run.slots, 252)
+}
+
+/// Writes slots 100 to 107 and pays 0x9000 to 0x9004, then changes the first of each again.
+priv fn test_call_abi_spread_code() -> Vec<u8> {
+    let code: Vec<u8> = []
+    for i in 0..8u64 {
+        code.push(0x60)
+        code.push((i + 1).to_u8())
+        code.push(0x60)
+        code.push((100 + i).to_u8())
+        code.push(0x55)
+    }
+    for i in 0..5u64 {
+        test_call_abi_push_call(mut code, word(0x9000 + i), 1)
+    }
+    test_ctx_abi_push_bytes(mut code, b"\x60\x09\x60\x64\x55")
+    test_call_abi_push_call(mut code, word(0x9000), 1)
+    code
+}
+
+test "call abi export reports unlisted state once, in order, for any hash seed" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    let code = test_call_abi_spread_code()
+    let accounts = test_call_abi_accounts(b"\x00")
+    let slots = test_call_abi_slots()
+    let cfg = test_ctx_abi_cfg()
+    let first = test_call_abi_run(code, 1000000, cfg, accounts, slots)
+    assert first.status == VM_OK
+    assert first.meta[5] == 129 + 5 * 64
+    assert test_call_abi_record(first.accounts, 0, test_ctx_abi_self(), word(94), 1, none)
+    for i in 0..5u64 {
+        let paid: u64 = if i == 0 { 2 } else { 1 }
+        assert test_call_abi_record(first.accounts, 129 + i * 64, word(0x9000 + i), word(paid), 0, none)
+    }
+    assert first.meta[6] == 252 + 8 * 84
+    for i in 0..8u64 {
+        let value: u64 = if i == 0 { 9 } else { i + 1 }
+        assert test_call_abi_slot_is(first.slots, 3 + i, test_ctx_abi_self(), word(100 + i), word(value))
+    }
+    for round in 0..8u64 {
+        for i in 0..16u64 {
+            cfg[i] = (test_random(mut rng) & 255).to_u8()
+        }
+        let again = test_call_abi_run(code, 1000000, cfg, accounts, slots)
+        assert again.status == VM_OK
+        for i in 0..7u64 {
+            assert again.meta[i] == first.meta[i]
+        }
+        for i in 0..512u64 {
+            assert again.accounts[i] == first.accounts[i]
+        }
+        for i in 0..1008u64 {
+            assert again.slots[i] == first.slots[i]
+        }
+    }
+}
+
+test "call abi export output is a prestate that reproduces itself" {
+    // Feed both outputs back and run STOP: nothing is lost, reordered or added.
+    let cfg = test_ctx_abi_cfg()
+    let first = test_call_abi_run(
+        test_call_abi_spread_code(), 1000000, cfg,
+        test_call_abi_accounts(b"\x00"), test_call_abi_slots())
+    assert first.status == VM_OK
+    let account_bytes = first.meta[5]
+    let slot_bytes = first.meta[6]
+    let next = test_call_abi_run(
+        b"\x00", 5, cfg, first.accounts[0..account_bytes], first.slots[0..slot_bytes])
+    assert next.status == VM_OK
+    assert next.meta[5] == account_bytes
+    assert next.meta[6] == slot_bytes
+    for i in 0..512u64 {
+        assert next.accounts[i] == first.accounts[i]
+    }
+    for i in 0..1008u64 {
+        assert next.slots[i] == first.slots[i]
+    }
+}
+
+test "call abi export conserves balance when the recipient is unlisted" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    for round in 0..16u64 {
+        let value = test_random(mut rng) & 255
+        let code: Vec<u8> = []
+        test_call_abi_push_call(mut code, test_call_abi_stranger(), value.to_u8())
+        let run = test_call_abi_run(
+            code, TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+            test_call_abi_accounts(b"\x00"), test_call_abi_slots())
+        // The frame account holds 100. No payment means no record.
+        let moved: u64 = if value <= 100 { value } else { 0 }
+        assert run.status == VM_OK
+        assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(100 - moved), 1, none)
+        if moved == 0 {
+            assert run.meta[5] == 129
+            assert test_call_abi_untouched(run.accounts, 129)
+        } else {
+            assert run.meta[5] == 193
+            assert test_call_abi_record(run.accounts, 129, test_call_abi_stranger(), word(moved), 0, none)
+        }
+    }
+}
+
+test "call abi export conserves balance for any call value" (seed: u64) {
+    let none: Vec<u8> = []
+    let rng = seed
+    for round in 0..16u64 {
+        let value = test_random(mut rng) & 255
+        let run = test_call_abi_run(
+            test_call_abi_caller_code(value.to_u8()), TEST_CALL_ABI_GAS, test_ctx_abi_cfg(),
+            test_call_abi_accounts(b"\x00"), test_call_abi_slots())
+        // The frame account holds 100, so a larger value fails the call and moves nothing.
+        let moved: u64 = if value <= 100 { value } else { 0 }
+        let flag: u64 = if value <= 100 { 1 } else { 0 }
+        assert run.status == VM_OK
+        assert read_word(run.out[0..32]) == word(flag)
+        assert test_call_abi_record(run.accounts, 0, test_ctx_abi_self(), word(100 - moved), 1, none)
+        assert test_call_abi_record(run.accounts, 64, test_call_abi_callee(), word(moved), 1, b"\x00")
+    }
+}
+
+test "call abi export returns untouched accounts byte for byte" (seed: u64) {
+    let rng = seed
+    let cfg = test_ctx_abi_cfg()
+    for i in 0..16u64 {
+        cfg[i] = (test_random(mut rng) & 255).to_u8()
+    }
+    let accounts: Vec<u8> = []
+    for i in 0..6u64 {
+        let code: Vec<u8> = []
+        let size = test_random(mut rng) % 20
+        for j in 0..size {
+            code.push((test_random(mut rng) & 255).to_u8())
+        }
+        let balance = test_random_word(mut rng)
+        let nonce = test_random(mut rng)
+        test_ctx_abi_push_account(mut accounts, word(0x1000 + i), balance, nonce, code)
+    }
+    let run = test_call_abi_run(b"\x00", 5, cfg, accounts, test_call_abi_slots())
+    assert run.status == VM_OK
+    assert run.meta[1] == 5
+    assert run.meta[5] == accounts.len()
+    for i in 0..accounts.len() {
+        assert run.accounts[i] == accounts[i]
+    }
+    assert test_call_abi_untouched(run.accounts, accounts.len())
+}
+
+test "call abi export survives random config and account bytes" (seed: u64) {
+    let rng = seed
+    let before = test_call_abi_slots()
+    for round in 0..100u64 {
+        let cfg = test_ctx_abi_cfg()
+        let accounts = test_call_abi_accounts(b"\x60\x01\x00")
+        for i in 0..3u64 {
+            let at = test_random(mut rng) % cfg.len()
+            cfg[at] = (test_random(mut rng) & 255).to_u8()
+            let spot = test_random(mut rng) % accounts.len()
+            accounts[spot] = (test_random(mut rng) & 255).to_u8()
+        }
+        // STOP either runs or is refused; no input traps or yields a third result.
+        let run = test_call_abi_run(b"\x00", 5, cfg, accounts, before)
+        if run.status == VM_OK {
+            assert run.meta[1] == 5
+            assert run.meta[5] == accounts.len()
+        } else {
+            assert test_call_abi_failed(run, VM_INTERNAL_ERROR)
+        }
+    }
+}

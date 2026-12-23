@@ -1,0 +1,99 @@
+namespace guillotine
+
+priv fn test_callframe_new(gas: u64, code: [u8]) -> CallFrame {
+    let state = state_new([5u8; 16])
+    let j = call_journal_new([5u8; 16], ctx_codes([5u8; 16]))
+    let none: Vec<u8> = []
+    call_frame_new(CALL_KIND_CALL, test_ctxvm_frame(), code.to_vec(), move none, gas, call_snapshot(state, j))
+}
+
+test "call gas cap boundaries" {
+    // (available, cap)
+    let cases: Vec<(u64, u64)> = [
+        (0, 0), (1, 1), (63, 63), (64, 63), (65, 64), (127, 126), (128, 126), (6400, 6300),
+        (TEST_ONES, 0xfc00000000000000),
+    ]
+    for c in cases {
+        assert call_gas_cap(c.0) == c.1
+    }
+}
+
+test "call gas cap is 63/64 rounded up" (seed: u64) {
+    let rng = seed
+    for i in 0..2000u64 {
+        let available: u64 = if i < 1000 { i } else { test_random_limb(mut rng) }
+        let cap = call_gas_cap(available)
+        assert cap <= available
+        // In 256 bits: 0 <= 64 * cap - 63 * available < 64.
+        let scaled = word_mul(word(cap), word(64))
+        let exact = word_mul(word(available), word(63))
+        assert !word_lt(scaled, exact)
+        assert word_lt(word_sub(scaled, exact), word(64))
+    }
+}
+
+test "call forwarded gas is the smaller of the request and the cap" {
+    assert call_gas_forwarded(6400, word(0)) == 0
+    assert call_gas_forwarded(6400, word(6299)) == 6299
+    assert call_gas_forwarded(6400, word(6300)) == 6300
+    assert call_gas_forwarded(6400, word(6301)) == 6300
+    // The low limb of 2^64 is zero, but the request is still above the cap.
+    assert call_gas_forwarded(6400, test_limbs(0, 1, 0, 0)) == 6300
+    assert call_gas_forwarded(6400, test_limbs(0, 0, 0, 1)) == 6300
+    assert call_gas_forwarded(6400, test_max()) == 6300
+}
+
+test "call new frame starts empty with its jump destinations" {
+    let f = test_callframe_new(77, b"\x60\x5b\x5b")
+    assert f.kind == CALL_KIND_CALL
+    assert f.vm.gas == 77
+    assert f.vm.pc == 0
+    assert f.vm.depth == 0
+    assert f.return_data.len() == 0
+    assert f.dests.len() == 3
+    assert f.dests[1] == 0
+    assert f.dests[2] == 1
+}
+
+test "call settle copies at most the output window and keeps all return data" {
+    // (window, returned bytes)
+    let cases: Vec<(u64, u64)> = [(0, 0), (0, 5), (2, 5), (5, 5), (9, 5), (9, 0)]
+    for c in cases {
+        let parent = test_callframe_new(100, b"\x00")
+        parent.vm.memory.resize_u8(32, 0xee)
+        parent.return_data.push(0x99)
+        let child = test_callframe_new(11, b"\x00")
+        child.vm.memory.resize_u8(32, 0)
+        for i in 0..5u64 {
+            child.vm.memory[3 + i] = (i + 1).to_u8()
+        }
+        child.vm.out_at = 3
+        child.vm.out_len = c.1
+        child.vm.status = VM_OK
+        child.ret_at = 4
+        child.ret_len = c.0
+        call_settle(mut parent, move child)
+        assert parent.vm.gas == 111
+        assert parent.vm.depth == 1
+        assert parent.vm.stack[0] == word(1)
+        assert parent.return_data.len() == c.1
+        let copied: u64 = if c.0 < c.1 { c.0 } else { c.1 }
+        for i in 0..32u64 {
+            let want: u64 = if i >= 4 && i < 4 + copied { i - 3 } else { 0xee }
+            assert parent.vm.memory[i].to_u64() == want
+        }
+    }
+}
+
+test "call settle pushes zero for a reverted child and keeps its data" {
+    let parent = test_callframe_new(100, b"\x00")
+    let child = test_callframe_new(11, b"\x00")
+    child.vm.memory.resize_u8(32, 7)
+    child.vm.out_len = 2
+    child.vm.status = VM_REVERT
+    call_settle(mut parent, move child)
+    assert parent.vm.gas == 111
+    assert parent.vm.stack[0] == word(0)
+    assert parent.return_data.len() == 2
+    assert parent.return_data[1] == 7
+}

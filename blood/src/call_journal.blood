@@ -1,0 +1,209 @@
+namespace guillotine
+
+/// `old_idx` is the address's earlier position in `CodeStore.codes`, 0 for no entry.
+@derive(Copy)
+pub struct CallCodeUndo {
+    key: StateKey
+    old_idx: u64
+}
+
+/// Marks a point to revert both the state and the journal to. Valid until the
+/// transaction ends or an earlier snapshot is reverted.
+@derive(Copy)
+pub struct CallSnapshot {
+    state: StateSnapshot
+    logs: u64
+    codes_len: u64
+    code_undo: u64
+    created: u64
+    destroyed: u64
+}
+
+/// What a transaction changes outside `State`. A journal serves one transaction.
+/// Append to `logs` directly; change the rest only through the `call_*` functions.
+pub struct CallJournal {
+    codes: CodeStore
+    code_undo: Vec<CallCodeUndo>
+    logs: Vec<LogRecord>
+    /// Accounts created in this transaction (EIP-6780). Each log lists its map's keys
+    /// in the order they were added.
+    created: std.SecureMap<StateKey, bool>
+    created_log: Vec<StateKey>
+    /// Accounts to remove when the transaction ends.
+    destroyed: std.SecureMap<StateKey, bool>
+    destroyed_log: Vec<StateKey>
+    /// Accounts that had storage before the transaction. A host needs this only for
+    /// storage it does not load into `State`. Keys come from `state_account_key`.
+    pre_storage: std.SecureMap<StateKey, bool>
+}
+
+/// `seed` keys the hash maps, as in `state_new`. `codes` holds the pre-transaction code.
+pub fn call_journal_new(seed: [u8; 16], move codes: CodeStore) -> CallJournal {
+    CallJournal {
+        codes: move codes,
+        code_undo: [],
+        logs: [],
+        created: std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed)),
+        created_log: [],
+        destroyed: std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed)),
+        destroyed_log: [],
+        pre_storage: std.SecureMap.with_key<StateKey, bool>(std.crypto.SipKey.from_bytes(seed)),
+    }
+}
+
+/// Take one before each frame. A frame that succeeds needs no further call.
+pub fn call_snapshot(state: State, j: CallJournal) -> CallSnapshot {
+    CallSnapshot {
+        state: state_snapshot(state),
+        logs: j.logs.len(),
+        codes_len: j.codes.codes.len(),
+        code_undo: j.code_undo.len(),
+        created: j.created_log.len(),
+        destroyed: j.destroyed_log.len(),
+    }
+}
+
+priv fn call_snapshot_fits(j: CallJournal, to: CallSnapshot) -> bool {
+    if to.logs > j.logs.len() || to.codes_len > j.codes.codes.len() { return false }
+    if to.code_undo > j.code_undo.len() { return false }
+    to.created <= j.created_log.len() && to.destroyed <= j.destroyed_log.len()
+}
+
+priv fn call_code_undo_at(j: CallJournal, i: u64) -> CallCodeUndo {
+    j.code_undo[i]
+}
+
+priv fn call_key_at(keys: [StateKey], i: u64) -> StateKey {
+    keys[i]
+}
+
+/// Undoes every change to the state and the journal since `to`. Returns
+/// `VM_INTERNAL_ERROR` and changes nothing when `to` is from another transaction or lies
+/// past the logs.
+pub fn call_revert(mut state: State, mut j: CallJournal, to: CallSnapshot) -> u8 {
+    if !call_snapshot_fits(j, to) { return VM_INTERNAL_ERROR }
+    // The state checks its own part before it changes anything.
+    let status = state_revert(mut state, to.state)
+    if status != VM_OK { return status }
+    call_revert_codes(mut j, to)
+    let i = j.created_log.len()
+    while i > to.created {
+        i -= 1
+        let key = call_key_at(j.created_log, i)
+        let _ = j.created.remove(key)
+    }
+    j.created_log.truncate(to.created)
+    let k = j.destroyed_log.len()
+    while k > to.destroyed {
+        k -= 1
+        let key = call_key_at(j.destroyed_log, k)
+        let _ = j.destroyed.remove(key)
+    }
+    j.destroyed_log.truncate(to.destroyed)
+    j.logs.truncate(to.logs)
+    VM_OK
+}
+
+/// Points each address back at its earlier code, newest change first, then drops the
+/// code added since `to`. Replaced code stays in `codes`, so nothing is copied back.
+priv fn call_revert_codes(mut j: CallJournal, to: CallSnapshot) {
+    let i = j.code_undo.len()
+    while i > to.code_undo {
+        i -= 1
+        let undo = call_code_undo_at(j, i)
+        if undo.old_idx == 0 {
+            let _ = j.codes.index.remove(undo.key)
+        } else {
+            j.codes.index.insert(undo.key, undo.old_idx)
+        }
+    }
+    j.code_undo.truncate(to.code_undo)
+    j.codes.codes.truncate(to.codes_len)
+}
+
+/// Copies `code` in as the account's code, replacing any it had. The caller stores the
+/// matching `code_hash` in `State`.
+pub fn call_set_code(mut j: CallJournal, address: U256, code: [u8]) {
+    let key = state_account_key(address)
+    let old = ctx_code_at(j.codes, address)
+    let at = j.codes.codes.len()
+    j.code_undo.push(CallCodeUndo { key: key, old_idx: old })
+    j.codes.codes.push(code.to_vec())
+    j.codes.index.insert(key, at)
+}
+
+/// Records that this transaction created the account. A second call does nothing.
+pub fn call_mark_created(mut j: CallJournal, address: U256) {
+    let key = state_account_key(address)
+    if j.created.contains(key) { return }
+    j.created.insert(key, true)
+    j.created_log.push(key)
+}
+
+pub fn call_was_created(j: CallJournal, address: U256) -> bool {
+    j.created.contains(state_account_key(address))
+}
+
+/// Schedules the account for removal by `call_finalize_tx`. A second call does nothing.
+/// Under EIP-6780 the caller marks only accounts that `call_was_created` reports.
+pub fn call_mark_destroyed(mut j: CallJournal, address: U256) {
+    let key = state_account_key(address)
+    if j.destroyed.contains(key) { return }
+    j.destroyed.insert(key, true)
+    j.destroyed_log.push(key)
+}
+
+/// The Osaka precompiles: 0x01..0x11 and 0x100. Reads the low 160 bits.
+pub fn call_is_precompile(address: U256) -> bool {
+    let x = state_address(address)
+    if !vm_fits_u64(x) { return false }
+    (x.l0 >= 1 && x.l0 <= 0x11) || x.l0 == 0x100
+}
+
+/// Whether the account's code is an EIP-7702 designator: 0xef0100, then an address.
+pub fn call_is_delegated(j: CallJournal, address: U256) -> bool {
+    let at = ctx_code_at(j.codes, address)
+    if j.codes.codes[at].len() != 23 { return false }
+    j.codes.codes[at][0] == 0xef && j.codes.codes[at][1] == 0x01 && j.codes.codes[at][2] == 0x00
+}
+
+/// Whether the account has persistent storage, for the EIP-7610 collision check. Visits
+/// every slot in `state`, which only CREATE and CREATE2 pay for.
+pub fn call_has_storage(state: State, j: CallJournal, address: U256) -> bool {
+    let key = state_account_key(address)
+    if j.pre_storage.contains(key) { return true }
+    let keys = state.slots.keys_view()
+    let slots = state.slots.values_view()
+    for i in 0..keys.len() {
+        if keys[i].address == key.address && slots[i].current != word(0) { return true }
+    }
+    false
+}
+
+priv fn call_written_slot_at(state: State, i: u64) -> StateKey {
+    state.slot_undo[i].key
+}
+
+/// Ends a successful transaction: removes the balance, nonce, code and written storage of
+/// every destroyed account, then commits with `state_end_tx`, which clears the refund.
+/// Keeps `logs`, `created_log` and `destroyed_log` for the caller to report.
+///
+/// A destroyed account was created in this transaction, so it has no older storage.
+pub fn call_finalize_tx(mut state: State, mut j: CallJournal) {
+    for i in 0..j.destroyed_log.len() {
+        let key = call_key_at(j.destroyed_log, i)
+        state_set_account(mut state, key.address, state_empty_account())
+        let _ = j.codes.index.remove(key)
+    }
+    // Clearing a slot logs it again, so the count is fixed first.
+    let written = state.slot_undo.len()
+    for i in 0..written {
+        let key = call_written_slot_at(state, i)
+        if j.destroyed.contains(state_account_key(key.address)) {
+            let x = state_get_slot(state, key)
+            state_write_slot(mut state, key, StateSlot { current: word(0), ..x })
+        }
+    }
+    j.code_undo.clear()
+    state_end_tx(mut state)
+}

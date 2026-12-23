@@ -6,7 +6,7 @@ Run from the repository root:
 
 ```sh
 python3 -m unittest discover -s blood/fuzz    # harness checks, no library needed
-python3 blood/fuzz/ctx_fuzz.py --blood-lib blood/out/proved/libguillotine_blood.dylib \
+python3 blood/fuzz/ctx_fuzz.py --blood-lib /tmp/libguillotine_blood.dylib \
   --zig-lib zig-out/lib/libguillotine_ffi.dylib --seed 20261222 --count 10000 \
   --out /tmp/context-failures.jsonl
 ```

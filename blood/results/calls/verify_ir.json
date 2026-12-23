@@ -1,0 +1,163 @@
+{
+  "passed": true,
+  "build": {
+    "sources": {
+      "package.blood": "900f8a6cd533c2f9e15bfd9c117c047aa30e2f066e5cd2bbd4609c36bc15f64c",
+      "src/call_abi.blood": "654bcbf242d7c038ba8a4998877c9855b0f7ae45f0173e8028a8dea0842e7976",
+      "src/call_abi_tests.blood": "6aaa90f52196151b1fa9eff265ed99fa7773429f03f67f13038baa1112bfffda",
+      "src/call_create.blood": "01a16be72dd0f3624d5a065853cdda103edad43a487fba64a167f8b9ab8fdbf3",
+      "src/call_create_tests.blood": "7d168af174db1383dbb5937ed1dca802e8bd634e41df23eeb3cebb4786b4af43",
+      "src/call_frame.blood": "afbf198aa3c7c4594cd8678f39c58a30189e7ed4c492468a4fb4114088674687",
+      "src/call_frame_tests.blood": "0aadd6eab8dbb175176d174aefd7cd31d098f432752d2b57a3f6165ca7834abe",
+      "src/call_journal.blood": "6d61892611a437d9bdbed2aeadf2e8e40ce5fe717ff28ea0c95579ff7ec564c6",
+      "src/call_journal_property_tests.blood": "cb327561dba1928de3da2b6b2d8c0a128250c02cbee03d7fcdfcff8e37db4a99",
+      "src/call_journal_tests.blood": "a4da58de7d56e4110a405def9864e7a73ede9dafad8c9072b3ec286d5578cb6f",
+      "src/call_vm.blood": "a83879ade0d154497198dae0e5fbcfc0b15979801eeb02ad2bef9bf0e9b33c35",
+      "src/call_vm_tests.blood": "58bed329441e58f697f69cdcc419d05e1eaede68562729ca10bbf482bd5f84ab",
+      "src/core_block.blood": "0884fc93304bb48ab59a25c5c90243e2184a4131864ea727a87b2527c80da716",
+      "src/core_block_tests.blood": "12870c4702aa026ba1d16bbe2448fb47b2d4372968f18a486406aa51c29d102d",
+      "src/core_gas.blood": "ec1fcf5f1c009a8adbea359b6d8eb495f188ea2b3348e06b3dd6925ba8de12fe",
+      "src/core_tests.blood": "1b0a1138d6b57da21f89eb4ea702f6df58935a4993b1de47ea89ac358244fadf",
+      "src/ctx_abi.blood": "5d1af0550525e8b153a0d87023b6b5e94eae38d105d4cc3a92750ffb2ee1b31d",
+      "src/ctx_abi_tests.blood": "c2f2f8a1d7f670d5be1ef44cfc679104c3116fc2f63fdf76176c36b1ee7f14d0",
+      "src/ctx_ops.blood": "74254c5ce11e87e109db352d33d3ef488f0c40ad26591e8f31bd702995c29c06",
+      "src/ctx_property_tests.blood": "3ba610484cd45329fa5c24e5d56f8796cdf3ec7cd2a67875de046a952d706b45",
+      "src/ctx_tests.blood": "dbbadb0fcbca572330bcdde1d80aee09952e54d4cef02d3ae6bdf3857bf635a6",
+      "src/ctx_types.blood": "2a407acfd964d25c5b9ee9d24a9b29c201796073bfcd5217b5f54246982f7551",
+      "src/ctx_vm.blood": "d0114fab29b83a36f33c5ecbd8bf896f69a7e659b287a5e4184ab07cc4af43e7",
+      "src/host.blood": "62757813416a3f2d9e246c392f907696cca489e8d1222b71d8a25b2bac657001",
+      "src/host_abi.blood": "73ef62f1947b7b7811fb97bf5225407af72219d163619419b473e02650bf798a",
+      "src/host_abi_tests.blood": "aad3aabcfe490850fbf37ba91f8af3511537280ff93d9245fb663c8a3fc8ea60",
+      "src/host_tests.blood": "31c4ae6aa56eec247d1767ae6215e545a274ccde37c63f75c72198d712d1cd53",
+      "src/keccak.blood": "b051235059c471894f09792c1586372d99199ea64d1b13cdfe74c5030baca407",
+      "src/keccak_tests.blood": "f0f340e953b2604dcf9259de960f58524bec3d4c24f2471c6dd4d2a3a39d2f1c",
+      "src/keccak_vm_tests.blood": "7c0ccf555f580dc3ac61b9df947afe7ceb44d1a58b93454af77eb6128911ed8f",
+      "src/state_gas.blood": "886565466112cfcf580e503bbea0cda4668a8a72cfddeea99e0168348db7afbb",
+      "src/state_journal.blood": "6f07b63f7fdfadf1db356deec5e962bbb9025b1b767c0c606ae67cd8be7de714",
+      "src/state_ops.blood": "583072462167930530421d39997007d5b1f035b1f1df9a8103716f0b52fe21b3",
+      "src/state_property_tests.blood": "eb20cf2409e4e144d9a89f8cdafedc211c148a9ff8c0cbec3c62600c0dc0417c",
+      "src/state_tests.blood": "7e157d4cc4a2c63eee0fcc70ae85c4385ca2951042697c3d66e47cc6531afabc",
+      "src/vm.blood": "afd81b5768020ff76ec430d8cf621f0ca0ddcaab9d8522ac860adc04605cb8be",
+      "src/vm_gas_tests.blood": "70ed03e39650a9323029b82e02065491328d75a8f4954ad90b1967fbc433b75d",
+      "src/vm_opcodes.blood": "5c14611d63d2832137b9e38ea4330d45fd75018f75c6b1318b9761092ac167cc",
+      "src/vm_state.blood": "fc80d3208a25054282bec9394ce819e67fa7f8d751a077023e97e3e8f181e6e2",
+      "src/vm_status_tests.blood": "ec814d34ed73429af22d2aa241bdeb9e4f3678106f254b7cccf8167014e82457",
+      "src/vm_tests.blood": "0a46eff1671f117d4eb79a7e149b461c1075c32479f75bda5a7d5cd1150decb5",
+      "src/word.blood": "e9102d2aee18cae88ea298853de1b5a0007ca8aa2b94321120756141900e2f71",
+      "src/word_divide.blood": "09ee117536e68ed78cc9a492eac5e7032ba815bb57dfbad2c9af8b4271a59752",
+      "src/word_edges.blood": "afc49060c1c63fa387d834c1e92d8ffb6b33c20d2b91fbc401e5243fa7307bea",
+      "src/word_eval.blood": "32c46abffc5e810dc582e045fa8e8dcbb8ee461cf45909596ea410cfecaf16de",
+      "src/word_shift.blood": "b48e0398f18b4ef1cb16d1e0a2090c568dfba5f7b22e002b1e95cb87c15af216",
+      "src/word_tests.blood": "d4d9c3d51181c98383184b397eee5da253fa6fee0eff8bde7e9064414b47e24f"
+    },
+    "command": [
+      "v0.0.19/blood",
+      "build",
+      "guillotine",
+      "--release",
+      "--emit",
+      "cdylib",
+      "--emit-header",
+      "p5/guillotine.ll.build-yrunsi3w/guillotine_blood.h",
+      "-o",
+      "p5/guillotine.ll.build-yrunsi3w/libguillotine_blood.dylib"
+    ],
+    "environment": {
+      "BLOOD_KEEP_STAGE": "1",
+      "BLOOD_OBJ_CACHE": "0",
+      "BLOOD_RELEASE_CC": "clang",
+      "BLOOD_CC": "p5/guillotine.ll.build-yrunsi3w/clang"
+    },
+    "inherited_blood_variables": [],
+    "normalize_command": [
+      "/opt/homebrew/opt/llvm@22/bin/opt",
+      "-S",
+      "-passes=mem2reg,instcombine,simplifycfg",
+      "p5/guillotine.ll.build-yrunsi3w/raw.ll",
+      "-o",
+      "p5/guillotine.ll"
+    ],
+    "raw_inputs": [
+      {
+        "path": "p5/guillotine.ll.build-yrunsi3w/module-0.ll",
+        "sha256": "a5773e86aeb19bb210e147ec1ba128c8d6ee626efbfc5c7831e533296109c81f"
+      },
+      {
+        "path": "p5/guillotine.ll.build-yrunsi3w/module-1.ll",
+        "sha256": "b855c5289a763742a6e318e1489f881a31a788ab1f0d7adce6a63f774157f5eb"
+      }
+    ],
+    "link": {
+      "path": "/opt/homebrew/opt/llvm@22/bin/llvm-link",
+      "sha256": "a5136174a07e57733529e634f2facf186636fa7b3eb672ab0f8d4f8a1aaad187",
+      "version": "Homebrew LLVM version 22.1.8\n  Optimized build.",
+      "command": [
+        "/opt/homebrew/opt/llvm@22/bin/llvm-link",
+        "-S",
+        "module-0.ll",
+        "module-1.ll",
+        "-o",
+        "raw.ll"
+      ]
+    },
+    "raw_ir": {
+      "path": "p5/guillotine.ll.build-yrunsi3w/raw.ll",
+      "sha256": "8cdf876693dec4a5af03a5d91786ce5a0539039083aa45d1d49b84cbaed960bf"
+    },
+    "library": {
+      "path": "p5/guillotine.ll.build-yrunsi3w/libguillotine_blood.dylib",
+      "sha256": "0b1349e7d6a8b7d0e75034092e8e5972f2551711a702f787abc4510370d8603e"
+    },
+    "header": {
+      "path": "p5/guillotine.ll.build-yrunsi3w/guillotine_blood.h",
+      "sha256": "8167e51f1cdde6cbc81d6916c03e75bceaaafc35541fd93a039c7b081d9ffd6e"
+    },
+    "versions": {
+      "blood": "blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)",
+      "cc": "Apple clang version 17.0.0 (clang-1700.0.13.5)\nTarget: arm64-apple-darwin25.6.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+      "opt": "Homebrew LLVM version 22.1.8\n  Optimized build.\n  Default target: arm64-apple-darwin25.6.0\n  Host CPU: apple-m4"
+    }
+  },
+  "functions": {
+    "memory_gas_cost": {
+      "proved": true,
+      "limit": 137438953471,
+      "name": "blood$guillotine_guillotine.memory_gas_cost$21936ffe957488479d87fbaf6500ff0d",
+      "reasons": [],
+      "counterexample": null,
+      "visited": [
+        "blood$guillotine_guillotine.memory_gas_cost$21936ffe957488479d87fbaf6500ff0d",
+        "blood$std.u64.checked_add$ced958ccd00b3ef49af9c3f6f6813a58",
+        "blood$std.u64.saturating_add$58b4c194b3b42a5d3cc44af8df1a4620"
+      ],
+      "method": "any square",
+      "external_bodies": [
+        "blood$std.u64.checked_add$ced958ccd00b3ef49af9c3f6f6813a58",
+        "blood$std.u64.saturating_add$58b4c194b3b42a5d3cc44af8df1a4620"
+      ],
+      "mutants": {
+        "killed": 9,
+        "survived": []
+      }
+    },
+    "word_count": {
+      "proved": true,
+      "limit": 18446744073709551615,
+      "name": "blood$guillotine_guillotine.word_count$0ea5524cc7d3559df17690fb6527e97b",
+      "reasons": [],
+      "counterexample": null,
+      "visited": [
+        "blood$guillotine_guillotine.word_count$0ea5524cc7d3559df17690fb6527e97b"
+      ],
+      "method": "concrete",
+      "external_bodies": [],
+      "mutants": {
+        "killed": 4,
+        "survived": []
+      }
+    }
+  },
+  "verifier_sha256": "add2db9086c911ec373c34d1be00090d3a337a6253e7215dfcf95bdfd46b87f4",
+  "ir_sha256": "3a6b3e905793e585131355249379e5886b5e85b7cc81838ad5bde5e5c4f49050",
+  "solver": "Z3 version 4.15.3 - 64 bit"
+}

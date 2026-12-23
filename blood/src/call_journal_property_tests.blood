@@ -1,0 +1,155 @@
+namespace guillotine
+
+// The model copies itself at each snapshot, so it shares no undo log with the journal.
+// A failing seed replays.
+
+priv const TEST_JOURNAL_ACCOUNTS: u64 = 4
+
+/// Entry `i` of each list describes address `i + 1`.
+priv struct TestJournalModel {
+    /// The code is this many bytes, each equal to the length.
+    code: Vec<u64>
+    has_code_entry: Vec<bool>
+    stored: Vec<u64>
+    balance: Vec<u64>
+    created: Vec<bool>
+    destroyed: Vec<bool>
+    /// The address number of each log.
+    logs: Vec<u64>
+    codes_len: u64
+}
+
+priv struct TestJournalSaved {
+    at: CallSnapshot
+    model: TestJournalModel
+}
+
+priv fn test_journal_model() -> TestJournalModel {
+    TestJournalModel {
+        code: [2, 0, 0, 0],
+        has_code_entry: [true, false, false, false],
+        stored: [0, 0, 0, 0],
+        balance: [0, 0, 0, 0],
+        created: [false, false, false, false],
+        destroyed: [false, false, false, false],
+        logs: [],
+        codes_len: 2,
+    }
+}
+
+priv fn test_journal_bytes(n: u64) -> Vec<u8> {
+    Vec.filled(n, n.to_u8())
+}
+
+priv fn test_journal_count(xs: [bool]) -> u64 {
+    let count: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i] {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn test_journal_matches(s: State, j: CallJournal, m: TestJournalModel) -> bool {
+    for i in 0..TEST_JOURNAL_ACCOUNTS {
+        let a = word(i + 1)
+        if !test_journal_code_is(j, a, test_journal_bytes(m.code[i])) { return false }
+        if state_storage(s, a, word(0)) != word(m.stored[i]) { return false }
+        if call_has_storage(s, j, a) != (m.stored[i] != 0) { return false }
+        if state_account(s, a).balance != word(m.balance[i]) { return false }
+        if call_was_created(j, a) != m.created[i] { return false }
+        if j.destroyed.contains(state_account_key(a)) != m.destroyed[i] { return false }
+    }
+    if j.logs.len() != m.logs.len() { return false }
+    for i in 0..m.logs.len() {
+        if j.logs[i].address != word(m.logs[i] + 1) { return false }
+    }
+    if j.codes.index.len() != test_journal_count(m.has_code_entry) { return false }
+    if j.created_log.len() != test_journal_count(m.created) { return false }
+    if j.destroyed_log.len() != test_journal_count(m.destroyed) { return false }
+    j.codes.codes.len() == m.codes_len
+}
+
+/// Applies one random change to account `i` in both the journal and the model.
+priv fn test_journal_change(
+    mut s: State,
+    mut j: CallJournal,
+    mut m: TestJournalModel,
+    op: u64,
+    i: u64,
+    v: u64,
+) {
+    let a = word(i + 1)
+    if op < 3 {
+        call_set_code(mut j, a, test_journal_bytes(v))
+        m.code[i] = v
+        m.has_code_entry[i] = true
+        m.codes_len += 1
+    } else if op == 3 {
+        assert state_sstore(mut s, a, word(0), word(v), 100000, false).status == VM_OK
+        m.stored[i] = v
+    } else if op == 4 {
+        state_set_account(mut s, a, StateAccount { balance: word(v), nonce: 0, code_hash: word(0) })
+        m.balance[i] = v
+    } else if op == 5 {
+        call_mark_created(mut j, a)
+        m.created[i] = true
+    } else if op == 6 {
+        call_mark_destroyed(mut j, a)
+        m.destroyed[i] = true
+    } else {
+        test_journal_log(mut j, a)
+        m.logs.push(i)
+    }
+}
+
+/// Finalizes both and compares them.
+priv fn test_journal_finish(mut s: State, mut j: CallJournal, mut m: TestJournalModel) {
+    call_finalize_tx(mut s, mut j)
+    let slots: u64 = 0
+    for i in 0..TEST_JOURNAL_ACCOUNTS {
+        if m.destroyed[i] {
+            m.code[i] = 0
+            m.has_code_entry[i] = false
+            m.stored[i] = 0
+            m.balance[i] = 0
+        }
+        if m.stored[i] != 0 {
+            slots += 1
+        }
+    }
+    assert test_journal_matches(s, j, m)
+    assert s.slots.len() == slots
+    assert s.refund == 0
+}
+
+test "journal random nested frames match a copying model" (seed: u64) {
+    let rng = seed
+    for round in 0..20u64 {
+        let m = test_journal_model()
+        let s = state_new([3u8; 16])
+        let codes = ctx_codes([3u8; 16])
+        assert ctx_add_code(mut codes, word(1), test_journal_bytes(2))
+        let j = call_journal_new([3u8; 16], move codes)
+        let saved: Vec<TestJournalSaved> = []
+        for step in 0..80u64 {
+            let op = test_random(mut rng) % 12
+            let i = test_random(mut rng) % TEST_JOURNAL_ACCOUNTS
+            let v = test_random(mut rng) % 4
+            if op < 8 {
+                test_journal_change(mut s, mut j, mut m, op, i, v)
+            } else if op < 10 {
+                saved.push(TestJournalSaved { at: call_snapshot(s, j), model: m.clone() })
+            } else if saved.len() > 0 {
+                // Reverting to any open frame drops the ones inside it.
+                let k = test_random(mut rng) % saved.len()
+                assert call_revert(mut s, mut j, saved[k].at) == VM_OK
+                m = saved[k].model.clone()
+                saved.truncate(k)
+            }
+            assert test_journal_matches(s, j, m)
+        }
+        test_journal_finish(mut s, mut j, mut m)
+    }
+}

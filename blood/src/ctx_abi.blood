@@ -20,7 +20,7 @@ pub struct CtxAbiConfig {
 }
 
 /// The big-endian integer in `width` bytes at `at`. `width` is at most 8.
-priv fn ctx_abi_uint(bytes: [u8], at: u64, width: u64) -> u64 {
+pub fn ctx_abi_uint(bytes: [u8], at: u64, width: u64) -> u64 {
     let x: u64 = 0
     for i in 0..width {
         x = (x << 8) | bytes[at + i].to_u64()
@@ -28,12 +28,12 @@ priv fn ctx_abi_uint(bytes: [u8], at: u64, width: u64) -> u64 {
     x
 }
 
-priv fn ctx_abi_word(bytes: [u8], at: u64) -> U256 {
+pub fn ctx_abi_word(bytes: [u8], at: u64) -> U256 {
     read_word(bytes[at..at + 32])
 }
 
 /// The 20-byte address at `at`.
-priv fn ctx_abi_address(bytes: [u8], at: u64) -> U256 {
+pub fn ctx_abi_address(bytes: [u8], at: u64) -> U256 {
     let padded: [u8; 32] = [0; 32]
     for i in 0..20u64 {
         padded[12 + i] = bytes[at + i]
@@ -41,7 +41,7 @@ priv fn ctx_abi_address(bytes: [u8], at: u64) -> U256 {
     read_word(padded)
 }
 
-priv fn ctx_abi_words(bytes: [u8], at: u64, count: u64) -> Vec<U256> {
+pub fn ctx_abi_words(bytes: [u8], at: u64, count: u64) -> Vec<U256> {
     let words: Vec<U256> = []
     for i in 0..count {
         words.push(ctx_abi_word(bytes, at + i * 32))
@@ -49,7 +49,7 @@ priv fn ctx_abi_words(bytes: [u8], at: u64, count: u64) -> Vec<U256> {
     words
 }
 
-priv fn ctx_abi_is_address(x: U256) -> bool {
+pub fn ctx_abi_is_address(x: U256) -> bool {
     state_address(x) == x
 }
 
@@ -99,7 +99,7 @@ pub fn ctx_abi_config(cfg: [u8]) -> Option<CtxAbiConfig> {
 /// Loads account records as pre-transaction state. Returns false for a truncated record
 /// or a repeated address. `ctx_add_code` detects the repeat, because `state` does not
 /// store empty accounts.
-priv fn ctx_abi_load_accounts(mut state: State, mut codes: CodeStore, bytes: [u8]) -> bool {
+pub fn ctx_abi_load_accounts(mut state: State, mut codes: CodeStore, bytes: [u8]) -> bool {
     let at: u64 = 0
     while at < bytes.len() {
         if bytes.len() - at < CTX_ABI_ACCOUNT { return false }
@@ -121,7 +121,7 @@ priv fn ctx_abi_load_accounts(mut state: State, mut codes: CodeStore, bytes: [u8
 
 /// Warms what a transaction starts with: its participants (EIP-2929), the coinbase
 /// (EIP-3651) and the Osaka precompiles 0x01..0x11 and 0x100 (EIP-7951).
-priv fn ctx_abi_warm(mut state: State, frame: FrameContext, block: BlockContext) {
+pub fn ctx_abi_warm(mut state: State, frame: FrameContext, block: BlockContext) {
     state_warm_account(mut state, frame.origin)
     state_warm_account(mut state, frame.caller)
     state_warm_account(mut state, frame.address)
@@ -133,7 +133,7 @@ priv fn ctx_abi_warm(mut state: State, frame: FrameContext, block: BlockContext)
 }
 
 /// Bytes that `ctx_abi_store_logs` writes.
-priv fn ctx_abi_logs_size(logs: [LogRecord]) -> u64 {
+pub fn ctx_abi_logs_size(logs: [LogRecord]) -> u64 {
     let size: u64 = 0
     for i in 0..logs.len() {
         size += CTX_ABI_LOG + logs[i].topic_count.to_u64() * 32 + logs[i].data.len()
@@ -142,7 +142,7 @@ priv fn ctx_abi_logs_size(logs: [LogRecord]) -> u64 {
 }
 
 /// Writes the last `count` bytes of `x` big endian at `at`.
-priv fn ctx_abi_store_tail(x: U256, count: u64, mut out: [u8], at: u64) {
+pub fn ctx_abi_store_tail(x: U256, count: u64, mut out: [u8], at: u64) {
     let bytes: [u8; 32] = [0; 32]
     write_word(x, mut bytes)
     for i in 0..count {
@@ -151,7 +151,7 @@ priv fn ctx_abi_store_tail(x: U256, count: u64, mut out: [u8], at: u64) {
 }
 
 /// Packs the logs in emission order. `out` holds at least `ctx_abi_logs_size(logs)` bytes.
-priv fn ctx_abi_store_logs(logs: [LogRecord], mut out: [u8]) {
+pub fn ctx_abi_store_logs(logs: [LogRecord], mut out: [u8]) {
     let at: u64 = 0
     for i in 0..logs.len() {
         let topics = logs[i].topic_count.to_u64()
