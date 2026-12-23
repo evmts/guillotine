@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "mode": "tx",
+  "seed": 20261223,
+  "start": 0,
+  "replay": null,
+  "cases_run": 11251,
+  "cases_failed": 0,
+  "verdicts": {
+    "blood_only_status_11": 4,
+    "blood_only_status_8": 2,
+    "blood_only_status_9": 41,
+    "compared_failure": 4025,
+    "compared_invalid": 1140,
+    "compared_success": 6039
+  },
+  "contract_failures": [],
+  "blood_lib": {
+    "path": "p9/libguillotine_blood.dylib",
+    "bytes": 317158,
+    "sha256": "9edf46639fafbaa9bec2308bd38ad1e99260669808fe01589587a3905cfc4278"
+  },
+  "zig_lib": {
+    "path": "zig54a30e0c.dylib",
+    "bytes": 54704456,
+    "sha256": "ca652de63c529db31b5b49bff3c73cfd2801fe8539b0c761bb1f459f74df3cb1"
+  },
+  "python": "3.13.5",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+}

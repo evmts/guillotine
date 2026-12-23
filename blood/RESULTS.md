@@ -123,3 +123,34 @@ No flag combination materially reduced the gap on these loops. Only the build th
 The complete build on the parent Zig sources at `54a30e0c2b7015ebb2f278736b6eb2c1e77470a2` passed `zig build check`, `zig build` (29 steps), `zig build test-opcodes` (885 tests) and `zig build check-memory-audit`. The scanner covers Zig and Rust. See [MEMORY.md](../MEMORY.md) for Blood ownership and limits.
 
 A fresh `zig build shared -Doptimize=ReleaseFast -j3` yielded a different library hash. We repeated all 281,544 checks with that reference, the same Blood artifact and the same seeds, with zero failures. The [first](results/transactions/head-tx_fuzz.json) and [second](results/transactions/second-tx_fuzz.json) transaction summaries and the other `head-*.json` files identify both binaries. The [repeat benchmark](results/transactions/txbenchhead.json) again found the same large gap for repeated calls. Its single probe took 19.628 s in Blood and 0.024 s in Zig.
+
+## Shared account code
+
+Revision `c71681155efb8f855f219a7ee70054ddbcd3fea2` uses an immutable code index for nested calls and stored transaction roots. The first JUMP or JUMPI builds a destination map. Reverting a deployment discards its code and map together. Each frame still gets a fresh 32 KiB stack. The C transaction export builds a new journal per transaction.
+
+The [manifest](results/shared-code/ir_pins.json) binds the release library to 56 input files. The same seven compiled-code reports passed for all 21 functions in the [proof inventory](verify/PARITY.md). The [separate Z3 model](verify/CACHE.md) passed 124 invariant and transition checks and six lemmas. All ten mutations had counterexamples with unsatisfiable matching controls. The [model results](results/shared-code/cache9.json) assume correct map construction, valid snapshots and container semantics. They give no guarantee about allocation failures, machine code or memory safety.
+
+All 417 Blood tests passed in development, release and the separate clang 22 AddressSanitizer build. Lint still reports large copied structures. Removing map truncation in an earlier disposable build broke three tests, including the deployment and revert property on seed 0. Python discovery passed 156 verifier tests (including 11 for the cache model), 167 fuzz harness tests, 67 benchmark tests and 38 conformance adapter tests.
+
+The [six campaigns](results/shared-code/) repeated the counts, seeds and Zig reference from the parent-revision check. All 281,544 checks passed. The [first](results/shared-code/f9-tx_fuzz.json) and [second](results/shared-code/s9-tx_fuzz.json) transaction runs include 22,408 comparisons to Zig and 94 Blood-only boundary checks. The fixed cases repeat. See the [comparison limits](fuzz/TX.md).
+
+The [whole-tree replay](results/shared-code/eest-summary.json) matched the prior build's directory counts, refusal reasons, rejection counts and failure list across 10,693 files. Osaka still has 9,636 passes, 0 failures, 5,003 unsupported and 25 inapplicable entries. The same fixture-assisted empty-account and rejection-reason limitations apply.
+
+### First paired run
+
+The [transaction samples](results/shared-code/speedbench.json) compare the candidate with the old Blood library (`3380f77d`) and Zig (`54a30e0c`) on the same host in the same 24 rounds. All sizes completed. The single observation with 117,158 calls took 0.540 s, down from 19.572 s. Zig took 0.022 s. The marginal cost of a call to 24 KiB relative to 1 byte fell from 34.74× to 0.91×. The latter is a noisy ratio of differences.
+
+| Transaction | Zig µs | Earlier Blood µs | Shared code µs | Shared / earlier time, 95% interval |
+|---|---:|---:|---:|---:|
+| Plain transfer | 4.6 | 36.5 | 36.2 | 0.989 (0.979–1.005) |
+| Synthetic token transfer | 8.5 | 49.6 | 48.7 | 0.985 (0.976–0.996) |
+| 5,000 storage iterations | 776.0 | 6,586.2 | 7,203.7 | 1.095 (1.088–1.103) |
+| 1,000 calls to 1 byte | 194.3 | 4,861.2 | 4,821.5 | 0.990 (0.950–0.996) |
+| 1,000 calls to 24 KiB | 220.0 | 168,049.9 | 4,805.8 | 0.029 (0.028–0.030) |
+| 100 creations | 205.0 | 1,093.8 | 1,101.0 | 1.009 (0.998–1.013) |
+| 100 creations with 10,000 slots | 263.1 | 8,471.5 | 8,629.5 | 1.017 (1.011–1.025) |
+| 2,500 Keccak iterations | 1,268.4 | 5,278.6 | 5,549.1 | 1.053 (1.043–1.059) |
+
+The [standalone opcode loops](results/shared-code/paired9.json) showed median paired ratios of 0.973–1.007. These use the raw ABI, which does not exercise the transaction driver. The separate measurement used the five programs and sizes in `scaling.py`, four warmup batches and 60 paired rounds of three calls to each Blood release via `bench.blood_batch`. Order alternated by round and size order every two rounds. Both versions had to match Zig's gas and expected output before timing. For each pair the ratio is (5N time − N time) for p9 divided by that difference for p7. Intervals use `bench.median_interval`.
+
+The storage and Keccak transaction loops exceeded the proposed 3% regression limit despite the large improvement in repeated calls.

@@ -51,6 +51,7 @@ make -C blood test
 python3 -m unittest discover -s blood/fuzz
 python3 -m unittest discover -s blood/bench
 python3 -m unittest discover -s blood/verify
+python3 blood/verify/verify_cache.py
 ```
 
 For local development, `make -C blood lib` builds the library without running proofs.
@@ -79,6 +80,8 @@ python3 blood/verify/verify_settlement.py blood/out/proved/guillotine.ll --pins 
 | [`verify_w3.py`](verify/W3.md) | 2 | Code deposit price and the EIP-150 gas cap |
 | [`verify_w4.py`](verify/W4.md) | 2 | EIP-3529 refund cap and EIP-7623 calldata floor |
 | [`verify_settlement.py`](verify/SETTLEMENT.md) | 1 | Gas used, gas left and refund applied |
+
+The [coverage inventory](verify/PARITY.md) compares these proofs with Zig. The separate [code store proof](verify/CACHE.md) uses the Python `z3-solver` package. It checks a handwritten model of shared code, jump maps and rollback.
 
 A function is proved for a build only if its command exits 0 on that build. Each linked page gives the covered input range and what is not proved. The [trust boundary](verify/README.md#trust-boundary) applies to all of them.
 
