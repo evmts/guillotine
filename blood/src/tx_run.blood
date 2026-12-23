@@ -83,6 +83,13 @@ priv fn tx_run_is_unsupported(j: CallJournal, tx: TxEnvelope) -> bool {
     tx.has_to && (call_is_precompile(tx.to) || call_is_delegated(j, tx.to))
 }
 
+/// Whether the code positions of the sender and the target are in the store. Admission
+/// reads the code of both.
+priv fn tx_run_has_codes(j: CallJournal, tx: TxEnvelope) -> bool {
+    if !ctx_has_code(j.codes, ctx_code_at(j.codes, tx.from)) { return false }
+    !tx.has_to || ctx_has_code(j.codes, ctx_code_at(j.codes, tx.to))
+}
+
 /// Checks everything that needs no change to the state. An invalid transaction reports
 /// `TX_REJECT_INVALID` even when it also needs something unsupported, except that an
 /// unknown type cannot be judged.
@@ -164,8 +171,7 @@ priv fn tx_run_call(
         return tx_run_halted(VM_INTERNAL_ERROR)
     }
     let at = ctx_code_at(j.codes, frame.address)
-    let code = j.codes.codes[at].clone()
-    let vm = call_run_tx_frame(mut state, mut j, frame, blk, code, input, gas)
+    let vm = call_run_stored_frame(mut state, mut j, frame, blk, at, input, gas)
     tx_run_close(mut state, mut j, body, vm)
 }
 
@@ -248,12 +254,12 @@ priv fn tx_run_abort(mut state: State, mut j: CallJournal, start: CallSnapshot, 
 ///   accounts in `j.destroyed_log` are still present until then.
 /// - `TX_REJECT_INVALID`: the transaction may not enter a block.
 /// - `VM_UNSUPPORTED`: it needs a precompile, delegated code or an unknown type.
-/// - `VM_INTERNAL_ERROR`: a balance would exceed 2^256 - 1 wei, or `state` or `j` was
-///   not fresh.
+/// - `VM_INTERNAL_ERROR`: a balance would exceed 2^256 - 1 wei, `state` or `j` was not
+///   fresh, or `j` points an address at code it does not hold.
 ///
 /// The last three leave `state` and `j` as they were.
 pub fn tx_run(mut state: State, mut j: CallJournal, tx: TxEnvelope, blk: BlockContext, input: [u8]) -> TxRunResult {
-    if !tx_run_is_fresh(state, j) { return tx_run_refused(VM_INTERNAL_ERROR) }
+    if !tx_run_is_fresh(state, j) || !tx_run_has_codes(j, tx) { return tx_run_refused(VM_INTERNAL_ERROR) }
     let plan = tx_run_admit(state, j, tx, blk, input)
     if plan.status != VM_OK { return tx_run_refused(plan.status) }
     let start = call_snapshot(state, j)

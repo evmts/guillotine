@@ -21,6 +21,7 @@ priv fn test_create_root(w: TestCreateWorld, gas: u64) -> CallFrame {
     CallFrame {
         vm: vm_new(gas),
         ctx: test_ctxvm_frame(),
+        code_at: 0,
         code: [],
         dests: [],
         input: [],

@@ -165,7 +165,9 @@ The rules in [tx_rules.blood](src/tx_rules.blood) and `tx_run` in [tx_run.blood]
 
 `tx_abi_execute` is the whole entry point as an ordinary function. To run several transactions without packing the state each time, keep one `State` and one `CallJournal`, call `tx_run` for each transaction, and end each admitted one with `tx_run_finish`, which returns its logs.
 
-A direct caller of `tx_run` must do two things that the export does:
+Load initial code with `ctx_add_code` before taking any snapshots. During execution, only `call_set_code` records the undo entry needed to restore an address on revert. Leave the store's vectors and index untouched. The journal may keep a populated jump map for surviving code after a revert. This has no effect on EVM state or gas.
+
+A direct caller of `tx_run` must also do two things that the export does:
 
 - **Check the chain ID.** `TxEnvelope` has no chain ID field, so `tx_run` cannot check it. Before the call, reject a type 1, 2 or 3 transaction without a chain ID, and any transaction whose chain ID differs from `BlockContext.chain_id`. Otherwise a transaction signed for another chain runs.
 - **Record existing storage.** For every account with storage, load at least one nonzero slot with `state_load_slot`, or add the account to `CallJournal.pre_storage`. `call_abi_load_slots` does both for the slots it is given.

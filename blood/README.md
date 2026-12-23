@@ -16,7 +16,7 @@ Do not use this package for live transactions. The [compiler release](https://gi
 
 The [raw opcode table](src/vm_opcodes.blood) includes all 26 [word operations](src/word_eval.blood), stack manipulation, calldata and code copies, memory including MCOPY, Keccak-256, jumps, STOP, RETURN and REVERT. The [storage frame](src/host.blood) adds SLOAD, SSTORE, TLOAD and TSTORE. The context frame adds 25 account, block, transaction and log opcodes. The nested entry point adds RETURNDATASIZE, RETURNDATACOPY, CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL and SELFDESTRUCT.
 
-A jump may land only on a JUMPDEST outside PUSH data. Gas bounds the execution loop. The interpreter rebuilds its destination map and stack for each call. The [basic block analyzer](src/core_block.blood) runs in tests only.
+A jump may land only on a JUMPDEST outside PUSH data. Gas bounds the execution loop. Each frame gets a fresh stack. Transaction frames share immutable account code by index. The first JUMP or JUMPI builds its destination map, which lives until the journal drops the code. Standalone frames and init code build their own maps. The [basic block analyzer](src/core_block.blood) runs in tests only.
 
 | Status | Meaning |
 | --- | --- |

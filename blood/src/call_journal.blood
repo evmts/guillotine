@@ -119,6 +119,8 @@ priv fn call_revert_codes(mut j: CallJournal, to: CallSnapshot) {
     }
     j.code_undo.truncate(to.code_undo)
     j.codes.codes.truncate(to.codes_len)
+    // The next code stored at these positions must not find an old map.
+    j.codes.dests.truncate(to.codes_len)
 }
 
 /// Copies `code` in as the account's code, replacing any it had. The caller stores the
@@ -126,9 +128,8 @@ priv fn call_revert_codes(mut j: CallJournal, to: CallSnapshot) {
 pub fn call_set_code(mut j: CallJournal, address: U256, code: [u8]) {
     let key = state_account_key(address)
     let old = ctx_code_at(j.codes, address)
-    let at = j.codes.codes.len()
     j.code_undo.push(CallCodeUndo { key: key, old_idx: old })
-    j.codes.codes.push(code.to_vec())
+    let at = ctx_store_code(mut j.codes, code)
     j.codes.index.insert(key, at)
 }
 
@@ -161,7 +162,12 @@ pub fn call_is_precompile(address: U256) -> bool {
 }
 
 /// Whether the account's code is an EIP-7702 designator: 0xef0100, then an address.
-pub fn call_is_delegated(j: CallJournal, address: U256) -> bool {
+///
+/// The caller has checked `ctx_has_code` for the account's position, or has just loaded the
+/// store. There is no answer for a broken position: false would run the account as if it
+/// did not delegate, so the read traps instead. `tx_run` and `call_op_message` check and
+/// report `VM_INTERNAL_ERROR`. `call_abi_execute` asks right after loading.
+priv fn call_is_delegated(j: CallJournal, address: U256) -> bool {
     let at = ctx_code_at(j.codes, address)
     if j.codes.codes[at].len() != 23 { return false }
     j.codes.codes[at][0] == 0xef && j.codes.codes[at][1] == 0x01 && j.codes.codes[at][2] == 0x00

@@ -53,6 +53,7 @@ pub fn call_abi_is_designator(code: [u8]) -> bool {
 
 /// True when running `code` as ordinary code at `address` would give a wrong result: the
 /// address is a precompile, or its account delegates and the delegate would start cold.
+/// `j` has just been loaded with `ctx_add_code`, so every code position in it is valid.
 priv fn call_abi_is_unsupported(j: CallJournal, address: U256, code: [u8]) -> bool {
     call_is_precompile(address) || call_is_delegated(j, address) || call_abi_is_designator(code)
 }
@@ -160,6 +161,11 @@ pub fn call_abi_finalize(
 }
 
 /// Bytes that `call_abi_store_accounts` writes.
+///
+/// Both read code without `ctx_has_code`, so `j` must hold the code of every address.
+/// `call_abi_execute` ensures it: it builds the store itself, loads it before the first
+/// snapshot, and then changes it only through `call_set_code`, `call_revert` and
+/// `call_finalize_tx`, which keep every position valid.
 pub fn call_abi_accounts_size(j: CallJournal, addresses: [U256]) -> u64 {
     let size: u64 = 0
     for i in 0..addresses.len() {
@@ -170,7 +176,7 @@ pub fn call_abi_accounts_size(j: CallJournal, addresses: [U256]) -> u64 {
 }
 
 /// Packs the accounts in the layout `ctx_abi_load_accounts` reads. `out` holds at least
-/// `call_abi_accounts_size(j, addresses)` bytes.
+/// `call_abi_accounts_size(j, addresses)` bytes, and `j` is as that function requires.
 pub fn call_abi_store_accounts(state: State, j: CallJournal, addresses: [U256], mut out: [u8]) {
     let at: u64 = 0
     for i in 0..addresses.len() {

@@ -108,6 +108,8 @@ priv fn call_op_message(mut f: CallFrame, mut state: State, j: CallJournal, dept
     if f.vm.depth < pops { return call_step_done(VM_STACK_UNDERFLOW) }
     f.vm.pc += 1
     let args = call_pop_args(mut f.vm, pays)
+    let at = ctx_code_at(j.codes, args.to)
+    if !ctx_has_code(j.codes, at) { return call_step_done(VM_INTERNAL_ERROR) }
     // EIP-7702 also charges for the delegate, which `call_charge` does not, so its verdict
     // on gas would be wrong for these targets.
     if call_is_precompile(args.to) || call_is_delegated(j, args.to) { return call_step_done(VM_UNSUPPORTED) }
@@ -134,11 +136,9 @@ priv fn call_op_message(mut f: CallFrame, mut state: State, j: CallJournal, dept
     if op == 0xf1 && !state_transfer(mut state, own, args.to, args.value) {
         return call_step_done(VM_INTERNAL_ERROR)
     }
-    let at = ctx_code_at(j.codes, args.to)
-    let code = j.codes.codes[at].clone()
     let input = call_input(f.vm, args)
     let ctx = call_child_context(f.ctx, args, op)
-    let child = call_frame_new(CALL_KIND_CALL, move ctx, move code, move input, given, move snap)
+    let child = call_frame_stored(CALL_KIND_CALL, move ctx, at, move input, given, move snap)
     if !word_is_zero(args.out_size) {
         child.ret_at = args.out_at.l0
         child.ret_len = args.out_size.l0
@@ -174,13 +174,31 @@ priv fn call_is_fatal(status: u8) -> bool {
     status == VM_INTERNAL_ERROR || status == VM_UNSUPPORTED
 }
 
-/// Runs an opcode that neither calls nor creates.
+/// The opcode at the frame's `pc`. Past the end of the code it is STOP.
+priv fn call_next_op(f: CallFrame, j: CallJournal) -> u8 {
+    let pc = f.vm.pc
+    let at = f.code_at
+    if at == 0 {
+        if pc >= f.code.len() { return 0x00 }
+        return f.code[pc]
+    }
+    if pc >= j.codes.codes[at].len() { return 0x00 }
+    j.codes.codes[at][pc]
+}
+
+/// Runs an opcode that neither calls nor creates. The first JUMP or JUMPI in stored code
+/// builds its jump map, and no other opcode reads the map.
 priv fn call_step_plain(mut f: CallFrame, mut state: State, mut j: CallJournal, blk: BlockContext, op: u8) -> u8 {
     if ctx_is_op(op) { return ctx_step(mut f.vm, mut state, f.ctx, blk, j.codes, mut j.logs, op) }
     if host_is_storage_op(op) {
         return host_step_storage(mut f.vm, mut state, f.ctx.address, f.ctx.read_only, op)
     }
-    vm_step(mut f.vm, f.code, f.input, f.dests)
+    let at = f.code_at
+    if at == 0 { return vm_step(mut f.vm, f.code, f.input, f.dests) }
+    if op == 0x56 || op == 0x57 {
+        if !ctx_map_code(mut j.codes, at) { return VM_INTERNAL_ERROR }
+    }
+    vm_step(mut f.vm, j.codes.codes[at], f.input, j.codes.dests[at])
 }
 
 /// Closes a frame, undoing its effects unless it succeeded. Returns `VM_RUNNING`, or
@@ -219,13 +237,39 @@ pub fn call_run_tx_frame(
     input: [u8],
     gas_limit: u64,
 ) -> VmState {
+    let snap = call_snapshot(state, j)
+    let first = call_frame_new(CALL_KIND_ROOT, ctx.clone(), code.to_vec(), input.to_vec(), gas_limit, move snap)
+    call_run_frames(mut state, mut j, blk, move first)
+}
+
+/// `call_run_tx_frame` for the code that `j` holds at `code_at`, which it does not copy.
+/// Ends with `VM_INTERNAL_ERROR` and changes nothing when `j` has no such position.
+pub fn call_run_stored_frame(
+    mut state: State,
+    mut j: CallJournal,
+    ctx: FrameContext,
+    blk: BlockContext,
+    code_at: u64,
+    input: [u8],
+    gas_limit: u64,
+) -> VmState {
+    if !ctx_has_code(j.codes, code_at) {
+        let vm = vm_new(gas_limit)
+        call_close_vm(mut vm, VM_INTERNAL_ERROR)
+        return vm
+    }
+    let snap = call_snapshot(state, j)
+    let first = call_frame_stored(CALL_KIND_ROOT, ctx.clone(), code_at, input.to_vec(), gas_limit, move snap)
+    call_run_frames(mut state, mut j, blk, move first)
+}
+
+/// The driver. Nothing has changed since the snapshot of `first`, the root frame.
+priv fn call_run_frames(mut state: State, mut j: CallJournal, blk: BlockContext, move first: CallFrame) -> VmState {
     let root = call_snapshot(state, j)
-    let first = call_snapshot(state, j)
-    let f = call_frame_new(CALL_KIND_ROOT, ctx.clone(), code.to_vec(), input.to_vec(), gas_limit, move first)
+    let f = move first
     let parents: Vec<CallFrame> = []
     while true {
-        // Past the end of the code the opcode is STOP.
-        let op: u8 = if f.vm.pc < f.code.len() { f.code[f.vm.pc] } else { 0x00 }
+        let op = call_next_op(f, j)
         let status = VM_RUNNING
         let creates = call_is_create_op(op)
         if creates || call_is_call_op(op) {

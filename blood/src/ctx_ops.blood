@@ -125,7 +125,8 @@ pub fn ctx_blob_hash(frame: FrameContext, index: U256) -> U256 {
 }
 
 /// BALANCE, EXTCODESIZE, EXTCODECOPY and EXTCODEHASH. Pays for and warms the account
-/// before reading it.
+/// before reading it. The two that read code return `VM_INTERNAL_ERROR` when `codes`
+/// points the address at code it does not hold.
 priv fn ctx_op_account(mut vm: VmState, mut state: State, codes: CodeStore, op: u8) -> u8 {
     let address = vm_pop(mut vm)
     let gas = vm.gas
@@ -133,6 +134,7 @@ priv fn ctx_op_account(mut vm: VmState, mut state: State, codes: CodeStore, op: 
     vm.gas = access.gas
     if access.status != VM_OK { return access.status }
     let at = ctx_code_at(codes, address)
+    if (op == 0x3b || op == 0x3c) && !ctx_has_code(codes, at) { return VM_INTERNAL_ERROR }
     if op == 0x3c { return vm_op_copy(mut vm, codes.codes[at]) }
     let value = word(0)
     if op == 0x31 {

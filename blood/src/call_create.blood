@@ -173,6 +173,7 @@ priv fn call_create_enter(
             read_only: false,
             blob_hashes: f.ctx.blob_hashes.clone(),
         },
+        code_at: 0,
         code: move init,
         dests: move dests,
         input: [],

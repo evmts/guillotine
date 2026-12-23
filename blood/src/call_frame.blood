@@ -23,11 +23,19 @@ pub const CALL_STIPEND: u64 = 2300
 /// Gas for sending value to an account that is empty under EIP-161.
 pub const CALL_NEW_ACCOUNT_GAS: u64 = 25000
 
-/// One frame with everything it needs to resume. It owns its buffers, so a suspended
-/// frame stays valid while its children run, and dropping a frame frees them.
+/// One frame with everything it needs to resume. It owns its buffers, and dropping it frees
+/// them. Stored code stays in the journal.
+///
+/// The code at `code_at` was there before `snap`. While the frame is active, reverts go
+/// back to `snap` or to a later snapshot, so they never drop that code. Reverting to an
+/// earlier one ends the frame.
 pub struct CallFrame {
     vm: VmState
     ctx: FrameContext
+    /// Position in `CodeStore.codes` of the code to run, or 0 to run `code`.
+    code_at: u64
+    /// Init code, or the root's code when the journal does not hold it. Empty when
+    /// `code_at` is not 0.
     code: Vec<u8>
     /// `vm_jumpdests(code)`.
     dests: Vec<u8>
@@ -64,6 +72,7 @@ pub fn call_frame_new(
     CallFrame {
         vm: vm_new(gas),
         ctx: move ctx,
+        code_at: 0,
         code: move code,
         dests: move dests,
         input: move input,
@@ -74,6 +83,23 @@ pub fn call_frame_new(
         ret_len: 0,
         created_addr: word(0),
     }
+}
+
+/// A frame that runs the journal's code at `code_at` in place. Position 0 is empty code.
+/// Take `snap` after the code was stored. The caller has checked `ctx_has_code`, because
+/// the driver reads the code at every opcode without checking again.
+priv fn call_frame_stored(
+    kind: u8,
+    move ctx: FrameContext,
+    code_at: u64,
+    move input: Vec<u8>,
+    gas: u64,
+    move snap: CallSnapshot,
+) -> CallFrame {
+    let none: Vec<u8> = []
+    let f = call_frame_new(kind, move ctx, move none, move input, gas, move snap)
+    f.code_at = code_at
+    f
 }
 
 /// The most gas a frame may pass on: all but one 64th (EIP-150).

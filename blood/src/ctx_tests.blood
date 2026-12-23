@@ -451,6 +451,60 @@ test "ctx ignores context bytes inside push data" {
     assert vm.stack[0] == word(0xa031)
 }
 
+test "ctx code reads fail on a broken code position and undo the frame" {
+    // EXTCODESIZE, then EXTCODECOPY of 5 bytes and of none, all on 0xcc.
+    let reads: Vec<Vec<u8>> = [
+        b"\x60\xcc\x3b",
+        b"\x60\x05\x5f\x5f\x60\xcc\x3c",
+        b"\x5f\x5f\x5f\x60\xcc\x3c",
+    ]
+    // The store holds positions 0 and 1.
+    let bad: Vec<u64> = [2, std.u64.MAX]
+    let none: Vec<u8> = []
+    for read in reads {
+        for at in bad {
+            let codes = test_ctxvm_codes()
+            codes.index.insert(state_account_key(word(0xcc)), at)
+            // SSTORE(1, 7); LOG0(0, 0)
+            let code: Vec<u8> = b"\x60\x07\x60\x01\x55\x5f\x5f\xa0"
+            for b in read {
+                code.push(b)
+            }
+            let s = test_ctxvm_state()
+            let logs: Vec<LogRecord> = []
+            let vm = vm_run_ctx(
+                mut s, test_ctxvm_frame(), test_ctxvm_block(), codes, code, none, TEST_CTXVM_GAS, mut logs,
+            )
+            assert vm.status == VM_INTERNAL_ERROR
+            assert vm.gas == 0
+            assert vm.out_len == 0
+            assert logs.len() == 0
+            assert state_storage(s, word(0xaa), word(1)) == word(0)
+            assert !state_account_is_warm(s, word(0xcc))
+        }
+    }
+}
+
+test "ctx broken code position fails only paid reads of the code" {
+    let codes = test_ctxvm_codes()
+    codes.index.insert(state_account_key(word(0xcc)), 2)
+    let none: Vec<u8> = []
+    // (opcode, gas, status). BALANCE and EXTCODEHASH read only the state.
+    let cases: Vec<(u8, u64, u8)> = [
+        (0x31, 2603, VM_OK),
+        (0x3f, 2603, VM_OK),
+        (0x3b, 2603, VM_INTERNAL_ERROR),
+        (0x3b, 2602, VM_OUT_OF_GAS),
+    ]
+    for c in cases {
+        let code: Vec<u8> = [0x60, 0xcc, c.0]
+        let s = test_ctxvm_state()
+        let logs: Vec<LogRecord> = []
+        let vm = vm_run_ctx(mut s, test_ctxvm_frame(), test_ctxvm_block(), codes, code, none, c.1, mut logs)
+        assert vm.status == c.2
+    }
+}
+
 test "ctx code store refuses a repeated address" {
     let codes = ctx_codes([1u8; 16])
     assert ctx_code_at(codes, word(1)) == 0

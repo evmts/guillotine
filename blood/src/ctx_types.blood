@@ -40,9 +40,14 @@ pub struct LogRecord {
 /// account in `State`, so whoever adds code here must store its hash there. Entry 0 of
 /// `codes` stands for every address without an entry: no code. Build a store with
 /// `ctx_codes` and `ctx_add_code`.
+///
+/// Running frames refer to code by position, so an entry never changes in place, and only
+/// `call_revert` removes entries.
 pub struct CodeStore {
     index: std.SecureMap<StateKey, u64>
     codes: Vec<Vec<u8>>
+    /// `vm_jumpdests` of the code at the same position, or empty until `ctx_map_code`.
+    dests: Vec<Vec<u8>>
 }
 
 /// `seed` keys the hash map, as in `state_new`.
@@ -50,17 +55,47 @@ pub fn ctx_codes(seed: [u8; 16]) -> CodeStore {
     CodeStore {
         index: std.SecureMap.with_key<StateKey, u64>(std.crypto.SipKey.from_bytes(seed)),
         codes: [[]],
+        dests: [[]],
     }
+}
+
+/// Copies `code` in at a new position, without a jump map, and returns the position. The
+/// caller points an address at it.
+priv fn ctx_store_code(mut codes: CodeStore, code: [u8]) -> u64 {
+    let at = codes.codes.len()
+    let unmapped: Vec<u8> = []
+    codes.codes.push(code.to_vec())
+    codes.dests.push(move unmapped)
+    at
+}
+
+/// Whether `at` is a position in the store, with room for its jump map.
+pub fn ctx_has_code(codes: CodeStore, at: u64) -> bool {
+    at < codes.codes.len() && at < codes.dests.len()
+}
+
+/// Builds the jump map of the code at `at` unless it is there already. Returns false and
+/// changes nothing when `ctx_has_code` does not hold.
+pub fn ctx_map_code(mut codes: CodeStore, at: u64) -> bool {
+    if !ctx_has_code(codes, at) { return false }
+    // A map is as long as its code.
+    if codes.dests[at].len() == codes.codes[at].len() { return true }
+    let map = vm_jumpdests(codes.codes[at])
+    codes.dests[at] = move map
+    true
 }
 
 /// Copies `code` in as the code of the low 160 bits of `address`. Returns false and
 /// changes nothing when the address was added before, even with empty code.
+///
+/// Only for loading the code that exists before the first transaction, so finish before
+/// the first `call_snapshot`. From then on use `call_set_code`. The journal does not record
+/// what this adds, so a revert would drop the code and leave the address pointing at it.
 pub fn ctx_add_code(mut codes: CodeStore, address: U256, code: [u8]) -> bool {
     // Real entries start at 1.
     if ctx_code_at(codes, address) != 0 { return false }
-    let at = codes.codes.len()
+    let at = ctx_store_code(mut codes, code)
     codes.index.insert(state_account_key(address), at)
-    codes.codes.push(code.to_vec())
     true
 }
 
