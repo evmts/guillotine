@@ -2,7 +2,7 @@
 
 `eest.py` runs the official Osaka state tests through [`blood_evm_exec_tx`](../TX.md). The expected results come from the fixtures, so this check depends on neither Zig nor the [fuzzers](../fuzz/README.md).
 
-**No conformance result has been recorded yet.** The adapter was written without running it.
+See the [measured coverage and limitations](../RESULTS.md#official-state-tests) for the pinned transaction library.
 
 ## Run
 

@@ -14,7 +14,10 @@ Let `spent = max(gas_limit - exec_gas_left, 0)`. The checks are:
 - The function always returns. It never traps, and has no undefined behavior or poison in the normalized IR.
 - Eight more properties state the same rules without division or the definitions above, except `spent`. Examples are
   `gas_used + gas_left = gas_limit`, `5 * refund_applied <= spent`, and `gas_used >= floor` when `floor <= gas_limit`.
-  A unit test checks that together they allow only one result.
+  Unit tests check that together they allow only one result, and that dropping any one of them allows a wrong result.
+  Those tests use integers from 0 to 2^64 - 1, where the problem is linear; the bit-vector form times out. A separate
+  test proves that no bit-vector operation in the specification wraps, so both forms mean the same. The checks on the
+  compiled code use bit vectors.
 
 Only a report with `"passed": true` establishes this, and only for the IR it hashes. This file records no results.
 

@@ -39,7 +39,7 @@ Statuses 8 and 9 mean the run cannot be used as an EVM result. Status 11 means t
 - Both transaction entry points refuse precompile targets and delegated accounts with status 9. There is no automatic switch to Zig.
 - The library trusts the prestate it is given. Missing state gives a wrong result, not an error. List [at least one nonzero slot for every account that has storage](TX.md#accounts-and-slots), even if the transaction does not access it.
 - The caller verifies signatures, recovers senders, tracks block gas and applies block-level changes. Blood code that calls `tx_run` directly must also [check the chain ID](TX.md#reuse-from-blood).
-- The proofs cover 20 internal functions. They do not cover the interpreter, admission, fee settlement as a whole or the C exports.
+- The proofs cover 21 internal functions. They do not cover the interpreter, admission, fee settlement as a whole or the C exports.
 
 ## Build and test
 
@@ -66,9 +66,10 @@ python3 blood/verify/verify_w2.py blood/out/proved/guillotine.ll --pins blood/ou
 python3 blood/verify/verify_w2b_ir.py blood/out/proved/guillotine.ll --pins blood/out/proved/ir_pins.json --report blood/out/proved/context.json
 python3 blood/verify/verify_w3.py blood/out/proved/guillotine.ll --pins blood/out/proved/ir_pins.json --report blood/out/proved/calls.json
 python3 blood/verify/verify_w4.py blood/out/proved/guillotine.ll --pins blood/out/proved/ir_pins.json --report blood/out/proved/tx.json
+python3 blood/verify/verify_settlement.py blood/out/proved/guillotine.ll --pins blood/out/proved/ir_pins.json --captured blood/out/proved/guillotine.ll.build-*/captured --report blood/out/proved/settlement.json
 ```
 
-`prove.py` builds the library and writes a manifest of source, tool, IR and library hashes. The other four commands check the IR from that build. Together they check 20 functions:
+`prove.py` builds the library and writes a manifest of source, tool, IR and library hashes. The other five commands check the IR from that build. Together they check 21 functions.
 
 | Command | Functions | Subject |
 | --- | ---: | --- |
@@ -77,6 +78,7 @@ python3 blood/verify/verify_w4.py blood/out/proved/guillotine.ll --pins blood/ou
 | [`verify_w2b_ir.py`](verify/W2B.md) | 3 | Log data gas, block distance and address masking |
 | [`verify_w3.py`](verify/W3.md) | 2 | Code deposit price and the EIP-150 gas cap |
 | [`verify_w4.py`](verify/W4.md) | 2 | EIP-3529 refund cap and EIP-7623 calldata floor |
+| [`verify_settlement.py`](verify/SETTLEMENT.md) | 1 | Gas used, gas left and refund applied |
 
 A function is proved for a build only if its command exits 0 on that build. Each linked page gives the covered input range and what is not proved. The [trust boundary](verify/README.md#trust-boundary) applies to all of them.
 

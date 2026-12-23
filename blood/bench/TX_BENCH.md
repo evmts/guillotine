@@ -2,7 +2,7 @@
 
 `tx_bench.py` times the same transaction through `blood_evm_exec_tx` and `guillotine_execute_tx`. Both admit, run and settle a whole transaction, so this comparison is closer than [`bench.py`](README.md), which times a Blood frame against a Zig transaction.
 
-No results are recorded here yet. Do not quote a transaction speed until a report exists.
+See [timings and limitations](../RESULTS.md#whole-transactions) for the baseline and library hashes.
 
 ## Run
 

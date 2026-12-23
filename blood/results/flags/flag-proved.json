@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "mode": "differential",
+  "checked_against": "Zig C ABI and Python integers",
+  "seed": 20261222,
+  "start": 0,
+  "replay": null,
+  "cases_run": 19950,
+  "cases_failed": 0,
+  "contract_failures": [],
+  "blood_lib": {
+    "path": "p5/libguillotine_blood.dylib",
+    "bytes": 300550,
+    "sha256": "0b1349e7d6a8b7d0e75034092e8e5972f2551711a702f787abc4510370d8603e"
+  },
+  "zig_lib": {
+    "path": "zig20b4c244.dylib",
+    "bytes": 54704456,
+    "sha256": "5d491b641ba23e1b13a19f9e91ffa2e1a08c4d282b0420057fde1c80fbd1c67d"
+  },
+  "python": "3.13.5",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+}

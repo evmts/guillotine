@@ -7,7 +7,9 @@ check the verifier and prove nothing about the library. A missing z3 fails them.
 import contextlib
 import hashlib
 import io
+import itertools
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -80,6 +82,52 @@ def settle(limit, left, counter, floor):
     return used, limit - used, refund
 
 
+INTEGER = {
+    "bvadd": "+", "bvsub": "-", "bvmul": "*", "bvudiv": "div",
+    "bvult": "<", "bvule": "<=", "bvugt": ">", "bvuge": ">=",
+}  # fmt: skip
+
+
+def integers(text):
+    """Rewrites unsigned bit-vector SMT as integer SMT. They agree wherever no operation wraps."""
+    text = text.replace("(_ zero_extend 4)", "same")
+    text = re.sub(r"\(_ BitVec \d+\)", "Int", text)
+    text = re.sub(r"\(_ bv(\d+) \d+\)", r"\1", text)
+    text = re.sub(r"\bbv[a-z]+\b", lambda match: INTEGER[match[0]], text)
+    if re.search(r"bv|BitVec|\(_ ", text):
+        raise ValueError(f"no integer form: {text}")
+    return text
+
+
+def operations(text, op):
+    """Returns every subterm of `text` that applies `op`."""
+    found = []
+    for match in re.finditer(rf"\({op} ", text):
+        depth = 0
+        for end in range(match.start(), len(text)):
+            depth += {"(": 1, ")": -1}.get(text[end], 0)
+            if depth == 0:
+                found.append(text[match.start() : end + 1])
+                break
+    return found
+
+
+def within(term, bits):
+    return f"(and (<= 0 {term}) (< {term} {2**bits}))"
+
+
+# Every u64 input and every u64 result, as integers.
+INTEGER_MODEL = "\n".join(
+    [
+        "(define-fun same ((x Int)) Int x)",
+        *(f"(declare-const {name} Int)(assert {within(name, 64)})" for name in (*s.INPUTS, *s.OUTPUTS)),
+        integers(s.DEFINITIONS),
+    ]
+)
+EXACT = {name: claim for name, claim in s.PROPERTIES.items() if name.endswith("is exact")}
+DIRECT = {name: claim for name, claim in s.PROPERTIES.items() if name not in EXACT}
+
+
 @contextlib.contextmanager
 def quietly():
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -91,49 +139,71 @@ class SettlementTest(unittest.TestCase):
         self.assertEqual(source.count(old), 1, old)
         return source.replace(old, new)
 
-    def failures(self, ir):
-        """Returns the checks that fail, with their counterexamples."""
-        _, checks = s.verify(s.Module(ir), SETTLE_NAME, SOLVER)
+    def failures(self, ir, prefix):
+        """Runs the checks whose names start with `prefix`. Returns those that fail, with counterexamples."""
+        problem = s.Problem(s.Module(ir), SETTLE_NAME)
+        terms = {name: term for name, term in problem.breaks.items() if name.startswith(prefix)}
+        self.assertTrue(terms, prefix)
+        checks = {name: problem.counterexample(SOLVER, term) for name, term in terms.items()}
         return {name: found for name, found in checks.items() if found is not None}
 
     def test_definitions_match_integers(self):
         edges = (0, 1, 4, 5, 6, 21000, 2**63, TOP - 1, TOP)
-        wrong = []
-        for limit in edges:
-            for left in edges:
-                for counter in (0, 1, 4200, TOP):
-                    for floor in (0, 21000, TOP):
-                        values = dict(zip(s.INPUTS, (limit, left, counter, floor)))
-                        used, rest, refund = settle(*values.values())
-                        fixed = " ".join(f"(= {name} {s.v.const(value, 64)})" for name, value in values.items())
-                        same = (
-                            f"(= want_used {s.v.const(used, 64)}) (= want_left {s.v.const(rest, 64)}) "
-                            f"(= want_refund {s.v.const(refund, 64)})"
-                        )
-                        wrong.append(f"(and {fixed} (not (and {same})))")
-        inputs = "".join(f"(declare-const {name} (_ BitVec 64))" for name in s.INPUTS)
-        script = f"{inputs}{s.DEFINITIONS}(assert {s.v.any_of(wrong)})(check-sat)"
-        self.assertEqual(SOLVER.run(script), "unsat")
+        points = itertools.product(edges, edges, (0, 1, 4200, TOP), (0, 21000, TOP))
+        defined = "|".join(re.findall(r"define-fun (\w+) ", s.DEFINITIONS))
+        names = re.compile(rf"\b({defined})\b")
+        lines, wrong = [], []
+        # Each point gets its own copy of the definitions with constant inputs, so Z3 only has to evaluate them.
+        for index, point in enumerate(points):
+            text = names.sub(rf"\1_{index}", s.DEFINITIONS)
+            for name, value in zip(s.INPUTS, point):
+                text = text.replace(name, s.v.const(value, 64))
+            lines.append(text)
+            for name, value in zip(("want_used", "want_left", "want_refund"), settle(*point)):
+                wrong.append(f"(not (= {name}_{index} {s.v.const(value, 64)}))")
+        self.assertEqual(len(wrong), 3 * 972)
+        definitions = "\n".join(lines)
+        for form in (str, integers):
+            with self.subTest(form=form.__name__):
+                script = form(f"{definitions}(assert {s.v.any_of(wrong)})(check-sat)")
+                self.assertEqual(SOLVER.run(script), "unsat")
+                # One wrong expectation must be noticed.
+                off = form(f"{definitions}(assert (not (= want_used_0 {s.v.const(1, 64)})))(check-sat)")
+                self.assertEqual(SOLVER.run(off), "sat")
 
     def test_properties_without_division_allow_one_result(self):
-        names = (*s.INPUTS, *s.OUTPUTS)
-        constants = "".join(f"(declare-const {name} (_ BitVec 64))" for name in names)
-        exact = [claim for name, claim in s.PROPERTIES.items() if name.endswith("is exact")]
-        others = [claim for name, claim in s.PROPERTIES.items() if not name.endswith("is exact")]
-        self.assertEqual((len(exact), len(others)), (3, 8))
-        self.assertFalse([claim for claim in others if "want_" in claim or "cap" in claim or "udiv" in claim])
-        given = " ".join(others)
-        script = f"{constants}{s.DEFINITIONS}(assert (and {given}))"
+        # Integers make this linear. As bit vectors, Z3 must relate a 64-bit divider to a multiplier and times out.
+        self.assertEqual((len(EXACT), len(DIRECT)), (3, 8))
+        self.assertNotRegex(" ".join(DIRECT.values()), "want_|cap|udiv")
+        given = [integers(claim) for claim in DIRECT.values()]
+        script = f"{INTEGER_MODEL}(assert (and {' '.join(given)}))"
         self.assertEqual(SOLVER.run(f"{script}(check-sat)"), "sat")
-        self.assertEqual(SOLVER.run(f"{script}(assert (not (and {' '.join(exact)})))(check-sat)"), "unsat")
+        for name, claim in EXACT.items():
+            with self.subTest(name=name):
+                self.assertEqual(SOLVER.run(f"{script}(assert (not {integers(claim)}))(check-sat)"), "unsat")
+        # Without any one of the eight, a wrong result gets through.
+        exact = " ".join(integers(claim) for claim in EXACT.values())
+        for index, name in enumerate(DIRECT):
+            rest = " ".join(given[:index] + given[index + 1 :])
+            with self.subTest(without=name):
+                script = f"{INTEGER_MODEL}(assert (and {rest}))(assert (not (and {exact})))(check-sat)"
+                self.assertEqual(SOLVER.run(script), "sat")
 
-    def test_proves_correct_code_and_refutes_every_mutant(self):
-        with quietly():
-            entry = s.check(IR, SOLVER)
-        self.assertEqual(entry["mutants"], {"refuted": MUTANTS, "survived": []})
-        self.assertEqual((entry["proved"], entry["passed"]), (True, True))
-        self.assertEqual(entry["visited"], sorted([CAP_NAME, SETTLE_NAME]))
-        self.assertLessEqual({*s.PROPERTIES, "always returns", "never returns poison"}, entry["checks"].keys())
+    def test_no_specification_arithmetic_wraps(self):
+        # The proof over integers holds for the bit vectors only if this does.
+        definitions = re.findall(r"define-fun (\w+) ", s.DEFINITIONS)
+        self.assertEqual(len(definitions), 7)
+        text = " ".join(s.PROPERTIES.values())
+        self.assertFalse(operations(text, "bvsub"))
+        sums = {integers(term) for op in ("bvadd", "bvmul") for term in operations(text, op)}
+        self.assertEqual(len(sums), 4)
+
+        def answer(bits):
+            ranges = [within(name, 64) for name in definitions] + [within(term, bits) for term in sums]
+            return SOLVER.run(f"{INTEGER_MODEL}(assert (not (and {' '.join(ranges)})))(check-sat)")
+
+        self.assertEqual(answer(68), "unsat")
+        self.assertEqual(answer(64), "sat")
 
     def test_wrong_code_fails_the_matching_check(self):
         for old, new, expected in (
@@ -149,11 +219,11 @@ class SettlementTest(unittest.TestCase):
             ("  ret { i64, i64, i64 } %retb_45", "  unreachable", "always returns"),
         ):
             with self.subTest(new=new):
-                self.assertIn(expected, self.failures(self.edit(old, new)))
+                self.assertIn(expected, self.failures(self.edit(old, new), expected))
 
     def test_a_reachable_trap_is_refuted(self):
         wrong = self.edit("(i64 %slot_10.0, i64 %slot_11.0)", "(i64 %slot_11.0, i64 %slot_10.0)")
-        self.assertRegex(" ".join(self.failures(wrong)), "unmodelled code: call void @__blood_trap")
+        self.assertRegex(" ".join(self.failures(wrong, "never ")), "unmodelled code: call void @__blood_trap")
 
     def test_one_wrong_input_is_found(self):
         wrong = self.edit(
@@ -161,7 +231,7 @@ class SettlementTest(unittest.TestCase):
             "  %odd = icmp eq i64 %arg_0, 777\n  %off = zext i1 %odd to i64\n  %bad = add i64 %slot_13.0, %off\n"
             "  %0 = insertvalue { i64, i64, i64 } poison, i64 %bad, 0",
         )
-        self.assertEqual(self.failures(wrong)["gas_used is exact"]["in_limit"], 777)
+        self.assertEqual(self.failures(wrong, "gas_used is exact")["gas_used is exact"]["in_limit"], 777)
 
     def test_other_uses_of_three_fields_are_not_trusted(self):
         for line in (
@@ -171,7 +241,7 @@ class SettlementTest(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 wrong = self.edit("  ret { i64, i64, i64 }", f"  {line}\n  ret {{ i64, i64, i64 }}")
-                self.assertRegex(" ".join(self.failures(wrong)), "unmodelled")
+                self.assertRegex(" ".join(self.failures(wrong, "never ")), "unmodelled")
 
     def test_malformed_code_is_rejected(self):
         for old, new in (
@@ -187,11 +257,13 @@ class SettlementTest(unittest.TestCase):
             ("hidden fastcc { i64, i64, i64 }", "hidden { i64, i64, i64 }"),
         ):
             with self.subTest(new=new), self.assertRaises(s.v.Reject):
-                self.failures(self.edit(old, new))
+                s.Problem(s.Module(self.edit(old, new)), SETTLE_NAME)
 
     def test_a_false_claim_that_holds_is_rejected(self):
-        with mock.patch.object(s, "FALSE_CLAIMS", ("(= used want_used)",)), self.assertRaises(s.v.Reject):
-            self.failures(IR)
+        problem = s.Problem(s.Module(IR), SETTLE_NAME)
+        with mock.patch.object(s, "FALSE_CLAIMS", ("(= used want_used)",)):
+            with self.assertRaisesRegex(s.v.Reject, "accepts a false claim"):
+                s.refute_false_claims(problem, SOLVER)
 
     def test_mutations(self):
         for line, changed in (
@@ -211,10 +283,16 @@ class SettlementTest(unittest.TestCase):
                 self.assertEqual(s.mutants(line), changed)
 
     def test_mutants_must_exist_and_be_refuted(self):
-        for outcome in ((1, ["survivor"]), (0, [])):
-            with self.subTest(outcome=outcome), mock.patch.object(s, "mutate", return_value=outcome), quietly():
+        proved = (s.Problem(s.Module(IR), SETTLE_NAME), {"some check": None})
+        for outcome, passed in (((1, ["survivor"]), False), ((0, []), False), ((1, []), True)):
+            with (
+                self.subTest(outcome=outcome),
+                mock.patch.object(s, "verify", return_value=proved),
+                mock.patch.object(s, "mutate", return_value=outcome),
+                quietly(),
+            ):
                 entry = s.check(IR, SOLVER)
-                self.assertEqual((entry["proved"], entry["passed"]), (True, False))
+                self.assertEqual((entry["proved"], entry["passed"]), (True, passed))
 
     # The captured modules. `linked` went into the IR; `caller` holds copies that clang may inline.
     @staticmethod
@@ -284,14 +362,23 @@ class SettlementTest(unittest.TestCase):
                 code = s.main(command)
             return code, json.loads(report.read_text())
 
-    def test_command_line_passes_on_a_complete_proof(self):
+    def test_command_line_proves_correct_code_and_refutes_every_mutant(self):
         code, report = self.run_main(IR)
         self.assertEqual((code, report["passed"], report["copies"]["passed"]), (0, True, True), report)
+        entry = report["functions"][s.TARGET]
+        self.assertEqual(entry["mutants"], {"refuted": MUTANTS, "survived": []})
+        self.assertEqual((entry["proved"], entry["passed"]), (True, True))
+        self.assertEqual(entry["visited"], sorted([CAP_NAME, SETTLE_NAME]))
+        self.assertLessEqual({*s.PROPERTIES, "always returns", "never returns poison"}, entry["checks"].keys())
+        self.assertEqual(set(entry["checks"].values()), {"proved"})
         self.assertEqual(report["ir_sha256"], hashlib.sha256(IR.encode()).hexdigest())
         self.assertEqual(report["verifiers"].keys(), set(s.VERIFIERS))
 
     def test_command_line_fails_without_the_captured_modules(self):
-        code, report = self.run_main(IR, captured=False)
+        entry = {"passed": True, "visited": [CAP_NAME, SETTLE_NAME]}
+        with mock.patch.object(s, "check", return_value=entry):
+            self.assertEqual(self.run_main(IR)[0], 0)
+            code, report = self.run_main(IR, captured=False)
         self.assertEqual((code, report["passed"], report["copies"]["passed"]), (1, False, False))
         self.assertTrue(report["functions"][s.TARGET]["passed"])
         self.assertIn("--captured", report["error"])

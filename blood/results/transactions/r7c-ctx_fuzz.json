@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "mode": "context",
+  "seed": 20261222,
+  "start": 0,
+  "replay": null,
+  "cases_run": 10569,
+  "cases_failed": 0,
+  "contract_failures": [],
+  "blood_lib": {
+    "path": "p7/libguillotine_blood.dylib",
+    "bytes": 333670,
+    "sha256": "032a352099a5d8cae6c8f18a0643fe7ec02e8e4212e282afc73fd96ef0a4bd7e"
+  },
+  "zig_lib": {
+    "path": "zig20b4c244.dylib",
+    "bytes": 54704456,
+    "sha256": "5d491b641ba23e1b13a19f9e91ffa2e1a08c4d282b0420057fde1c80fbd1c67d"
+  },
+  "python": "3.13.5",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+}

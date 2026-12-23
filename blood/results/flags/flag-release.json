@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "mode": "differential",
+  "checked_against": "Zig C ABI and Python integers",
+  "seed": 20261222,
+  "start": 0,
+  "replay": null,
+  "cases_run": 19950,
+  "cases_failed": 0,
+  "contract_failures": [],
+  "blood_lib": {
+    "path": "p0-release.dylib",
+    "bytes": 300541,
+    "sha256": "d02aca89dac435f456edd7d899eeb6237164235e5006633fcefd4e4244ee32b8"
+  },
+  "zig_lib": {
+    "path": "zig20b4c244.dylib",
+    "bytes": 54704456,
+    "sha256": "5d491b641ba23e1b13a19f9e91ffa2e1a08c4d282b0420057fde1c80fbd1c67d"
+  },
+  "python": "3.13.5",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+}

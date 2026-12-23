@@ -188,10 +188,14 @@ def verify(module: Module, symbol: str, solver: v.Solver) -> tuple[Problem, dict
     problem = Problem(module, symbol)
     checks = {name: problem.counterexample(solver, term) for name, term in problem.breaks.items()}
     if not any(checks.values()):
-        for claim in FALSE_CLAIMS:
-            if solver.run(problem.query(problem.broken(claim))) != "sat":
-                raise v.Reject(f"the encoding also accepts a false claim: {claim}")
+        refute_false_claims(problem, solver)
     return problem, checks
+
+
+def refute_false_claims(problem: Problem, solver: v.Solver) -> None:
+    for claim in FALSE_CLAIMS:
+        if solver.run(problem.query(problem.broken(claim))) != "sat":
+            raise v.Reject(f"the encoding also accepts a false claim: {claim}")
 
 
 def mutants(line: str) -> str | None:

@@ -1,0 +1,49 @@
+{
+  "passed": true,
+  "functions": {
+    "tx_settle_gas": {
+      "passed": true,
+      "proved": true,
+      "symbol": "blood$guillotine_guillotine.tx_settle_gas$fcde28e1f42c1572b1bc1f218ff56ee8",
+      "visited": [
+        "blood$guillotine_guillotine.tx_refund_cap$e4e969541c6bf227a04155aea5cf84ab",
+        "blood$guillotine_guillotine.tx_settle_gas$fcde28e1f42c1572b1bc1f218ff56ee8"
+      ],
+      "checks": {
+        "never passes poison to @blood$guillotine_guillotine.tx_settle_gas$fcde28e1f42c1572b1bc1f218ff56ee8": "proved",
+        "never passes poison to @blood$guillotine_guillotine.tx_refund_cap$e4e969541c6bf227a04155aea5cf84ab": "proved",
+        "never udiv has a zero or poison divisor": "proved",
+        "never returns poison": "proved",
+        "never branches on poison": "proved",
+        "never @blood$guillotine_guillotine.tx_settle_gas$fcde28e1f42c1572b1bc1f218ff56ee8 reaches unmodelled code: call void @__blood_trap_integer_overflow(ptr nonnull @.lsite_6e8a4350eebf000bd665c26b6fd9e9d0) #17": "proved",
+        "always returns": "proved",
+        "gas_used is exact": "proved",
+        "gas_left is exact": "proved",
+        "refund_applied is exact": "proved",
+        "gas_used + gas_left is the gas limit": "proved",
+        "the refund is at most the counter": "proved",
+        "the refund is at most a fifth of the gas spent": "proved",
+        "the refund is the largest allowed": "proved",
+        "gas_used is at least a floor within the limit": "proved",
+        "gas_used is the limit if the floor is above it": "proved",
+        "gas_used above the floor is the gas spent less the refund": "proved",
+        "gas_used is at least the gas spent less the refund": "proved"
+      },
+      "mutants": {
+        "refuted": 16,
+        "survived": []
+      }
+    }
+  },
+  "copies": {
+    "passed": true,
+    "files": 39,
+    "copies": 0
+  },
+  "ir_sha256": "e6861cc41c1f959acc3be43cfd33715a5f0395c58020605c2c5ef5d75dc68838",
+  "verifiers": {
+    "verify_ir.py": "8ff67461db727cd34affe5e3f8bb7526ca3920d97622f649ad331c0334633192",
+    "verify_settlement.py": "ec2a57290d72a7a9e19e129eb37a864e63c927724a23c05a1d1c965bc3b44579"
+  },
+  "solver": "Z3 version 4.15.3 - 64 bit"
+}
