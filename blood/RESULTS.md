@@ -154,3 +154,35 @@ The [transaction samples](results/shared-code/speedbench.json) compare the candi
 The [standalone opcode loops](results/shared-code/paired9.json) showed median paired ratios of 0.973–1.007. These use the raw ABI, which does not exercise the transaction driver. The separate measurement used the five programs and sizes in `scaling.py`, four warmup batches and 60 paired rounds of three calls to each Blood release via `bench.blood_batch`. Order alternated by round and size order every two rounds. Both versions had to match Zig's gas and expected output before timing. For each pair the ratio is (5N time − N time) for p9 divided by that difference for p7. Intervals use `bench.median_interval`.
 
 The storage and Keccak transaction loops exceeded the proposed 3% regression limit despite the large improvement in repeated calls.
+
+## Transaction driver
+
+Revision `4441ea2f3851291460dcb477098139b14be77a69` borrows the running code and jump map for a sequence of ordinary opcodes. A call, creation or missing map ends the borrow. The first jump can then build its map and resume at the same program counter. The [driver model](verify/DRIVER.md) compares this loop with `c7168115` one transition at a time.
+
+- The [release manifest](results/driver/ir_pins.json) covers all 56 build inputs from the package. All 21 compiled helper proofs passed again. Both the [cache](results/driver/cache10.json) and [driver](results/driver/driver10.json) models passed, with 10 and 8 negative controls respectively. Neither model proves the compiled interpreter.
+- `make -C blood check test lib` and the separate release AddressSanitizer run passed all 421 tests per mode. The four new cases include a gas-bounded jump loop and a randomized comparison against the context interpreter. Lint still advises against large copies.
+- All [six campaigns](results/driver/) passed again on this library with the same seeds and 281,544 checks. The [official replay](results/driver/eest10.json) matched the directory counts, rejection breakdown, refusal reasons and failure list of `3380f77d`. The same limitations and 5,003 unsupported Osaka cases remain.
+- Python discovery passed 166 tests in `blood/verify`, 167 in `blood/fuzz`, 67 in `blood/bench` and 38 in `blood/conformance`.
+
+### Final paired run
+
+[Transaction samples](results/driver/driverbench.json) from the same machine and method, with the original Blood library and Zig timed again in the same rounds as the revised driver. The table uses medians in microseconds. The last column gives paired time ratios with 95% intervals.
+
+| Transaction | Zig µs | Original Blood µs | Revised Blood µs | Revised / original time |
+|---|---:|---:|---:|---:|
+| Plain transfer | 4.5 | 35.5 | 36.0 | 1.024 (1.014–1.032) |
+| Synthetic token transfer | 8.8 | 48.5 | 49.5 | 1.015 (1.001–1.026) |
+| 5,000 storage iterations | 772.7 | 6,589.9 | 6,604.1 | 1.008 (1.000–1.011) |
+| 1,000 calls to 1 byte | 195.8 | 4,859.6 | 4,583.8 | 0.955 (0.929–0.976) |
+| 1,000 calls to 24 KiB | 209.0 | 167,265.6 | 4,888.8 | 0.029 (0.028–0.030) |
+| 100 creations | 204.2 | 1,088.6 | 1,100.1 | 1.008 (1.003–1.014) |
+| 100 creations with 10,000 slots | 261.0 | 8,504.1 | 8,748.2 | 1.015 (1.008–1.033) |
+| 2,500 Keccak iterations | 1,268.3 | 5,218.8 | 5,182.4 | 0.991 (0.987–0.996) |
+
+The marginal ratio for large versus tiny callees was 1.00 in revised Blood, 34.62 in original Blood and 1.03 in Zig. We did not count allocations. The single 117,158-call probe took 0.532 s in revised Blood, 19.615 s in original Blood and 0.0218 s in Zig. That is a 36.9× improvement over original Blood on this one input. On the repeated 1,000-call workload the revised interpreter still took 23.1× Zig's time. All eight workloads were faster on Zig.
+
+The [five standalone loops](results/driver/paired10.json) used the first paired run's method, substituting p10 for p9. Median ratios ranged from 0.977 to 1.006. The largest median slowdown among all transaction sizes was 2.7% for 20 creations with 10,000 slots. Some intervals extend past 3%. The speedup comes from changing how frames share code. This experiment cannot isolate the language or predict block throughput.
+
+### Repository checks
+
+The final driver and verifier sources passed `zig build check`, `zig build --summary all` (29/29 steps), `zig build test-opcodes --summary all` (885/885 tests) and `zig build check-memory-audit` on the M4 Pro Mac mini. The audit found 1,072 covered Zig scopes and 30 Rust exports. It does not inspect Blood. [MEMORY.md](../MEMORY.md) describes the lifetime of code, jump maps and frame data.

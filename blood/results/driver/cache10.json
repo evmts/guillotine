@@ -1,0 +1,491 @@
+{
+  "passed": true,
+  "scope": "handwritten model of the Blood sources, not a proof of the compiled code; see CACHE.md",
+  "z3": "4.15.3",
+  "proofs": {
+    "initial": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved"
+    },
+    "preload": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved",
+      "new code is found and has no map": "proved",
+      "other addresses keep their code": "proved"
+    },
+    "set_code": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved",
+      "new code is found and has no map": "proved",
+      "other addresses keep their code": "proved"
+    },
+    "map": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved",
+      "the jump map is exact": "proved",
+      "other maps are unchanged": "proved"
+    },
+    "enter": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved"
+    },
+    "revert": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved",
+      "the snapshot fits": "proved",
+      "the snapshot's lookups are back": "proved",
+      "the snapshot's code is back": "proved"
+    },
+    "commit": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved"
+    },
+    "clear_undo": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved"
+    },
+    "destroy": {
+      "paired lengths": "proved",
+      "position 0 is empty": "proved",
+      "maps match code": "proved",
+      "lookups are in bounds": "proved",
+      "undo log head": "proved",
+      "undo log": "proved",
+      "frame code is older than its snapshot": "proved",
+      "snapshots are nested": "proved",
+      "snapshot code is intact": "proved",
+      "snapshot lookups are in bounds": "proved",
+      "stored code is immutable": "proved",
+      "surviving frames keep their code": "proved",
+      "frames read the code they entered with": "proved",
+      "a destroyed account has no code": "proved"
+    }
+  },
+  "lemmas": {
+    "undo loop starts": "proved",
+    "undo loop reads a logged entry": "proved",
+    "undo loop takes one step back": "proved",
+    "reused position holds the new code": "proved",
+    "reused position has no old map": "proved",
+    "reused position gets the new map": "proved"
+  },
+  "reachable": {
+    "answer": "sat",
+    "example": {
+      "trace": [
+        {
+          "step": "preload",
+          "key": "0",
+          "code": "Code!val!1",
+          "code_size": "1"
+        },
+        {
+          "step": "enter",
+          "key": "0",
+          "stored": "False"
+        },
+        {
+          "step": "enter",
+          "key": "0",
+          "stored": "False"
+        },
+        {
+          "step": "set_code",
+          "key": "0",
+          "code": "Code!val!4",
+          "code_size": "1"
+        },
+        {
+          "step": "map",
+          "at": "0"
+        },
+        {
+          "step": "revert",
+          "to": "1"
+        },
+        {
+          "step": "set_code",
+          "key": "0",
+          "code": "Code!val!7",
+          "code_size": "1"
+        },
+        {
+          "step": "map",
+          "at": "0"
+        },
+        {
+          "step": "commit"
+        },
+        {
+          "step": "clear_undo"
+        },
+        {
+          "step": "destroy",
+          "key": "0"
+        }
+      ],
+      "at": {}
+    }
+  },
+  "mutants": {
+    "revert keeps the old maps": {
+      "breaks": "the jump map is exact",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "False"
+          },
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!5",
+            "code_size": "1"
+          },
+          {
+            "step": "map",
+            "at": "1"
+          },
+          {
+            "step": "revert",
+            "to": "0"
+          },
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!6",
+            "code_size": "1"
+          },
+          {
+            "step": "map",
+            "at": "1"
+          }
+        ],
+        "at": {}
+      }
+    },
+    "new code gets no map slot": {
+      "breaks": "paired lengths",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!1",
+            "code_size": "1"
+          }
+        ],
+        "at": {}
+      }
+    },
+    "the map is never built": {
+      "breaks": "the jump map is exact",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!1",
+            "code_size": "1"
+          },
+          {
+            "step": "map",
+            "at": "1"
+          }
+        ],
+        "at": {}
+      }
+    },
+    "the map goes to the next position": {
+      "breaks": "maps match code",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!0",
+            "code_size": "1"
+          },
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!1",
+            "code_size": "1"
+          },
+          {
+            "step": "map",
+            "at": "1"
+          }
+        ],
+        "at": {
+          "any_i0": "2"
+        }
+      }
+    },
+    "code is replaced in place": {
+      "breaks": "surviving frames keep their code",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "preload",
+            "key": "1",
+            "code": "Code!val!0",
+            "code_size": "1"
+          },
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "False"
+          },
+          {
+            "step": "set_code",
+            "key": "2",
+            "code": "Code!val!2",
+            "code_size": "1"
+          }
+        ],
+        "at": {
+          "any_f0": "0"
+        }
+      }
+    },
+    "revert leaves the index": {
+      "breaks": "lookups are in bounds",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "False"
+          },
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!2",
+            "code_size": "1"
+          },
+          {
+            "step": "revert",
+            "to": "0"
+          }
+        ],
+        "at": {
+          "any_k0": "0"
+        }
+      }
+    },
+    "revert undoes the oldest change first": {
+      "breaks": "lookups are in bounds",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "False"
+          },
+          {
+            "step": "set_code",
+            "key": "53546",
+            "code": "Code!val!2",
+            "code_size": "1"
+          },
+          {
+            "step": "set_code",
+            "key": "53546",
+            "code": "Code!val!3",
+            "code_size": "1"
+          },
+          {
+            "step": "revert",
+            "to": "0"
+          }
+        ],
+        "at": {
+          "any_k0": "53546"
+        }
+      }
+    },
+    "revert stops one change early": {
+      "breaks": "lookups are in bounds",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "False"
+          },
+          {
+            "step": "set_code",
+            "key": "0",
+            "code": "Code!val!2",
+            "code_size": "1"
+          },
+          {
+            "step": "revert",
+            "to": "0"
+          }
+        ],
+        "at": {
+          "any_k0": "0"
+        }
+      }
+    },
+    "revert drops one code too many": {
+      "breaks": "surviving frames keep their code",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "preload",
+            "key": "0",
+            "code": "Code!val!1",
+            "code_size": "1"
+          },
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "True"
+          },
+          {
+            "step": "enter",
+            "key": "1",
+            "stored": "False"
+          },
+          {
+            "step": "revert",
+            "to": "1"
+          }
+        ],
+        "at": {
+          "any_f0": "0"
+        }
+      }
+    },
+    "the snapshot misses the frame's code": {
+      "breaks": "frame code is older than its snapshot",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "trace": [
+          {
+            "step": "preload",
+            "key": "0",
+            "code": "Code!val!1",
+            "code_size": "1"
+          },
+          {
+            "step": "enter",
+            "key": "0",
+            "stored": "True"
+          }
+        ],
+        "at": {
+          "any_f0": "0"
+        }
+      }
+    }
+  }
+}

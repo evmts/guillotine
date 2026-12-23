@@ -1,0 +1,956 @@
+{
+  "passed": true,
+  "scope": "handwritten model of the control flow, not a proof of the compiled code; see DRIVER.md",
+  "z3": "4.15.3",
+  "guards": {
+    "no opcode is in two classes": "proved",
+    "dispatch order does not matter": "proved"
+  },
+  "simulation": {
+    "entry is related": "proved",
+    "the relation is kept": "proved",
+    "the old driver moves only while running": "proved",
+    "a stutter changes at most the map": "proved",
+    "a jump runs with a complete map": "proved",
+    "a missing map interrupts once": "proved",
+    "actions agree with equal state": "proved",
+    "create and call handlers get their opcodes": "proved",
+    "gas, then rank, decreases": "proved"
+  },
+  "example": {
+    "answer": "sat",
+    "run": {
+      "old": [
+        {
+          "op": "0x56",
+          "pc": 2,
+          "gas": 43732,
+          "status": 255,
+          "action": "none"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "none"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "call"
+        }
+      ],
+      "new": [
+        {
+          "op": "0x56",
+          "pc": 2,
+          "gas": 43732,
+          "status": 255,
+          "action": "none",
+          "at": "enter"
+        },
+        {
+          "op": "0x56",
+          "pc": 2,
+          "gas": 43732,
+          "status": 255,
+          "action": "none",
+          "at": "loop"
+        },
+        {
+          "op": "0x56",
+          "pc": 2,
+          "gas": 43732,
+          "status": 255,
+          "action": "none",
+          "at": "return"
+        },
+        {
+          "op": "0x56",
+          "pc": 2,
+          "gas": 43732,
+          "status": 255,
+          "action": "none",
+          "at": "loop"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "none",
+          "at": "loop"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "none",
+          "at": "return"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "none",
+          "at": "done"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "call",
+          "at": "acted"
+        },
+        {
+          "op": "0xf1",
+          "pc": 1,
+          "gas": 29273,
+          "status": 255,
+          "action": "call",
+          "at": "acted"
+        }
+      ]
+    }
+  },
+  "mutants": {
+    "an unmapped jump runs": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x57",
+            "pc": 58481,
+            "gas": 64265,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x5c",
+            "pc": 58482,
+            "gas": 64264,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x69",
+            "pc": 58483,
+            "gas": 64263,
+            "status": 32,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x57",
+            "pc": 58481,
+            "gas": 64265,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x57",
+            "pc": 58481,
+            "gas": 64265,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x69",
+            "pc": 58483,
+            "gas": 64263,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x01",
+            "pc": 58484,
+            "gas": 51230,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 58485,
+            "gas": 20752,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xff",
+            "pc": 33984,
+            "gas": 2631,
+            "status": 28,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xff",
+            "pc": 33984,
+            "gas": 2631,
+            "status": 28,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0xff",
+            "pc": 33984,
+            "gas": 2631,
+            "status": 28,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0xff",
+            "pc": 33984,
+            "gas": 2631,
+            "status": 28,
+            "action": "halt",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "a call opcode runs as a plain step": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x3d",
+            "pc": 9244,
+            "gas": 13826,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x3d",
+            "pc": 9244,
+            "gas": 13826,
+            "status": 255,
+            "action": "call"
+          },
+          {
+            "op": "0x3d",
+            "pc": 9244,
+            "gas": 13826,
+            "status": 255,
+            "action": "call"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x3d",
+            "pc": 9244,
+            "gas": 13826,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x3d",
+            "pc": 9244,
+            "gas": 13826,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "halt",
+            "at": "acted"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "halt",
+            "at": "acted"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "halt",
+            "at": "acted"
+          },
+          {
+            "op": "0x57",
+            "pc": 9245,
+            "gas": 13825,
+            "status": 18,
+            "action": "halt",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "the map is never built": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0xff",
+            "pc": 46289,
+            "gas": 70293,
+            "status": 33,
+            "action": "halt"
+          },
+          {
+            "op": "0xff",
+            "pc": 46289,
+            "gas": 70293,
+            "status": 33,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          },
+          {
+            "op": "0x56",
+            "pc": 46290,
+            "gas": 70294,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "the second run keeps the old map": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x56",
+            "pc": 5927,
+            "gas": 54768,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0xb0",
+            "pc": 5929,
+            "gas": 54767,
+            "status": 30,
+            "action": "halt"
+          },
+          {
+            "op": "0xb0",
+            "pc": 5929,
+            "gas": 54767,
+            "status": 30,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x56",
+            "pc": 5927,
+            "gas": 54768,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x56",
+            "pc": 5927,
+            "gas": 54768,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x56",
+            "pc": 5927,
+            "gas": 54768,
+            "status": 255,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x56",
+            "pc": 5927,
+            "gas": 54768,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x3e",
+            "pc": 5928,
+            "gas": 24552,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x3e",
+            "pc": 5928,
+            "gas": 24552,
+            "status": 255,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x3e",
+            "pc": 5928,
+            "gas": 24552,
+            "status": 255,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0x3e",
+            "pc": 5928,
+            "gas": 24552,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          },
+          {
+            "op": "0x3e",
+            "pc": 5928,
+            "gas": 24552,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "the second run skips the jump": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0xbd",
+            "pc": 14988,
+            "gas": 4,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x56",
+            "pc": 14990,
+            "gas": 3,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x00",
+            "pc": 14993,
+            "gas": 2,
+            "status": 32,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0xbd",
+            "pc": 14988,
+            "gas": 4,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0xbd",
+            "pc": 14988,
+            "gas": 4,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x56",
+            "pc": 14990,
+            "gas": 3,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x56",
+            "pc": 14990,
+            "gas": 3,
+            "status": 255,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0xb4",
+            "pc": 14991,
+            "gas": 3,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x3e",
+            "pc": 14992,
+            "gas": 1,
+            "status": 33,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x3e",
+            "pc": 14992,
+            "gas": 1,
+            "status": 33,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x3e",
+            "pc": 14992,
+            "gas": 1,
+            "status": 33,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0x3e",
+            "pc": 14992,
+            "gas": 1,
+            "status": 33,
+            "action": "halt",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "a halt is reported as running": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x46",
+            "pc": 16958,
+            "gas": 3702,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x57",
+            "pc": 16959,
+            "gas": 3701,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0xf4",
+            "pc": 16960,
+            "gas": 3699,
+            "status": 27,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x46",
+            "pc": 16958,
+            "gas": 3702,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x46",
+            "pc": 16958,
+            "gas": 3702,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 16959,
+            "gas": 3701,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 16959,
+            "gas": 3701,
+            "status": 255,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0x57",
+            "pc": 16959,
+            "gas": 3701,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xf4",
+            "pc": 16960,
+            "gas": 3699,
+            "status": 27,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xf4",
+            "pc": 16960,
+            "gas": 3699,
+            "status": 27,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0xf4",
+            "pc": 16960,
+            "gas": 3699,
+            "status": 255,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0xf4",
+            "pc": 16960,
+            "gas": 3699,
+            "status": 255,
+            "action": "call",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "a plain step changes the code": {
+      "query": "differs",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0x31",
+            "pc": 48260,
+            "gas": 29575,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x57",
+            "pc": 48259,
+            "gas": 29574,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0x31",
+            "pc": 48258,
+            "gas": 2,
+            "status": 35,
+            "action": "halt"
+          }
+        ],
+        "new": [
+          {
+            "op": "0x31",
+            "pc": 48260,
+            "gas": 29575,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0x31",
+            "pc": 48260,
+            "gas": 29575,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0x57",
+            "pc": 48259,
+            "gas": 29574,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xf5",
+            "pc": 12267,
+            "gas": 29573,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xf0",
+            "pc": 12266,
+            "gas": 29572,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xff",
+            "pc": 48257,
+            "gas": 1,
+            "status": 24,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xff",
+            "pc": 48257,
+            "gas": 1,
+            "status": 24,
+            "action": "none",
+            "at": "return"
+          },
+          {
+            "op": "0xff",
+            "pc": 48257,
+            "gas": 1,
+            "status": 24,
+            "action": "none",
+            "at": "done"
+          },
+          {
+            "op": "0xff",
+            "pc": 48257,
+            "gas": 1,
+            "status": 24,
+            "action": "halt",
+            "at": "acted"
+          }
+        ]
+      }
+    },
+    "a plain step is free": {
+      "query": "loops",
+      "mutant": "sat",
+      "control": "unsat",
+      "counterexample": {
+        "old": [
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none"
+          }
+        ],
+        "new": [
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "enter"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          },
+          {
+            "op": "0xa1",
+            "pc": 0,
+            "gas": 10515,
+            "status": 255,
+            "action": "none",
+            "at": "loop"
+          }
+        ]
+      }
+    }
+  }
+}

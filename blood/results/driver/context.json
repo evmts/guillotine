@@ -1,0 +1,57 @@
+{
+  "passed": true,
+  "functions": {
+    "ctx_log_data_gas": {
+      "proved": true,
+      "passed": true,
+      "limit": 16777215,
+      "name": "blood$guillotine_guillotine.ctx_log_data_gas$bd67fb4b46460146b4f63e897f19a455",
+      "reasons": [],
+      "counterexample": null,
+      "visited": [
+        "blood$guillotine_guillotine.ctx_log_data_gas$bd67fb4b46460146b4f63e897f19a455"
+      ],
+      "method": "concrete",
+      "mutants": {
+        "killed": 2,
+        "survived": []
+      }
+    },
+    "ctx_block_distance": {
+      "proved": true,
+      "passed": true,
+      "limit": 18446744073709551615,
+      "name": "blood$guillotine_guillotine.ctx_block_distance$ff0b9d7fb0a565938a3a3bcff6888241",
+      "reasons": [],
+      "counterexample": null,
+      "visited": [
+        "blood$guillotine_guillotine.ctx_block_distance$ff0b9d7fb0a565938a3a3bcff6888241"
+      ],
+      "method": "concrete",
+      "mutants": {
+        "killed": 4,
+        "survived": []
+      }
+    },
+    "state_address": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.state_address$d124de55e90f4cca61221ea04142976a",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 3,
+        "rejected": 3,
+        "survived": []
+      }
+    }
+  },
+  "ir_sha256": "bbf3636ccb0a60b6f45f3fcfd371a2af65b28b2104253d6114398792fab69ecb",
+  "verifiers": {
+    "verify_ir.py": "8ff67461db727cd34affe5e3f8bb7526ca3920d97622f649ad331c0334633192",
+    "verify_words.py": "9516487d0dbcc775c4fcdb181f6ba16321ded95aaf8ee128ccef5d755e6bd06d",
+    "verify_w2.py": "8ebb5b332bb101b9fcd0eb841a044fe078809938a83e4431f87297a64b535ea0",
+    "verify_w2b_ir.py": "b8e6fc34669a4da42af659b2576690cd6dbae057dfd54b7cd336a94a98a8de19"
+  },
+  "solver": "Z3 version 4.15.3 - 64 bit"
+}

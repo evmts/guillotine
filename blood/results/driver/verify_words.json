@@ -1,0 +1,116 @@
+{
+  "passed": true,
+  "ir": "p10/words.ll",
+  "functions": {
+    "word_add": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_add$8de8397767d7bff99ef80f659e86eda7",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 18,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_sub": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_sub$e6cbf3980df08fb7a169e14d3becf99c",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 18,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_lt": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_lt$200a5802cbbce463e69d1905a7db6bb3",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 19,
+        "rejected": 0,
+        "survived": []
+      }
+    },
+    "word_and": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_and$a50786981ea70137cbd8f3c43402faa0",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 10,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_or": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_or$9f6457b8e309b49168b2f34bb9030bc5",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 10,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_xor": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_xor$4017005d0aae75b1fb7ca6bffed4eebf",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 10,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_not": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_not$5f677def57a3a8834147a04260af32e4",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 7,
+        "rejected": 3,
+        "survived": []
+      }
+    },
+    "word_is_zero": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_is_zero$0fe5a96abd5530706cf6f3445b5940f7",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 7,
+        "rejected": 0,
+        "survived": []
+      }
+    },
+    "word_is_negative": {
+      "proved": true,
+      "passed": true,
+      "symbol": "blood$guillotine_guillotine.word_is_negative$523c8a19cda25b743e7eaf9007d61a4a",
+      "reasons": [],
+      "counterexample": null,
+      "mutants": {
+        "refuted": 2,
+        "rejected": 0,
+        "survived": []
+      }
+    }
+  },
+  "ir_sha256": "895c573f039e6fdcc09535f9da58dc3005439f1b3c76c0385dcf494c7dbec22e",
+  "solver": "Z3 version 4.15.3 - 64 bit"
+}

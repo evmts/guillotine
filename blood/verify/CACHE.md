@@ -17,20 +17,20 @@ The report goes to stdout as JSON. The exit code is 0 and `passed` is true only 
 
 ## Model and production code
 
-Line numbers are for Blood source `c7168115`. If they have moved, use the function names.
+Line numbers are for Blood source `4441ea2f`. If they have moved, use the function names.
 
 | Step | Production code |
 | --- | --- |
 | `initial` | [`ctx_codes`](../src/ctx_types.blood#L54-L60), [`call_journal_new`](../src/call_journal.blood#L41-L52) |
 | `preload` | [`ctx_add_code`](../src/ctx_types.blood#L94-L100) when it returns true |
 | `set_code` | [`call_set_code`](../src/call_journal.blood#L128-L134), which appends with [`ctx_store_code`](../src/ctx_types.blood#L64-L70) |
-| `map` | [`ctx_map_code`](../src/ctx_types.blood#L79-L86), called by [`call_step_plain`](../src/call_vm.blood#L190-L201) |
+| `map` | [`ctx_map_code`](../src/ctx_types.blood#L79-L86), called by [`call_run_plain`](../src/call_vm.blood#L230-L249) |
 | `enter` | [`call_snapshot`](../src/call_journal.blood#L55-L64), [`ctx_code_at`](../src/ctx_types.blood#L103-L105) and [`call_frame_stored`](../src/call_frame.blood#L90-L102), as in [`call_op_message`](../src/call_vm.blood#L108-L141). Use position 0 for a [creation](../src/call_create.blood#L158-L186) |
 | `revert` | [`call_revert_codes`](../src/call_journal.blood#L109-L124), after the checks of [`call_revert`](../src/call_journal.blood#L83-L88) pass |
-| `commit` | A frame leaves [`call_run_frames`](../src/call_vm.blood#L267-L318) without a revert |
+| `commit` | A frame leaves [`call_run_frames`](../src/call_vm.blood#L314-L363) without a revert |
 | `clear_undo`, `destroy` | [`call_finalize_tx`](../src/call_journal.blood#L198-L215) |
 
-- `revert` can target any active frame. It ends that frame and all above it, which covers a failed frame, a [refused deposit](../src/call_create.blood#L220-L224) and [`call_abort`](../src/call_vm.blood#L212-L218).
+- `revert` can target any active frame. It ends that frame and all above it, which covers a failed frame, a [refused deposit](../src/call_create.blood#L220-L224) and [`call_abort`](../src/call_vm.blood#L260-L266).
 - A frame at position 0 with no stored code also stands for the `start` and `body` snapshots of [`tx_run`](../src/tx_run.blood#L254-L284).
 - Production removes destroyed accounts before it clears the undo log. The model clears first. The result is the same, because neither action reads what the other writes.
 
@@ -74,7 +74,7 @@ A trace through every step must also be satisfiable, so the guards do not contra
 ## Still to show
 
 - That the sources and the compiled code refine this model. The [store tests](../src/call_code_tests.blood) compare the real store with a list through random deploys, maps and reverts. These tests can detect a disagreement with the model.
-- That callers respect the step conditions. [`call_run_stored_frame`](../src/call_vm.blood#L245-L263) checks the index on entry. The proof assumes that the initial code load precedes every live snapshot and that callers leave the vectors and index intact.
+- That callers respect the step conditions. [`call_run_stored_frame`](../src/call_vm.blood#L294-L310) checks the index on entry. The proof assumes that the initial code load precedes every live snapshot and that callers leave the vectors and index intact.
 - That snapshots are used in nested order. `call_snapshot_fits` compares lengths only, so it can accept a stale snapshot.
 - That `state_revert` succeeds and restores `State`, including `code_hash`. The model has no account state, logs, gas or created and destroyed sets.
 - That `call_run_frames` pushes, pops and reverts frames in the order modelled, and that `vm_step` gets the code and map of the same frame.

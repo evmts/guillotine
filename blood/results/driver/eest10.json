@@ -1,0 +1,91 @@
+{
+  "ok": true,
+  "complete": true,
+  "whole_tree": true,
+  "pinned": true,
+  "release": {
+    "tag": "tests@v21.0.3",
+    "asset": "fixtures.tar.gz",
+    "sha256": "46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24"
+  },
+  "fork": "Osaka",
+  "paths": [
+    "."
+  ],
+  "match": null,
+  "limit": null,
+  "files": 10693,
+  "deselected": 0,
+  "totals": {
+    "passed": 9636,
+    "failed": 0,
+    "unsupported": 5003,
+    "not_applicable": 68920
+  },
+  "reasons": {
+    "passed": {},
+    "failed": {},
+    "unsupported": {
+      "during execution": 3443,
+      "type 4": 799,
+      "type 3": 708,
+      "delegated sender": 32,
+      "precompile recipient": 21
+    },
+    "not_applicable": {
+      "fork Amsterdam": 16907,
+      "fork Prague": 13919,
+      "fork Cancun": 11578,
+      "fork Shanghai": 4088,
+      "fork Paris": 3889,
+      "fork London": 3874,
+      "fork Berlin": 3593,
+      "fork Istanbul": 2652,
+      "fork ConstantinopleFix": 2525,
+      "fork Byzantium": 2332,
+      "fork SpuriousDragon": 961,
+      "fork Homestead": 883,
+      "fork TangerineWhistle": 881,
+      "fork Frontier": 813,
+      "invalid signature (TransactionException.INVALID_SIGNATURE_VRS)": 22,
+      "chain id is wider than 64 bits (TransactionException.INVALID_SIGNATURE_VRS|TransactionException.INVALID_CHAINID)": 2,
+      "invalid signature (TransactionException.INVALID_SIGNATURE_VRS|TransactionException.INVALID_CHAINID)": 1
+    }
+  },
+  "rejections": {
+    "TransactionException.INTRINSIC_GAS_TOO_LOW": 289,
+    "TransactionException.INTRINSIC_GAS_BELOW_FLOOR_GAS_COST": 77,
+    "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS": 53,
+    "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.INTRINSIC_GAS_TOO_LOW": 46,
+    "TransactionException.INTRINSIC_GAS_TOO_LOW|TransactionException.INTRINSIC_GAS_BELOW_FLOOR_GAS_COST": 24,
+    "TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM": 9,
+    "TransactionException.SENDER_NOT_EOA": 7,
+    "TransactionException.INVALID_CHAINID": 4,
+    "TransactionException.NONCE_IS_MAX": 3,
+    "TransactionException.INSUFFICIENT_MAX_FEE_PER_GAS": 3,
+    "TransactionException.INITCODE_SIZE_EXCEEDED": 3,
+    "TransactionException.NONCE_MISMATCH_TOO_LOW": 1,
+    "TransactionException.NONCE_MISMATCH_TOO_HIGH": 1,
+    "TransactionException.GAS_ALLOWANCE_EXCEEDED": 1,
+    "TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS": 1,
+    "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW": 1
+  },
+  "failures": [],
+  "seconds": 315.5,
+  "revision": "4441ea2f3851291460dcb477098139b14be77a69",
+  "blood_lib": {
+    "path": "libguillotine_blood.dylib",
+    "bytes": 317158,
+    "sha256": "56fbeb9e2d7c4bb9c55037bdad66e9f8c58aac3d09a6ae42760d5d69b7a3478c"
+  },
+  "packages": {
+    "eth-hash": "0.7.1",
+    "eth-keys": "0.7.0",
+    "eth-utils": "5.3.0",
+    "pycryptodome": "3.23.0",
+    "rlp": "4.1.0",
+    "trie": "3.1.0"
+  },
+  "python": "3.13.5",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+}

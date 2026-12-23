@@ -4,7 +4,7 @@ Blood does not have proof parity with Zig. Its proofs cover 21 helper functions 
 
 The Zig column is a source inventory from 2026-12-23. It identifies theorem statements and documented checks. The Zig Lean and solver suites were not rerun for this inventory.
 
-The Blood column uses the [release manifest](../results/shared-code/ir_pins.json) for `c7168115`, library SHA-256 `9edf46639fafbaa9bec2308bd38ad1e99260669808fe01589587a3905cfc4278`. All seven IR reports passed. The [code store model](CACHE.md) has its own proof and assumptions.
+The Blood column uses the [release manifest](../results/shared-code/ir_pins.json) for `c7168115`, library SHA-256 `9edf46639fafbaa9bec2308bd38ad1e99260669808fe01589587a3905cfc4278`. All seven IR reports passed. The [revised driver](../RESULTS.md#transaction-driver) passed the same compiled proofs and adds a [control flow model](DRIVER.md). The [code store model](CACHE.md) has its own proof and assumptions.
 
 ## What each kind of evidence establishes
 

@@ -6,15 +6,15 @@ Zig stays the default and the reference throughout. Numeric targets marked *prop
 
 ## Where it stands
 
-As of 2026-12-23, for library SHA-256 `032a3520…4bd7e`. [RESULTS.md](RESULTS.md) holds the evidence.
+As of 2026-12-23, for library SHA-256 `56fbeb9e…3478c`. [RESULTS.md](RESULTS.md) holds the evidence.
 
 | Area | Measured | Missing |
 | --- | --- | --- |
 | Scope | Osaka transaction types 0, 1 and 2 with a recovered sender | Precompiles, delegated accounts, types 3 and 4, other forks, blocks |
 | Official state tests | Of 14,664 Osaka entries: 9,636 passed, 0 failed, 5,003 unsupported, 25 inapplicable | 34% of Osaka entries were unsupported. See the [refusal breakdown](RESULTS.md#diagnostic-replay). |
 | Comparison with Zig | 0 mismatches in two transaction campaigns of 10,000 generated and 1,251 fixed cases | Code coverage, long campaigns, any input that Blood refuses |
-| Proofs | 21 compiled functions | Interpreter, admission, balances, rollback, allocation, C ABI |
-| Speed | An earlier single-frame build took 4.22 to 20.37 times as long as Zig per unit of gas on five synthetic loops | Real block timings. The [transaction baseline](RESULTS.md#whole-transactions) shows a large repeated-call cost. |
+| Proofs | [21 compiled functions](verify/PARITY.md) and two handwritten Z3 models | Interpreter, admission, balances, rollback, allocation, C ABI |
+| Speed | The [revised interpreter](RESULTS.md#final-paired-run) took 0.532 s for the large-call probe. Zig took 0.0218 s. | Real block timings, per-call allocation counts and throughput parity. |
 
 ## Order
 
@@ -60,7 +60,7 @@ Candidates from reading the source, each unproven until measured:
 4. Write arithmetic results directly into the stack slot.
 5. Check gas and stack bounds once per basic block, with a fallback that keeps the exact status and gas. Try this only if the first four are not enough.
 
-Before changing source, time the compiler flag variants. Existing reports for those builds check correctness only.
+The [flag sweep](RESULTS.md#compiler-flags) found little change across the five loops.
 
 For each candidate, change one thing and time old and new Blood in the same rounds with [`scaling.py`](bench/SCALING.md) or `tx_bench.py`. Keep it if the 95% interval shows a gain on at least one loop and no loop gets more than 3% slower (*proposed*). Record discarded attempts with their numbers.
 
@@ -73,11 +73,9 @@ If this misses, publish the new profile before trying anything else. Compare the
 
 ## 4. Reduce the cost of each call
 
-Each nested call currently allocates and clears a 32 KiB stack, copies the callee's code and rescans it for jump destinations. A small amount of gas can therefore buy a lot of work, which is a denial-of-service risk as well as a speed problem.
+The [revised driver](RESULTS.md#transaction-driver) shares immutable code across frames, builds a jump map on first use and drops it on rollback. The measured size ratio was 1.00 and the probe completed in 0.532 seconds. Both meet the proposed timing targets. Allocation counts remain unmeasured.
 
-- Share code between frames instead of copying it.
-- Keep the jump map with the code, and discard both on rollback.
-- Reuse stacks. A frame must never read a word left by another frame.
+Each nested call still allocates and clears a 32 KiB stack. Measure allocations before attempting stack reuse. A frame must never read a word left by another frame.
 
 Tests must cover create, then call, then revert; code replaced after a revert; and recursion to the depth limit.
 
