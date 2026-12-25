@@ -225,6 +225,7 @@ pub const Rounds = struct {
         const n = f.count();
         const total = f.ctl().total;
         const sum = try f.sum();
+        if (p.xfer) f.stats.native_transfers += p.part.range.count;
         f.stats.gas += sum.gas;
         f.stats.steps += sum.steps;
         f.stats.groups += p.live;

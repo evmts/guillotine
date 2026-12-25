@@ -82,6 +82,7 @@ test "a ring of transfers in which everybody sends and receives has no conflict"
     }
     try testing.expectEqual(@as(u256, 64 * 21_000), r.account(miner).?.balance);
     try testing.expectEqual(@as(u32, 64), r.stats.groups);
+    try testing.expectEqual(@as(u32, 64), r.stats.native_transfers);
     try r.parallel();
 }
 
@@ -94,6 +95,7 @@ test "a sender may spend what it received earlier in the batch, not what it rece
     try testing.expectEqual(types.Status.success, after.receipts[1].status);
     try testing.expectEqual(@as(u256, 40), after.account(carol).?.balance);
     try testing.expectEqual(rich + 60, after.account(bob).?.balance);
+    try testing.expectEqual(@as(u32, 0), after.stats.native_transfers);
     try after.speculated();
     var before = try run(&pre, &.{ spend, fund });
     defer before.deinit();
@@ -444,4 +446,16 @@ test "fee overflow cannot expose a partial state dump before reload" {
             return error.UnexpectedAccount;
         try testing.expectEqual(balance, account.balance);
     }
+}
+
+test "a contract with empty calldata falls back after a new recipient was claimed" {
+    const pre = [_]types.Account{ person(alice), person(bob), contract(vault, "\x5f\x5f\xfd") };
+    var r = try run(&pre, &.{ call(alice, 0, carol, 7, &.{}), call(bob, 0, vault, 5, &.{}) });
+    defer r.deinit();
+    try testing.expectEqual(@as(u32, 0), r.stats.native_transfers);
+    try testing.expectEqual(types.Status.success, r.receipts[0].status);
+    try testing.expectEqual(types.Status.revert, r.receipts[1].status);
+    try testing.expectEqual(@as(u256, 7), r.account(carol).?.balance);
+    try testing.expectEqual(@as(u256, 0), r.account(vault).?.balance);
+    try testing.expectEqual(rich, r.account(bob).?.balance);
 }

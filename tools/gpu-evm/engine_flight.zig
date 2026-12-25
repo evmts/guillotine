@@ -39,6 +39,8 @@ pub const Stats = struct {
     /// Transactions per tier.
     interpreted: u32 = 0,
     compiled: u32 = 0,
+    /// Subset of the interpreter tier committed by the native transfer kernels.
+    native_transfers: u32 = 0,
     gas: u64 = 0,
     /// Opcodes of the final receipts.
     steps: u64 = 0,
