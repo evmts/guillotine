@@ -386,8 +386,7 @@ pub const Eips = struct {
     /// - No longer fully refunds SELFDESTRUCT
     /// Returns the refund amount to be applied
     pub fn eip_3529_gas_refund_cap(self: Self, gas_used: u64, refund_counter: u64) u64 {
-        if (!self.is_eip_active(3529)) return @min(refund_counter, gas_used / 2);
-        return @min(refund_counter, gas_used / 5);
+        return @import("../frame/fork_gas.zig").refundCap(gas_used, refund_counter, self.is_eip_active(3529));
     }
 
     /// EIP-2929: Gas cost increases for state access opcodes

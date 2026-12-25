@@ -277,6 +277,24 @@ pub fn selfdestructRefund(hardfork: Hardfork) u64 {
     return if (hardfork.isAtLeast(.LONDON)) 0 else selfdestruct_refund_gas;
 }
 
+/// Largest refund a transaction that spent `gas_spent` may apply: a fifth of the gas
+/// spent when EIP-3529 is active, half of it before.
+pub fn refundCap(gas_spent: u64, refund: u64, eip3529: bool) u64 {
+    return @min(refund, gas_spent / @as(u64, if (eip3529) 5 else 2));
+}
+
+/// Gas charged for a transaction and the part of its refund counter that was applied.
+pub const GasSettlement = struct { gas_used: u64, refund: u64 };
+
+/// Settle the gas of an executed transaction: cap the refund, subtract it from the gas
+/// spent, then apply the EIP-7623 calldata `floor` (zero when it is inactive).
+/// `tx_runner` settles through this function, and `verify-ir` proves its compiled form.
+pub fn settleGas(gas_limit: u64, gas_left: u64, refund: u64, floor: u64, eip3529: bool) GasSettlement {
+    const spent = gas_limit -| gas_left;
+    const applied = refundCap(spent, refund, eip3529);
+    return .{ .gas_used = @max(spent - applied, floor), .refund = applied };
+}
+
 const testing = std.testing;
 
 const net_metered_forks = [_]Hardfork{
@@ -503,4 +521,46 @@ test "sstoreCostForEvmcStatus matches EVMC v12 table across forks" {
     try testing.expectEqual(SstoreCost{ .gas = 100, .refund = 2800 }, sstoreCostForEvmcStatus(.OSAKA, 8, false).?);
     // Out-of-range status fails closed
     try testing.expectEqual(@as(?SstoreCost, null), sstoreCostForEvmcStatus(.OSAKA, 99, false));
+}
+
+test "settleGas boundaries" {
+    // The refund is capped at a fifth of the gas spent, or half before EIP-3529.
+    try testing.expectEqual(GasSettlement{ .gas_used = 80, .refund = 20 }, settleGas(150, 50, 100, 0, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = 50, .refund = 50 }, settleGas(150, 50, 100, 0, false));
+    // One below the cap, the cap, and one above it.
+    try testing.expectEqual(GasSettlement{ .gas_used = 81, .refund = 19 }, settleGas(100, 0, 19, 0, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = 80, .refund = 20 }, settleGas(100, 0, 20, 0, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = 80, .refund = 20 }, settleGas(100, 0, 21, 0, true));
+    // The floor applies after the refund and leaves the reported refund unchanged.
+    try testing.expectEqual(GasSettlement{ .gas_used = 80, .refund = 20 }, settleGas(100, 0, 20, 79, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = 81, .refund = 20 }, settleGas(100, 0, 20, 81, true));
+    // Nothing spent, everything spent, and more gas left than the limit.
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(GasSettlement{ .gas_used = 0, .refund = 0 }, settleGas(100, 100, max, 0, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = max - max / 5, .refund = max / 5 }, settleGas(max, 0, max, 0, true));
+    try testing.expectEqual(GasSettlement{ .gas_used = 7, .refund = 0 }, settleGas(100, 101, 9, 7, true));
+}
+
+test "settleGas matches exact u128 settlement rules on random inputs" {
+    var prng = std.Random.DefaultPrng.init(0x3529_7623);
+    const random = prng.random();
+    for (0..100_000) |_| {
+        // Vary the magnitude so that caps and floors on both sides are common.
+        const limit = random.int(u64) >> random.int(u6);
+        const left = random.uintAtMost(u64, limit);
+        const spent: u128 = limit - left;
+        const refund = random.int(u64) >> random.int(u6);
+        const floor = random.uintAtMost(u64, limit);
+        const eip3529 = random.boolean();
+        const got = settleGas(limit, left, refund, floor, eip3529);
+
+        const quotient: u128 = if (eip3529) 5 else 2;
+        const applied: u128 = got.refund;
+        try testing.expect(applied <= refund and applied * quotient <= spent);
+        // The refund is the largest allowed one.
+        try testing.expect(applied == refund or (applied + 1) * quotient > spent);
+        const net = spent - applied;
+        try testing.expectEqual(if (net < floor) @as(u128, floor) else net, @as(u128, got.gas_used));
+        try testing.expect(got.gas_used <= limit);
+    }
 }
