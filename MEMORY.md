@@ -22,6 +22,8 @@ The [transaction export](blood/src/tx_abi.blood) owns the parsed block hashes an
 
 A Blood caller that reuses one `State` and `CallJournal` owns both across transactions and must end each admitted transaction with `tx_run_finish`. That call clears the undo logs and the created and destroyed sets, and moves the logs to the caller. The journal keeps replaced code, populated jump maps and `pre_storage` entries until it is dropped, so its memory can grow with each transaction. The Zig and Rust scanner does not cover this code, and no proof covers its ownership or allocator failures.
 
+The experimental [GPU EVM receipt decoder](tools/gpu-evm/engine_receipts.zig) uses a stack `[64]Need` buffer for up to 64 parallel chunks (falling back to a `defer`-freed heap slice only above 64 chunks) and computes exact `logs`, `topics`, and `bytes` counts from validated log headers before allocating caller-owned result slices. On the single-threaded path (`decodeSerial`) and when `total.logs == 0` and `total.bytes == 0`, zero auxiliary slices are allocated; every allocated slice has a matching `errdefer` cleanup on OOM or corrupt receipt/log headers, and empty output slices return `&.{}` without referencing freed or GPU memory. The [Metal bridge](tools/gpu-evm/metal/bridge.m) stores `spin_limit` on `GEDevice` and encoder bind-dedup state inline on `GECommands` with no additional heap allocations. The Zig and Rust scanner does not cover `tools/gpu-evm/`.
+
 ## Executive Summary
 
 | Metric | Audited & Enforced Count |

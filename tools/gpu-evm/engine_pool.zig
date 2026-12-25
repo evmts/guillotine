@@ -11,7 +11,7 @@ pub fn now() u64 {
 
 /// Polls before a thread goes to sleep: a few microseconds, so that short passes in a row do not
 /// pay for a wakeup each.
-const spins: u32 = 2000;
+const spins: u32 = 8000;
 
 fn must(code: c.E) void {
     std.debug.assert(code == .SUCCESS);
@@ -32,6 +32,10 @@ pub const Pool = struct {
         ticket: std.atomic.Value(u32) = .init(0),
         /// Workers that still run the current job.
         busy: std.atomic.Value(u32) = .init(0),
+        /// Workers asleep or entering `wake`.
+        sleeping: std.atomic.Value(u32) = .init(0),
+        /// Caller asleep or entering `idle`.
+        waiting_idle: std.atomic.Value(bool) = .init(false),
         call: ?Call = null,
         context: ?*anyopaque = null,
     };
@@ -76,7 +80,7 @@ pub const Pool = struct {
             }
         };
         const shared = self.shared;
-        shared.busy.store(@intCast(self.threads.len), .monotonic);
+        shared.busy.store(@intCast(self.threads.len), .release);
         shared.call = erased.call;
         shared.context = @ptrCast(context);
         announce(shared);
@@ -85,10 +89,11 @@ pub const Pool = struct {
     }
 
     fn announce(shared: *Shared) void {
+        _ = shared.ticket.fetchAdd(1, .seq_cst);
+        if (shared.sleeping.load(.seq_cst) == 0) return;
         must(c.pthread_mutex_lock(&shared.mutex));
-        _ = shared.ticket.fetchAdd(1, .release);
-        must(c.pthread_mutex_unlock(&shared.mutex));
         must(c.pthread_cond_broadcast(&shared.wake));
+        must(c.pthread_mutex_unlock(&shared.mutex));
     }
 
     fn halt(shared: *Shared, threads: []std.Thread) void {
@@ -103,7 +108,9 @@ pub const Pool = struct {
             std.atomic.spinLoopHint();
         }
         must(c.pthread_mutex_lock(&shared.mutex));
-        while (shared.busy.load(.acquire) != 0) must(c.pthread_cond_wait(&shared.idle, &shared.mutex));
+        shared.waiting_idle.store(true, .seq_cst);
+        while (shared.busy.load(.seq_cst) != 0) must(c.pthread_cond_wait(&shared.idle, &shared.mutex));
+        shared.waiting_idle.store(false, .relaxed);
         must(c.pthread_mutex_unlock(&shared.mutex));
     }
 
@@ -114,8 +121,10 @@ pub const Pool = struct {
             std.atomic.spinLoopHint();
         }
         must(c.pthread_mutex_lock(&shared.mutex));
-        while (shared.ticket.load(.acquire) == seen) must(c.pthread_cond_wait(&shared.wake, &shared.mutex));
+        _ = shared.sleeping.fetchAdd(1, .seq_cst);
+        while (shared.ticket.load(.seq_cst) == seen) must(c.pthread_cond_wait(&shared.wake, &shared.mutex));
         const ticket = shared.ticket.load(.acquire);
+        _ = shared.sleeping.fetchSub(1, .relaxed);
         must(c.pthread_mutex_unlock(&shared.mutex));
         return ticket;
     }
@@ -127,7 +136,8 @@ pub const Pool = struct {
             const call = shared.call orelse return;
             const context = shared.context orelse return;
             call(context, id);
-            if (shared.busy.fetchSub(1, .acq_rel) != 1) continue;
+            if (shared.busy.fetchSub(1, .seq_cst) != 1) continue;
+            if (!shared.waiting_idle.load(.seq_cst)) continue;
             must(c.pthread_mutex_lock(&shared.mutex));
             must(c.pthread_cond_signal(&shared.idle));
             must(c.pthread_mutex_unlock(&shared.mutex));
@@ -170,5 +180,31 @@ test "every worker takes part and every chunk is handed out once" {
         pool.run(&sum, Sum.body);
         try std.testing.expectEqual(@as(u32, 15), sum.workers.load(.monotonic));
         for (&sum.seen) |*n| try std.testing.expectEqual(@as(u32, 1), n.load(.monotonic));
+    }
+}
+
+test "pool wakes workers reliably across both spin and sleep transitions" {
+    var pool = try Pool.init(std.testing.allocator, 4);
+    defer pool.deinit();
+    const Ping = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        delay: bool = false,
+
+        fn body(self: *@This(), worker: u32) void {
+            if (self.delay and worker == 1) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 500_000 };
+                _ = c.nanosleep(&ts, null);
+            }
+            _ = self.count.fetchAdd(1, .monotonic);
+        }
+    };
+    for (0..40) |i| {
+        if (i % 5 == 0) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+            _ = c.nanosleep(&ts, null);
+        }
+        var ping: Ping = .{ .delay = i % 7 == 0 };
+        pool.run(&ping, Ping.body);
+        try std.testing.expectEqual(@as(u32, 4), ping.count.load(.monotonic));
     }
 }

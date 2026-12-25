@@ -97,7 +97,11 @@ pub const Launcher = struct {
             flight.bind(world, run.how.class, try self.lanes.get(run.how.class));
         }
         flight.bind(world, plain, null);
-        @memset(flight.control.ptr[0..flight.control.len], 0);
+        // Zero the 8 KiB Payee table on first use of the flight or whenever a previous launch touched Payee.
+        if (flight.payees_dirty or flight.ctl().reserved[0] != 0) {
+            @memset(flight.control.ptr[@sizeOf(kernels.Control)..flight.control.len], 0);
+            flight.payees_dirty = false;
+        }
         flight.ctl().* = .{
             .accts = world.accts.count,
             .slots = world.slots.count,

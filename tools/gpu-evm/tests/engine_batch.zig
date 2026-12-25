@@ -88,7 +88,7 @@ test "encoded transactions decode to the input, with one and with many threads" 
     for ([_]u32{ 1, 6 }) |width| {
         var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, width);
         defer pool.deinit();
-        for ([_]usize{ 0, 1, 1024, 5000 }) |count| {
+        for ([_]usize{ 0, 1, 1024, 5000, 10000 }) |count| {
             const txs = try arena.allocator().alloc(types.Transaction, count);
             for (txs) |*tx| tx.* = try transaction(arena.allocator(), prng.random());
             const small = try Buffers.init(arena.allocator(), count, 80, 4);

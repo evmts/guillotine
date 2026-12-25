@@ -188,6 +188,7 @@ static void match_cell(constant Gpu& g, constant Settle& s, device atomic_uint* 
 
 // The budget entry of an account, or null when the table has no place for it.
 static device Payee* payee_of(constant Gpu& g, uint id) {
+    atomic_store_explicit((device atomic_uint*)&control_of(g).reserved[0], 1u, memory_order_relaxed);
     device Payee* table = (device Payee*)(&control_of(g) + 1);
     uint home = (id * 0x9e3779b1u) >> 23, n = 0u;
     // A weak exchange may fail without a reason, so the attempts have their own bound.
@@ -471,17 +472,15 @@ static void tip_of(device const Tx& tx, constant uint* base, thread uint* out) {
     for (uint k = 0; k < 4u; ++k) out[k] = less ? room[k] : tx.tip[k];
 }
 
-// Thread t sums the t-th part of the transactions; the host adds the parts.
+// Thread t sums every threads-th transaction (coalesced across SIMD lanes); the host adds the parts.
 kernel void fees(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
                  uint t [[thread_position_in_grid]], uint threads [[threads_per_grid]]) {
     if (count_of(g, GE_CT_COMMITTED) == 0u) return;
-    uint size = (s.tx_count + threads - 1u) / threads;
-    uint first = min(t * size, s.tx_count), last = min(first + size, s.tx_count);
     FeePart part;
     for (uint k = 0; k < 5u; ++k) part.fee[k] = 0u;
     part.gas = part.steps = 0u;
     part.executed = part.reserved = 0u;
-    for (uint n = first; n < last; ++n) {
+    for (uint n = t; n < s.tx_count; n += threads) {
         device const Receipt& receipt = g.receipts[s.tx_first + n];
         uint status = receipt.status, gas = receipt.gas_used;
         part.steps += receipt.steps;

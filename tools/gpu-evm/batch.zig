@@ -28,6 +28,9 @@ pub const data_start: usize = 64;
 pub const pad: usize = 36;
 
 const chunk: usize = 1024;
+/// Below this transaction count, single-threaded encoding beats pthread wakeup latency.
+const parallel_min: usize = 8192;
+const verify_parallel_min: usize = 16384;
 const none: u64 = std.math.maxInt(u64);
 
 pub const Reject = struct { tx: u32, reason: Reason };
@@ -68,9 +71,10 @@ fn address(bytes: *const types.Address) abi.Addr {
 
 /// The first four bytes of the calldata as a word in wire order. The scheduler sorts by it.
 fn selector(data: []const u8) u32 {
+    if (data.len >= 4) return @bitCast(data[0..4].*);
+    if (data.len == 0) return 0;
     var word: [4]u8 = @splat(0);
-    const n = @min(data.len, 4);
-    @memcpy(word[0..n], data[0..n]);
+    @memcpy(word[0..data.len], data);
     return @bitCast(word);
 }
 
@@ -162,12 +166,76 @@ fn rejection(value: u64) ?Reject {
     return .{ .tx = @intCast(value >> 32), .reason = @fromBackingInt(@as(u32, @truncate(value))) };
 }
 
+/// Single-pass encoding on the caller thread without atomic chunk reservations.
+fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
+    var data: usize = data_start;
+    var aux: usize = 0;
+    var reject: ?Reject = null;
+    var wide_gas: ?u32 = null;
+    var fits = true;
+    const limit: u128 = std.math.maxInt(u128);
+    for (txs, 0..) |*tx, index| {
+        const data_span = span(tx.data.len);
+        const aux_words = if (tx.access_list.len == 0) 0 else listWords(tx.access_list);
+        if (fits and data + data_span <= out.data.len and aux + aux_words <= out.aux.len) {
+            const plain = tx.kind == .legacy or tx.kind == .access_list;
+            const tip = if (plain) tx.max_fee else tx.priority_fee;
+            if (reject == null) {
+                if (tx.max_fee > limit) {
+                    reject = .{ .tx = @intCast(index), .reason = .max_fee };
+                } else if (tip > limit) {
+                    reject = .{ .tx = @intCast(index), .reason = .priority_fee };
+                }
+            }
+            const gas = std.math.cast(u32, tx.gas_limit) orelse blk: {
+                if (wide_gas == null) wide_gas = @intCast(index);
+                break :blk std.math.maxInt(u32);
+            };
+            const kind: u32 = @backingInt(tx.kind);
+            out.txs[index] = .{
+                .from = address(&tx.from),
+                .to = if (tx.to) |*to| address(to) else .{},
+                .flags = kind | if (tx.to == null) abi.tx_create else 0,
+                .gas_limit = gas,
+                .nonce = @bitCast(tx.nonce),
+                .value = .from(tx.value),
+                .max_fee = @bitCast(@as(u128, @truncate(tx.max_fee))),
+                .tip = @bitCast(@as(u128, @truncate(tip))),
+                .data_off = if (tx.data.len == 0) 0 else @intCast(data),
+                .data_len = @intCast(tx.data.len),
+                .acl_off = if (tx.access_list.len == 0) 0 else @intCast(aux),
+                .acl_words = @intCast(aux_words),
+                .reserved = .{ selector(tx.data), 0 },
+            };
+            if (tx.data.len != 0) {
+                const room = out.data[data..][0..data_span];
+                @memcpy(room[0..tx.data.len], tx.data);
+                @memset(room[tx.data.len..], 0);
+            }
+            if (tx.access_list.len != 0) _ = writeList(out.aux[aux..], tx.access_list);
+        } else {
+            fits = false;
+        }
+        data += data_span;
+        aux += aux_words;
+    }
+    return .{
+        .count = @intCast(txs.len),
+        .data = data,
+        .aux = aux,
+        .fits = fits and data <= out.data.len and aux <= out.aux.len,
+        .reject = reject,
+        .wide_gas = wide_gas,
+    };
+}
+
 /// Writes the transactions into `out`. When `fits` is false the arenas are too small: grow them to
 /// the reported sizes and encode again.
 pub fn encode(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays) Encoded {
     @memset(out.data[0..data_start], 0);
+    if (txs.len <= parallel_min or pool.width() == 1) return encodeSerial(txs, out);
     var job: Job = .{ .txs = txs, .out = out, .chunks = .{ .len = txs.len, .step = chunk } };
-    if (txs.len <= chunk) job.work(0) else pool.run(&job, Job.work);
+    pool.run(&job, Job.work);
     const data = job.data.load(.monotonic);
     const aux = job.aux.load(.monotonic);
     const wide = job.wide.load(.monotonic);
@@ -233,6 +301,6 @@ pub fn verify(pool: *threads.Pool, arrays: Arrays, data: u64, aux: u64) ?Reject 
         .aux = @min(aux, arrays.aux.len),
         .chunks = .{ .len = txs.len, .step = 4096 },
     };
-    if (txs.len <= 4096) job.work(0) else pool.run(&job, Verify.work);
+    if (txs.len <= verify_parallel_min or pool.width() == 1) job.work(0) else pool.run(&job, Verify.work);
     return rejection(job.bad.load(.monotonic));
 }

@@ -71,15 +71,15 @@ test "a group holds all transactions of one sender" {
     var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
     defer world.deinit();
     try world.load(&.{.{ .address = addressOf(1_000_000).wire(), .code = "\x60\x01" }});
-    const groups = try allocator.alloc(abi.Group, 5000);
-    const order = try allocator.alloc(u32, 5000);
+    const groups = try allocator.alloc(abi.Group, 12000);
+    const order = try allocator.alloc(u32, 12000);
     var prng = std.Random.DefaultPrng.init(0x5c4ed);
     for ([_]u32{ 1, 5 }) |width| {
         var pool = try schedule.threads.Pool.init(std.testing.allocator, width);
         defer pool.deinit();
-        var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 4500 });
+        var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 12000 });
         defer scheduler.deinit();
-        for ([_]u32{ 1, 2, 30, 300, 1000 }) |count| for ([_]u32{ 3, 50, 3000 }) |accounts| {
+        for ([_]u32{ 1, 2, 30, 300, 1000, 9000 }) |count| for ([_]u32{ 3, 50, 3000 }) |accounts| {
             const first = prng.random().uintLessThan(u32, 7);
             const txs = try allocator.alloc(abi.Tx, first + count);
             random(txs, prng.random(), accounts);

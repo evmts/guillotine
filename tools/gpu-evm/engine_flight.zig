@@ -145,6 +145,10 @@ pub const Flight = struct {
     out_at: u32 = 0,
     /// Fees of the last part that the coinbase account has not received yet.
     due: u256 = 0,
+    /// True until `hashes` has been explicitly cleared or after non-empty block hashes were written.
+    hashes_dirty: bool = true,
+    /// True until the `Payee` table behind `Control` has been explicitly cleared on this flight.
+    payees_dirty: bool = true,
     started: u64 = 0,
     stats: Stats = .{},
 
@@ -351,9 +355,11 @@ pub const Flight = struct {
     }
 
     /// Stores the hashes of the last blocks at (number % 256), zero where none is known.
-    pub fn setHashes(self: *const Flight, block: types.Block) void {
+    pub fn setHashes(self: *Flight, block: types.Block) void {
+        if (block.hashes.len == 0 and !self.hashes_dirty) return;
         const table = self.hashes.slice(abi.U256)[0..256];
-        @memset(table, .{});
+        if (self.hashes_dirty) @memset(table, .{});
+        self.hashes_dirty = block.hashes.len != 0;
         for (block.hashes, 1..) |hash, back| {
             if (back > 256 or back > block.number) return;
             table[@intCast((block.number - back) % 256)] = .from(std.mem.readInt(u256, &hash, .big));

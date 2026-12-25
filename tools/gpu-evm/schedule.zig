@@ -62,6 +62,8 @@ pub const max_txs: u32 = 1 << 20;
 const Cell = packed struct(u64) { number: u20, tag: u32, generation: u12 };
 
 const chunk: usize = 2048;
+/// Below this transaction count, non-atomic single-threaded grouping avoids pthread wakeups.
+const parallel_min: usize = 8192;
 
 pub const Options = struct {
     max_txs: u32,
@@ -122,6 +124,12 @@ pub const Scheduler = struct {
         self.* = undefined;
     }
 
+    /// Power-of-two sub-window of `self.cells` sized to the active batch for cache locality.
+    fn windowMask(self: *const Scheduler, count: u32) usize {
+        const cap = std.math.ceilPowerOfTwo(u32, count + 16) catch return self.cells.len - 1;
+        return @min(self.cells.len, @as(usize, cap) * 4) - 1;
+    }
+
     /// Schedules the transactions of `range`.
     pub fn plan(self: *Scheduler, world: *const state.State, txs: []const abi.Tx, range: Range, to: Target) !Plan {
         if (range.count > self.parent.len) return error.TooManyTransactions;
@@ -131,7 +139,18 @@ pub const Scheduler = struct {
             @memset(self.cells, 0);
             self.generation = 1;
         }
-        var pass: Pass = .{ .self = self, .txs = txs[range.first..][0..range.count], .chunks = undefined };
+        const slice = txs[range.first..][0..range.count];
+        const mask = self.windowMask(range.count);
+        if (range.count <= parallel_min or self.pool.width() == 1) {
+            const scan = self.sendersSerial(slice, mask);
+            if (scan.missed) self.meet(world, slice);
+            if (!scan.joined) {
+                if (!scan.missed and scan.uniform) return self.singlesUniform(range, to, scan.first_kind);
+                return self.singles(range, to);
+            }
+            return self.multiple(range, to);
+        }
+        var pass: Pass = .{ .self = self, .txs = slice, .mask = mask, .chunks = undefined };
         self.each(&pass, Pass.senders);
         if (pass.missed.load(.monotonic)) self.meet(world, pass.txs);
         if (!pass.joined.load(.monotonic)) return self.singles(range, to);
@@ -170,6 +189,77 @@ pub const Scheduler = struct {
         }
     }
 
+    const SerialScan = struct { joined: bool, missed: bool, uniform: bool, first_kind: u32 };
+
+    /// Non-atomic single-threaded sender grouping with a 1-entry program lookup cache.
+    fn sendersSerial(self: *Scheduler, txs: []const abi.Tx, mask: usize) SerialScan {
+        var joined = false;
+        var missed = false;
+        var uniform = true;
+        var first_kind: u32 = 0;
+        var has_last = false;
+        var last_to: abi.Addr = .{};
+        var last_sel: u32 = 0;
+        var last_kind: u32 = 0;
+        const gen = self.generation;
+        for (txs, 0..) |*tx, i| {
+            const idx: u32 = @intCast(i);
+            self.parent[i] = idx;
+            const kind = programOf(tx) orelse blk: {
+                const sel = tx.reserved[0];
+                if (has_last and sel == last_sel and addrEq(&tx.to, &last_to)) break :blk last_kind;
+                if (self.known.find(tx.to, sel)) |found| {
+                    last_to = tx.to;
+                    last_sel = sel;
+                    last_kind = found;
+                    has_last = true;
+                    break :blk found;
+                }
+                missed = true;
+                break :blk programs.transfer;
+            };
+            self.kinds[i] = kind;
+            if (i == 0) {
+                first_kind = kind;
+            } else if (kind != first_kind) {
+                uniform = false;
+            }
+            const h = hashSender(&self.keys, &tx.from);
+            const tag: u32 = @truncate(h >> 32);
+            const mine: Cell = .{ .number = @intCast(idx), .tag = tag, .generation = gen };
+            var at: usize = @as(usize, @truncate(h)) & mask;
+            while (true) {
+                const cell: Cell = @fromBackingInt(self.cells[at]);
+                if (cell.generation != gen) {
+                    self.cells[at] = @backingInt(mine);
+                    break;
+                }
+                if (cell.tag == tag and addrEq(&txs[cell.number].from, &tx.from)) {
+                    if (joinSerial(self.parent, idx, cell.number)) joined = true;
+                    break;
+                }
+                at = (at + 1) & mask;
+            }
+        }
+        return .{ .joined = joined, .missed = missed, .uniform = uniform, .first_kind = first_kind };
+    }
+
+    /// Fast path when all transactions are independent and belong to the same known program.
+    fn singlesUniform(self: *Scheduler, range: Range, to: Target, kind: u32) Plan {
+        const how = self.known.list.items[kind].how;
+        self.known.use(kind);
+        const groups = to.groups[to.group_base..][0..range.count];
+        const order = to.order[to.order_base..][0..range.count];
+        for (groups, order, 0..) |*group, *slot, i| {
+            const idx: u32 = @intCast(i);
+            group.* = .{ .first = to.order_base + idx, .count = 1 };
+            slot.* = range.first + idx;
+        }
+        var out: Plan = .{ .groups = range.count };
+        append(&out, to.group_base, range.count, how);
+        return out;
+    }
+
     /// The common case: no transaction depends on another one as far as we can see.
     fn singles(self: *Scheduler, range: Range, to: Target) !Plan {
         const kinds = self.kinds[0..range.count];
@@ -181,11 +271,19 @@ pub const Scheduler = struct {
         var out = try self.sortBuckets(to.group_base);
         const groups = to.groups[to.group_base..][0..range.count];
         const order = to.order[to.order_base..][0..range.count];
-        for (kinds, 0..) |kind, i| {
-            const at = self.counts.items[kind];
-            self.counts.items[kind] = at + 1;
-            groups[at] = .{ .first = to.order_base + at, .count = 1 };
-            order[at] = range.first + @as(u32, @intCast(i));
+        if (self.buckets.items.len == 1) {
+            for (groups, order, 0..) |*group, *slot, i| {
+                const idx: u32 = @intCast(i);
+                group.* = .{ .first = to.order_base + idx, .count = 1 };
+                slot.* = range.first + idx;
+            }
+        } else {
+            for (kinds, 0..) |kind, i| {
+                const at = self.counts.items[kind];
+                self.counts.items[kind] = at + 1;
+                groups[at] = .{ .first = to.order_base + at, .count = 1 };
+                order[at] = range.first + @as(u32, @intCast(i));
+            }
         }
         out.groups = range.count;
         return out;
@@ -327,29 +425,66 @@ fn fold(a: u64, b: u64) u64 {
     return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
 }
 
+fn addrEq(a: *const abi.Addr, b: *const abi.Addr) bool {
+    return ((a.w[0] ^ b.w[0]) | (a.w[1] ^ b.w[1]) | (a.w[2] ^ b.w[2]) | (a.w[3] ^ b.w[3]) | (a.w[4] ^ b.w[4])) == 0;
+}
+
+fn hashSender(keys: *const [4]u64, addr: *const abi.Addr) u64 {
+    const a = @as(u64, addr.w[1]) << 32 | addr.w[0];
+    const b = @as(u64, addr.w[3]) << 32 | addr.w[2];
+    return fold(fold(a ^ keys[0], b ^ keys[1]) ^ addr.w[4], keys[2] ^ keys[3]);
+}
+
+fn findSerial(parent: []u32, start: u32) u32 {
+    var x = start;
+    while (true) {
+        const p = parent[x];
+        if (p == x) return x;
+        const above = parent[p];
+        if (above != p) parent[x] = above;
+        x = above;
+    }
+}
+
+fn joinSerial(parent: []u32, a: u32, b: u32) bool {
+    var x = findSerial(parent, a);
+    var y = findSerial(parent, b);
+    if (x == y) return false;
+    if (x < y) std.mem.swap(u32, &x, &y);
+    parent[x] = y;
+    return true;
+}
+
 const Pass = struct {
     self: *Scheduler,
     txs: []const abi.Tx,
+    mask: usize,
     chunks: threads.Chunks,
     /// Some transactions share a group.
     joined: std.atomic.Value(bool) = .init(false),
     /// Some transaction calls an unknown program.
     missed: std.atomic.Value(bool) = .init(false),
 
-    fn hash(pass: *const Pass, addr: *const abi.Addr) u64 {
-        const keys = &pass.self.keys;
-        const a = @as(u64, addr.w[1]) << 32 | addr.w[0];
-        const b = @as(u64, addr.w[3]) << 32 | addr.w[2];
-        return fold(fold(a ^ keys[0], b ^ keys[1]) ^ addr.w[4], keys[2] ^ keys[3]);
-    }
-
     fn senders(pass: *Pass, first: usize, last: usize) void {
         const self = pass.self;
         var missed = false;
+        var has_last = false;
+        var last_to: abi.Addr = .{};
+        var last_sel: u32 = 0;
+        var last_kind: u32 = 0;
         for (first..last) |i| {
             const tx = &pass.txs[i];
             self.parent[i] = @intCast(i);
-            self.kinds[i] = programOf(tx) orelse self.known.find(tx.to, tx.reserved[0]) orelse blk: {
+            self.kinds[i] = programOf(tx) orelse blk: {
+                const sel = tx.reserved[0];
+                if (has_last and sel == last_sel and addrEq(&tx.to, &last_to)) break :blk last_kind;
+                if (self.known.find(tx.to, sel)) |found| {
+                    last_to = tx.to;
+                    last_sel = sel;
+                    last_kind = found;
+                    has_last = true;
+                    break :blk found;
+                }
                 missed = true;
                 break :blk programs.transfer;
             };
@@ -365,10 +500,10 @@ const Pass = struct {
     /// Puts an address into the table, or joins the transaction with the one that is there.
     fn enter(pass: *Pass, addr: *const abi.Addr, i: u32) void {
         const self = pass.self;
-        const h = pass.hash(addr);
+        const h = hashSender(&self.keys, addr);
         const tag: u32 = @truncate(h >> 32);
         const mine: Cell = .{ .number = @intCast(i), .tag = tag, .generation = self.generation };
-        const mask = self.cells.len - 1;
+        const mask = pass.mask;
         var at: usize = @as(usize, @truncate(h)) & mask;
         while (true) {
             // Acquire: the owner wrote its parent before it published the cell.
@@ -378,7 +513,7 @@ const Pass = struct {
                 if (@cmpxchgStrong(u64, &self.cells[at], seen, @backingInt(mine), .release, .monotonic) == null) return;
                 continue;
             }
-            const same = cell.tag == tag and std.mem.eql(u32, &pass.txs[cell.number].from.w, &addr.w);
+            const same = cell.tag == tag and addrEq(&pass.txs[cell.number].from, addr);
             if (same) return pass.join(i, cell.number);
             at = (at + 1) & mask;
         }

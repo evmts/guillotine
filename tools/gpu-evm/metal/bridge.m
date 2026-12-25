@@ -5,6 +5,7 @@
 // one fence orders the encoders of consecutive command buffers.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach/mach_time.h>
 #include "bridge.h"
 
 @interface GEDevice : NSObject {
@@ -14,6 +15,7 @@
     id<MTLResidencySet> residency;
     id<MTLFence> fence;
     NSData *error;
+    uint64_t spin_limit;
 }
 @end
 @implementation GEDevice
@@ -24,6 +26,11 @@
     GEDevice *owner;
     id<MTLCommandBuffer> buffer;
     id<MTLComputeCommandEncoder> encoder;
+    void *last_pipeline;
+    void *last_table;
+    size_t last_params_len;
+    uint8_t last_params[256];
+    BOOL needs_barrier;
 }
 @end
 @implementation GECommands
@@ -52,6 +59,10 @@ void *ge_open(void) {
         descriptor.label = @"gpu-evm";
         d->residency = [device newResidencySetWithDescriptor:descriptor error:nil];
         if (d->queue == nil || d->fence == nil || d->residency == nil) return NULL;
+        mach_timebase_info_data_t info;
+        mach_timebase_info(&info);
+        d->spin_limit = (4000000ULL * info.denom) / info.numer;
+        if (d->spin_limit == 0) d->spin_limit = 1;
         [d->queue addResidencySet:d->residency];
         return (__bridge_retained void *)d;
     }
@@ -205,31 +216,46 @@ void *ge_commands_begin(void *device) {
 }
 
 static void bind(GECommands *c, void *pipeline, void *table, const void *params, size_t params_len) {
-    [c->encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)pipeline];
-    [c->encoder setBuffer:(__bridge id<MTLBuffer>)table offset:0 atIndex:0];
-    if (params_len > 0) [c->encoder setBytes:params length:params_len atIndex:1];
+    if (c->needs_barrier) [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (pipeline != c->last_pipeline) {
+        [c->encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)pipeline];
+        c->last_pipeline = pipeline;
+    }
+    if (table != c->last_table) {
+        [c->encoder setBuffer:(__bridge id<MTLBuffer>)table offset:0 atIndex:0];
+        c->last_table = table;
+    }
+    if (params_len > 0 && params != NULL) {
+        if (params_len <= sizeof(c->last_params) && params_len == c->last_params_len &&
+            memcmp(c->last_params, params, params_len) == 0) {
+            return;
+        }
+        [c->encoder setBytes:params length:params_len atIndex:1];
+        if (params_len <= sizeof(c->last_params)) {
+            memcpy(c->last_params, params, params_len);
+            c->last_params_len = params_len;
+        } else {
+            c->last_params_len = 0;
+        }
+    }
 }
 
 void ge_commands_dispatch(void *commands, void *pipeline, void *table, const void *params, size_t params_len,
                           uint32_t threads, uint32_t group) {
-    @autoreleasepool {
-        GECommands *c = (__bridge GECommands *)commands;
-        bind(c, pipeline, table, params, params_len);
-        [c->encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-        [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
+    GECommands *c = (__bridge GECommands *)commands;
+    bind(c, pipeline, table, params, params_len);
+    [c->encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    c->needs_barrier = YES;
 }
 
 void ge_commands_dispatch_indirect(void *commands, void *pipeline, void *table, const void *params,
                                    size_t params_len, void *args, uint64_t args_offset, uint32_t group) {
-    @autoreleasepool {
-        GECommands *c = (__bridge GECommands *)commands;
-        bind(c, pipeline, table, params, params_len);
-        [c->encoder dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)args
-                                      indirectBufferOffset:args_offset
-                                     threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-        [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
+    GECommands *c = (__bridge GECommands *)commands;
+    bind(c, pipeline, table, params, params_len);
+    [c->encoder dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)args
+                                  indirectBufferOffset:args_offset
+                                 threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    c->needs_barrier = YES;
 }
 
 void ge_commands_commit(void *commands) {
@@ -244,11 +270,20 @@ void ge_commands_commit(void *commands) {
 int ge_commands_wait(void *commands, uint64_t *gpu_start, uint64_t *gpu_end) {
     @autoreleasepool {
         GECommands *c = (__bridge_transfer GECommands *)commands;
-        [c->buffer waitUntilCompleted];
-        *gpu_start = (uint64_t)(c->buffer.GPUStartTime * 1e9);
-        *gpu_end = (uint64_t)(c->buffer.GPUEndTime * 1e9);
-        if (c->buffer.status == MTLCommandBufferStatusCompleted) return 0;
-        fail_with(c->owner, @"command buffer failed", c->buffer.error);
+        id<MTLCommandBuffer> cb = c->buffer;
+        if (cb.status < MTLCommandBufferStatusCompleted) {
+            uint64_t deadline = mach_absolute_time() + c->owner->spin_limit;
+            while (cb.status < MTLCommandBufferStatusCompleted && mach_absolute_time() < deadline) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+        }
+        [cb waitUntilCompleted];
+        *gpu_start = (uint64_t)(cb.GPUStartTime * 1e9);
+        *gpu_end = (uint64_t)(cb.GPUEndTime * 1e9);
+        if (cb.status == MTLCommandBufferStatusCompleted) return 0;
+        fail_with(c->owner, @"command buffer failed", cb.error);
         return 1;
     }
 }
