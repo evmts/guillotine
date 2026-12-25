@@ -3,7 +3,8 @@ const std = @import("std");
 const Address = @import("voltaire").Address;
 const validation = @import("validation.zig");
 const clock = @import("clock.zig");
-const BoundedAllocatingWriter = @import("transport/http_simple.zig").BoundedAllocatingWriter;
+const http_simple = @import("transport/http_simple.zig");
+const BoundedAllocatingWriter = http_simple.BoundedAllocatingWriter;
 
 pub const ProviderError = error{
     JsonRpcError,
@@ -76,13 +77,9 @@ pub const Provider = struct {
         var response_body = BoundedAllocatingWriter.init(self.allocator, max_response_bytes);
         defer response_body.deinit();
 
-        const response = self.client.fetch(.{
-            .location = .{ .url = self.url },
-            .method = .POST,
-            .payload = body,
+        const status = http_simple.post(&self.client, self.url, body, &response_body.writer, .{
             .headers = .{ .content_type = .{ .override = "application/json" } },
             .extra_headers = &.{.{ .name = "Accept", .value = "application/json" }},
-            .response_writer = &response_body.writer,
         }) catch |err| {
             if (response_body.oom) return error.OutOfMemory;
             if (response_body.exceeded) return error.InvalidResponse;
@@ -97,7 +94,7 @@ pub const Provider = struct {
         response_body.writer.flush() catch {
             return if (response_body.oom) error.OutOfMemory else error.InvalidResponse;
         };
-        if (response.status.class() != .success) return error.InvalidResponse;
+        if (status.class() != .success) return error.InvalidResponse;
         const responseBody = response_body.written();
         if (responseBody.len > max_response_bytes) return error.InvalidResponse;
 
