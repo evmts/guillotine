@@ -291,7 +291,33 @@ fn manyPayers(s: *Scene) !void {
     }
 }
 
+/// Each group of payers mixes a zero payment, duplicate credits and a carry across four limbs.
+/// The last sender of the first batch hits a contract with empty calldata. Reusing the same
+/// targets in later batches exposes stale index entries left by speculative execution.
+fn reuseRecipients(s: *Scene) !void {
+    try s.users(257, 1 << 191);
+    try s.contract(0, 1, &.{});
+    for (0..3) |batch| {
+        for (0..256) |i| {
+            const target = user(@intCast(1000 + i / 4));
+            const value: u256 = switch (i % 4) {
+                0 => 0,
+                1 => (1 << 128) - 1,
+                else => 1,
+            };
+            try s.pay(@intCast(i), target, value);
+        }
+        switch (batch) {
+            0 => try s.pay(256, actor(0), 1),
+            1 => try s.pay(256, sink, 0),
+            else => try s.pay(256, sink, 1),
+        }
+        try s.cut();
+    }
+}
+
 pub const all = [_]Case{
+    .{ .name = "repeat fresh recipients after an empty-calldata contract call", .build = reuseRecipients },
     .{ .name = "blind credits", .want = .parallel, .build = credits },
     .{ .name = "blind credits with readers between them", .want = .conflict, .build = creditsWithReaders },
     .{ .name = "blind credits that roll back", .build = creditsUndone },
