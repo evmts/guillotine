@@ -11,6 +11,8 @@
 - Typography: `--ui-font-sans` (Inter / system-ui), `--ui-font-serif` (Instrument Serif / Georgia), `--ui-font-mono` (JetBrains Mono / ui-monospace).
 - Accent tokens: `--ui-accent-primary: #f97316`, `--ui-accent-gold: #facc15`, `--ui-accent-emerald: #10b981`, `--ui-accent-purple: #a855f7`, `--ui-accent-sky: #38bdf8`, `--ui-accent-teal: #14b8a6`.
 - Radius: `--ui-radius: 12px`, `--ui-radius-sm: 8px`.
+- `tokens.css` styles every `ui-*` class the components render. Panel, card and accordion share one surface; `ui-pill`, `ui-rk-pill` and `ui-tag` share one badge.
+- Every focusable element shows a `--ui-accent-sky` focus ring. Buttons are at least `36px` tall (`44px` for coarse pointers).
 
 ## Exported Components (`src/index.ts`)
 
@@ -27,7 +29,7 @@
 - Props: `rows: BarRow[]; baselinePct?: number; emptyText?: string` where `BarRow = { id: string; rank: number; label: string; primaryValue: string; secondaryValue?: string; pct: number; color: string; tag?: { text: string; tone?: TagTone; tooltip?: string }; tooltip?: string; highlight?: boolean }`.
 
 ### 4. `DataTable<T>` (`src/DataTable.tsx`)
-- Generic typed data table with sticky `<thead>`, optional sticky first column (`stickyFirstCol`), zebra row tinting, hover highlight, tabular numeric columns, and optional scroll container (`maxHeight`).
+- Generic typed data table with sticky `<thead>`, optional sticky first column (`stickyFirstCol`), zebra row tinting, hover highlight, tabular numeric columns, and optional scroll container (`maxHeight`). The scroll container is focusable, so it scrolls from the keyboard.
 - Props: `columns: DataColumn<T>[]; rows: T[]; rowKey: (row: T) => string; rowHighlight?: (row: T, index: number) => boolean; stickyFirstCol?: boolean; maxHeight?: number`.
 - `DataColumn<T> = { key: string; header: string; align?: "left" | "right"; tooltip?: string; render: (row: T, index: number) => React.ReactNode }`.
 
