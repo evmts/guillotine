@@ -110,7 +110,7 @@ pub const Pool = struct {
         must(c.pthread_mutex_lock(&shared.mutex));
         shared.waiting_idle.store(true, .seq_cst);
         while (shared.busy.load(.seq_cst) != 0) must(c.pthread_cond_wait(&shared.idle, &shared.mutex));
-        shared.waiting_idle.store(false, .relaxed);
+        shared.waiting_idle.store(false, .monotonic);
         must(c.pthread_mutex_unlock(&shared.mutex));
     }
 
@@ -124,7 +124,7 @@ pub const Pool = struct {
         _ = shared.sleeping.fetchAdd(1, .seq_cst);
         while (shared.ticket.load(.seq_cst) == seen) must(c.pthread_cond_wait(&shared.wake, &shared.mutex));
         const ticket = shared.ticket.load(.acquire);
-        _ = shared.sleeping.fetchSub(1, .relaxed);
+        _ = shared.sleeping.fetchSub(1, .monotonic);
         must(c.pthread_mutex_unlock(&shared.mutex));
         return ticket;
     }
