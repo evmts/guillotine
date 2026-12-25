@@ -8,9 +8,8 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "baseUrl": ".",
     "paths": {
-      "@bench/ui": ["packages/ui/src/index.ts"]
+      "@bench/ui": ["./packages/ui/src/index.ts"]
     }
   },
   "include": ["packages/ui/src", "apps/benchmarks/src"]

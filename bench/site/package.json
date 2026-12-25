@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build:ui": "bun build packages/ui/src/index.ts packages/ui/src/tokens.css --outdir packages/ui/dist --target browser --external react --minify",
     "build": "bun build apps/benchmarks/src/main.tsx --outdir apps/benchmarks/dist --target browser --minify",
     "verify:ui-agnostic": "! grep -riE 'guillotine|kingfisher|evm2|revm|evmone|geth|mgas' packages/ui/src/"
   },

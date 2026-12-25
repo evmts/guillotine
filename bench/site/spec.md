@@ -3,6 +3,12 @@
 ## Core Principle: Spec-Is-Source (Regenerable From Markdown)
 Every folder in `bench/site/` contains a `spec.md` file that completely specifies the module's public API, data contracts, visual design tokens, behavioral invariants, and verification gates. If all generated source code under `packages/ui/src/` and `apps/benchmarks/src/` were deleted, running the documented prompts in `prompts/` (or `smthrs flow run smithers/regenerate-site.flow.tsx`) regenerates an equivalent, type-checked, production-ready application.
 
+## Verifying the checked-in UI
+From `bench/site`, run `bun install`, `bun run typecheck`, `bun test packages/ui`, and `bun run build:ui`.
+The component bundle and tokens go to `packages/ui/dist`. The full `bun run build` command requires
+the separate `apps/benchmarks/src/main.tsx` host, which is absent in this checkout. Keep the visual
+fixtures out of deployment artifacts.
+
 ## Directory Layout
 ```
 bench/site/
