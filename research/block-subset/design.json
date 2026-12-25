@@ -1,0 +1,25 @@
+{
+  "schema": "block-subset-design-v1",
+  "guillotine": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+  "corpus": {
+    "pevm": "e94b0e3df9c0c1b983ed3e4d78b3aefb0b5b7cc0",
+    "pevm_history": "d7b16201d72e473f2c5cf3382f6737e2ac4f41af",
+    "real_blocks": 86,
+    "generated": {"count": 14, "seed": 2026, "steps": 128, "target_gas": 15000000}
+  },
+  "classes": ["add_sub", "mul_div_mod", "addmod_mulmod", "exp", "bitwise", "shift", "compare", "keccak",
+    "memory", "copy", "sload", "sstore", "jump", "call", "create", "log", "account_read", "transient",
+    "ecrecover", "other_precompile"],
+  "split_seed": 50,
+  "train": 12,
+  "holdout": 8,
+  "full_corpus_effect_pct": 2.0,
+  "reps_per_session": 21,
+  "sessions": {"A": "calibration of the subset (training columns only)", "B": "all scoring"},
+  "cell_rule": {"min_pct": 1.0, "min_se": 4.0},
+  "aggregate_rule": {"min_pct": 1.0, "min_se": 2.0},
+  "primary": "any block of the subset fires under cell_rule",
+  "selection": "exact minimum-cost k-cover of the training columns; k is the smallest of 1..5 whose leave-one-slowdown-out covers catch every left-out training slowdown, else the k with the best leave-one-out recall (ties: smaller k); cost capped at 25%",
+  "random": {"count": 1000, "seed": 1050, "rule": "shuffle blocks, add each one that still fits the cost of the selected set"},
+  "go": {"max_cost_pct": 25.0, "min_holdout": 7, "min_over_random_median": 2}
+}

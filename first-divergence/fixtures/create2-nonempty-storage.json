@@ -1,0 +1,110 @@
+{
+ "create2-nonempty-storage": {
+  "_info": {
+   "comment": "Authored minimal reduction, not an official fixture. CREATE2 targets an address that has storage but no code and nonce 0. EIP-7610 requires the creation to fail, so ISZERO(result)=1 is stored in slot 0. \"state\" lists only the accounts whose storage matters; no state root is given."
+  },
+  "env": {
+   "currentCoinbase": "0x0000000000000000000000000000000000c01ba5",
+   "currentGasLimit": "0x1c9c380",
+   "currentNumber": "0x01",
+   "currentTimestamp": "0x03e8",
+   "currentRandom": "0x00",
+   "currentDifficulty": "0x00",
+   "currentBaseFee": "0x07",
+   "currentExcessBlobGas": "0x00"
+  },
+  "pre": {
+   "0x00000000000000000000000000000000000c0de0": {
+    "nonce": "0x01",
+    "balance": "0x00",
+    "code": "0x6000600060006000f515600055",
+    "storage": {}
+   },
+   "0x7ef8f8f20d9c373bf9e898f85021e48ddb934e3d": {
+    "nonce": "0x00",
+    "balance": "0x0a",
+    "code": "0x",
+    "storage": {
+     "0x01": "0x01"
+    }
+   },
+   "0x00000000000000000000000000000000005e4de4": {
+    "nonce": "0x00",
+    "balance": "0x0de0b6b3a7640000",
+    "code": "0x",
+    "storage": {}
+   }
+  },
+  "transaction": {
+   "nonce": "0x00",
+   "gasPrice": "0x0a",
+   "gasLimit": [
+    "0x2dc6c0"
+   ],
+   "to": "0x00000000000000000000000000000000000c0de0",
+   "value": [
+    "0x00"
+   ],
+   "data": [
+    "0x"
+   ],
+   "sender": "0x00000000000000000000000000000000005e4de4"
+  },
+  "post": {
+   "Cancun": [
+    {
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     },
+     "state": {
+      "0x00000000000000000000000000000000000c0de0": {
+       "nonce": "0x02",
+       "balance": "0x00",
+       "code": "0x6000600060006000f515600055",
+       "storage": {
+        "0x00": "0x01"
+       }
+      },
+      "0x7ef8f8f20d9c373bf9e898f85021e48ddb934e3d": {
+       "nonce": "0x00",
+       "balance": "0x0a",
+       "code": "0x",
+       "storage": {
+        "0x01": "0x01"
+       }
+      }
+     }
+    }
+   ],
+   "Prague": [
+    {
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     },
+     "state": {
+      "0x00000000000000000000000000000000000c0de0": {
+       "nonce": "0x02",
+       "balance": "0x00",
+       "code": "0x6000600060006000f515600055",
+       "storage": {
+        "0x00": "0x01"
+       }
+      },
+      "0x7ef8f8f20d9c373bf9e898f85021e48ddb934e3d": {
+       "nonce": "0x00",
+       "balance": "0x0a",
+       "code": "0x",
+       "storage": {
+        "0x01": "0x01"
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}
