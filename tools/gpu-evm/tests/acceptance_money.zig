@@ -407,3 +407,41 @@ test "a refusal after a split takes back withdrawals from a shared contract" {
     txs[3].kind = .blob;
     try refused(&pre, &txs, 3, .unsupported_tx);
 }
+
+test "fee overflow cannot expose a partial state dump before reload" {
+    var engine = try h.newEngine();
+    defer engine.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tx = call(alice, 0, bob, 1, &.{});
+    tx.max_fee = 1;
+    var pre = [_]types.Account{ person(alice), person(miner) };
+    const max = std.math.maxInt(u256);
+    // Each transfer credits exactly 21,000 wei in fees. Exercise both ends of
+    // the failing range and then the first balance with just enough room.
+    for ([_]u256{ 0, 1, 10_500, 20_999 }) |room| {
+        pre[1].balance = max - room;
+        try engine.load(&pre);
+        try testing.expectError(error.BalanceOverflow, engine.execute(try engine.encode(&.{tx}), h.block));
+        try testing.expectError(error.EngineFailed, engine.dump(alloc));
+    }
+    pre[1].balance = max - 21_000;
+    try engine.load(&pre);
+    const outcome = try engine.execute(try engine.encode(&.{tx}), h.block);
+    try testing.expect(outcome == .committed);
+    const state = try engine.dump(alloc);
+    try testing.expectEqual(3, state.len);
+    for (state) |account| {
+        const balance: u256 = if (std.mem.eql(u8, &account.address, &alice))
+            rich - 21_001
+        else if (std.mem.eql(u8, &account.address, &bob))
+            1
+        else if (std.mem.eql(u8, &account.address, &miner))
+            max
+        else
+            return error.UnexpectedAccount;
+        try testing.expectEqual(balance, account.balance);
+    }
+}

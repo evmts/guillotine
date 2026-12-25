@@ -472,6 +472,9 @@ pub const Engine = struct {
     /// The state, sorted, without empty accounts. Everything is allocated in `allocator`, best an arena.
     pub fn dump(self: *Engine, allocator: std.mem.Allocator) ![]types.Account {
         if (self.core.queue.items.len != 0) return error.BatchesInProgress;
+        // A device commit may precede a host error, for example when crediting fees.
+        // Only a successful load makes the state authoritative again.
+        if (self.core.failed) return error.EngineFailed;
         return self.core.world.dump(allocator);
     }
 

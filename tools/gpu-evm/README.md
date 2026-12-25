@@ -109,6 +109,10 @@ switch (outcome) {
 The state stays in memory that CPU and GPU share, and the next batch continues on it. `engine.dump` returns it as a sorted list of
 accounts. `submit` and `finish` are the halves of `execute`: the host can prepare the next batch while the GPU runs one.
 
+A refusal leaves the engine usable. A fatal execution error can occur after a device write, including
+when the beneficiary balance overflows during fee settlement. After such an error, `dump` and `submit`
+return `error.EngineFailed`. Reload the last trusted snapshot with `load` before continuing.
+
 ## Intended coverage
 
 - Forks Cancun, Prague and Osaka (the default), chosen when the engine starts.
