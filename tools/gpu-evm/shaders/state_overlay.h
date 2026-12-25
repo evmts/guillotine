@@ -9,7 +9,7 @@
 //   16..23 balance at the start of the transaction  value
 //   24..31 24 nonce, 26 nonce at the start,         value at the start of the transaction
 //          28 code at the start, 29 hash, 30 cell,
-//          31 hash state after the address
+//          31 share of the base balance (rule 13)
 //
 // Up to GE_OV_SCAN entries are found by comparing hashes one after the other. Larger sets use an
 // open-addressing index. An index cell counts only when the entry it names points back to it, so
@@ -31,7 +31,7 @@
 #define GE_OA_NONCE0 26u
 #define GE_OA_CODE0 28u
 #define GE_OA_HASH 29u
-#define GE_OA_PREFIX 31u
+#define GE_OA_SHARE 31u
 
 #define GE_OS_OWNER 0u         // (account << 1) | transient
 #define GE_OS_ID 1u

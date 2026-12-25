@@ -96,12 +96,18 @@ pub const Gen = struct {
         };
     }
 
+    /// Half of the contracts can have several payers: every size around the limit of 2^96.
+    fn purse(self: *Gen) u256 {
+        if (self.r.boolean()) return self.wealth() >> 1;
+        return self.r.int(u97) >> self.r.uintLessThan(u7, 97);
+    }
+
     fn contract(self: *Gen) !Address {
         const r = self.r;
         const addr = r.int(Address);
         const bytes = try script.codeBytes(self.arena, r.int(u32), r.intRangeAtMost(u32, 1, 100));
         const code = try self.world.addCode(bytes);
-        try self.put(addr, .{ .nonce = 1, .balance = self.wealth() >> 1, .code = code });
+        try self.put(addr, .{ .nonce = 1, .balance = self.purse(), .code = code });
         for (self.keys.items) |key| {
             if (r.boolean()) continue;
             const value: u256 = switch (r.uintLessThan(u32, 4)) {

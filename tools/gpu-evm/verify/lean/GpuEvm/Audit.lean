@@ -8,6 +8,7 @@ import GpuEvm.Rounds
 import GpuEvm.Coinbase
 import GpuEvm.Cells
 import GpuEvm.Carry
+import GpuEvm.Shares
 
 /-!
 # Axiom audit
@@ -28,7 +29,7 @@ def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 /-- Modules that must be loaded. An audit of an empty library proves nothing. -/
 def modules : List Name :=
   [`GpuEvm.Model, `GpuEvm.Sum, `GpuEvm.Schedule, `GpuEvm.Program, `GpuEvm.Counterexample,
-    `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry]
+    `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry, `GpuEvm.Shares]
 
 /-- The theorems that `../README.md` lists. -/
 def theorems : List Name :=
@@ -39,7 +40,7 @@ def theorems : List Name :=
     ``GpuEvm.kept_records_clean, ``GpuEvm.kept_receipts, ``GpuEvm.failing_rounds_le,
     ``GpuEvm.refusal_true, ``GpuEvm.deferred_fees_eq_sequential, ``GpuEvm.Marks.conflict_joined,
     ``GpuEvm.Reported.conflict, ``GpuEvm.clean_of_silent, ``GpuEvm.adders_exact,
-    ``GpuEvm.blind_credits_no_overflow]
+    ``GpuEvm.blind_credits_no_overflow, ``GpuEvm.needs_le_base, ``GpuEvm.share_mono]
 
 /-- Fails unless every declaration of the library uses only the allowed axioms. -/
 elab "#gpu_axiom_audit" : command => do

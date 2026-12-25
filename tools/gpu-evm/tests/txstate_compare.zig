@@ -13,7 +13,13 @@ const print = std.debug.print;
 const retry_first = 96;
 
 /// Number of groups that hit a lane limit. Only allowed when the caller asked for small limits.
-pub const Result = struct { retried: u32 = 0, records: u32 = 0 };
+pub const Result = struct {
+    retried: u32 = 0,
+    records: u32 = 0,
+    /// Records of payers, and those of them with a rounded share (DESIGN.md, rule 13).
+    payers: u32 = 0,
+    rounded: u32 = 0,
+};
 
 const Where = struct { group: u32, slot: bool, addr: model.Address, key: u256 };
 const Want = struct {
@@ -24,6 +30,8 @@ const Want = struct {
     code: u32 = 0,
     base_code: u32 = 0,
     storage: bool = false,
+    share: u32 = 0,
+    budget: u32 = 0,
     /// The group was refused: only the flags count, nothing of it is ever committed.
     refused: bool = false,
 };
@@ -57,6 +65,12 @@ pub fn check(arena: std.mem.Allocator, run: *const Run, batch: gen.Batch, seed: 
     }
     try checkRecords(run, batch, &wants);
     result.records = wants.count();
+    for (run.access[0..run.counters.access]) |rec| {
+        if (rec.kind & abi.acc_slot != 0 or rec.kind & abi.acc_pay == 0) continue;
+        result.payers += 1;
+        const base = batch.world.base.account(script.toInt(rec.addr)).balance;
+        result.rounded += @intFromBool(base >= 1 << 24);
+    }
     const c = run.counters;
     const same = c.unsupported == want_counts.unsupported and c.coinbase == want_counts.coinbase and
         c.retry == want_counts.retry + result.retried;
@@ -133,17 +147,24 @@ fn expectRecords(
     for (end.seen.keys(), end.seen.values()) |addr, flags| {
         const now = end.now.account(addr);
         const id = run.acct_ids.get(addr) orelse abi.none;
-        const kind = accountKind(flags);
-        const exact = kind & (abi.acc_spend | abi.acc_add) == 0;
+        const base = batch.world.base.account(addr).balance;
+        const need = end.needs.get(addr) orelse 0;
+        const kind = accountKind(flags, need);
+        const exact = kind & (abi.acc_spend | abi.acc_add | abi.acc_pay) == 0;
+        // The budget has the upper 24 bits of the base balance. A share is rounded up to its unit.
+        const unit = @as(u256, 1) << @intCast(@max(256 - @as(u32, @clz(base)), 24) - 24);
+        const pays = kind & abi.acc_pay != 0;
         try wants.put(arena, .{ .group = group, .slot = false, .addr = addr, .key = 0 }, .{
             .kind = kind | (if (id == abi.none) abi.acc_new else 0),
             .refused = refused,
             .id = id,
-            .value = if (exact) now.balance else now.balance -% batch.world.base.account(addr).balance,
+            .value = if (exact) now.balance else now.balance -% base,
             .nonce = now.nonce,
             .code = now.code,
             .base_code = batch.base_codes,
             .storage = now.storage,
+            .share = if (pays) @intCast(try std.math.divCeil(u256, need, unit)) else 0,
+            .budget = if (pays) @intCast(base / unit) else 0,
         });
     }
     for (end.seen_slots.keys(), end.seen_slots.values()) |key, flags| {
@@ -157,11 +178,12 @@ fn expectRecords(
     }
 }
 
-/// One record is exact, or a change of the balance, or about the code only (rules 10 and 11).
-fn accountKind(flags: u32) u32 {
+/// One record is exact, or a change of the balance, or about the code only (rules 10, 11 and 13).
+fn accountKind(flags: u32, need: u256) u32 {
     const code = flags & (abi.acc_code | abi.acc_code_write);
     if (flags & abi.acc_bal != 0) return code | abi.acc_bal | (flags & abi.acc_write);
     if (flags & abi.acc_spend != 0) return code | abi.acc_spend;
+    if (need != 0) return code | abi.acc_pay;
     return code | (if (flags & abi.acc_write != 0) abi.acc_add else 0);
 }
 
@@ -181,6 +203,7 @@ fn checkRecords(run: *const Run, batch: gen.Batch, wants: *Wants) !void {
         };
         var same = want.kind == rec.kind and want.id == rec.id;
         if (!want.refused) same = same and want.value == rec.value.int();
+        if (!slot) same = same and rec.key.l[3] == want.share and rec.key.l[4] == want.budget;
         if (!slot and !want.refused) {
             same = same and want.nonce == @as(u64, rec.key.l[1]) << 32 | rec.key.l[0];
             same = same and try sameCode(run, batch, want.*, rec.key.l[2]);

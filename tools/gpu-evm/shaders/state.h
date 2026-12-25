@@ -9,11 +9,12 @@
 // happens later, when the next transaction changes the entry or when the group ends, because the
 // value cannot move in between. The flag is sticky from then on.
 //
-// Balances (rules 10 and 11). The overlay holds base + changes of this group, whatever the group knows
+// Balances (rules 10, 11 and 13). The overlay holds base + changes of this group, whatever the group knows
 // about the account. The marks say what the results depend on:
 //   GE_ACC_BAL    the exact balance or nonce
 //   GE_ACC_SPEND  the nonce, or that the base balance is large enough
-//   neither       nothing: the group only added money, or spent money that it had added before
+//   a share       that a part of the base balance is there, see acct_need
+//   none of them  nothing: the group only added money, or spent money that it had added before
 // Credits of other groups cannot turn "large enough" or "not empty" into the opposite.
 #ifndef GE_STATE_H
 #define GE_STATE_H
@@ -41,7 +42,7 @@ GE_FN bool addr_precompile(Addr a) {
 }
 
 // Appends an account and loads it from the base state.
-GE_FN uint acct_add(thread Lane& L, Addr addr, uint prefix, uint hash) {
+GE_FN uint acct_add(thread Lane& L, Addr addr, uint hash) {
     uint ai = L.accts;
     if (ai >= ov_acct_cap(*L.p)) {
         lane_fault(L, GE_ST_RETRY_OVERLAY, 0);
@@ -71,7 +72,7 @@ GE_FN uint acct_add(thread Lane& L, Addr addr, uint prefix, uint hash) {
     ov_put(L, at + GE_OA_NONCE + 1u, r.nonce[1]);
     ov_put(L, at + GE_OA_HASH, hash);
     ov_put(L, at + GE_OA_HASH + 1u, GE_NONE);
-    ov_put(L, at + GE_OA_PREFIX, prefix);
+    ov_put(L, at + GE_OA_SHARE, 0);
     L.accts = ai + 1u;
     ov_link(L, ov_accts(L));
     return ai;
@@ -79,12 +80,10 @@ GE_FN uint acct_add(thread Lane& L, Addr addr, uint prefix, uint hash) {
 
 // Finds an account or loads it. This alone is not an observation and does not warm it.
 GE_FN uint acct_get(thread Lane& L, Addr addr) {
-    uint prefix = L.p->hash_seed;
-    GE_UNROLL for (uint i = 0; i < 5u; ++i) prefix = ge_mix(prefix, addr.w[i]);
-    uint hash = ge_fmix(prefix);
+    uint hash = ge_hash_addr(L.p->hash_seed, addr);
     SameAcct same = {addr};
     uint ai = ov_find(L, ov_accts(L), hash, same);
-    return ai != GE_NONE ? ai : acct_add(L, addr, prefix, hash);
+    return ai != GE_NONE ? ai : acct_add(L, addr, hash);
 }
 
 // Marks a loaded account as warm. Returns true when it was cold.
@@ -154,6 +153,29 @@ GE_FN U256 acct_base(thread const Lane& L, uint at) {
     uint id = ov_get(L, at + GE_OA_ID);
     return id == GE_NONE ? u256_zero() : L.g->accts[id].balance;
 }
+// Rule 13 counts a base balance below 2^96 in units of 2^k wei, so that it has at most 24 bits.
+GE_FN uint pay_shift(U256 base) { return max(u256_bits(base), 24u) - 24u; }
+GE_FN uint pay_budget(U256 base) { return u256_shr_bits(base, pay_shift(base)).l[0]; }
+// `need` in units, rounded up.
+GE_FN uint pay_share(U256 base, U256 need) {
+    uint k = pay_shift(base);
+    U256 units = u256_shr_bits(need, k);
+    return units.l[0] + (u256_eq(u256_shl_bits(units, k), need) ? 0u : 1u);
+}
+// The group relies on `need` > 0 wei of the base balance. Several groups may do that when the account
+// has code, because it cannot become empty then, and when its nonce stays as it is. The largest share
+// counts. Like every mark it is not journaled: a question of a frame that rolls back was answered too.
+GE_FN void acct_need(thread Lane& L, uint ai, U256 base, U256 need) {
+    uint at = ov_acct(ai);
+    bool small = (base.l[3] | base.l[4] | base.l[5] | base.l[6] | base.l[7]) == 0;
+    if (!small || (ov_get(L, at + GE_OA_CODE) & ~GE_ACCT_STORAGE) == 0) {
+        acct_see(L, ai, acct_spends(ov_load(L, at + GE_OA_BAL)));
+        return;
+    }
+    acct_see(L, ai, GE_ACC_CODE);
+    uint share = pay_share(base, need);
+    if (share > ov_get(L, at + GE_OA_SHARE)) ov_put(L, at + GE_OA_SHARE, share);
+}
 // True when the balance is at least `amount`. Money that the group itself has added before does not
 // depend on the base state and leaves no mark.
 GE_FN bool acct_covers(thread Lane& L, uint ai, U256 amount) {
@@ -165,7 +187,10 @@ GE_FN bool acct_covers(thread Lane& L, uint ai, U256 amount) {
         return false;
     }
     if ((ov_get(L, at + GE_OA_STATE) & (GE_ACC_SPEND | GE_ACC_BAL)) != 0) return true;
-    if (u256_lt(u256_sub(have, acct_base(L, at)), amount)) acct_see(L, ai, acct_spends(have));
+    // The rest may be smaller than the base balance: an earlier payment of the group is a part of the need.
+    U256 base = acct_base(L, at);
+    U256 rest = u256_sub(have, amount);
+    if (u256_lt(rest, base)) acct_need(L, ai, base, u256_sub(base, rest));
     return true;
 }
 
@@ -272,8 +297,17 @@ struct SameSlot {
         return ov_get(L, at + GE_OS_OWNER) == owner && u256_eq(ov_load(L, at + GE_OS_KEY), key);
     }
 };
+// The inverse of ge_fmix.
+GE_FN uint ge_unfmix(uint h) {
+    h ^= h >> 16;
+    h *= 0x7ed1b41du;
+    h ^= (h >> 13) ^ (h >> 26);
+    h *= 0xa5cb9243u;
+    return h ^ (h >> 16);
+}
+// ge_hash_slot continues where the mixing of the address stopped, which the account hash still tells.
 GE_FN uint slot_hash(thread const Lane& L, uint owner, U256 key) {
-    uint h = ov_get(L, ov_acct(owner >> 1) + GE_OA_PREFIX) ^ (0u - (owner & 1u));
+    uint h = ge_unfmix(ov_get(L, ov_acct(owner >> 1) + GE_OA_HASH)) ^ (0u - (owner & 1u));
     GE_UNROLL for (uint i = 0; i < 8u; ++i) h = ge_mix(h, key.l[i]);
     return ge_fmix(h);
 }

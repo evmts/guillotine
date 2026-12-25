@@ -43,7 +43,7 @@ credit fees to the coinbase
    Why final values are not enough: take interleaved groups A = [tx0, tx2] and B = [tx1].
    tx0 writes a slot 0 to 1, tx1 reads it, tx2 restores 0. Comparing A's final value with the
    base state reports a read-only slot, no conflict is found, and tx1 commits a receipt that
-   read 0 instead of 1. `tests/engine.zig` must cover this write-read-write case.
+   read 0 instead of 1. `tests/acceptance_order.zig` covers this write-read-write case.
 3. Two groups conflict when one writes a location that the other observes or writes.
    The host merges conflicting groups (union-find), keeps block order inside each group and
    runs the merged groups again. Groups that did not conflict keep their results, and their
@@ -143,6 +143,10 @@ credit fees to the coinbase
     need = the largest X - (balance the group saw - base balance) over its questions, at least 0.
     Other groups take away at most the sum of their needs at any moment and credits only help, so every
     yes holds in block order when the needs of all live groups together are at most the base balance.
+    - Questions of one group add up through "the balance the group saw": after it has taken 40, a question
+      about 40 more needs 80. The difference to the base balance may be negative, so it must not wrap.
+    - The account must have code, which the question marks with GE_ACC_CODE. Without code it could become empty
+      (rule 12), and it pays only as a sender or while it is created, which touches the nonce. Otherwise SPEND.
     - The record has GE_ACC_PAY instead of GE_ACC_SPEND: `value` is the change, the nonce stays, key.l[3]
       is the share and key.l[4] the budget: with k = max(bits(base) - 24, 0) the budget is base >> k and the
       share is need >> k, plus 1 when that cut off bits. Questions of rolled back frames and of a
@@ -181,7 +185,8 @@ Every one of these runs on the device and is compared with the sequential CPU re
    while another group pays it.
 9. Several payers: many withdrawals from one contract in one round; together more than the balance, so that
    block order decides which one fails; deposits and withdrawals of the same group with an empty contract; a
-   BALANCE reader between two withdrawals; more paying contracts than the table of rule 13 has places.
+   BALANCE reader between two withdrawals; more paying contracts than the table of rule 13 has places; a group
+   that withdraws twice; a balance of more than 24 bits that is one wei short; a withdrawal that rolls back.
 
 ## Transaction rules
 
@@ -283,7 +288,7 @@ U256  acct_balance(thread Lane&, uint ai);                // marks GE_ACC_BAL
 ulong acct_nonce(thread Lane&, uint ai);                  // marks GE_ACC_SPEND (rule 11)
 uint  acct_code(thread Lane&, uint ai);                   // marks GE_ACC_CODE, returns CodeRec id
 bool  acct_empty(thread Lane&, uint ai);                  // marks both
-bool  acct_covers(thread Lane&, uint ai, U256);           // balance >= amount? marks SPEND or BAL (rule 11)
+bool  acct_covers(thread Lane&, uint ai, U256);           // balance >= amount? marks SPEND, a share or BAL (rules 11, 13)
 bool  acct_debit(thread Lane&, uint ai, U256);            // false when the balance is too small
 void  acct_credit(thread Lane&, uint ai, U256);
 void  acct_set_nonce(thread Lane&, uint ai, ulong);

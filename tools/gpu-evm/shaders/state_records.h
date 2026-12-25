@@ -81,25 +81,36 @@ GE_FN uint record_acct_flags(thread const Lane& L, uint at) {
 #endif
 }
 // An account has one record: exact (GE_ACC_BAL, with GE_ACC_WRITE when some transaction left it
-// changed), or the change of its balance as GE_ACC_SPEND or GE_ACC_ADD (DESIGN.md, rules 10 and 11).
+// changed), or the change of its balance as GE_ACC_SPEND, GE_ACC_PAY or GE_ACC_ADD (DESIGN.md, rules 10,
+// 11 and 13). A touched nonce needs SPEND, whatever else the group asked.
 GE_FN uint record_acct(thread const Lane& L, uint ai, uint to) {
     uint at = ov_acct(ai);
     if ((ov_get(L, at + GE_OA_STATE) & GE_OV_SEEN) == 0) return to;
     uint w = record_acct_flags(L, at);
     uint kind = w & (GE_ACC_CODE | GE_ACC_CODE_WRITE | GE_ACC_NEW);
     U256 value = ov_load(L, at + GE_OA_BAL);
+    U256 key = u256_zero();
+    uint share = ov_get(L, at + GE_OA_SHARE);
     if ((w & GE_ACC_BAL) != 0) {
         kind |= w & (GE_ACC_BAL | GE_ACC_WRITE);
-    } else if ((w & (GE_ACC_SPEND | GE_ACC_WRITE)) != 0) {
-        kind |= (w & GE_ACC_SPEND) != 0 ? GE_ACC_SPEND : GE_ACC_ADD;
-        value = u256_sub(value, acct_base(L, at));
+    } else if ((w & (GE_ACC_SPEND | GE_ACC_WRITE)) != 0 || share != 0) {
+        U256 base = acct_base(L, at);
+        value = u256_sub(value, base);
+        if ((w & GE_ACC_SPEND) != 0) {
+            kind |= GE_ACC_SPEND;
+        } else if (share != 0) {
+            kind |= GE_ACC_PAY;
+            key.l[3] = share;
+            key.l[4] = pay_budget(base);
+        } else {
+            kind |= GE_ACC_ADD;
+        }
     }
     device Access& a = L.g->access[to];
     a.kind = kind;
     a.group = L.group;
     a.id = ov_get(L, at + GE_OA_ID);
     a.addr = acct_addr(L, ai);
-    U256 key = u256_zero();
     key.l[0] = ov_get(L, at + GE_OA_NONCE);
     key.l[1] = ov_get(L, at + GE_OA_NONCE + 1u);
     key.l[2] = ov_get(L, at + GE_OA_CODE);

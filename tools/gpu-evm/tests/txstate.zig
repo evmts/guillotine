@@ -43,7 +43,14 @@ fn round(h: *device.Harness, seed: u64, shape: gen.Shape, caps: device.Caps, ret
 test "random scripts" {
     var h = try device.Harness.init();
     defer h.deinit();
+    var payers: u32 = 0;
+    var rounded: u32 = 0;
     for (seeds) |seed| {
-        for (0..8) |n| _ = try round(&h, seed +% n *% 0x9e3779b97f4a7c15, .{}, .{}, false);
+        for (0..8) |n| {
+            const result = try round(&h, seed +% n *% 0x9e3779b97f4a7c15, .{}, .{}, false);
+            payers += result.payers;
+            rounded += result.rounded;
+        }
     }
+    try std.testing.expect(rounded > 50 and payers > rounded);
 }

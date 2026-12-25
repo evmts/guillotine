@@ -144,6 +144,8 @@ pub const Group = struct {
     /// GE_ACC_* flags per observed location.
     seen: std.AutoArrayHashMapUnmanaged(Address, u32) = .empty,
     seen_slots: std.AutoArrayHashMapUnmanaged(SlotKey, u32) = .empty,
+    /// Largest need per payer in wei (DESIGN.md, rule 13). A rollback does not undo it.
+    needs: std.AutoArrayHashMapUnmanaged(Address, u256) = .empty,
     run: Run = undefined,
     fault: ?Fault = null,
     /// The running transaction, or any transaction, observed the coinbase.
@@ -173,7 +175,7 @@ pub const Group = struct {
         return self.seen.get(addr) orelse 0;
     }
 
-    // Balances, DESIGN.md rules 10 and 11.
+    // Balances, DESIGN.md rules 10, 11 and 13.
     /// The nonce was read, or the base balance was large enough.
     pub fn seeSpend(self: *Group, addr: Address) !void {
         const big = self.now.account(addr).balance >= 1 << 255;
@@ -188,7 +190,16 @@ pub const Group = struct {
         }
         if (self.marks(addr) & (abi.acc_bal | abi.acc_spend) != 0) return true;
         // Money that this group has added before does not depend on the base state.
-        if (have - self.world.base.account(addr).balance < amount) try self.seeSpend(addr);
+        const base = self.world.base.account(addr).balance;
+        const need = @as(i512, amount) - (@as(i512, have) - @as(i512, base));
+        if (need <= 0) return true;
+        if (base >= 1 << 96 or self.now.account(addr).code == 0) {
+            try self.seeSpend(addr);
+            return true;
+        }
+        try self.see(addr, abi.acc_code);
+        const entry = try self.needs.getOrPutValue(self.arena, addr, 0);
+        entry.value_ptr.* = @max(entry.value_ptr.*, @as(u256, @intCast(need)));
         return true;
     }
     /// Adds wei. False when the sum exceeds 256 bits.

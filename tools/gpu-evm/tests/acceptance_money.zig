@@ -27,6 +27,7 @@ const call = h.call;
 const hasher_code = h.hasher_code;
 const payer = h.payer;
 const purse_code = h.purse_code;
+const undo = h.undo;
 const madeAddress = h.madeAddress;
 
 test "blind credits do not conflict, and a reader sees the credits before it" {
@@ -291,4 +292,118 @@ test "a reader between two withdrawals sees the first one" {
     try testing.expectEqual(@as(u256, 90), try r.output(1));
     try testing.expectEqual(@as(u256, 70), r.account(vault).?.balance);
     try r.speculated();
+}
+
+/// A contract that pays out `balance` at most.
+fn purse(balance: u256) types.Account {
+    var bank = contract(vault, purse_code);
+    bank.balance = balance;
+    return bank;
+}
+
+test "a group that withdraws twice needs the sum of both withdrawals" {
+    // Each group alone finds enough, and so do the first withdrawals of both. All three do not fit.
+    const pre = [_]types.Account{ person(alice), person(bob), purse(100) };
+    var r = try run(&pre, &.{
+        call(alice, 0, vault, 0, &word(40)),
+        call(bob, 0, vault, 0, &word(40)),
+        call(alice, 1, vault, 0, &word(40)),
+    });
+    defer r.deinit();
+    try testing.expectEqual(types.Status.success, r.receipts[0].status);
+    try testing.expectEqual(types.Status.success, r.receipts[1].status);
+    try testing.expectEqual(types.Status.revert, r.receipts[2].status);
+    try testing.expectEqual(@as(u256, 20), r.account(vault).?.balance);
+    try testing.expectEqual(rich + 40, r.account(alice).?.balance);
+    try r.speculated();
+}
+
+test "repeated withdrawals that fit do not conflict" {
+    const pre = [_]types.Account{ person(alice), person(bob), purse(120) };
+    var r = try run(&pre, &.{
+        call(alice, 0, vault, 0, &word(40)),
+        call(bob, 0, vault, 0, &word(40)),
+        call(alice, 1, vault, 0, &word(40)),
+    });
+    defer r.deinit();
+    for (r.receipts) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    try testing.expectEqual(@as(u256, 0), r.account(vault).?.balance);
+    try testing.expectEqual(rich + 80, r.account(alice).?.balance);
+    try r.parallel();
+}
+
+test "withdrawals from a balance of more than 24 bits" {
+    const ether: u256 = 1_000_000_000_000_000_000;
+    var pre: [33]types.Account = undefined;
+    var txs: [32]types.Transaction = undefined;
+    var words: [32][32]u8 = undefined;
+    for (&txs, 0..) |*tx, i| {
+        pre[i] = person(address(@intCast(0x20 + i)));
+        words[i] = word(ether + i);
+        tx.* = call(pre[i].address, 0, vault, 0, &words[i]);
+    }
+    pre[32] = purse(33 * ether);
+    var enough = try run(&pre, &txs);
+    defer enough.deinit();
+    for (enough.receipts) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    try testing.expectEqual(ether - 31 * 32 / 2, enough.account(vault).?.balance);
+    try enough.parallel();
+
+    // One wei is missing, far below the unit in which the shares are counted.
+    pre[32] = purse(32 * ether + 31 * 32 / 2 - 1);
+    var short = try run(&pre, &txs);
+    defer short.deinit();
+    for (short.receipts[0..31]) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    try testing.expectEqual(types.Status.revert, short.receipts[31].status);
+    try testing.expectEqual(ether + 30, short.account(vault).?.balance);
+    try short.speculated();
+}
+
+test "payers commute only below 2^96 wei" {
+    const limit: u256 = 1 << 96;
+    for ([_]u256{ limit - 1, limit }) |balance| {
+        const pre = [_]types.Account{ person(alice), person(bob), purse(balance) };
+        var r = try run(&pre, &.{ call(alice, 0, vault, 0, &word(3)), call(bob, 0, vault, 0, &word(4)) });
+        defer r.deinit();
+        for (r.receipts) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+        try testing.expectEqual(balance - 7, r.account(vault).?.balance);
+        if (balance < limit) try r.parallel() else try r.speculated();
+    }
+}
+
+test "a withdrawal that rolls back has still asked for the balance" {
+    const pre = [_]types.Account{ person(alice), person(bob), purse(100), contract(reader, undo(vault)) };
+    const undone = call(alice, 0, reader, 0, &word(80));
+    var r = try run(&pre, &.{ call(bob, 0, vault, 0, &word(80)), undone });
+    defer r.deinit();
+    try testing.expectEqual(types.Status.success, r.receipts[0].status);
+    try testing.expectEqual(types.Status.revert, r.receipts[1].status);
+    try testing.expectEqual(@as(u256, 20), r.account(vault).?.balance);
+    // The gas of the second transaction tells whether its inner withdrawal found 100 or 20 wei.
+    const poor = [_]types.Account{ person(alice), purse(20), contract(reader, undo(vault)) };
+    var after = try run(&poor, &.{undone});
+    defer after.deinit();
+    var before = try run(&pre, &.{undone});
+    defer before.deinit();
+    try testing.expect(before.receipts[0].gas_used != after.receipts[0].gas_used);
+    try testing.expectEqual(after.receipts[0].gas_used, r.receipts[1].gas_used);
+    try r.speculated();
+}
+
+test "a refusal after a split takes back withdrawals from a shared contract" {
+    const pre = [_]types.Account{
+        person(alice), person(bob), person(carol), purse(100), contract(reader, reader_code),
+    };
+    var txs = [_]types.Transaction{
+        call(alice, 0, vault, 0, &word(40)),
+        call(bob, 0, vault, 0, &word(50)),
+        call(carol, 0, reader, 0, &word(number(miner))),
+        call(carol, 1, bob, 1, &.{}),
+    };
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    try testing.expectEqual(@as(u256, 10), r.account(vault).?.balance);
+    try testing.expect(r.stats.parts > 1);
+    txs[3].kind = .blob;
+    try refused(&pre, &txs, 3, .unsupported_tx);
 }

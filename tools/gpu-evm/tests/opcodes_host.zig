@@ -343,13 +343,14 @@ pub const Host = struct {
     }
 
     fn applyAccount(self: *Host, rec: *const abi.Access) !void {
-        const changes = abi.acc_write | abi.acc_code_write | abi.acc_add | abi.acc_spend;
+        const summed = abi.acc_add | abi.acc_spend | abi.acc_pay;
+        const changes = abi.acc_write | abi.acc_code_write | summed;
         if (rec.kind & changes == 0) return;
         if (self.state.findAccount(rec.addr) == null) _ = try self.state.addAccount(.{ .addr = rec.addr });
         const account = self.state.findAccount(rec.addr) orelse return error.AccountMissing;
         if (rec.kind & (abi.acc_write | abi.acc_spend) != 0) account.nonce = rec.key.l[0..2].*;
         if (rec.kind & abi.acc_write != 0) account.balance = rec.value;
-        if (rec.kind & (abi.acc_add | abi.acc_spend) != 0) {
+        if (rec.kind & summed != 0) {
             account.balance = .from(account.balance.int() +% rec.value.int());
         }
         if (rec.kind & abi.acc_code_write != 0) account.code = rec.key.l[2];
