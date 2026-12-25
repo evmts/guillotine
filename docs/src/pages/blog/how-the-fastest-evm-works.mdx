@@ -13,15 +13,15 @@ If you want numbers, reproducible benchmarks live at [benchmarks.tevm.sh](https:
 
 Most of Guillotine's interpreter design came from non-EVM virtual machines. [CPython 3.14](https://docs.python.org/3.14/whatsnew/3.14.html#a-new-type-of-interpreter) replaced its giant computed-goto loop with a `preserve_none` tail-calling interpreter after [PEP 659](https://peps.python.org/pep-0659/) showed how much adaptive specialization helps. [Lua 5](https://www.lua.org/doc/jucs05.pdf) and [LuaJIT](https://luajit.org/) showed how pinning hot VM state in CPU registers and packing instructions tightly into L1 cache remove most interpreter overhead.
 
-![Where Guillotine's ideas came from: CPython, Lua/LuaJIT, evmone, Monad](/images/how-the-fastest-evm-works/diagram-interpreter-lineage.png)
+![Where Guillotine's ideas came from: CPython, Lua/LuaJIT, evmone, Monad](/images/how-the-fastest-evm-works/diagram-interpreter-lineage.webp)
 
 An interpreter jumps from one opcode to the next millions of times per block. How you write that jump determines both branch prediction and register allocation.
 
-![Switch loop vs Guillotine tail-call dispatch animation](/images/how-the-fastest-evm-works/anim-switch-vs-tailcall.gif)
+![Switch loop vs Guillotine tail-call dispatch animation](/images/how-the-fastest-evm-works/anim-switch-vs-tailcall.webp)
 
 We went through several dispatch models before settling on Guillotine's current engine.
 
-![Evolution of EVM instruction dispatch](/images/how-the-fastest-evm-works/diagram-dispatch-evolution.png)
+![Evolution of EVM instruction dispatch](/images/how-the-fastest-evm-works/diagram-dispatch-evolution.webp)
 
 ### The standard `while` and `switch` loop
 
@@ -110,7 +110,7 @@ LLVM 19 added the [`preserve_none` calling convention](https://github.com/llvm/l
 
 Zig did not expose `preserve_none` when we started. In November 2025 we [posted on Ziggit](https://ziggit.dev/t/preserve-none-calling-convention-for-30-faster-interpreter/13076) and forked the Zig compiler to wire `preserve_none` through to LLVM so we could measure it (roughly 30% faster). On July 29, 2026, [native support landed in upstream Zig](https://codeberg.org/ziglang/zig/commit/bb296ab) and shipped in stock Zig `0.17.1`.
 
-![Inside the CPU: standard ABI vs Guillotine's preserve_none ABI](/images/how-the-fastest-evm-works/diagram-preserve-none-registers.png)
+![Inside the CPU: standard ABI vs Guillotine's preserve_none ABI](/images/how-the-fastest-evm-works/diagram-preserve-none-registers.webp)
 
 Every handler [pins 8 values in hardware registers](https://github.com/evmts/guillotine/blob/main/src/preprocessor/handler_abi.zig): `frame`, `cursor`, `sp`, `gas`, and `t0..t3`, which hold all four 64-bit limbs of the 256-bit top of stack. Returning a 1-byte `ExitCode` enum and marking cold exits with `@branchHint(.cold)` keeps hot handler prologues empty.
 
@@ -124,7 +124,7 @@ In Solidity bytecode, `PUSH1` sits directly before 15 to 30 different hot opcode
 
 On Solidity's `require()` and loop-exit pattern (`ISZERO; PUSH2 target; JUMPI`), [`ISZERO_JUMPI`](https://github.com/evmts/guillotine/blob/main/src/instructions/handlers_advanced_synthetic.zig) (alongside `EQ_JUMPI`, `LT_JUMPI`, and `GT_JUMPI`) removes two indirect jumps and replaces them with one native conditional branch (`cbnz` or `jnz`). The CPU's [TAGE predictor](https://en.wikipedia.org/wiki/Branch_predictor#TAGE_predictor) predicts that branch more than 99% of the time.
 
-![Why opcode fusion supercharges branch prediction](/images/how-the-fastest-evm-works/diagram-fusion-branch-prediction.png)
+![Why opcode fusion supercharges branch prediction](/images/how-the-fastest-evm-works/diagram-fusion-branch-prediction.webp)
 
 Fusions also skip stack spills and trigger 64-bit fast paths. In [`PUSH_ADD_INLINE`](https://github.com/evmts/guillotine/blob/main/src/instructions/handlers_arithmetic_synthetic.zig), `cursor[1]` adds straight into `t0..t3` without moving `sp`. Because [`dispatch.zig`](https://github.com/evmts/guillotine/blob/main/src/preprocessor/dispatch.zig) inspects the constant's value rather than the `PUSHn` opcode width, even `PUSH32 0x00..01; ADD` compiles to 1-limb `PUSH_ADD_INLINE`.
 
@@ -146,7 +146,7 @@ What worked was prefetching ahead of the call. Solidity pushes the return PC ont
 
 CPUs load memory in 64-byte cache lines, and L1d is only 32 to 64 KB. Following [Mike Acton's CppCon 2014 talk](https://www.youtube.com/watch?v=rX0ItVEVjHc) and [Andrew Kelley's data-oriented design talk in Zig](https://www.youtube.com/watch?v=IroPQ150F6c), we spent as much time on struct layout and memory topology as on algorithms.
 
-![Animated 64-byte L1 cache line streaming 8-byte Dispatch.Items](/images/how-the-fastest-evm-works/anim-cache-line-stream.gif)
+![Animated 64-byte L1 cache line streaming 8-byte Dispatch.Items](/images/how-the-fastest-evm-works/anim-cache-line-stream.webp)
 
 In untraced `ReleaseFast` builds, every [`Dispatch.Item`](https://github.com/evmts/guillotine/blob/main/src/preprocessor/dispatch.zig) is an untagged 8-byte `extern union`, so 8 items fit in one 64-byte cache line. Multi-limb `PUSH9` through `PUSH32` values live inline as 64-bit limbs right after the handler pointer. That lets `cursor` stream sequentially through L1d without chasing pointers into an out-of-line constant pool.
 
@@ -173,7 +173,7 @@ Across 100 real Ethereum mainnet blocks, 28% of transactions are plain 21k ETH t
 
 Eager full-contract preprocessing hurts one-shot calls on large contracts. Optimizing LLVM JITs take tens of milliseconds to several seconds per contract, which makes live on-demand compilation unusable when a block touches thousands of distinct contracts. Guillotine splits execution into tiers so cold calls pay zero compile cost while hot code moves into native machine code.
 
-![Adaptive multi-tier execution in Guillotine](/images/how-the-fastest-evm-works/diagram-three-tier-jit.png)
+![Adaptive multi-tier execution in Guillotine](/images/how-the-fastest-evm-works/diagram-three-tier-jit.webp)
 
 ### Tier 0: zero-allocation `preserve_none` cold baseline
 
@@ -239,7 +239,7 @@ The remaining crypto hot paths follow the same approach. [`modexp.zig`](https://
 
 Single-core execution hits an IPC ceiling, while mainnet blocks average roughly 300 transactions that mostly touch disjoint accounts and storage slots. Guillotine includes an opt-in deterministic Block-STM executor in [`src/block/parallel_executor.zig`](https://github.com/evmts/guillotine/blob/main/src/block/parallel_executor.zig).
 
-![Deterministic parallel block execution (Block-STM)](/images/how-the-fastest-evm-works/diagram-block-stm.png)
+![Deterministic parallel block execution (Block-STM)](/images/how-the-fastest-evm-works/diagram-block-stm.webp)
 
 Because `Evm` takes `DatabaseType` at comptime, `Evm(.{ .DatabaseType = SpeculativeDb })` ([`speculative_db.zig`](https://github.com/evmts/guillotine/blob/main/src/block/speculative_db.zig)) specializes without virtual dispatch. Workers run padded contract code in place and reuse the storage slot hash that `SLOAD` and `SSTORE` already computed when indexing [`MVMemory`](https://github.com/evmts/guillotine/blob/main/src/block/mv_memory.zig), cutting three hashes down to one.
 
@@ -261,7 +261,7 @@ Second, `llvm-bolt` rejected stock Zig binaries because Zig embeds comptime conf
 
 Two specification choices account for most of the remaining friction across every EVM implementation.
 
-![Where the EVM spec fights the CPU](/images/how-the-fastest-evm-works/diagram-evm-spec-bottlenecks.png)
+![Where the EVM spec fights the CPU](/images/how-the-fastest-evm-works/diagram-evm-spec-bottlenecks.webp)
 
 Dynamic storage gas breaks basic-block batching. Under [EIP-2200](https://eips.ethereum.org/EIPS/eip-2200), [EIP-2929](https://eips.ethereum.org/EIPS/eip-2929), and [EIP-3529](https://eips.ethereum.org/EIPS/eip-3529), `SSTORE` cost depends at runtime on warm/cold status, original vs. current vs. new values, and the `2,300` stipend check. Every `SSTORE`, `CALL*`, and `GAS` forces a basic-block split (`BLOCK_BEGIN`), cutting static gas batching short across storage ops.
 
@@ -277,7 +277,7 @@ Fusions, batched gas, unchecked `_unsafe` stack handlers, direct machine-code em
 
 [`minimal_evm_sync.zig`](https://github.com/evmts/guillotine/blob/main/src/tracer/minimal_evm_sync.zig) maps every opcode at compile time (`instructionsCovered`) to 1, 2, or 3 reference steps, so forgetting to map a new fusion fails to compile. On every handler, the tracer checks stack words, block gas, schedule tags, and exit status. Any divergence stops on the exact opcode where it started, and the entire sidecar compiles away to 0 bytes in untraced `ReleaseFast`.
 
-![Lockstep sidecar validation between Guillotine Frame and Guillotine Mini](/images/how-the-fastest-evm-works/diagram-guillotine-mini-lockstep.png)
+![Lockstep sidecar validation between Guillotine Frame and Guillotine Mini](/images/how-the-fastest-evm-works/diagram-guillotine-mini-lockstep.webp)
 
 ### TigerStyle and formal verification
 
