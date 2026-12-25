@@ -26,7 +26,7 @@ export function DataTable<T>({
   maxHeight,
 }: DataTableProps<T>) {
   return (
-    <div className="ui-table-wrap" style={maxHeight ? { maxHeight, overflow: "auto" } : undefined}>
+    <div className="ui-table-wrap" tabIndex={0} style={maxHeight ? { maxHeight, overflow: "auto" } : undefined}>
       <table className={stickyFirstCol ? "ui-table ui-table-sticky" : "ui-table"}>
         <thead>
           <tr>

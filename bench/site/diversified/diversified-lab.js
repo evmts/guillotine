@@ -50,6 +50,15 @@
     return `<span class="div-ratio ${cls}">${r.toFixed(2)}&times;</span>`;
   }
 
+  /** Mark one filter button selected, both visually and for assistive technology. */
+  function setPressed(wrap, active) {
+    wrap.setAttribute("role", "group");
+    wrap.querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b === active);
+      b.setAttribute("aria-pressed", String(b === active));
+    });
+  }
+
   function fmtInt(n) {
     if (n == null || !Number.isFinite(Number(n))) return "—";
     return Number(n).toLocaleString("en-US");
@@ -150,7 +159,7 @@
             ${b.out_of_sample ? '<span class="div-era-pill div-era-future" style="margin-right:6px;">OUT-OF-SAMPLE</span>' : '<span class="div-era-pill div-era-current" style="margin-right:6px;">CANONICAL</span>'}
             Mainnet Osaka Blocks <code>${fmtInt(b.start_block)}..${fmtInt(b.end_block)}</code> (${b.block_count} blocks, ${fmtInt(b.total_transactions)} txs, ${(b.total_gas_used / 1e9).toFixed(2)} GGas)
           </h4>
-          <div class="table-scroll">
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Mainnet Osaka Blocks ${fmtInt(b.start_block)}..${fmtInt(b.end_block)}">
             <table class="data-table mono">
               <thead>
                 <tr>
@@ -245,7 +254,7 @@
 
       const engs = (cb.engines || []).filter((e) => e !== "guillotine-nofusion");
       tblEl.innerHTML = `
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Multi-Chain Real Blocks">
           <table class="data-table mono">
             <thead>
               <tr>
@@ -359,7 +368,7 @@
     function draw() {
       const rows = hf.results.filter((r) => currentEra === "all" || r.fork_era === currentEra);
       container.innerHTML = `
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Every Ethereum Hardfork">
           <table class="data-table mono">
             <thead>
               <tr>
@@ -401,10 +410,10 @@
     }
 
     if (filterWrap) {
+      setPressed(filterWrap, filterWrap.querySelector(".active"));
       filterWrap.querySelectorAll("button[data-era]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          filterWrap.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
+          setPressed(filterWrap, btn);
           currentEra = btn.getAttribute("data-era") || "all";
           draw();
         });
@@ -470,7 +479,7 @@
       }
 
       tblEl.innerHTML = `
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Fusion vs. Candidate-Fusion Discovery Matrix">
           <table class="data-table mono">
             <thead>
               <tr>
@@ -518,21 +527,23 @@
               }).join("")}
             </tbody>
           </table>
+          ${rows.length ? "" : '<div class="div-empty" role="status">No matching entries.</div>'}
         </div>
       `;
     }
 
     if (filterWrap) {
+      setPressed(filterWrap, filterWrap.querySelector(".active"));
       filterWrap.querySelectorAll("button[data-ftab]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          filterWrap.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
+          setPressed(filterWrap, btn);
           currentTab = btn.getAttribute("data-ftab") || "all";
           draw();
         });
       });
     }
     if (searchEl) {
+      searchEl.setAttribute("aria-label", "Filter pattern");
       searchEl.addEventListener("input", () => {
         query = searchEl.value.trim();
         draw();
@@ -563,7 +574,7 @@
       }
 
       srvEl.innerHTML = `
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Serverless &amp; From-Scratch Cold-Boot Leaderboard">
           <table class="data-table mono">
             <thead>
               <tr>
@@ -603,7 +614,7 @@
     function draw() {
       const rows = dg.results.filter((r) => currentGroup === "all" || r.diag_group === currentGroup);
       tblEl.innerHTML = `
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="30 Isolated Single-Subsystem Diagnostic Workloads">
           <table class="data-table mono">
             <thead>
               <tr>
@@ -648,10 +659,10 @@
     }
 
     if (filterWrap) {
+      setPressed(filterWrap, filterWrap.querySelector(".active"));
       filterWrap.querySelectorAll("button[data-dgrp]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          filterWrap.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
+          setPressed(filterWrap, btn);
           currentGroup = btn.getAttribute("data-dgrp") || "all";
           draw();
         });

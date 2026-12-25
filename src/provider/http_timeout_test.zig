@@ -219,3 +219,31 @@ test "Provider reports a connection reset in the middle of a body" {
     try std.testing.expectEqual(null, server.failure);
     try std.testing.expectError(error.JsonRpcError, result);
 }
+
+test "HttpTransport refuses timed requests under a restarting host SIGIO handler" {
+    if (comptime !clock.has_sigio) return;
+    const Host = struct {
+        fn handler(_: posix.SIG) callconv(.c) void {}
+    };
+    const restart: posix.Sigaction = .{
+        .handler = .{ .handler = Host.handler },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.RESTART,
+    };
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.IO, &restart, &previous);
+    defer posix.sigaction(.IO, &previous, null);
+    const io = clock.io();
+    var server = try Server.listen(&.{});
+    defer server.listener.deinit(io);
+    var url: [64]u8 = undefined;
+    const endpoint = try server.url(&url, "http");
+    var client = try HttpTransport.init_with_config(std.testing.allocator, endpoint, 200, 200, 0, 0);
+    defer client.deinit();
+    try std.testing.expect(!clock.ensureInterruptHandler());
+    try std.testing.expectError(error.NetworkError, client.request("eth_chainId", "[]"));
+    var after: posix.Sigaction = undefined;
+    posix.sigaction(.IO, null, &after);
+    try std.testing.expect(after.handler.handler == Host.handler);
+    try std.testing.expect(after.flags & posix.SA.RESTART != 0);
+}

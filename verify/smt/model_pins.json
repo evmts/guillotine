@@ -50,6 +50,7 @@
   "src/bytecode/bytecode.zig::calculateInitcodeGas": "482b39f0cbc613e5",
   "src/bytecode/bytecode.zig::fusesAfterPush": "973741df95fa54d9",
   "src/bytecode/bytecode_analyze.zig::constantFold": "76746c7eb49dc92d",
+  "src/chains/host_common.zig::makeBlockInfo": "30de76caee546c02",
   "src/core/barrett_mulmod.zig::extractQHi": "86db11aabdbb648f",
   "src/core/barrett_mulmod.zig::prepareModulus": "aa64541661ebf9fd",
   "src/core/barrett_mulmod.zig::reduceProductBarrett": "0f1307992d719142",

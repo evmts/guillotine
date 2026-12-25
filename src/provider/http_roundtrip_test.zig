@@ -72,6 +72,10 @@ test "Provider reads blocks, calls, codes and reverts from an HTTP node" {
             40, block_json[0..40], block_json.len - 40, block_json[40..],
         });
     const gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xab\x56\xca\x2a\xce\xcf\x2b\x2a\x48\x56\xb2\x52\x32\xd2\x33\x50\xd2\x51\xca\x4c\x51\xb2\x32\xd4\x51\x2a\x4a\x2d\x2e\xcd\x29\x01\x8a\x1a\x54\x18\x1a\x28\xd5\x02\x00\x1a\xd5\xbe\x45\x28\x00\x00\x00";
+    // The server sends an unsolicited Zstandard frame. Zig 0.17.1 rejects it
+    // before decoding because the provider never offered this encoding.
+    const json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x2b\"}";
+    const zstd = "\x28\xb5\x2f\xfd\x20" ++ [_]u8{ json.len, @truncate(@as(u16, json.len * 8 + 1)), json.len >> 5, 0 } ++ json;
     const responses = [_][]const u8{
         plain(block_json),
         chunked,
@@ -80,6 +84,7 @@ test "Provider reads blocks, calls, codes and reverts from an HTTP node" {
         plain("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":3,\"message\":\"execution reverted\",\"data\":\"0x08c379a0\"}}"),
         head ++ std.fmt.comptimePrint("Content-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n", .{gzip.len}) ++ gzip,
         plain("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"hash\":null,\"number\":\"0x1\",\"timestamp\":\"0x1\"}}"),
+        head ++ std.fmt.comptimePrint("Content-Encoding: zstd\r\nContent-Length: {d}\r\n\r\n", .{zstd.len}) ++ zstd,
     };
     const loopback = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = Server{ .listener = try loopback.listen(io, .{}), .responses = &responses };
@@ -113,6 +118,7 @@ test "Provider reads blocks, calls, codes and reverts from an HTTP node" {
         try std.testing.expectEqual(@as(u64, 16), try provider.getBlockNumber());
         // A pending block has no hash, which `Block` cannot represent.
         try std.testing.expectError(error.InvalidResponse, provider.getBlockByTag("pending", false));
+        try std.testing.expectError(error.JsonRpcError, provider.getBlockNumber());
     }
     try std.testing.expectEqual(@as(?anyerror, null), server.failure);
     try std.testing.expectEqualStrings(

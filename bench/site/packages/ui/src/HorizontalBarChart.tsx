@@ -28,7 +28,7 @@ export function HorizontalBarChart({
   return (
     <div className="ui-hbar-chart">
       {rows.map((r) => (
-        <div key={r.id} className="ui-hbar-row" title={r.tooltip} data-tip={r.tooltip}>
+        <div key={r.id} className={r.highlight ? "ui-hbar-row ui-row-highlight" : "ui-hbar-row"} title={r.tooltip} data-tip={r.tooltip}>
           <div className="ui-hbar-label">
             <span className="ui-hbar-rank">#{r.rank}</span>
             <span className="ui-eng-dot" style={{ background: r.color }} />

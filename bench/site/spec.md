@@ -17,6 +17,7 @@ bench/site/
 │       └── src/
 │           ├── sections/spec.md    # Section-level data bindings & layout contracts
 │           └── ...                 # Thin data-binding components composing @bench/ui
+├── visual/                         # Local-only fixture page, UI gallery and Playwright check (`fixture.mjs`, `check.mjs`); never deployed
 ├── harnesses/
 │   ├── spec.md                     # Global benchmarking & 0-diff parity rules
 │   ├── blocks-1000/spec.md         # 1,000-block Osaka mainnet multi-config protocol

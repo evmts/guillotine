@@ -5322,6 +5322,51 @@ produces next_excess >= classic `parent_excess + parent_used - target_blob_gas`
     )
 )
 
+for _bits in (32, 64):
+    theorem(
+        Theorem(
+            name=f"provider_response_append_bound_{_bits}",
+            claim="""The appendBounded subtraction check admits exactly the byte counts whose
+mathematical sum with the current body length fits the ceiling, including equality.""",
+            notes="""The response buffer starts empty. Each append either satisfies this check or
+returns without changing the length. The extra sum bit models the mathematical
+length even when the requested append would overflow usize. Assumes ArrayList
+appends exactly the requested bytes on success and preserves length on failure.""",
+            logic="QF_BV",
+            decls=f"""(declare-const cap (_ BitVec {_bits}))
+(declare-const used (_ BitVec {_bits}))
+(declare-const incoming (_ BitVec {_bits}))
+(define-fun allowed () Bool (bvule incoming (bvsub cap used)))
+(define-fun sum () (_ BitVec {_bits+1})
+    (bvadd ((_ zero_extend 1) used) ((_ zero_extend 1) incoming)))""",
+            hyps=[("Current body fits the configured limit", "(bvule used cap)")],
+            goal="(= allowed (bvule sum ((_ zero_extend 1) cap)))",
+            sources=src("src/provider/transport/http_simple.zig", "appendBounded"),
+        )
+    )
+
+theorem(
+    Theorem(
+        name="chain_host_opcode_44_context",
+        claim="""Pre-Merge hosts read header difficulty. After the Merge, an opted-in
+chain still reads header difficulty and a standard host reads the supplied randomness.""",
+        notes="""Assumes registry selection is correct, and big-endian writeInt followed
+by big-endian decoding is an identity for a 256-bit word. The registry and
+execution-tier tests exercise these assumptions. This checks host context selection
+for both inputs, not fork activation schedules or the external header parser.""",
+        logic="QF_BV",
+        decls="""(declare-const headerDifficulty Word)
+(declare-const randomness Word)
+(declare-const useDifficulty Bool)
+(declare-const postMerge Bool)
+(define-fun contextRandao () Word (ite useDifficulty headerDifficulty randomness))
+(define-fun observed () Word (ite postMerge contextRandao headerDifficulty))""",
+        hyps=[],
+        goal="(= observed (ite (and postMerge (not useDifficulty)) randomness headerDifficulty))",
+        sources=src("src/chains/host_common.zig", "makeBlockInfo"),
+    )
+)
+
 theorem(
     Theorem(
         name="block_stm_beneficiary_tip_repeatability",

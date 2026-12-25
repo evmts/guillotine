@@ -42,6 +42,38 @@ function showToast(msg) {
   setTimeout(() => el.classList.remove("show"), 2600);
 }
 
+/** Smooth-scroll to the lab or runner, or jump there when the visitor asked for reduced motion. */
+function scrollToSection(sel) {
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $(sel)?.scrollIntoView({ behavior: still ? "auto" : "smooth" });
+}
+
+/** Mark one button of a group selected, both visually and for assistive technology. */
+function setPressed(buttons, isActive) {
+  for (const b of buttons) {
+    b.classList.toggle("active", isActive(b));
+    b.setAttribute("aria-pressed", String(isActive(b)));
+  }
+}
+
+const FOCUS_KEYS = ["data-bc-filt", "data-iss-cat", "data-dl-pick-eng"];
+
+/**
+ * Run a render that replaces its own controls, then return focus (and the text caret) to the
+ * same control, so typing in a filter or stepping through pills by keyboard is not interrupted.
+ */
+async function keepFocus(render) {
+  const el = document.activeElement;
+  const attr = FOCUS_KEYS.find((k) => el?.hasAttribute(k));
+  const sel = el?.id ? `#${CSS.escape(el.id)}` : attr ? `[${attr}="${CSS.escape(el.getAttribute(attr))}"]` : null;
+  const caret = el?.type === "search" ? [el.selectionStart, el.selectionEnd] : null;
+  await render();
+  if (!sel || document.activeElement !== document.body) return;
+  const next = $(sel);
+  next?.focus({ preventScroll: true });
+  if (next && caret) next.setSelectionRange(...caret);
+}
+
 async function copyText(text, label = "Copied to clipboard") {
   try {
     await navigator.clipboard.writeText(text);
@@ -111,6 +143,8 @@ const lab = {
   rawWorkloadCache: new Map(),
   pairDiffCache: new Map(),
 };
+
+const EMPTY_HTML = `<div class="dl-empty" role="status">No matching entries.</div>`;
 
 const COMPARE_ENGINES = [
   "guillotine-jit",
@@ -236,10 +270,11 @@ function renderAiCardHtml(ai, subtitle) {
       <div class="dl-ai-head">
         <div class="dl-ai-badge-row">
           <span class="dl-ai-pill">AI Explanation</span>
-          <span class="dl-ai-meta">Grounded in Measured Telemetry &amp; Bytecode &middot; <code>${esc(ai.model || "telemetry-v1")}</code></span>
+          <span class="dl-ai-meta">Generated from a saved run &middot; <code>${esc(ai.model || "telemetry-v1")}</code></span>
         </div>
         ${subtitle ? `<span class="dl-ai-sub">${esc(subtitle)}</span>` : ""}
       </div>
+      <p class="dl-ai-meta">This analysis may cover different engines or timings. Use the selected benchmark results for comparisons.</p>
       <p class="dl-ai-summary">${esc(ai.summary || "")}</p>
       <div class="dl-ai-grid">
         ${ai.why_fastest ? `<div class="dl-ai-box"><strong>Why Fastest Wins</strong><p>${esc(ai.why_fastest)}</p></div>` : ""}
@@ -258,7 +293,7 @@ function renderAiCardHtml(ai, subtitle) {
 async function renderWhyTab() {
   const out = $("#dl-why-output");
   if (!out) return;
-  out.innerHTML = `<div class="dl-loading">Loading telemetry &amp; bytecode attribution&hellip;</div>`;
+  out.innerHTML = `<div class="dl-loading" role="status">Loading telemetry &amp; bytecode attribution&hellip;</div>`;
 
   // Show/hide controls based on scope
   const wlWrap = $("#dl-wl-select-wrap");
@@ -513,6 +548,7 @@ async function renderWhyTab() {
             ${allRanked
               .map(([id, r]) => {
                 const isSel = id === lab.engineA || id === lab.engineB;
+                const canPick = COMPARE_ENGINES.includes(id) && id !== lab.engineA;
                 const pct = Math.max(4, (r.median_ns / maxNs) * 100);
                 const ratio = allRanked[0] ? r.median_ns / allRanked[0][1].median_ns : 1;
                 const color = id.includes("guillotine-jit")
@@ -527,7 +563,7 @@ async function renderWhyTab() {
                           ? "#38bdf8"
                           : "#64748b";
                 return `
-                  <div class="hbar-row ${isSel ? "dl-row-highlight" : ""}" data-dl-pick-eng="${esc(id)}" style="cursor:pointer" title="Click to compare as Engine B">
+                  <div class="hbar-row ${isSel ? "dl-row-highlight" : ""}" ${canPick ? `data-dl-pick-eng="${esc(id)}" role="button" tabindex="0" aria-pressed="${id === lab.engineB}" title="Click to compare as Engine B"` : ""}>
                     <div class="hbar-label"><span class="hbar-label-text">${esc(getEngineProfile(id).name)}${id === lab.engineA ? " [A]" : id === lab.engineB ? " [B]" : ""}</span></div>
                     <div class="hbar-track"><div class="hbar-fill" style="width:${pct.toFixed(1)}%;background:${color};transform:scaleX(1)"></div></div>
                     <div class="hbar-val"><span>${fmtNsShort(r.median_ns)}</span><span class="hbar-subval">${ratio.toFixed(2)}×</span></div>
@@ -572,7 +608,7 @@ async function renderWhyTab() {
     };
     $("#dl-dl-art-btn").onclick = () => downloadJson(`artifact-${art.workload}.json`, art);
   } catch (err) {
-    out.innerHTML = `<div class="dl-error">Failed to load debug artifact: ${esc(err.message)}</div>`;
+    out.innerHTML = `<div class="dl-error" role="alert">Failed to load debug artifact: ${esc(err.message)}</div>`;
   }
 }
 
@@ -596,7 +632,7 @@ async function renderBytecodeTab() {
 
   try {
     if (lab.bcSource === "preset") {
-      out.innerHTML = `<div class="dl-loading">Fetching &amp; disassembling <code>${esc(lab.bcWorkload)}.json</code>&hellip;</div>`;
+      out.innerHTML = `<div class="dl-loading" role="status">Fetching &amp; disassembling <code>${esc(lab.bcWorkload)}.json</code>&hellip;</div>`;
       const raw = await ensureRawWorkload(lab.bcWorkload);
       const txTo = (raw.tx?.to || "").toLowerCase();
       contractsList = (raw.accounts || [])
@@ -655,7 +691,7 @@ async function renderBytecodeTab() {
 
     const contractSelectHtml =
       contractsList.length > 1
-        ? `<div class="dl-contract-picker"><label>Contract (${contractsList.length} deployed):</label><select id="dl-bc-contract-sel" class="dl-select mono">${contractsList
+        ? `<div class="dl-contract-picker"><label for="dl-bc-contract-sel">Contract (${contractsList.length} deployed):</label><select id="dl-bc-contract-sel" class="dl-select mono">${contractsList
             .map((c, i) => `<option value="${i}" ${i === lab.bcContractIdx ? "selected" : ""}>${esc(c.address)} (${Math.floor((c.code.length - 2) / 2).toLocaleString("en-US")} B${i === 0 ? " · primary" : ""})</option>`)
             .join("")}</select></div>`
         : "";
@@ -723,13 +759,13 @@ async function renderBytecodeTab() {
                 ["host", `Host/Gas Breaks (${analysis.jitProfile.gasSegmentBreaks})`],
                 ["keccak", "Keccak/Precompile"],
               ]
-                .map(([v, l]) => `<button type="button" class="filter-pill ${lab.bcFilter === v ? "active" : ""}" data-bc-filt="${v}">${esc(l)}</button>`)
+                .map(([v, l]) => `<button type="button" class="filter-pill ${lab.bcFilter === v ? "active" : ""}" aria-pressed="${lab.bcFilter === v}" data-bc-filt="${v}">${esc(l)}</button>`)
                 .join("")}
             </div>
-            <input type="search" id="dl-bc-search" class="search-input" value="${esc(lab.bcSearch)}" placeholder="Filter opcode, PC, pattern..." />
+            <input type="search" id="dl-bc-search" class="search-input" value="${esc(lab.bcSearch)}" placeholder="Filter opcode, PC, pattern..." aria-label="Filter opcode, PC, pattern" />
           </div>
         </div>
-        <div class="dl-disasm-wrap">
+        <div class="dl-disasm-wrap" tabindex="0" role="region" aria-label="Annotated EVM Disassembly">
           <table class="dl-disasm-table mono">
             <thead><tr><th>PC</th><th>Bytes</th><th>Opcode &amp; Immediate</th><th>Gas</th><th>Annotations (Fusion / CFG / JIT)</th></tr></thead>
             <tbody>
@@ -760,6 +796,7 @@ async function renderBytecodeTab() {
                 .join("")}
             </tbody>
           </table>
+          ${visibleIns.length ? "" : EMPTY_HTML}
         </div>
       </div>
     `;
@@ -768,7 +805,7 @@ async function renderBytecodeTab() {
     if (cSel) {
       cSel.onchange = () => {
         lab.bcContractIdx = Number(cSel.value);
-        renderBytecodeTab();
+        keepFocus(renderBytecodeTab);
       };
     }
     $("#dl-bc-copy-hex").onclick = () => copyText(codeHex, `Copied ${analysis.bytesLen} B hex bytecode`);
@@ -786,24 +823,24 @@ async function renderBytecodeTab() {
         ta.value = codeHex.startsWith("0x") ? codeHex : `0x${codeHex}`;
         ta.dispatchEvent(new Event("input", { bubbles: true }));
       }
-      $("#live-runner")?.scrollIntoView({ behavior: "smooth" });
+      scrollToSection("#live-runner");
       showToast("Loaded bytecode into Live BYOB Runner");
     };
     const searchEl = $("#dl-bc-search");
     if (searchEl) {
       searchEl.oninput = () => {
         lab.bcSearch = searchEl.value;
-        renderBytecodeTab();
+        keepFocus(renderBytecodeTab);
       };
     }
     $$("#dl-bc-filter-pills [data-bc-filt]").forEach((btn) => {
       btn.onclick = () => {
         lab.bcFilter = btn.dataset.bcFilt;
-        renderBytecodeTab();
+        keepFocus(renderBytecodeTab);
       };
     });
   } catch (err) {
-    out.innerHTML = `<div class="dl-error">Disassembly error: ${esc(err.message)}</div>`;
+    out.innerHTML = `<div class="dl-error" role="alert">Disassembly error: ${esc(err.message)}</div>`;
   }
 }
 
@@ -876,7 +913,7 @@ function runBytecodeDiffRender() {
         <div><h4>Side-by-Side Disassembly Diff</h4><p class="panel-sub">${d.identical ? "Bytecodes are byte-for-byte identical." : `Showing ${shown.length} of ${hunks.length} diff rows`}</p></div>
         <label class="dl-checkbox"><input type="checkbox" id="dl-diff-only-chg" ${lab.diffOnlyChanges ? "checked" : ""} /> Show changes only</label>
       </div>
-      <div class="dl-disasm-wrap">
+      <div class="dl-disasm-wrap" tabindex="0" role="region" aria-label="Side-by-Side Disassembly Diff">
         <table class="dl-diff-table mono">
           <thead><tr><th></th><th>PC A</th><th>${esc(lblA)}</th><th>PC B</th><th>${esc(lblB)}</th></tr></thead>
           <tbody>
@@ -906,7 +943,7 @@ function runBytecodeDiffRender() {
   if (chk) {
     chk.onchange = () => {
       lab.diffOnlyChanges = chk.checked;
-      runBytecodeDiffRender();
+      keepFocus(runBytecodeDiffRender);
     };
   }
 }
@@ -978,7 +1015,7 @@ function runParityDiffRender() {
 async function renderIssuesTab() {
   const out = $("#dl-issues-output");
   if (!out) return;
-  out.innerHTML = `<div class="dl-loading">Loading automated issue radar &amp; agent artifacts&hellip;</div>`;
+  out.innerHTML = `<div class="dl-loading" role="status">Loading automated issue radar &amp; agent artifacts&hellip;</div>`;
   try {
     const [issData, index] = await Promise.all([ensureIssues(), ensureIndex()]);
     const all = issData.issues || [];
@@ -1028,10 +1065,10 @@ async function renderIssuesTab() {
             ["cold_compile_cliff", "Cold Cliffs"],
             ["harness_asymmetry", "Fairness Flags"],
           ]
-            .map(([v, l]) => `<button type="button" class="filter-pill ${lab.issueCat === v ? "active" : ""}" data-iss-cat="${v}">${esc(l)}</button>`)
+            .map(([v, l]) => `<button type="button" class="filter-pill ${lab.issueCat === v ? "active" : ""}" aria-pressed="${lab.issueCat === v}" data-iss-cat="${v}">${esc(l)}</button>`)
             .join("")}
         </div>
-        <input type="search" id="dl-issue-search" class="search-input" value="${esc(lab.issueSearch)}" placeholder="Search issues, workloads, engines..." />
+        <input type="search" id="dl-issue-search" class="search-input" value="${esc(lab.issueSearch)}" placeholder="Search issues, workloads, engines..." aria-label="Search issues, workloads, engines" />
       </div>
 
       <div class="dl-issue-list">
@@ -1063,21 +1100,21 @@ async function renderIssuesTab() {
             </div>
           </div>`,
           )
-          .join("")}
+          .join("") || EMPTY_HTML}
       </div>
     `;
 
     $$("#dl-issue-cat-pills [data-iss-cat]").forEach((btn) => {
       btn.onclick = () => {
         lab.issueCat = btn.dataset.issCat;
-        renderIssuesTab();
+        keepFocus(renderIssuesTab);
       };
     });
     const sEl = $("#dl-issue-search");
     if (sEl) {
       sEl.oninput = () => {
         lab.issueSearch = sEl.value;
-        renderIssuesTab();
+        keepFocus(renderIssuesTab);
       };
     }
     $$("[data-copy-str]").forEach((btn) => {
@@ -1103,7 +1140,7 @@ async function renderIssuesTab() {
       };
     });
   } catch (err) {
-    out.innerHTML = `<div class="dl-error">Failed to load issues: ${esc(err.message)}</div>`;
+    out.innerHTML = `<div class="dl-error" role="alert">Failed to load issues: ${esc(err.message)}</div>`;
   }
 }
 
@@ -1115,8 +1152,8 @@ function syncWhyControls() {
   if ($("#dl-wl-select")) $("#dl-wl-select").value = lab.workload;
   if ($("#dl-eng-a")) $("#dl-eng-a").value = lab.engineA;
   if ($("#dl-eng-b")) $("#dl-eng-b").value = lab.engineB;
-  $$("#dl-scope-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === lab.whyScope));
-  $$("#dl-mode-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === lab.mode));
+  setPressed($$("#dl-scope-seg .seg-btn"), (b) => b.dataset.val === lab.whyScope);
+  setPressed($$("#dl-mode-seg .seg-btn"), (b) => b.dataset.val === lab.mode);
 }
 
 function switchTab(tab) {
@@ -1125,6 +1162,7 @@ function switchTab(tab) {
     const active = b.dataset.tab === tab;
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", String(active));
+    b.tabIndex = active ? 0 : -1;
   });
   for (const t of ["why", "bytecode", "diff", "issues"]) {
     const el = $(`#dl-pane-${t}`);
@@ -1164,9 +1202,9 @@ function updateByobInstantFingerprint() {
         lab.bcCustomHex = raw;
         const customTa = $("#dl-bc-custom-hex");
         if (customTa) customTa.value = raw;
-        $$("#dl-bc-source-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === "custom"));
+        setPressed($$("#dl-bc-source-seg .seg-btn"), (b) => b.dataset.val === "custom");
         switchTab("bytecode");
-        $("#debug-lab")?.scrollIntoView({ behavior: "smooth" });
+        scrollToSection("#debug-lab");
       };
     }
   } catch {
@@ -1247,7 +1285,7 @@ function handleLiveResultsEvent(detail) {
         syncWhyControls();
         switchTab("why");
       }
-      $("#debug-lab")?.scrollIntoView({ behavior: "smooth" });
+      scrollToSection("#debug-lab");
     };
   }
 
@@ -1264,9 +1302,9 @@ function handleLiveResultsEvent(detail) {
         if ($("#dl-par-out-b")) $("#dl-par-out-b").value = allRun[1].r.output_prefix || "0x";
       }
       lab.diffSubTab = "parity";
-      $$("#dl-diff-sub-seg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === "parity"));
+      setPressed($$("#dl-diff-sub-seg .seg-btn"), (b) => b.dataset.val === "parity");
       switchTab("diff");
-      $("#debug-lab")?.scrollIntoView({ behavior: "smooth" });
+      scrollToSection("#debug-lab");
     };
   }
 }
@@ -1304,7 +1342,7 @@ async function handleDrawerOpenedEvent(detail) {
       lab.workload = detail.id;
       syncWhyControls();
       switchTab("why");
-      $("#debug-lab")?.scrollIntoView({ behavior: "smooth" });
+      scrollToSection("#debug-lab");
     };
   } catch {}
 }
@@ -1313,7 +1351,59 @@ async function handleDrawerOpenedEvent(detail) {
 // Bind Events & Boot
 // ---------------------------------------------------------------------------
 
+const CONTROL_LABELS = {
+  "#dl-eng-a": "Engine A",
+  "#dl-eng-b": "Engine B",
+  "#dl-diff-wl-a": "Bytecode A",
+  "#dl-diff-wl-b": "Bytecode B",
+  "#dl-diff-load-a": "Load Bytecode A",
+  "#dl-diff-load-b": "Load Bytecode B",
+  "#dl-diff-hex-a": "Bytecode A (hex)",
+  "#dl-diff-hex-b": "Bytecode B (hex)",
+  "#dl-par-gas-a": "Gas Used A",
+  "#dl-par-gas-b": "Gas Used B",
+  "#dl-par-ok-a": "Success A",
+  "#dl-par-ok-b": "Success B",
+  "#dl-par-out-a": "Return / Revert Data Hex A",
+  "#dl-par-out-b": "Return / Revert Data Hex B",
+};
+
+/**
+ * Name the controls and wire the tab pattern from here, not from the injected markup: the apply script
+ * leaves an already injected section alone, so markup changes would not reach an existing page.
+ */
+function bindAccessibility() {
+  for (const [sel, label] of Object.entries(CONTROL_LABELS)) $(sel)?.setAttribute("aria-label", label);
+  $$("#debug-lab .dl-ctrl-group > .seg-control").forEach((group) => {
+    group.setAttribute("role", "group");
+    const label = group.parentElement.querySelector("label");
+    if (label) group.setAttribute("aria-label", label.textContent);
+    setPressed($$(".seg-btn", group), (b) => b.classList.contains("active"));
+  });
+
+  const tabs = $$("#dl-main-tabs .seg-btn");
+  tabs.forEach((tab, i) => {
+    const pane = $(`#dl-pane-${tab.dataset.tab}`);
+    tab.id = `dl-tab-${tab.dataset.tab}`;
+    tab.tabIndex = tab.dataset.tab === lab.tab ? 0 : -1;
+    if (pane) {
+      tab.setAttribute("aria-controls", pane.id);
+      pane.setAttribute("role", "tabpanel");
+      pane.setAttribute("aria-labelledby", tab.id);
+    }
+    tab.onkeydown = (ev) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1 + tabs.length, Home: 0, End: tabs.length - 1 }[ev.key];
+      if (to === undefined || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+      ev.preventDefault();
+      const next = tabs[to % tabs.length];
+      switchTab(next.dataset.tab);
+      next.focus();
+    };
+  });
+}
+
 function bindDebugLabEvents() {
+  bindAccessibility();
   $$("#dl-main-tabs .seg-btn").forEach((btn) => {
     btn.onclick = () => switchTab(btn.dataset.tab);
   });
@@ -1393,16 +1483,22 @@ function bindDebugLabEvents() {
       if (COMPARE_ENGINES.includes(id) && id !== lab.engineA) {
         lab.engineB = id;
         syncWhyControls();
-        renderWhyTab();
+        keepFocus(renderWhyTab);
       }
     }
+  });
+  $("#dl-why-output")?.addEventListener("keydown", (ev) => {
+    const pick = ev.target.closest("[data-dl-pick-eng]");
+    if (!pick || (ev.key !== "Enter" && ev.key !== " ")) return;
+    ev.preventDefault();
+    pick.click();
   });
 
   // Bytecode tab controls
   $$("#dl-bc-source-seg .seg-btn").forEach((btn) => {
     btn.onclick = () => {
       lab.bcSource = btn.dataset.val;
-      $$("#dl-bc-source-seg .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      setPressed($$("#dl-bc-source-seg .seg-btn"), (b) => b === btn);
       renderBytecodeTab();
     };
   });
@@ -1421,7 +1517,7 @@ function bindDebugLabEvents() {
   $$("#dl-diff-sub-seg .seg-btn").forEach((btn) => {
     btn.onclick = () => {
       lab.diffSubTab = btn.dataset.val;
-      $$("#dl-diff-sub-seg .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      setPressed($$("#dl-diff-sub-seg .seg-btn"), (b) => b === btn);
       renderDiffTab();
     };
   });
@@ -1468,7 +1564,7 @@ function bindDebugLabEvents() {
     lab.workload = dbgBtn.dataset.debugWl;
     syncWhyControls();
     switchTab("why");
-    $("#debug-lab")?.scrollIntoView({ behavior: "smooth" });
+    scrollToSection("#debug-lab");
   });
 
   // BYOB live fingerprint updates
@@ -1491,7 +1587,7 @@ async function bootDebugLab() {
     await renderWhyTab();
   } catch (err) {
     const out = $("#dl-why-output");
-    if (out) out.innerHTML = `<div class="dl-error">Debug Observatory failed to initialize: ${esc(err.message)}</div>`;
+    if (out) out.innerHTML = `<div class="dl-error" role="alert">Debug Observatory failed to initialize: ${esc(err.message)}</div>`;
   }
 }
 
