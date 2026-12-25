@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - uses: oven-sh/setup-bun@v2
@@ -106,10 +106,11 @@ jobs:
       - name: Validate Lighthouse backpressure audit report
         run: node .smithers/reports/audit.mjs --check
       - name: Install Smithers factory dependencies
-        # The compiled VibeLang CLI imports `effect`, and the factory targets need @smthrs/*.
+        # Install the pinned VibeLang compiler, runtime, Effect and factory dependencies.
         run: npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
       - name: Verify VibeLang workflows, compiled artifacts, and self-improving factory analyzer
         run: |
+          .smithers/node_modules/.bin/vibelang --version
           node .smithers/vibelang/check-vibe.mjs --check
           node .smithers/vibelang/compiled/self-improve-cli.js --check
       - name: Run Smithers factory, auth, MCP, playground, wiki, and audit tests
@@ -351,7 +352,7 @@ jobs:
         if: ${{ !cancelled() && matrix.lane == 'macos' }}
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
       - name: Setup Bun (macOS)
         if: ${{ !cancelled() && matrix.lane == 'macos' }}
         uses: oven-sh/setup-bun@v2
@@ -435,7 +436,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
       - name: TypeScript SDK tests (Bun FFI, Node-API, types, package lint)

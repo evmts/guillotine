@@ -221,7 +221,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
       - name: TypeScript SDK tests against the ${{ matrix.platform }} prebuilds
@@ -364,7 +364,7 @@ jobs:
       - name: Setup Node for npm
         uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "26.15.1"
       - name: Build, typecheck, test and lint the package
         working-directory: sdks/typescript
         run: |
@@ -419,6 +419,7 @@ jobs:
           path: ${{ runner.temp }}/packed
       - uses: actions/setup-node@v7
         with:
+          # The SDK still supports Node 20 consumers. Build jobs exercise Node 26.
           node-version: 20
       - uses: oven-sh/setup-bun@v2
       - name: Exercise Node-API and Bun FFI from an empty consumer project
@@ -520,7 +521,7 @@ jobs:
           path: ${{ runner.temp }}/packed
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "26.15.1"
       - name: Publish platform packages before @tevm/guillotine (OIDC)
         shell: bash
         env:
@@ -552,7 +553,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - uses: oven-sh/setup-bun@v2
