@@ -105,3 +105,11 @@ kernel void abi_hash(device HashIn* in [[buffer(0)]], uint i [[thread_position_i
     in[i].addr.w[0] = ge_hash_addr(v.seed, v.addr);
     in[i].addr.w[1] = ge_hash_slot(v.seed, v.addr, v.key);
 }
+
+// Match tests/device.zig. The last word stays outside the bitmap even at length 127.
+#include "state_code.h"
+struct JumpCase { uint code[32]; uint words[5]; };
+
+kernel void abi_jumpdests(device JumpCase* cases [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    code_jumpdests(cases[i].code, i % 128u, cases[i].words);
+}

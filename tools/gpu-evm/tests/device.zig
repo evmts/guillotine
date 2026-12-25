@@ -125,3 +125,43 @@ test "host and device hash functions agree" {
         try std.testing.expectEqual(abi.hashSlot(in.seed, in.addr, in.key), out.addr.w[1]);
     }
 }
+
+test "created code writes exactly floor(len / 32) + 1 jump bitmap words" {
+    const Case = extern struct { code: [128]u8, words: [5]u32 };
+    const count = 256;
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var lib = try dev.library(@embedFile("metallib"));
+    defer lib.deinit();
+    var kernel = try dev.pipeline(lib, "abi_jumpdests", &.{});
+    defer kernel.deinit();
+    var data = try dev.buffer(count * @sizeOf(Case));
+    defer data.deinit();
+
+    // code_finish clears the final word's unused bytes. Exercise every length twice,
+    // with a dense bitmap and with PUSH immediates that can hide jump destinations.
+    var prng = std.Random.DefaultPrng.init(0xb17_5b);
+    var expected: [count][5]u32 = undefined;
+    const cases = data.slice(Case);
+    for (cases, &expected, 0..) |*item, *want, i| {
+        const len = i % item.code.len;
+        item.code = @splat(0);
+        @memset(item.code[0..len], 0x5b);
+        if (i >= item.code.len) {
+            for (item.code[0..len]) |*op| {
+                if (prng.random().boolean()) op.* = prng.random().int(u8);
+            }
+        }
+        item.words = @splat(0xd15ea5ed);
+        want.* = item.words;
+        gpu.state.codes.markJumpdests(item.code[0..len], want[0 .. len / 32 + 1]);
+    }
+    var commands = try dev.begin();
+    commands.dispatch(kernel, data, &.{}, count);
+    commands.commit();
+    _ = try commands.wait();
+    for (cases, &expected, 0..) |*item, *want, i| {
+        errdefer std.debug.print("jump bitmap case {d}, length {d}\n", .{ i, i % item.code.len });
+        try std.testing.expectEqualSlices(u32, want, &item.words);
+    }
+}
