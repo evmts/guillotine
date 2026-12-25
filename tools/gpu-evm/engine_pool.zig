@@ -68,6 +68,13 @@ pub const Pool = struct {
         return @intCast(self.threads.len + 1);
     }
 
+    /// Encoding and sender grouping wake the entire pool and wait for the last worker.
+    /// Keep at least four encoding chunks or two grouping chunks per participant.
+    pub fn parallelInput(self: *const Pool, count: usize) bool {
+        const workers: usize = self.width();
+        return workers > 1 and count > @max(8192, workers * 4096);
+    }
+
     /// Runs `body(context, worker)` on every thread and returns when all of them are done.
     /// `context` is a mutable pointer. Workers share the work through atomics, see `Chunks`.
     pub fn run(self: *Pool, context: anytype, comptime body: fn (@TypeOf(context), u32) void) void {
@@ -206,5 +213,16 @@ test "pool wakes workers reliably across both spin and sleep transitions" {
         var ping: Ping = .{ .delay = i % 7 == 0 };
         pool.run(&ping, Ping.body);
         try std.testing.expectEqual(@as(u32, 4), ping.count.load(.monotonic));
+    }
+}
+
+test "input passes amortize every worker wakeup and keep a serial floor" {
+    for ([_]u32{ 1, 2, 4, 8 }) |width| {
+        var pool = try Pool.init(std.testing.allocator, width);
+        defer pool.deinit();
+        const boundary = @max(8192, width * 4096);
+        try std.testing.expect(!pool.parallelInput(boundary));
+        try std.testing.expectEqual(width > 1, pool.parallelInput(boundary + 1));
+        try std.testing.expect(!pool.parallelInput(4096));
     }
 }

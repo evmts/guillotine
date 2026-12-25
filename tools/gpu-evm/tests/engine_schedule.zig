@@ -74,7 +74,7 @@ test "a group holds all transactions of one sender" {
     const groups = try allocator.alloc(abi.Group, 12000);
     const order = try allocator.alloc(u32, 12000);
     var prng = std.Random.DefaultPrng.init(0x5c4ed);
-    for ([_]u32{ 1, 5 }) |width| {
+    for ([_]u32{ 1, 2, 5 }) |width| {
         var pool = try schedule.threads.Pool.init(std.testing.allocator, width);
         defer pool.deinit();
         var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 12000 });

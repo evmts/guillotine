@@ -1,5 +1,5 @@
-//! Transactions -> ABI arrays in memory that the kernels read. Every pass runs on all threads of the
-//! pool, one stream over the input, without an allocation per transaction.
+//! Transactions -> ABI arrays in memory that the kernels read. Each pass streams over the input
+//! on the caller or a shared pool, without an allocation per transaction.
 const std = @import("std");
 const abi = @import("abi.zig");
 const types = @import("types.zig");
@@ -28,8 +28,6 @@ pub const data_start: usize = 64;
 pub const pad: usize = 36;
 
 const chunk: usize = 1024;
-/// Below this transaction count, single-threaded encoding beats pthread wakeup latency.
-const parallel_min: usize = 8192;
 const verify_parallel_min: usize = 16384;
 const none: u64 = std.math.maxInt(u64);
 
@@ -233,7 +231,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
 /// the reported sizes and encode again.
 pub fn encode(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays) Encoded {
     @memset(out.data[0..data_start], 0);
-    if (txs.len <= parallel_min or pool.width() == 1) return encodeSerial(txs, out);
+    if (!pool.parallelInput(txs.len)) return encodeSerial(txs, out);
     var job: Job = .{ .txs = txs, .out = out, .chunks = .{ .len = txs.len, .step = chunk } };
     pool.run(&job, Job.work);
     const data = job.data.load(.monotonic);

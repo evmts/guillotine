@@ -88,7 +88,7 @@ test "encoded transactions decode to the input, with one and with many threads" 
     for ([_]u32{ 1, 6 }) |width| {
         var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, width);
         defer pool.deinit();
-        for ([_]usize{ 0, 1, 1024, 5000, 10000 }) |count| {
+        for ([_]usize{ 0, 1, 1024, 5000, 10000, 24577 }) |count| {
             const txs = try arena.allocator().alloc(types.Transaction, count);
             for (txs) |*tx| tx.* = try transaction(arena.allocator(), prng.random());
             const small = try Buffers.init(arena.allocator(), count, 80, 4);
@@ -113,7 +113,7 @@ test "values that the ABI cannot hold name the first transaction and the reason"
     var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, 4);
     defer pool.deinit();
     var prng = std.Random.DefaultPrng.init(3);
-    const txs = try arena.allocator().alloc(types.Transaction, 9000);
+    const txs = try arena.allocator().alloc(types.Transaction, 16385);
     for (txs) |*tx| {
         tx.* = try transaction(arena.allocator(), prng.random());
         tx.kind = .dynamic_fee;

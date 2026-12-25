@@ -62,8 +62,6 @@ pub const max_txs: u32 = 1 << 20;
 const Cell = packed struct(u64) { number: u20, tag: u32, generation: u12 };
 
 const chunk: usize = 2048;
-/// Below this transaction count, non-atomic single-threaded grouping avoids pthread wakeups.
-const parallel_min: usize = 8192;
 
 pub const Options = struct {
     max_txs: u32,
@@ -141,7 +139,7 @@ pub const Scheduler = struct {
         }
         const slice = txs[range.first..][0..range.count];
         const mask = self.windowMask(range.count);
-        if (range.count <= parallel_min or self.pool.width() == 1) {
+        if (!self.pool.parallelInput(range.count)) {
             const scan = self.sendersSerial(slice, mask);
             if (scan.missed) self.meet(world, slice);
             if (!scan.joined) {
