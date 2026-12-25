@@ -404,6 +404,7 @@ pub const Engine = struct {
             .data = arrays.data.len,
             .aux = arrays.aux.len,
             .reject = batch.verify(&core.pool, arrays, arrays.data.len, arrays.aux.len),
+            .all_plain_xfer = batch.isPlainXfer(arrays.txs),
         };
         return core.seal(flight, input);
     }
@@ -450,7 +451,14 @@ pub const Engine = struct {
     /// Receipts of a committed batch, in the order of its transactions. `allocator` is best an arena:
     /// outputs and logs lie in shared blocks.
     pub fn receipts(self: *Engine, allocator: std.mem.Allocator, outcome: Outcome) ![]types.Receipt {
-        return results.decode(&self.core.pool, allocator, try self.view(outcome));
+        const source = try self.view(outcome);
+        const stats = outcome.committed;
+        const flight = try self.core.find(stats.flight, stats.serial_number);
+        if (flight.stats.parts == 1 and flight.input.count > 0) {
+            const chunks = Flight.feeChunks(flight.input.count);
+            return results.decodeKnown(&self.core.pool, allocator, source, flight.parts.slice(kernels.FeePart)[0..chunks]);
+        }
+        return results.decode(&self.core.pool, allocator, source);
     }
 
     /// The same results without a copy and without conversion.

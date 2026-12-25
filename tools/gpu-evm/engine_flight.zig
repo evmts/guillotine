@@ -90,6 +90,8 @@ pub const Progress = struct {
     resumed: bool = false,
     /// Only the settle kernels have to run again.
     settle_only: bool = false,
+    /// Eligible round-1 parallel batch running on the GPU native-transfer fast path.
+    xfer: bool = false,
     round: u32 = 0,
     groups_used: u32 = 0,
     order_used: u32 = 0,
@@ -102,7 +104,7 @@ pub const Progress = struct {
 
 pub const Phase = enum { free, encoded, queued, finished };
 
-/// Sums of the parts that the kernel `fees` wrote.
+/// Sums of the fee parts written during commit.
 pub const Sum = struct { fee: u256 = 0, gas: u64 = 0, steps: u64 = 0 };
 
 pub const Flight = struct {
@@ -126,6 +128,7 @@ pub const Flight = struct {
     counters: device.Buffer,
     // Settle
     pairs: device.Buffer,
+    fresh: device.Buffer,
     control: device.Buffer,
     parts: device.Buffer,
     /// One address table per lane class and one without scratch for the settle kernels.
@@ -157,8 +160,8 @@ pub const Flight = struct {
 
     const buffer_names = [_][]const u8{
         "txs",      "data",   "aux",  "hashes", "groups",   "order", "live",
-        "receipts", "access", "logs", "out",    "counters", "pairs", "control",
-        "parts",
+        "receipts", "access", "logs", "out",    "counters", "pairs", "fresh",
+        "control",  "parts",
     };
 
     pub fn init(dev: device.Device, options: Options) !Flight {
@@ -184,6 +187,7 @@ pub const Flight = struct {
             4 * @as(usize, caps.out),
             @sizeOf(abi.Counters),
             8 * @as(usize, caps.access),
+            4 * @as(usize, caps.access),
             kernels.control_bytes,
             kernels.max_parts * @sizeOf(kernels.FeePart),
         };
@@ -204,6 +208,7 @@ pub const Flight = struct {
             .out = undefined,
             .counters = undefined,
             .pairs = undefined,
+            .fresh = undefined,
             .control = undefined,
             .parts = undefined,
             .tables = undefined,
@@ -266,6 +271,7 @@ pub const Flight = struct {
         if (access != self.caps.access) {
             try mem.resize(&self.dev, &self.access, 0, @as(usize, access) * @sizeOf(abi.Access));
             try mem.resize(&self.dev, &self.pairs, 0, @as(usize, access) * 8);
+            try mem.resize(&self.dev, &self.fresh, 0, @as(usize, access) * 4);
             self.caps.access = access;
         }
         if (logs != self.caps.logs) {
@@ -328,16 +334,20 @@ pub const Flight = struct {
         n.jump_words = world.code.used.words;
     }
 
-    /// Threads of the kernel `fees` for this many transactions.
+    /// Contiguous 256-tx chunks of `FeePart` written by `commit` and `xfer_commit`.
+    pub fn feeChunks(txs: u32) u32 {
+        return (txs + kernels.fee_chunk - 1) / kernels.fee_chunk;
+    }
+
     pub fn feeThreads(txs: u32) u32 {
-        return std.math.clamp(std.mem.alignForward(u32, txs / 32, 32), 32, kernels.max_parts);
+        return feeChunks(txs);
     }
 
     /// Adds the fee parts of the current part.
     pub fn sum(self: *const Flight) error{BalanceOverflow}!Sum {
         var limbs: [5]u128 = @splat(0);
         var out: Sum = .{};
-        for (self.parts.slice(kernels.FeePart)[0..feeThreads(self.progress.part.range.count)]) |part| {
+        for (self.parts.slice(kernels.FeePart)[0..feeChunks(self.progress.part.range.count)]) |part| {
             for (&limbs, part.fee) |*limb, value| limb.* += value;
             out.gas += part.gas;
             out.steps += part.steps;

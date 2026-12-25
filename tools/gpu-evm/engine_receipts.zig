@@ -3,11 +3,13 @@ const std = @import("std");
 const abi = @import("abi.zig");
 const types = @import("types.zig");
 const threads = @import("engine_pool.zig");
+const kernels = @import("engine_kernels.zig");
 
 const step: usize = 1024;
-/// Below this receipt count, single-threaded decoding avoids two pthread wakeup barriers.
+/// Below this receipt count, single-threaded decoding avoids pthread wakeup barriers for plain batches.
 const parallel_min: usize = 16384;
 const stack_chunks: usize = 64;
+const known_stack_chunks: usize = 256;
 
 /// What the kernels wrote.
 pub const Source = struct { receipts: []const abi.Receipt, logs: []const u32, out: []const u32 };
@@ -51,6 +53,51 @@ fn keepBytes(bytes: []u8, data: []const u8, at: *Need) []const u8 {
     @memcpy(room, data);
     at.bytes += data.len;
     return room;
+}
+
+fn keepBytesChecked(bytes: []u8, data: []const u8, at: *Need) ?[]const u8 {
+    if (data.len == 0) return &.{};
+    if (at.bytes + data.len > bytes.len) return null;
+    const room = bytes[at.bytes..][0..data.len];
+    @memcpy(room, data);
+    at.bytes += data.len;
+    return room;
+}
+
+fn fillChunkKnown(
+    from: Source,
+    receipts: []types.Receipt,
+    logs_buf: []types.Log,
+    topics_buf: []u256,
+    bytes_buf: []u8,
+    first: usize,
+    last: usize,
+    start: Need,
+    end: Need,
+) bool {
+    const out_bytes = std.mem.sliceAsBytes(from.out);
+    const out_cap: u64 = @as(u64, from.out.len) * 4;
+    const log_cap: u64 = from.logs.len;
+    var at = start;
+    for (from.receipts[first..last], receipts[first..last]) |*src, *dst| {
+        const out_end = @as(u64, src.out_off) * 4 + src.out_len;
+        const log_end = @as(u64, src.log_off) + src.log_words;
+        if (src.status == 0 or out_end > out_cap or log_end > log_cap) return false;
+        const output: []const u8 = if (src.out_len == 0)
+            &.{}
+        else
+            keepBytesChecked(bytes_buf[0..end.bytes], out_bytes[@as(usize, src.out_off) * 4 ..][0..src.out_len], &at) orelse return false;
+        dst.* = .{
+            .status = @fromBackingInt(src.status),
+            .gas_used = src.gas_used,
+            .gas_refund = src.gas_refund,
+            .output = output,
+            .created = if (hasCreated(&src.created)) src.created.wire() else null,
+        };
+        if (src.log_count == 0) continue;
+        dst.logs = copyLogs(from, logs_buf[0..end.logs], topics_buf[0..end.topics], bytes_buf[0..end.bytes], src, &at) orelse return false;
+    }
+    return at.logs == end.logs and at.topics == end.topics and at.bytes == end.bytes;
 }
 
 /// Copies the logs of a receipt, or returns null when their headers contradict its size.
@@ -116,6 +163,25 @@ const Job = struct {
                     .gas_refund = from.gas_refund,
                     .created = if (hasCreated(&from.created)) from.created.wire() else null,
                 };
+            }
+        }
+    }
+
+    fn fillKnown(job: *Job, _: u32) void {
+        while (job.chunks.take()) |range| {
+            const idx = range.first / kernels.fee_chunk;
+            if (!fillChunkKnown(
+                job.from,
+                job.receipts,
+                job.logs,
+                job.topics,
+                job.bytes,
+                range.first,
+                range.last,
+                job.needs[idx],
+                job.needs[idx + 1],
+            )) {
+                return job.corrupt.store(true, .monotonic);
             }
         }
     }
@@ -224,6 +290,56 @@ pub fn decode(pool: *threads.Pool, allocator: std.mem.Allocator, from: Source) !
     return receipts;
 }
 
+/// One-pass decode using exact per-256-receipt log/topic/byte totals produced by the GPU commit kernel.
+/// Validates every receipt and chunk total; falls back to `decode` if any chunk was flagged corrupt.
+pub fn decodeKnown(
+    pool: *threads.Pool,
+    allocator: std.mem.Allocator,
+    from: Source,
+    parts: []const kernels.FeePart,
+) ![]types.Receipt {
+    const count = from.receipts.len;
+    if (count == 0) return allocator.alloc(types.Receipt, 0);
+    const chunk_step: usize = kernels.fee_chunk;
+    const chunk_count = (count + chunk_step - 1) / chunk_step;
+    if (parts.len != chunk_count) return decode(pool, allocator, from);
+    var stack_needs: [known_stack_chunks + 1]Need = undefined;
+    const heap_needs = if (chunk_count + 1 > stack_needs.len) try allocator.alloc(Need, chunk_count + 1) else null;
+    defer if (heap_needs) |slice| allocator.free(slice);
+    const needs = if (heap_needs) |slice| slice else stack_needs[0 .. chunk_count + 1];
+    var total: Need = .{};
+    for (parts, 0..) |*part, idx| {
+        if (part.corrupt != 0) return decode(pool, allocator, from);
+        needs[idx] = total;
+        total.logs += part.logs;
+        total.topics += part.topics;
+        total.bytes += part.bytes;
+    }
+    needs[chunk_count] = total;
+
+    const receipts = try allocator.alloc(types.Receipt, count);
+    errdefer allocator.free(receipts);
+    const logs: []types.Log = if (total.logs == 0) &.{} else try allocator.alloc(types.Log, total.logs);
+    errdefer if (total.logs != 0) allocator.free(logs);
+    const topics: []u256 = if (total.topics == 0) &.{} else try allocator.alloc(u256, total.topics);
+    errdefer if (total.topics != 0) allocator.free(topics);
+    const bytes: []u8 = if (total.bytes == 0) &.{} else try allocator.alloc(u8, total.bytes);
+    errdefer if (total.bytes != 0) allocator.free(bytes);
+
+    var job: Job = .{
+        .from = from,
+        .needs = needs,
+        .receipts = receipts,
+        .logs = logs,
+        .topics = topics,
+        .bytes = bytes,
+        .chunks = .{ .len = count, .step = chunk_step },
+    };
+    if (count <= parallel_min or pool.width() == 1) job.fillKnown(0) else pool.run(&job, Job.fillKnown);
+    if (job.corrupt.load(.monotonic)) return error.CorruptReceipt;
+    return receipts;
+}
+
 test "receipts carry output and logs" {
     var pool = try threads.Pool.init(std.testing.allocator, 3);
     defer pool.deinit();
@@ -304,4 +420,36 @@ test "decode uses exact log sizing, handles plain receipts and parallel threshol
         .logs = &logs,
         .out = &out,
     }));
+}
+
+test "GPU chunk sizing validates offsets and confines writes to the assigned chunk" {
+    var pool = try threads.Pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var receipts: [257]abi.Receipt = @splat(.{ .status = 1 });
+    const data = [_]u32{0x44434241};
+    const source: Source = .{ .receipts = &receipts, .logs = &.{}, .out = &data };
+    var parts: [2]kernels.FeePart = @splat(.{});
+    receipts[256].out_off = 2;
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+    receipts[256].out_off = 0;
+    receipts[255].out_len = 2;
+    receipts[256].out_len = 1;
+    parts[0].bytes = 2;
+    parts[1].bytes = 1;
+    const good = try decodeKnown(&pool, arena.allocator(), source, &parts);
+    try std.testing.expectEqualStrings("AB", good[255].output);
+    try std.testing.expectEqualStrings("A", good[256].output);
+    // A consistent grand total does not make a too-small chunk safe for another worker.
+    parts[0].bytes = 1;
+    parts[1].bytes = 2;
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+    var buf: [3]u8 = @splat(0xff);
+    var outs: [257]types.Receipt = undefined;
+    try std.testing.expect(!fillChunkKnown(source, &outs, &.{}, &.{}, &buf, 0, 256, .{}, .{ .bytes = 1 }));
+    try std.testing.expectEqual(@as(u8, 0xff), buf[1]);
+    parts[0].corrupt = 1;
+    const fallback = try decodeKnown(&pool, arena.allocator(), source, &parts);
+    try std.testing.expectEqualStrings("AB", fallback[255].output);
 }

@@ -30,7 +30,7 @@ pub const Settle = extern struct {
     next_groups: u32 = 0,
     width: u32 = settle_width,
     base_fee: [4]u32 = @splat(0),
-    reserved: u32 = 0,
+    fork: u32 = 2,
 };
 /// Some groups are dead: the kernels look at the live words.
 pub const stale: u32 = 1;
@@ -60,7 +60,12 @@ pub const Control = extern struct {
     first_groups: u32 = 0,
     /// GPU address of the counters of the batch before this one.
     previous: u64 = 0,
-    reserved: [8]u32 = @splat(0),
+    payees_used: u32 = 0,
+    xfer_fallback: u32 = 0,
+    in_stalled: u32 = 0,
+    fresh_count: u32 = 0,
+    fresh_ids: u64 = 0,
+    block_gas: [2]u32 = @splat(0),
 };
 
 /// `Payee` in shaders/settle.metal. The table follows `Control` in the same buffer and starts every
@@ -69,15 +74,20 @@ pub const Payee = extern struct { account: u32 = 0, sum: u32 = 0, over: u32 = 0,
 pub const payees: u32 = 512;
 pub const control_bytes: usize = @sizeOf(Control) + payees * @sizeOf(Payee);
 
-/// `FeePart` in shaders/settle.metal, spare[3].
+/// `FeePart` in shaders/settle.metal, spare[3], one per 256-tx chunk.
 pub const FeePart = extern struct {
     fee: [5]u64 = @splat(0),
     gas: u64 = 0,
     steps: u64 = 0,
+    logs: u32 = 0,
+    topics: u32 = 0,
+    bytes: u32 = 0,
+    corrupt: u32 = 0,
     executed: u32 = 0,
     reserved: u32 = 0,
 };
 pub const max_parts: u32 = 4096;
+pub const fee_chunk: u32 = 256;
 
 /// Bits of `abi.Counters.fault`.
 pub const fault_probe: u32 = 1;
@@ -90,23 +100,26 @@ pub const settle_width: u32 = 256;
 comptime {
     std.debug.assert(@sizeOf(Settle) == 96);
     std.debug.assert(@sizeOf(Control) == 128);
-    std.debug.assert(@sizeOf(FeePart) == 64);
+    std.debug.assert(@sizeOf(FeePart) == 80);
 }
 
-/// The settle pipelines.
+/// The settle and native-transfer fast-path pipelines.
 pub const Settlers = struct {
     chain: device.Pipeline,
     turn: device.Pipeline,
-    plan: device.Pipeline,
     claim: device.Pipeline,
     assign: device.Pipeline,
     mark: device.Pipeline,
     check: device.Pipeline,
-    gate: device.Pipeline,
     commit: device.Pipeline,
-    fees: device.Pipeline,
+    xfer_prepare: device.Pipeline,
+    xfer_assign: device.Pipeline,
+    xfer_commit: device.Pipeline,
 
-    const wide = [_][]const u8{ "claim", "assign", "mark", "check", "commit" };
+    const wide = [_][]const u8{
+        "claim",  "assign",       "mark",        "check",
+        "commit", "xfer_prepare", "xfer_assign", "xfer_commit",
+    };
 
     pub fn init(dev: *device.Device, library: device.Library) !Settlers {
         var self: Settlers = undefined;

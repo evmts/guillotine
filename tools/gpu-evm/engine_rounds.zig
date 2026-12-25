@@ -99,10 +99,12 @@ pub const Rounds = struct {
         p.* = .{ .part = part, .round = 1 };
         const to: schedule.Target = .{ .groups = f.groups.slice(abi.Group), .order = f.order.slice(u32) };
         const count = part.range.count;
+        const allow_xfer = part.mode == .parallel and count > 0 and count <= f.caps.access and f.input.all_plain_xfer and self.parts.items.len == 0;
         p.plan = switch (part.mode) {
-            .parallel => try self.scheduler.plan(self.world, f.txs.slice(abi.Tx), part.range, to),
+            .parallel => try self.scheduler.planHint(self.world, f.txs.slice(abi.Tx), part.range, to, allow_xfer),
             .single, .serial => schedule.Scheduler.whole(part.range, to, .{ .class = schedule.classFor(count) }),
         };
+        p.xfer = p.plan.xfer;
         p.groups_used = p.plan.groups;
         p.live = p.plan.groups;
         p.order_used = count;
@@ -110,7 +112,9 @@ pub const Rounds = struct {
         f.stats.rounds += 1;
         f.stats.parts += 1;
         f.stats.serial = f.stats.serial or part.mode == .serial;
-        f.stats.bytes_in += @as(u64, p.plan.groups) * @sizeOf(abi.Group) + @as(u64, count) * 4;
+        if (!p.xfer) {
+            f.stats.bytes_in += @as(u64, p.plan.groups) * @sizeOf(abi.Group) + @as(u64, count) * 4;
+        }
         f.stats.group_ns += schedule.threads.now() - begin;
     }
 
@@ -141,13 +145,18 @@ pub const Rounds = struct {
             f.syncTables(self.world);
             if (p.round == 1 and !p.resumed and !p.settle_only) f.syncCode(self.world);
         }
+        if (p.xfer and flags != 0) {
+            materializeXferGroups(f);
+            p.xfer = false;
+        }
         const runs = p.plan.list()[p.at..];
         for (runs) |run| f.stats.lane_class = @max(f.stats.lane_class, run.how.class);
         f.commands = try self.launcher.launch(self.world, f, .{
-            .runs = if (p.settle_only) &.{} else runs,
+            .runs = if (p.settle_only or p.xfer) &.{} else runs,
             .range = p.part.range,
             .flags = flags,
             .resumed = p.resumed,
+            .xfer = p.xfer,
             .after = after,
         });
         f.stats.launches += 1;
@@ -166,12 +175,48 @@ pub const Rounds = struct {
         }
         if (n.fault & kernels.fault_record != 0) return error.CorruptRecord;
         if (n.fault != 0) return self.repair(f);
+        if (f.progress.xfer and c.xfer_fallback != 0) return self.fallbackXfer(f);
         self.world.accts.count = n.accts;
         self.world.slots.count = n.slots;
         f.stats.conflicts += n.conflicts;
         f.stats.bytes_out += @sizeOf(abi.Counters) + @sizeOf(kernels.Control);
         if (n.committed != 0) return self.committed(f);
         return self.review(f);
+    }
+
+    fn materializeXferGroups(f: *Flight) void {
+        const range = f.progress.part.range;
+        const groups = f.groups.slice(abi.Group)[0..range.count];
+        const order = f.order.slice(u32)[0..range.count];
+        for (groups, order, 0..) |*group, *slot, i| {
+            const idx: u32 = @intCast(i);
+            group.* = .{ .first = idx, .count = 1 };
+            slot.* = range.first + idx;
+        }
+    }
+
+    /// Native-transfer fast path rejected at least one tx (e.g., contract callee, precompile,
+    /// invalid tx, or balance >= 2^255). Cleans any pending index slots and falls back to full EVM.
+    fn fallbackXfer(self: *Rounds, f: *Flight) Step {
+        const fresh = f.ctl().fresh_accts;
+        if (fresh != 0) {
+            const index = self.world.accts.index.slice(u32);
+            const pairs = f.pairs.slice(u32);
+            const ids = f.fresh.slice(u32)[0..@min(fresh, f.caps.access)];
+            for (ids) |i| {
+                if (2 * i + 1 >= pairs.len) continue;
+                const slot = pairs[2 * i + 1];
+                if (slot & 0x8000_0000 == 0) continue;
+                const at = slot & 0x7fff_ffff;
+                if (at < index.len and (index[at] & abi.ix_pending) != 0) index[at] = 0;
+            }
+        }
+        materializeXferGroups(f);
+        const count = f.progress.part.range.count;
+        f.stats.bytes_in += @as(u64, count) * @sizeOf(abi.Group) + @as(u64, count) * 4;
+        f.progress.xfer = false;
+        f.clearCounters();
+        return .again;
     }
 
     /// Credits the fees of the last part and starts the next one.
@@ -183,7 +228,7 @@ pub const Rounds = struct {
         f.stats.gas += sum.gas;
         f.stats.steps += sum.steps;
         f.stats.groups += p.live;
-        f.stats.bytes_out += @as(u64, Flight.feeThreads(p.part.range.count)) * @sizeOf(kernels.FeePart);
+        f.stats.bytes_out += @as(u64, Flight.feeChunks(p.part.range.count)) * @sizeOf(kernels.FeePart);
         self.world.code.used = .{ .codes = n.codes, .bytes = n.code_bytes, .words = n.jump_words };
         const last = self.parts.items.len == 0;
         if (!last) {
@@ -244,9 +289,10 @@ pub const Rounds = struct {
         f.progress.repairs += 1;
         if (f.progress.repairs > max_repairs) return error.ProbeLimit;
         try repairTables(self.world, n.fault, c);
-        f.progress.settle_only = true;
+        if (!f.progress.xfer) f.progress.settle_only = true;
         n.conflicts = 0;
         n.fault = 0;
+        n.committed = 0;
         return .again;
     }
 

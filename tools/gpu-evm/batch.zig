@@ -45,6 +45,8 @@ pub const Encoded = struct {
     /// First transaction whose gas limit was reduced to 2^32 - 1. It is still above every block gas
     /// limit below that and above the EIP-7825 cap, so the kernels reject it with the right reason.
     wide_gas: ?u32 = null,
+    /// True when every transaction is a type 0..2 call with a recipient and empty calldata/access list.
+    all_plain_xfer: bool = false,
 };
 
 fn span(len: usize) usize {
@@ -58,13 +60,21 @@ fn listWords(list: []const types.Access) usize {
 }
 
 fn address(bytes: *const types.Address) abi.Addr {
+    const hi = std.mem.readInt(u64, bytes[0..8], .big);
+    const mid = std.mem.readInt(u64, bytes[8..16], .big);
+    const lo = std.mem.readInt(u32, bytes[16..20], .big);
     return .{ .w = .{
-        std.mem.readInt(u32, bytes[16..20], .big),
-        std.mem.readInt(u32, bytes[12..16], .big),
-        std.mem.readInt(u32, bytes[8..12], .big),
-        std.mem.readInt(u32, bytes[4..8], .big),
-        std.mem.readInt(u32, bytes[0..4], .big),
+        lo,
+        @truncate(mid),
+        @truncate(mid >> 32),
+        @truncate(hi),
+        @truncate(hi >> 32),
     } };
+}
+
+fn padZero(room: []u8, len: usize) void {
+    room[len..][0..pad].* = @splat(0);
+    if (room.len > len + pad) @memset(room[len + pad ..], 0);
 }
 
 /// The first four bytes of the calldata as a word in wire order. The scheduler sorts by it.
@@ -85,6 +95,7 @@ const Job = struct {
     /// Smallest (transaction << 32 | reason).
     reject: std.atomic.Value(u64) = .init(none),
     wide: std.atomic.Value(u64) = .init(none),
+    non_xfer: std.atomic.Value(bool) = .init(false),
 
     fn work(job: *Job, _: u32) void {
         while (job.chunks.take()) |range| job.part(range.first, range.last);
@@ -94,10 +105,15 @@ const Job = struct {
     fn part(job: *Job, first: usize, last: usize) void {
         var bytes: usize = 0;
         var words: usize = 0;
+        var non_xfer = false;
         for (job.txs[first..last]) |*tx| {
             bytes += span(tx.data.len);
             if (tx.access_list.len != 0) words += listWords(tx.access_list);
+            if (tx.to == null or tx.data.len != 0 or tx.access_list.len != 0 or @backingInt(tx.kind) > 2) {
+                non_xfer = true;
+            }
         }
+        if (non_xfer) job.non_xfer.store(true, .monotonic);
         var data = job.data.fetchAdd(bytes, .monotonic);
         var aux = job.aux.fetchAdd(words, .monotonic);
         if (data + bytes > job.out.data.len or aux + words > job.out.aux.len) return;
@@ -135,7 +151,7 @@ const Job = struct {
         if (tx.data.len != 0) {
             const room = job.out.data[data..][0..span(tx.data.len)];
             @memcpy(room[0..tx.data.len], tx.data);
-            @memset(room[tx.data.len..], 0);
+            padZero(room, tx.data.len);
         }
         if (tx.access_list.len != 0) out.acl_words = @intCast(writeList(job.out.aux[aux..], tx.access_list));
     }
@@ -171,10 +187,13 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
     var reject: ?Reject = null;
     var wide_gas: ?u32 = null;
     var fits = true;
+    var all_plain_xfer = txs.len != 0;
     const limit: u128 = std.math.maxInt(u128);
     for (txs, 0..) |*tx, index| {
         const data_span = span(tx.data.len);
         const aux_words = if (tx.access_list.len == 0) 0 else listWords(tx.access_list);
+        const kind: u32 = @backingInt(tx.kind);
+        if (tx.to == null or tx.data.len != 0 or tx.access_list.len != 0 or kind > 2) all_plain_xfer = false;
         if (fits and data + data_span <= out.data.len and aux + aux_words <= out.aux.len) {
             const plain = tx.kind == .legacy or tx.kind == .access_list;
             const tip = if (plain) tx.max_fee else tx.priority_fee;
@@ -189,7 +208,6 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
                 if (wide_gas == null) wide_gas = @intCast(index);
                 break :blk std.math.maxInt(u32);
             };
-            const kind: u32 = @backingInt(tx.kind);
             out.txs[index] = .{
                 .from = address(&tx.from),
                 .to = if (tx.to) |*to| address(to) else .{},
@@ -208,7 +226,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
             if (tx.data.len != 0) {
                 const room = out.data[data..][0..data_span];
                 @memcpy(room[0..tx.data.len], tx.data);
-                @memset(room[tx.data.len..], 0);
+                padZero(room, tx.data.len);
             }
             if (tx.access_list.len != 0) _ = writeList(out.aux[aux..], tx.access_list);
         } else {
@@ -224,6 +242,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
         .fits = fits and data <= out.data.len and aux <= out.aux.len,
         .reject = reject,
         .wide_gas = wide_gas,
+        .all_plain_xfer = all_plain_xfer,
     };
 }
 
@@ -244,7 +263,19 @@ pub fn encode(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays) 
         .fits = data <= out.data.len and aux <= out.aux.len,
         .reject = rejection(job.reject.load(.monotonic)),
         .wide_gas = if (wide == none) null else @intCast(wide),
+        .all_plain_xfer = txs.len != 0 and !job.non_xfer.load(.monotonic),
     };
+}
+
+/// True when every ready ABI transaction is a type 0..2 non-creation with empty calldata/access list.
+pub fn isPlainXfer(txs: []const abi.Tx) bool {
+    if (txs.len == 0) return false;
+    for (txs) |*tx| {
+        if ((tx.flags & abi.tx_create) != 0 or (tx.flags & 0xff) > 2 or tx.data_len != 0 or tx.acl_words != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 const Copy = struct {

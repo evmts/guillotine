@@ -32,6 +32,8 @@ pub const Plan = struct {
     groups: u32 = 0,
     runs: [max_runs]Run = undefined,
     run_count: u32 = 0,
+    /// True when every tx is an independent native-transfer candidate and `groups`/`order` were omitted.
+    xfer: bool = false,
 
     pub fn list(self: *const Plan) []const Run {
         return self.runs[0..self.run_count];
@@ -122,14 +124,29 @@ pub const Scheduler = struct {
         self.* = undefined;
     }
 
-    /// Power-of-two sub-window of `self.cells` sized to the active batch for cache locality.
+    /// Power-of-two sub-window of `self.cells` sized to <= 50% load so 4,096 txs fit in L1d (64 KiB).
     fn windowMask(self: *const Scheduler, count: u32) usize {
-        const cap = std.math.ceilPowerOfTwo(u32, count + 16) catch return self.cells.len - 1;
-        return @min(self.cells.len, @as(usize, cap) * 4) - 1;
+        const need = @max(count *| 2, 32);
+        const cap = std.math.ceilPowerOfTwo(u32, need) catch return self.cells.len - 1;
+        return @min(self.cells.len, @as(usize, cap)) - 1;
     }
 
     /// Schedules the transactions of `range`.
     pub fn plan(self: *Scheduler, world: *const state.State, txs: []const abi.Tx, range: Range, to: Target) !Plan {
+        return self.planHint(world, txs, range, to, false);
+    }
+
+    /// Schedules `range`. When `allow_xfer` is true, caller guarantees all txs in `range` are type 0..2
+    /// non-creation calls with empty calldata and access list; if all senders are unique, returns
+    /// `plan.xfer = true` without writing `to.groups`/`to.order`.
+    pub fn planHint(
+        self: *Scheduler,
+        world: *const state.State,
+        txs: []const abi.Tx,
+        range: Range,
+        to: Target,
+        allow_xfer: bool,
+    ) !Plan {
         if (range.count > self.parent.len) return error.TooManyTransactions;
         if (range.count == 0) return .{};
         self.generation +%= 1;
@@ -139,6 +156,23 @@ pub const Scheduler = struct {
         }
         const slice = txs[range.first..][0..range.count];
         const mask = self.windowMask(range.count);
+        if (allow_xfer) {
+            const joined = if (!self.pool.parallelInput(range.count))
+                self.sendersPlainSerial(slice, mask)
+            else blk: {
+                var pass: Pass = .{ .self = self, .txs = slice, .mask = mask, .chunks = undefined };
+                self.each(&pass, Pass.sendersPlain);
+                break :blk pass.joined.load(.monotonic);
+            };
+            if (!joined) {
+                self.known.use(programs.transfer);
+                var out: Plan = .{ .groups = range.count, .xfer = true };
+                append(&out, to.group_base, range.count, self.known.list.items[programs.transfer].how);
+                return out;
+            }
+            @memset(self.kinds[0..range.count], programs.transfer);
+            return self.multiple(range, to);
+        }
         if (!self.pool.parallelInput(range.count)) {
             const scan = self.sendersSerial(slice, mask);
             if (scan.missed) self.meet(world, slice);
@@ -188,6 +222,33 @@ pub const Scheduler = struct {
     }
 
     const SerialScan = struct { joined: bool, missed: bool, uniform: bool, first_kind: u32 };
+
+    /// Ultra-lean sender uniqueness scan for batches already known to be plain transfer candidates.
+    fn sendersPlainSerial(self: *Scheduler, txs: []const abi.Tx, mask: usize) bool {
+        var joined = false;
+        const gen = self.generation;
+        for (txs, 0..) |*tx, i| {
+            const idx: u32 = @intCast(i);
+            self.parent[i] = idx;
+            const h = hashSender(&self.keys, &tx.from);
+            const tag: u32 = @truncate(h >> 32);
+            const mine: Cell = .{ .number = @intCast(idx), .tag = tag, .generation = gen };
+            var at: usize = @as(usize, @truncate(h)) & mask;
+            while (true) {
+                const cell: Cell = @fromBackingInt(self.cells[at]);
+                if (cell.generation != gen) {
+                    self.cells[at] = @backingInt(mine);
+                    break;
+                }
+                if (cell.tag == tag and addrEq(&txs[cell.number].from, &tx.from)) {
+                    if (joinSerial(self.parent, idx, cell.number)) joined = true;
+                    break;
+                }
+                at = (at + 1) & mask;
+            }
+        }
+        return joined;
+    }
 
     /// Non-atomic single-threaded sender grouping with a 1-entry program lookup cache.
     fn sendersSerial(self: *Scheduler, txs: []const abi.Tx, mask: usize) SerialScan {
@@ -462,6 +523,14 @@ const Pass = struct {
     joined: std.atomic.Value(bool) = .init(false),
     /// Some transaction calls an unknown program.
     missed: std.atomic.Value(bool) = .init(false),
+
+    fn sendersPlain(pass: *Pass, first: usize, last: usize) void {
+        const self = pass.self;
+        for (first..last) |i| {
+            self.parent[i] = @intCast(i);
+            pass.enter(&pass.txs[i].from, @intCast(i));
+        }
+    }
 
     fn senders(pass: *Pass, first: usize, last: usize) void {
         const self = pass.self;

@@ -22,6 +22,8 @@ pub const Order = struct {
     flags: u32 = 0,
     /// The first run goes on where it stopped.
     resumed: bool = false,
+    /// Run on the GPU native-transfer fast path instead of the interpreter + full settle.
+    xfer: bool = false,
     /// The batch before this one. It is queued, its result is not known yet.
     after: ?*const Flight = null,
 };
@@ -92,24 +94,40 @@ pub const Launcher = struct {
         }
         self.epoch += 1;
         var pipelines: [schedule.max_runs]device.Pipeline = undefined;
-        for (order.runs, pipelines[0..order.runs.len]) |run, *pipeline| {
-            pipeline.* = try self.executors.get(run.how.heavy);
-            flight.bind(world, run.how.class, try self.lanes.get(run.how.class));
+        if (!order.xfer) {
+            for (order.runs, pipelines[0..order.runs.len]) |run, *pipeline| {
+                pipeline.* = try self.executors.get(run.how.heavy);
+                flight.bind(world, run.how.class, try self.lanes.get(run.how.class));
+            }
         }
         flight.bind(world, plain, null);
         // Zero the 8 KiB Payee table on first use of the flight or whenever a previous launch touched Payee.
-        if (flight.payees_dirty or flight.ctl().reserved[0] != 0) {
+        if (!flight.payees_dirty and flight.ctl().payees_used != 0) flight.payees_dirty = true;
+        if (!order.xfer and flight.payees_dirty) {
             @memset(flight.control.ptr[@sizeOf(kernels.Control)..flight.control.len], 0);
             flight.payees_dirty = false;
         }
+        const first_groups: u32 = if (order.xfer)
+            Flight.feeChunks(order.range.count)
+        else if (order.runs.len == 0)
+            0
+        else
+            self.threadsOf(order.runs[0]) / 32;
         flight.ctl().* = .{
             .accts = world.accts.count,
             .slots = world.slots.count,
-            .first_groups = if (order.runs.len == 0) 0 else self.threadsOf(order.runs[0]) / 32,
+            .first_groups = first_groups,
             .previous = if (order.after) |before| before.counters.address else 0,
+            .fresh_ids = flight.fresh.address,
+            .block_gas = flight.params.block_gas,
         };
         var settle = self.settings(world, flight, order);
         var out: Flight.Launched = .{ .main = try self.dev.begin() };
+        if (order.xfer) {
+            try self.launchXfer(&out, flight, order, &settle);
+            out.main.commit();
+            return out;
+        }
         self.execute(&out.main, world, flight, order, pipelines[0..order.runs.len], &settle);
         if (self.profile) {
             const next = self.dev.begin() catch |err| {
@@ -123,6 +141,36 @@ pub const Launcher = struct {
         self.conclude(&out.main, flight, order, &settle);
         out.main.commit();
         return out;
+    }
+
+    fn launchXfer(
+        self: *Launcher,
+        out: *Flight.Launched,
+        flight: *const Flight,
+        order: Order,
+        settle: *const kernels.Settle,
+    ) !void {
+        const table = flight.tables[plain];
+        const params = asBytes(settle);
+        const s = &self.settlers;
+        const n_aligned = std.mem.alignForward(u32, order.range.count, kernels.settle_width);
+        if (order.after != null) {
+            out.main.dispatch(s.chain, table, params, 1);
+            out.main.dispatchIndirect(s.xfer_prepare, table, params, flight.control, 0);
+        } else {
+            out.main.dispatch(s.xfer_prepare, table, params, n_aligned);
+        }
+        if (self.profile) {
+            const next = self.dev.begin() catch |err| {
+                out.main.commit();
+                _ = try out.main.wait();
+                return err;
+            };
+            out.main.commit();
+            out.* = .{ .exec = out.main, .main = next };
+        }
+        out.main.dispatchIndirect(s.xfer_assign, table, params, flight.control, @offsetOf(kernels.Control, "fresh"));
+        out.main.dispatch(s.xfer_commit, table, params, n_aligned);
     }
 
     fn settings(self: *const Launcher, world: *const state.State, flight: *const Flight, order: Order) kernels.Settle {
@@ -144,6 +192,7 @@ pub const Launcher = struct {
             .tx_first = order.range.first,
             .tx_count = order.range.count,
             .base_fee = flight.params.base_fee,
+            .fork = @backingInt(self.executors.fork),
         };
     }
 
@@ -197,13 +246,15 @@ pub const Launcher = struct {
         const s = &self.settlers;
         const records = @offsetOf(kernels.Control, "records");
         const fresh = @offsetOf(kernels.Control, "fresh");
-        commands.dispatch(s.plan, table, params, 1);
-        commands.dispatchIndirect(s.claim, table, params, flight.control, records);
+        const claim_threads = std.math.clamp(
+            std.mem.alignForward(u32, @max(order.range.count *| 4, 2048), kernels.settle_width),
+            kernels.settle_width,
+            32768,
+        );
+        commands.dispatch(s.claim, table, params, claim_threads);
         commands.dispatchIndirect(s.assign, table, params, flight.control, fresh);
         commands.dispatchIndirect(s.mark, table, params, flight.control, fresh);
         commands.dispatchIndirect(s.check, table, params, flight.control, records);
-        commands.dispatch(s.gate, table, params, 1);
         commands.dispatchIndirect(s.commit, table, params, flight.control, @offsetOf(kernels.Control, "commit"));
-        commands.dispatch(s.fees, table, params, Flight.feeThreads(order.range.count));
     }
 };
