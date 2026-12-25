@@ -3,10 +3,27 @@
 const std = @import("std");
 const MinimalEvm = @import("minimal_evm.zig").MinimalEvm;
 const UnifiedOpcode = @import("../opcodes/opcode.zig").UnifiedOpcode;
+const repeat_synthetic = @import("../instructions/handlers_repeat_synthetic.zig");
 
-/// Number of bytecode instructions the Frame handler for `opcode` executes, which is
-/// the number of steps the sidecar takes to stay level with it.
+/// True when `opcode` covers a runtime-encoded number of bytecode instructions
+/// stored in `cursor[1].push_inline.value`.
+pub fn isVariableLength(comptime opcode: UnifiedOpcode) bool {
+    return switch (opcode) {
+        .DUP_ADD_REPEAT,
+        .DUP_MUL_REPEAT,
+        .DUP_SUB_REPEAT,
+        .DUP_AND_REPEAT,
+        .DUP_OR_REPEAT,
+        .DUP_XOR_REPEAT,
+        .DUP_SWAP1_SUB_REPEAT,
+        => true,
+        else => false,
+    };
+}
+
+/// Fixed instruction count for a handler. Repeated fusions require cursor metadata.
 pub fn instructionsCovered(comptime opcode: UnifiedOpcode) u8 {
+    if (comptime isVariableLength(opcode)) @compileError("use instructionsCoveredAt for repeated fusions");
     if (opcode.isSynthetic()) {
         // Wide PUSH + op fusions cover the same instructions as their inline forms.
         if (opcode.toSynthetic().wideLimbCount() != null) {
@@ -41,6 +58,15 @@ pub fn instructionsCovered(comptime opcode: UnifiedOpcode) u8 {
     };
 }
 
+/// Runtime instruction count covered by `opcode` at `cursor`.
+pub fn instructionsCoveredAt(comptime opcode: UnifiedOpcode, cursor: anytype) u32 {
+    if (comptime isVariableLength(opcode)) {
+        const per_iter: u64 = if (opcode == .DUP_SWAP1_SUB_REPEAT) 3 else 2;
+        return @intCast(repeat_synthetic.unpackCount(cursor[1].push_inline.value) * per_iter);
+    }
+    return comptime instructionsCovered(opcode);
+}
+
 /// Advance the sidecar by the bytecode instructions the Frame handler for `opcode` is
 /// about to execute.
 ///
@@ -49,14 +75,14 @@ pub fn instructionsCovered(comptime opcode: UnifiedOpcode) u8 {
 /// because Frame may halt on the same instruction. The tracer compares the two at
 /// frame exit (`Tracer.onInterpretExit`), and a Frame that executes another
 /// instruction past a halted sidecar is reported here (`reportSidecarOverrun`).
-pub fn executeMinimalEvmForOpcode(tracer: anytype, evm: *MinimalEvm, comptime opcode: UnifiedOpcode) void {
-    const steps = comptime instructionsCovered(opcode);
+pub fn executeMinimalEvmForOpcode(tracer: anytype, evm: *MinimalEvm, comptime opcode: UnifiedOpcode, cursor: anytype) void {
+    const steps: u32 = instructionsCoveredAt(opcode, cursor);
     if (steps == 0) return;
     if (tracer.sidecar_error != null) {
         tracer.reportSidecarOverrun(@tagName(opcode));
         return;
     }
-    var taken: u8 = 0;
+    var taken: u32 = 0;
     while (taken < steps) : (taken += 1) {
         const pc = evm.getPC();
         evm.step() catch |err| {
@@ -82,4 +108,32 @@ test "instructionsCovered maps every handler to the instructions it covers" {
     try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.PUSH_ADD_DUP1_LIMBS3));
     try std.testing.expectEqual(@as(u8, 0), comptime instructionsCovered(.BLOCK_BEGIN));
     try std.testing.expectEqual(@as(u8, 0), comptime instructionsCovered(.INVALID_JUMP_TARGET));
+}
+
+test "isVariableLength and instructionsCoveredAt scale repeated DUP fusions from packed cursor metadata" {
+    const FakeItem = struct { push_inline: struct { value: u64 } };
+    const pair_ops = [_]UnifiedOpcode{
+        .DUP_ADD_REPEAT,
+        .DUP_MUL_REPEAT,
+        .DUP_SUB_REPEAT,
+        .DUP_AND_REPEAT,
+        .DUP_OR_REPEAT,
+        .DUP_XOR_REPEAT,
+    };
+    inline for (pair_ops) |op| {
+        try std.testing.expect(comptime isVariableLength(op));
+        const cursor = [_]FakeItem{
+            .{ .push_inline = .{ .value = 0 } },
+            .{ .push_inline = .{ .value = repeat_synthetic.packMeta(2, 12_280) } },
+        };
+        try std.testing.expectEqual(@as(u32, 24_560), instructionsCoveredAt(op, &cursor));
+    }
+    try std.testing.expect(comptime isVariableLength(.DUP_SWAP1_SUB_REPEAT));
+    const triple_cursor = [_]FakeItem{
+        .{ .push_inline = .{ .value = 0 } },
+        .{ .push_inline = .{ .value = repeat_synthetic.packMeta(16, 8_185) } },
+    };
+    try std.testing.expectEqual(@as(u32, 24_555), instructionsCoveredAt(.DUP_SWAP1_SUB_REPEAT, &triple_cursor));
+    try std.testing.expect(!(comptime isVariableLength(.DUP_ADD)));
+    try std.testing.expectEqual(@as(u32, 2), instructionsCoveredAt(.DUP_ADD, &triple_cursor));
 }

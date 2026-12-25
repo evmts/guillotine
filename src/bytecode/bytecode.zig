@@ -141,6 +141,18 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         .swap1_pop, .swap2_pop, .swap2_swap1, .pop2, .dup_add, .dup_and, .dup2_mstore, .add_mstore, .iszero_iszero => {
                             iterator.pc += 2;
                         },
+                        .dup_add_repeat,
+                        .dup_mul_repeat,
+                        .dup_sub_repeat,
+                        .dup_and_repeat,
+                        .dup_or_repeat,
+                        .dup_xor_repeat,
+                        => |rep| {
+                            iterator.pc += @intCast(@as(usize, rep.count) * 2);
+                        },
+                        .dup_swap1_sub_repeat => |rep| {
+                            iterator.pc += @intCast(@as(usize, rep.count) * 3);
+                        },
                         .pop3 => {
                             iterator.pc += 3;
                         },
@@ -389,6 +401,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             }
         };
 
+        /// Shared payload for repeated same-depth `DUPn; OP` and `DUPn; SWAP1; SUB` runs.
+        pub const DupRepeatData = struct { dup_n: u8, count: u32 };
+
         // Tagged union for opcode data returned by iterator
         pub const OpcodeData = union(enum) {
             regular: struct { opcode: u8 },
@@ -442,6 +457,13 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const_fold5_and_mask160: struct { original_length: u8 },
             dup_add: struct { dup_n: u8 },
             dup_and: struct { dup_n: u8 },
+            dup_add_repeat: DupRepeatData,
+            dup_mul_repeat: DupRepeatData,
+            dup_sub_repeat: DupRepeatData,
+            dup_and_repeat: DupRepeatData,
+            dup_or_repeat: DupRepeatData,
+            dup_xor_repeat: DupRepeatData,
+            dup_swap1_sub_repeat: DupRepeatData,
             dup2_mstore: void,
             add_mstore: void,
             iszero_iszero: void,
@@ -711,6 +733,14 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
         }
 
+        const any_dup_repeat = profile.has(.DUP_ADD_REPEAT) or
+            profile.has(.DUP_MUL_REPEAT) or
+            profile.has(.DUP_SUB_REPEAT) or
+            profile.has(.DUP_AND_REPEAT) or
+            profile.has(.DUP_OR_REPEAT) or
+            profile.has(.DUP_XOR_REPEAT) or
+            profile.has(.DUP_SWAP1_SUB_REPEAT);
+
         /// True when a one-byte non-PUSH opcode `op` can start a fusion under the active
         /// `FusionProfile` (used by `Dispatch.plainOpcodes` to keep the fast-loop filter exact).
         pub fn canStartFusionOp(op: u8) bool {
@@ -720,9 +750,12 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 0x10, 0x11, 0x14 => branchEnabled(op) or compareInvertEnabled(op),
                 0x01 => profile.has(.ADD_MSTORE),
                 0x50 => profile.has(.POP2) or profile.has(.POP3),
-                0x80 => profile.has(.DUP1_ISZERO_JUMPI) or profile.has(.DUP1_PUSH_EQ_JUMPI) or profile.has(.DUP_ADD) or profile.has(.DUP_AND),
-                0x81 => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD) or profile.has(.DUP_AND) or profile.has(.DUP2_MSTORE),
-                0x82...0x8F => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD) or profile.has(.DUP_AND),
+                0x80 => profile.has(.DUP1_ISZERO_JUMPI) or profile.has(.DUP1_PUSH_EQ_JUMPI) or
+                    profile.has(.DUP_ADD) or profile.has(.DUP_AND) or any_dup_repeat,
+                0x81 => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD) or
+                    profile.has(.DUP_AND) or profile.has(.DUP2_MSTORE) or any_dup_repeat,
+                0x82...0x8F => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD) or
+                    profile.has(.DUP_AND) or any_dup_repeat,
                 0x90 => profile.has(.SWAP1_POP),
                 0x91 => profile.has(.SWAP2_POP) or profile.has(.SWAP2_SWAP1),
                 else => false,
@@ -772,10 +805,161 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             return (value <= std.math.maxInt(u64)) == profile.has(tag);
         }
 
+        /// Count consecutive copies of `(op0, op1)` starting at `start` (caller verified >= 2).
+        fn countPairRun(code: []const u8, start: usize, op0: u8, op1: u8) u32 {
+            var pos: usize = start + 4;
+            const pat16 = @Vector(16, u8){
+                op0, op1, op0, op1, op0, op1, op0, op1,
+                op0, op1, op0, op1, op0, op1, op0, op1,
+            };
+            while (pos + 16 <= code.len) {
+                const chunk: @Vector(16, u8) = code[pos..][0..16].*;
+                if (@reduce(.And, chunk == pat16)) {
+                    pos += 16;
+                } else {
+                    break;
+                }
+            }
+            while (pos + 1 < code.len and code[pos] == op0 and code[pos + 1] == op1) pos += 2;
+            return @intCast((pos - start) / 2);
+        }
+
+        /// Count consecutive copies of `(op0, op1, op2)` starting at `start` (caller verified >= 2).
+        fn countTripleRun(code: []const u8, start: usize, op0: u8, op1: u8, op2: u8) u32 {
+            var pos: usize = start + 6;
+            while (pos + 2 < code.len and code[pos] == op0 and code[pos + 1] == op1 and code[pos + 2] == op2) {
+                pos += 3;
+            }
+            return @intCast((pos - start) / 3);
+        }
+
+        /// True when `code[pc..]` starts a repeated same-depth DUPn+OP / DUPn+SWAP1+SUB run (`k >= 2`).
+        /// O(1) check used so `PUSH_DUP{1,2}_INLINE` does not steal the head of a repeat run.
+        inline fn startsDupRepeat(code: []const u8, pc: usize) bool {
+            if (comptime !any_dup_repeat) return false;
+            if (pc + 3 >= code.len) return false;
+            const dup_op = code[pc];
+            const next_op = code[pc + 1];
+            if (code[pc + 2] == dup_op and code[pc + 3] == next_op) {
+                return switch (next_op) {
+                    0x01 => profile.has(.DUP_ADD_REPEAT),
+                    0x02 => profile.has(.DUP_MUL_REPEAT),
+                    0x03 => profile.has(.DUP_SUB_REPEAT),
+                    0x16 => profile.has(.DUP_AND_REPEAT),
+                    0x17 => profile.has(.DUP_OR_REPEAT),
+                    0x18 => profile.has(.DUP_XOR_REPEAT),
+                    else => false,
+                };
+            }
+            return next_op == 0x90 and profile.has(.DUP_SWAP1_SUB_REPEAT) and
+                pc + 5 < code.len and code[pc + 2] == 0x03 and
+                code[pc + 3] == dup_op and code[pc + 4] == 0x90 and code[pc + 5] == 0x03;
+        }
+
+        /// Detect fusions starting at a `DUP1..DUP16` byte (`0x80..0x8F`).
+        /// When `scan_full` is false (`startsFusionIn`), repeated runs return in O(1) without scanning.
+        inline fn dupFusionAt(comptime scan_full: bool, code: []const u8, pc: usize, first_op: u8) ?OpcodeData {
+            if (pc + 1 >= code.len) return null;
+            const dup_n: u8 = first_op - 0x7F;
+            const next_op = code[pc + 1];
+            if (dup_n == 1 and profile.has(.DUP1_PUSH_EQ_JUMPI)) {
+                if (fusablePushSize(next_op)) |p_size| {
+                    if (p_size <= 8) {
+                        const eq_pc = pc + 2 + @as(usize, p_size);
+                        if (eq_pc < code.len and code[eq_pc] == 0x14) {
+                            if (staticJumpiAfter(code, eq_pc)) |jumpi| {
+                                return .{ .dup1_push_eq_jumpi = .{
+                                    .value = @intCast(pushValueIn(code, pc + 1, p_size)),
+                                    .target = jumpi.target,
+                                    .original_length = @intCast(jumpi.end_pc - pc),
+                                } };
+                            }
+                        }
+                    }
+                }
+            }
+            if (next_op == 0x15) {
+                const enabled = if (dup_n == 1) profile.has(.DUP1_ISZERO_JUMPI) else profile.has(.DUPN_ISZERO_JUMPI);
+                if (enabled) {
+                    if (staticJumpiAfter(code, pc + 1)) |jumpi| {
+                        return .{ .dup_iszero_jumpi = .{
+                            .dup_n = dup_n,
+                            .target = jumpi.target,
+                            .original_length = @intCast(jumpi.end_pc - pc),
+                        } };
+                    }
+                }
+                return null;
+            }
+            const pair_rep = pc + 3 < code.len and code[pc + 2] == first_op and code[pc + 3] == next_op;
+            return switch (next_op) {
+                0x01 => if (profile.has(.DUP_ADD_REPEAT) and pair_rep)
+                    .{ .dup_add_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x01) else 2,
+                    } }
+                else if (profile.has(.DUP_ADD))
+                    .{ .dup_add = .{ .dup_n = dup_n } }
+                else
+                    null,
+                0x02 => if (profile.has(.DUP_MUL_REPEAT) and pair_rep)
+                    .{ .dup_mul_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x02) else 2,
+                    } }
+                else
+                    null,
+                0x03 => if (profile.has(.DUP_SUB_REPEAT) and pair_rep)
+                    .{ .dup_sub_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x03) else 2,
+                    } }
+                else
+                    null,
+                0x16 => if (profile.has(.DUP_AND_REPEAT) and pair_rep)
+                    .{ .dup_and_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x16) else 2,
+                    } }
+                else if (profile.has(.DUP_AND))
+                    .{ .dup_and = .{ .dup_n = dup_n } }
+                else
+                    null,
+                0x17 => if (profile.has(.DUP_OR_REPEAT) and pair_rep)
+                    .{ .dup_or_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x17) else 2,
+                    } }
+                else
+                    null,
+                0x18 => if (profile.has(.DUP_XOR_REPEAT) and pair_rep)
+                    .{ .dup_xor_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countPairRun(code, pc, first_op, 0x18) else 2,
+                    } }
+                else
+                    null,
+                0x90 => if (profile.has(.DUP_SWAP1_SUB_REPEAT) and pc + 5 < code.len and
+                    code[pc + 2] == 0x03 and code[pc + 3] == first_op and code[pc + 4] == 0x90 and code[pc + 5] == 0x03)
+                    .{ .dup_swap1_sub_repeat = .{
+                        .dup_n = dup_n,
+                        .count = if (comptime scan_full) countTripleRun(code, pc, first_op, 0x90, 0x03) else 2,
+                    } }
+                else
+                    null,
+                0x52 => if (dup_n == 2 and profile.has(.DUP2_MSTORE)) .dup2_mstore else null,
+                else => null,
+            };
+        }
+
         /// The fused instruction that starts at `pc` of raw `code`, or null when the
         /// instruction there runs unfused. Decides in a single pass exactly what the
         /// validation pass's candidate bit followed by `getFusionData` decides.
         pub inline fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
+            return fusionAtMode(true, code, pc);
+        }
+
+        inline fn fusionAtMode(comptime scan_full: bool, code: []const u8, pc: usize) ?OpcodeData {
             if (comptime !fusions_enabled) return null;
             const first_op = code[pc];
             if (first_op == 0x15) {
@@ -788,50 +972,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 return null;
             }
             if (branchEnabled(first_op) or compareInvertEnabled(first_op)) return checkCompareJumpiPattern(code, pc);
-            if (first_op >= 0x80 and first_op <= 0x8F) {
-                if (pc + 1 >= code.len) return null;
-                const dup_n: u8 = first_op - 0x7F;
-                const next_op = code[pc + 1];
-                if (dup_n == 1 and profile.has(.DUP1_PUSH_EQ_JUMPI)) {
-                    if (fusablePushSize(next_op)) |p_size| {
-                        if (p_size <= 8) {
-                            const eq_pc = pc + 2 + @as(usize, p_size);
-                            if (eq_pc < code.len and code[eq_pc] == 0x14) {
-                                if (staticJumpiAfter(code, eq_pc)) |jumpi| {
-                                    return .{ .dup1_push_eq_jumpi = .{
-                                        .value = @intCast(pushValueIn(code, pc + 1, p_size)),
-                                        .target = jumpi.target,
-                                        .original_length = @intCast(jumpi.end_pc - pc),
-                                    } };
-                                }
-                            }
-                        }
-                    }
-                }
-                if (next_op == 0x15) {
-                    const enabled = if (dup_n == 1) profile.has(.DUP1_ISZERO_JUMPI) else profile.has(.DUPN_ISZERO_JUMPI);
-                    if (enabled) {
-                        if (staticJumpiAfter(code, pc + 1)) |jumpi| {
-                            return .{ .dup_iszero_jumpi = .{
-                                .dup_n = dup_n,
-                                .target = jumpi.target,
-                                .original_length = @intCast(jumpi.end_pc - pc),
-                            } };
-                        }
-                    }
-                    return null;
-                }
-                if (next_op == 0x01 and profile.has(.DUP_ADD)) {
-                    return .{ .dup_add = .{ .dup_n = dup_n } };
-                }
-                if (next_op == 0x16 and profile.has(.DUP_AND)) {
-                    return .{ .dup_and = .{ .dup_n = dup_n } };
-                }
-                if (dup_n == 2 and next_op == 0x52 and profile.has(.DUP2_MSTORE)) {
-                    return .dup2_mstore;
-                }
-                return null;
-            }
+            if (first_op >= 0x80 and first_op <= 0x8F) return dupFusionAt(scan_full, code, pc, first_op);
             if (first_op == 0x01) {
                 if (profile.has(.ADD_MSTORE) and pc + 1 < code.len and code[pc + 1] == 0x52) {
                     return .add_mstore;
@@ -986,8 +1127,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     }
                     return null;
                 },
-                0x80 => { // PUSH(<=8B) val; DUP1 (unless DUP1 starts a higher fusion like DUP1_PUSH_EQ_JUMPI)
+                0x80 => { // PUSH(<=8B) val; DUP1 (unless DUP1 starts a higher fusion like DUP1_PUSH_EQ_JUMPI or DUP_*_REPEAT)
                     if (profile.has(.PUSH_DUP1_INLINE) and push_size <= 8) {
+                        if (startsDupRepeat(code, second_op_pc)) return null;
                         if (profile.has(.DUP1_PUSH_EQ_JUMPI) and second_op_pc + 1 < code.len) {
                             if (fusablePushSize(code[second_op_pc + 1])) |p_size| {
                                 if (p_size <= 8) {
@@ -1005,8 +1147,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     }
                     return null;
                 },
-                0x81 => { // PUSH(<=8B) val; DUP2
+                0x81 => { // PUSH(<=8B) val; DUP2 (unless DUP2 starts a higher DUP_*_REPEAT fusion)
                     if (profile.has(.PUSH_DUP2_INLINE) and push_size <= 8) {
+                        if (startsDupRepeat(code, second_op_pc)) return null;
                         return .{ .push_dup2_inline = .{
                             .value = @intCast(pushValueIn(code, pc, push_size)),
                             .original_length = @intCast(second_op_pc + 1 - pc),
@@ -1443,7 +1586,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `PUSH target; JUMPI`, or a PUSH followed by an opcode `fusesAfterPush`
         /// accepts. PUSH0, SHL and SHR qualify only on forks that define them.
         pub fn startsFusionIn(code: []const u8, pc: usize, limit: usize) bool {
-            return pc < limit and fusionAt(code[0..limit], pc) != null;
+            return pc < limit and fusionAtMode(false, code[0..limit], pc) != null;
         }
 
         /// Pretty print bytecode with human-readable formatting, colors, and metadata
