@@ -20,12 +20,42 @@ group by sender/recipient  ---------> exec     lanes fetch groups, 32 per SIMD g
                                       assign   new keys get table records with zero values
                                       mark     writers exchange the location's cell, chaining all writers
                                       check    observers compare the cell with their own group
-                                      gate     commit size = 0 unless every counter is clean
-                                      commit   final values -> state tables
+                                      commit   check counters, write final values and reduce fees
 read counters, receipts <------------ one command buffer, one wait
 conflicts? merge groups, new round
 credit fees to the coinbase
 ```
+
+### Native transfers
+
+For an unsplit batch with one transaction per sender, empty calldata and no access lists,
+the scheduler can submit three Metal kernels. The interpreter tier records the subset that
+commits here in `Stats.native_transfers`.
+
+1. `xfer_prepare` checks every transaction against the shared snapshot. It verifies fees,
+   gas, nonce, sender funds and the account code of both endpoints. Contract creation,
+   precompiles, unsupported envelopes and balances outside the conservative arithmetic
+   bounds fall back to the regular pipeline. Pending index entries reserve new recipients.
+2. `xfer_assign` gives each new recipient one zeroed account. The owner of a pending
+   entry publishes the account ID. Multiple senders may share the same entry.
+3. `xfer_commit` applies the independent nonces and atomic balance deltas and writes
+   receipts and fee totals. A self-transfer pays only gas. A zero-value payment to an
+   absent address creates no account.
+
+If any transaction fails eligibility, neither assignment nor commit proceeds. The host
+removes pending entries and resubmits the whole batch through the interpreter. A sender
+that needs an earlier payment therefore observes it through the existing replay rules.
+Table exhaustion follows the normal repair path. The fast path requires sufficient
+record capacity for one pair and one index per transaction.
+
+### General settlement
+
+The claim pass marks existing records immediately and compacts the new keys into an
+index array. Only those keys need assignment and a second marking pass. After conflict
+checking, each commit thread evaluates the same counters before writing state. Each
+group of 256 threads also reduces gas, fees, steps and receipt sizes. Single-part batches
+use these offsets to decode receipts in one pass. A split batch uses the original sizing
+pass because the device retains only the last part's totals.
 
 ## Correctness rules
 
