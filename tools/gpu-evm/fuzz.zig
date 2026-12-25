@@ -2,6 +2,7 @@
 //! receipts and the whole state are compared, and a failing case is reduced and printed as test data.
 const std = @import("std");
 const gpu = @import("gpu");
+const cli = @import("cli.zig");
 
 const Allocator = std.mem.Allocator;
 const types = gpu.types;
@@ -9,16 +10,17 @@ const fuzz = gpu.fuzz;
 const subject = fuzz.subject;
 
 const usage =
-    \\fuzz [options]
+    \\guillotine-gpu-fuzz [options]
+    \\  --help           show this help and exit
     \\  --seed N         first seed (default 1). A seed and the options below always give the same case
-    \\  --count N        number of cases (default 1000)
+    \\  --count N        positive number of cases (default 1000)
     \\  --seconds N      stop after N seconds
     \\  --fork NAME      cancun, prague or osaka (default: taken from the seed)
     \\  --profile NAME   mixed, conflict, program, transfer or create (default: taken from the seed)
     \\  --engine NAME    interpreter, compiled or reference (the CPU judge itself, default interpreter)
     \\  --limits NAME    normal, or tight for very small lanes (default normal)
     \\  --threads N      threads, each with its own engine (default 1)
-    \\  --failures N     stop after N failures (default 1)
+    \\  --failures N     stop after N failures, at least 1 (default 1)
     \\  --tries N        questions that the shrinker may ask, 0 prints the case as it is (default 3000)
     \\  --show           print the case of --seed and do not run it
     \\
@@ -51,7 +53,9 @@ fn parse(args: []const [:0]const u8) ?Options {
         if (i == args.len or !std.mem.startsWith(u8, args[i - 1], "--")) return null;
         if (!(option(&out, args[i - 1][2..], args[i]) catch false)) return null;
     }
-    return if (out.threads == 0) null else out;
+    if (out.threads == 0 or out.count == 0 or out.failures == 0) return null;
+    if (out.seconds > std.math.maxInt(u64) / std.time.ms_per_s) return null;
+    return out;
 }
 
 /// Sets the field with this name. False when there is none.
@@ -100,7 +104,7 @@ const Run = struct {
     fn take(self: *Run) ?u64 {
         const o = &self.options;
         if (self.failures.load(.monotonic) >= o.failures) return null;
-        if (o.seconds > 0 and self.elapsed() >= o.seconds * 1000) return null;
+        if (o.seconds > 0 and self.elapsed() >= o.seconds * std.time.ms_per_s) return null;
         const n = self.next.fetchAdd(1, .monotonic);
         return if (n < o.count) o.seed +% n else null;
     }
@@ -143,6 +147,10 @@ const Worker = struct {
     /// The fault that the shrinker keeps, and the fork it runs on.
     wanted: ?Fault = null,
 
+    pub fn start(self: *Worker) !std.Thread {
+        return std.Thread.spawn(.{}, Worker.main, .{self});
+    }
+
     fn main(self: *Worker) void {
         self.loop() catch |err| {
             self.failure = err;
@@ -150,7 +158,7 @@ const Worker = struct {
     }
 
     /// Destroys the engines and keeps their totals.
-    fn close(self: *Worker) void {
+    pub fn close(self: *Worker) void {
         for (&self.engines, &self.judges) |*engine, *judge| {
             if (engine.*) |*owned| {
                 self.totals.add(owned.totals());
@@ -252,7 +260,12 @@ const Worker = struct {
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
-    const options = parse(try init.minimal.args.toSlice(arena)) orelse {
+    const argv = try init.minimal.args.toSlice(arena);
+    if (cli.help(argv)) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return 0;
+    }
+    const options = parse(argv) orelse {
         try std.Io.File.stderr().writeStreamingAll(init.io, usage);
         return 2;
     };
@@ -268,9 +281,7 @@ pub fn main(init: std.process.Init) !u8 {
     const workers = try arena.alloc(Worker, options.threads);
     for (workers) |*worker| worker.* = .{ .run = &run };
     const threads = try arena.alloc(std.Thread, options.threads);
-    for (threads, workers) |*thread, *worker| thread.* = try std.Thread.spawn(.{}, Worker.main, .{worker});
-    for (threads) |thread| thread.join();
-    for (workers) |*worker| worker.close();
+    try cli.runWorkers(threads, workers);
     return summary(arena, &run, workers);
 }
 
@@ -310,5 +321,26 @@ fn summary(arena: Allocator, run: *Run, workers: []const Worker) !u8 {
         try w.writeAll("\n");
     }
     try run.say(out.written());
-    return if (bad) 1 else 0;
+    return if (bad or cases == 0) 1 else 0;
+}
+
+test "fuzz rejects empty campaigns and invalid timeouts" {
+    try std.testing.expect(parse(&.{ "fuzz", "--count", "0" }) == null);
+    try std.testing.expect(parse(&.{ "fuzz", "--failures", "0" }) == null);
+    try std.testing.expect(parse(&.{ "fuzz", "--threads", "0" }) == null);
+    try std.testing.expect(parse(&.{ "fuzz", "--seconds", "18446744073709552" }) == null);
+    try std.testing.expect(parse(&.{ "fuzz", "--seconds", "18446744073709551" }) != null);
+    try std.testing.expect(parse(&.{ "fuzz", "--seconds", "0", "--tries", "0" }) != null);
+}
+
+test "fuzz timeout validation agrees with wider millisecond arithmetic" {
+    var rng = std.Random.DefaultPrng.init(0x54a1_209c);
+    const random = rng.random();
+    var buf: [32]u8 = undefined;
+    for (0..1024) |_| {
+        const seconds = random.int(u64) >> random.uintLessThan(u6, 20);
+        const value = try std.mem.printSentinel(&buf, "{d}", .{seconds}, 0);
+        const valid = @as(u128, seconds) * 1000 <= std.math.maxInt(u64);
+        try std.testing.expectEqual(valid, parse(&.{ "fuzz", "--seconds", value }) != null);
+    }
 }

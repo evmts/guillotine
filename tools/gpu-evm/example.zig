@@ -4,6 +4,7 @@
 //!     zig build gpu-evm-example
 const std = @import("std");
 const gpu = @import("gpu");
+const cli = @import("cli.zig");
 const types = gpu.types;
 
 const users = 4096;
@@ -67,8 +68,28 @@ fn batch(arena: std.mem.Allocator) ![]types.Transaction {
     return txs;
 }
 
-pub fn main(init: std.process.Init) !void {
+const usage =
+    \\guillotine-gpu-example [--help]
+    \\  Compare 4,096 GPU transactions with the CPU and check that a refused batch leaves state unchanged.
+    \\
+;
+
+pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(arena);
+    if (cli.help(argv)) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return 0;
+    }
+    if (argv.len > 1) {
+        try std.Io.File.stderr().writeStreamingAll(init.io, usage);
+        return 2;
+    }
+    try run(init, arena);
+    return 0;
+}
+
+fn run(init: std.process.Init, arena: std.mem.Allocator) !void {
     var buffer: [4096]u8 = undefined;
     var stdout: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &buffer);
     const out = &stdout.interface;
@@ -84,13 +105,7 @@ pub fn main(init: std.process.Init) !void {
     defer engine.deinit();
     try engine.load(accounts);
     const outcome = try engine.execute(try engine.encode(txs), block);
-    const stats = switch (outcome) {
-        .committed => |stats| stats,
-        .refused => |refusal| {
-            try out.print("transaction {d} refused: {t}\n", .{ refusal.tx, refusal.status });
-            return out.flush();
-        },
-    };
+    const stats = try committed(out, outcome);
     const receipts = try engine.receipts(arena, outcome);
     const after = try engine.dump(arena);
 
@@ -134,13 +149,55 @@ pub fn main(init: std.process.Init) !void {
     var mixed = [_]types.Transaction{ txs[3], txs[5] };
     mixed[0].nonce = 1;
     mixed[1] = .{ .kind = .blob, .from = user(5), .to = user(6), .nonce = 1, .gas_limit = 21_000, .max_fee = 20 * gwei };
-    switch (try engine.execute(try engine.encode(&mixed), block)) {
-        .committed => return error.RefusalExpected,
-        .refused => |refusal| try out.print("second batch: transaction {d} refused ({t})", .{ refusal.tx, refusal.status }),
-    }
+    const refusal = try checkRefusal(try engine.execute(try engine.encode(&mixed), block));
+    try out.print("second batch: transaction {d} refused ({t})", .{ refusal.tx, refusal.status });
     var unchanged: gpu.diff.Report = .{};
     gpu.diff.compareStates(&unchanged, after, try engine.dump(arena));
     if (!unchanged.equal()) return error.RefusalChangedState;
     try out.writeAll(", state unchanged\n");
     try out.flush();
+}
+
+fn committed(out: *std.Io.Writer, outcome: gpu.engine.Outcome) !gpu.engine.Stats {
+    switch (outcome) {
+        .committed => |stats| return stats,
+        .refused => |refusal| {
+            try out.print("transaction {d} refused: {t}\n", .{ refusal.tx, refusal.status });
+            try out.flush();
+            return error.UnexpectedRefusal;
+        },
+    }
+}
+
+fn checkRefusal(outcome: gpu.engine.Outcome) !gpu.engine.rounds.Refusal {
+    switch (outcome) {
+        .committed => return error.RefusalExpected,
+        .refused => |refusal| {
+            if (refusal.tx != 1 or refusal.status != .unsupported_tx) return error.WrongRefusal;
+            return refusal;
+        },
+    }
+}
+
+test "the checked example needs a committed first batch" {
+    const refused: gpu.engine.Outcome = .{ .refused = .{ .tx = 7, .status = .unsupported_tx, .detail = 0 } };
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.Discarding.init(&buf);
+    try std.testing.expectError(error.UnexpectedRefusal, committed(&out.writer, refused));
+    const stats = try committed(&out.writer, .{ .committed = .{ .gas = 21_000 } });
+    try std.testing.expectEqual(21_000, stats.gas);
+}
+
+test "the second batch must reject the blob transaction for the expected reason" {
+    try std.testing.expectError(error.RefusalExpected, checkRefusal(.{ .committed = .{} }));
+    for ([_]u32{ 0, 1, 2, std.math.maxInt(u32) }) |tx| {
+        for (std.enums.values(types.Status)) |status| {
+            const result: gpu.engine.Outcome = .{ .refused = .{ .tx = tx, .status = status, .detail = 0 } };
+            if (tx == 1 and status == .unsupported_tx) {
+                _ = try checkRefusal(result);
+            } else {
+                try std.testing.expectError(error.WrongRefusal, checkRefusal(result));
+            }
+        }
+    }
 }

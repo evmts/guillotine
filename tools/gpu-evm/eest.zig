@@ -2,6 +2,7 @@
 //! variant is a batch of one transaction with its own pre-state and block.
 const std = @import("std");
 const gpu = @import("gpu");
+const cli = @import("cli.zig");
 
 const Allocator = std.mem.Allocator;
 const types = gpu.types;
@@ -9,7 +10,8 @@ const eest = gpu.fuzz.eest;
 const subject = gpu.fuzz.subject;
 
 const usage =
-    \\eest [options]
+    \\guillotine-gpu-eest [options]
+    \\  --help           show this help and exit
     \\  --fixtures DIR   state_tests directory (default .cache/eest-fixtures/current/fixtures/state_tests)
     \\  --fork NAME      cancun, prague or osaka (default all)
     \\  --filter TEXT    only tests whose name contains TEXT
@@ -160,6 +162,10 @@ const Worker = struct {
     broken: u64 = 0,
     failure: ?anyerror = null,
 
+    pub fn start(self: *Worker) !std.Thread {
+        return std.Thread.spawn(.{}, Worker.main, .{self});
+    }
+
     fn main(self: *Worker) void {
         self.loop() catch |err| {
             self.failure = err;
@@ -167,7 +173,7 @@ const Worker = struct {
     }
 
     /// Destroys the engines and keeps their totals.
-    fn close(self: *Worker) void {
+    pub fn close(self: *Worker) void {
         for (&self.engines) |*one| {
             if (one.*) |*owned| {
                 self.totals.add(owned.totals());
@@ -313,7 +319,12 @@ fn list(arena: Allocator, io: std.Io, dir: std.Io.Dir) ![]const File {
 
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
-    const options = parse(try init.minimal.args.toSlice(arena)) orelse {
+    const argv = try init.minimal.args.toSlice(arena);
+    if (cli.help(argv)) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return 0;
+    }
+    const options = parse(argv) orelse {
         try std.Io.File.stderr().writeStreamingAll(init.io, usage);
         return 2;
     };
@@ -326,9 +337,7 @@ pub fn main(init: std.process.Init) !u8 {
     for (workers) |*worker| worker.* = .{ .run = &run };
     defer for (workers) |*worker| for (&worker.summaries) |*one| one.refused.deinit(init.gpa);
     const threads = try arena.alloc(std.Thread, options.threads);
-    for (threads, workers) |*thread, *worker| thread.* = try std.Thread.spawn(.{}, Worker.main, .{worker});
-    for (threads) |thread| thread.join();
-    for (workers) |*worker| worker.close();
+    try cli.runWorkers(threads, workers);
     const elapsed = std.Io.Timestamp.now(init.io, .awake).toMilliseconds() - started;
     return report(arena, &run, workers, @intCast(@max(elapsed, 1)));
 }

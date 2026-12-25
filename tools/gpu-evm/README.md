@@ -28,8 +28,12 @@ encode -> schedule ──────────────────> execu
 | System | macOS 26.6.2 | macOS 15 or later |
 | Tools | Xcode 16.4, Zig 0.17.1, Rust 1.100.0 | Xcode with the Metal compiler, the Zig version of the repository, Rust for the revm reference |
 
-The build of the revm reference is offline. On a machine without its crates run
-`cargo fetch --locked --manifest-path tools/gpu-evm/revm/Cargo.toml` once.
+The CPU references build offline. On a machine without their crates, fetch both sets once from the repository root.
+
+```
+cargo fetch --locked --manifest-path lib/voltaire/Cargo.toml
+cargo fetch --locked --manifest-path tools/gpu-evm/revm/Cargo.toml
+```
 
 ## Try it
 
@@ -61,14 +65,20 @@ Run them at the repository root.
 
 | Command | What it does | Expected result |
 | --- | --- | --- |
-| `zig build test-gpu-evm` | all tests on the device | exit 0 |
+| `zig build test-gpu-evm-cli` | command-line tests on the host, without Metal or CPU references | exit 0 |
+| `zig build test-gpu-evm` | command-line and device test suites | exit 0 |
 | `zig build gpu-evm-fuzz -Doptimize=ReleaseSafe -- --count 10000 --threads 4` | generated batches, GPU against CPU | exit 0 and a summary without failures |
 | `zig build gpu-evm-eest -Doptimize=ReleaseSafe` | official state tests, after `scripts/fetch-eest-fixtures.sh` | counts of passed and refused cases, no failed case |
 | `zig build gpu-evm -Doptimize=ReleaseFast -- --workload all` | benchmark, every batch checked against the CPU | a table per workload |
 | `zig build gpu-evm-build -Doptimize=ReleaseFast` | installs `zig-out/bin/guillotine-gpu-{example,bench,fuzz,eest}` | four programs |
 
-Each program lists its options with `-- --help`. A failing fuzz case prints its seed and a reduced case that can be pasted into a
-test.
+Each program lists its options with `-- --help`. The example requires a committed first batch and a second batch
+that refuses transaction 1 with `unsupported_tx`. The fuzzer requires positive values for `--count`,
+`--failures` and `--threads`. A run with zero completed cases fails. Use `--show` to print a case without executing it.
+A failing fuzz case prints its seed and a reduced case that can be pasted into a test.
+
+Keep `.zig-cache/gpu-evm-ref` in place when using the installed programs. Their CPU reference libraries load
+from absolute paths in that directory. After moving the checkout or clearing the cache, rebuild the programs.
 
 ## Use from Zig
 

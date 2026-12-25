@@ -134,14 +134,26 @@ fn addReference(b: *std.Build) *std.Build.Step.Run {
 pub fn addSteps(b: *std.Build, options: Options) void {
     const install = b.step("gpu-evm-build", "Build zig-out/bin/guillotine-gpu-{example,bench,fuzz,eest}");
     const tests = b.step("test-gpu-evm", "Run the GPU EVM tests on the Metal GPU");
+    // Argument and outcome checks do not need Metal or the CPU reference.
+    const cli = b.createModule(.{
+        .root_source_file = b.path(dir ++ "cli.zig"),
+        .target = b.graph.host,
+        .optimize = options.optimize,
+    });
+    cli.addImport("gpu", b.createModule(.{ .root_source_file = b.path(dir ++ "gpu.zig") }));
+    const check = b.addTest(.{ .name = "gpu-evm-cli", .root_module = cli, .filters = options.test_filters });
+    const cli_tests = b.step("test-gpu-evm-cli", "Check GPU EVM command-line behavior without Metal");
+    cli_tests.dependOn(&b.addRunArtifact(check).step);
     const target = options.target.result;
-    if (target.os.tag != .macos or target.cpu.arch != .aarch64 or b.graph.host.result.os.tag != .macos) {
+    const host = b.graph.host.result;
+    if (target.os.tag != .macos or target.cpu.arch != .aarch64 or host.os.tag != .macos or host.cpu.arch != .aarch64) {
         const fail = b.addFail("the GPU EVM needs macOS on Apple silicon, as host and as target");
         install.dependOn(&fail.step);
         tests.dependOn(&fail.step);
         for (programs) |program| b.step(program.step, program.about).dependOn(&fail.step);
         return;
     }
+    tests.dependOn(cli_tests);
     const builder: Builder = .{
         .b = b,
         .options = options,
