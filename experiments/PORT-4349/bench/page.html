@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><title>evm2wasm bench</title><pre id="log"></pre>
+<script type="module">
+import { createKeccak } from "/modules/hash-wasm/dist/index.esm.js";
+import { createEvm } from "/modules/@tevm/guillotine-mini/dist/index.js";
+import { compiled, mini, parse, tinygo } from "./measure.mjs";
+const send = (row) => fetch("/result", { method: "POST", body: JSON.stringify(row) });
+try {
+  const plan = await (await fetch("/plan")).json(), hash = await createKeccak(256);
+  const keccak256 = (b) => { hash.init(); hash.update(b); return hash.digest("binary"); };
+  const module = await WebAssembly.compile(await (await fetch("/tinygo.wasm")).arrayBuffer()), miniWasm = await (await fetch("/modules/@tevm/guillotine-mini/zig-out/bin/guillotine_mini.wasm")).arrayBuffer();
+  for (const { file, fixture } of plan.fixtures) for (const lane of plan.lanes) {
+    const c = parse(fixture), r = lane === "evm2wasm" ? await compiled(c, keccak256) : lane === "guillotine-mini" ? await mini(c, createEvm, miniWasm) : await tinygo(c, module, lane.replace("tinygo-wasm-", ""), true);
+    await send({ file, lane, ...r });
+  }
+  await send({ done: true, agent: navigator.userAgent, isolated: crossOriginIsolated });
+} catch (e) { await send({ error: String(e.stack ?? e) }); }
+</script>
