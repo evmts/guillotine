@@ -129,3 +129,66 @@ test "values that the ABI cannot hold name the first transaction and the reason"
     try std.testing.expectEqual(@as(?u32, 6000), done.wide_gas);
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), buffers.txs[7000].gas_limit);
 }
+
+test "all_plain_xfer and isPlainXfer classify plain transfers across serial and parallel thresholds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, 4);
+    defer pool.deinit();
+
+    const n: usize = 16385;
+    const txs = try alloc.alloc(types.Transaction, n);
+    for (txs, 0..) |*tx, i| {
+        var from: types.Address = @splat(0);
+        var to: types.Address = @splat(0);
+        std.mem.writeInt(u32, from[16..20], @intCast(i + 1), .big);
+        std.mem.writeInt(u32, to[16..20], @intCast(i + 100_000), .big);
+        tx.* = .{
+            .kind = if (i % 3 == 0) .legacy else if (i % 3 == 1) .access_list else .dynamic_fee,
+            .from = from,
+            .to = to,
+            .nonce = i,
+            .gas_limit = 21_000,
+            .max_fee = 10,
+            .priority_fee = 2,
+            .value = i + 1,
+        };
+    }
+    const buffers = try Buffers.init(alloc, n, batch.data_start + n * 128, 1024);
+
+    const short = batch.encode(&pool, txs[0..4096], buffers.arrays());
+    try std.testing.expect(short.fits and short.all_plain_xfer);
+    try std.testing.expect(batch.isPlainXfer(buffers.txs[0..4096]));
+    const plain = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expect(plain.fits and plain.all_plain_xfer);
+    try std.testing.expect(batch.isPlainXfer(buffers.txs));
+
+    // Only the last parallel chunk has a payload.
+    var payload: [68]u8 = @splat(0);
+    payload[0..4].* = .{ 0xa9, 0x05, 0x9c, 0xbb };
+    txs[n - 1].data = &payload;
+    const with_data = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expect(with_data.fits and !with_data.all_plain_xfer);
+    try std.testing.expect(!batch.isPlainXfer(buffers.txs));
+    try std.testing.expect(batch.verify(&pool, buffers.arrays(), with_data.data, with_data.aux) == null);
+    txs[n - 1].data = &.{};
+
+    // Contract creation clears all_plain_xfer.
+    txs[10].to = null;
+    const with_create = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expect(!with_create.all_plain_xfer and !batch.isPlainXfer(buffers.txs));
+    txs[10].to = txs[0].to;
+
+    // Access list clears all_plain_xfer.
+    const acl = [_]types.Access{.{ .address = txs[0].to.?, .keys = &.{1} }};
+    txs[20].access_list = &acl;
+    const with_acl = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expect(!with_acl.all_plain_xfer and !batch.isPlainXfer(buffers.txs));
+    txs[20].access_list = &.{};
+
+    // Unsupported type (blob) clears all_plain_xfer.
+    txs[30].kind = .blob;
+    const with_blob = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expect(!with_blob.all_plain_xfer and !batch.isPlainXfer(buffers.txs));
+}

@@ -375,3 +375,85 @@ test "new keys that do not fit or do not find a place are found again after a re
         try testing.expectEqual(sum, world.state.findAccount(addressOf(@intCast(i))).?.balance.int());
     }
 }
+
+test "fused commit handles uncontended SPEND vs credited SPEND and chunked FeePart counts" {
+    var world: World = undefined;
+    try world.init(.{ .accounts = 64, .slots = 16, .seed = 9 });
+    defer world.deinit();
+
+    // Account 0: uncontended GE_ACC_SPEND with multi-limb borrow (non-atomic add_balance_plain path).
+    // Account 1: GE_ACC_SPEND + GE_ACC_ADD on the same account (atomic add_balance path).
+    const bal0: u256 = (@as(u256, 1) << 128) + 10;
+    const bal1: u256 = (@as(u256, 1) << 96) + 5;
+    _ = try world.state.addAccount(.{ .addr = addressOf(0), .nonce = .{ 3, 0 }, .balance = .from(bal0) });
+    _ = try world.state.addAccount(.{ .addr = addressOf(1), .nonce = .{ 7, 0 }, .balance = .from(bal1) });
+    const records = [_]Record{
+        .{ .group = 0, .key = 0, .kind = abi.acc_spend, .nonce = 4, .code = 0, .share = 0, .budget = 0, .value = 0 -% @as(u256, 100) },
+        .{ .group = 1, .key = 1, .kind = abi.acc_spend, .nonce = 8, .code = 0, .share = 0, .budget = 0, .value = 0 -% @as(u256, 50) },
+        .{ .group = 2, .key = 1, .kind = abi.acc_add, .nonce = 0, .code = 0, .share = 0, .budget = 0, .value = (@as(u256, 1) << 64) + 75 },
+    };
+    world.write(&records);
+
+    // Populate 300 receipts spanning 2 contiguous 256-tx chunks with logs and outputs.
+    const tx_count: u32 = 300;
+    const txs = world.flight.txs.slice(abi.Tx)[0..tx_count];
+    const receipts = world.flight.receipts.slice(abi.Receipt)[0..tx_count];
+    const logs = world.flight.logs.slice(u32);
+    // One log at word 0: 2 topics + 32 bytes data -> 7 + 16 + 8 = 31 words.
+    @memset(logs[0..32], 0);
+    logs[5] = 2;
+    logs[6] = 32;
+    for (txs, receipts, 0..) |*tx, *rc, i| {
+        tx.* = .{
+            .from = addressOf(@intCast(i % 2)),
+            .to = addressOf(2),
+            .gas_limit = 50_000,
+            .max_fee = .{ 10, 0, 0, 0 },
+            .tip = .{ 4, 0, 0, 0 },
+        };
+        rc.* = .{
+            .status = 1,
+            .gas_used = 21_000,
+            .out_off = 0,
+            .out_len = 32,
+            .log_off = 0,
+            .log_count = if (i % 2 == 0) 1 else 0,
+            .log_words = if (i % 2 == 0) 31 else 0,
+            .steps = 10,
+        };
+    }
+    const n = world.flight.count();
+    n.* = .{ .access = records.len, .log = 32, .out = 8 };
+    world.flight.syncTables(&world.state);
+    world.flight.syncCode(&world.state);
+    var launched = try world.launcher.launch(&world.state, &world.flight, .{
+        .runs = &.{},
+        .range = .{ .first = 0, .count = tx_count },
+        .flags = 0,
+    });
+    _ = try launched.main.wait();
+    try testing.expectEqual(@as(u32, 0), n.fault);
+    try testing.expectEqual(@as(u32, 1), n.committed);
+
+    try testing.expectEqual(bal0 - 100, world.state.findAccount(addressOf(0)).?.balance.int());
+    try testing.expectEqual(@as(u64, 4), @as(u64, @bitCast(world.state.findAccount(addressOf(0)).?.nonce)));
+    try testing.expectEqual(bal1 - 50 + (@as(u256, 1) << 64) + 75, world.state.findAccount(addressOf(1)).?.balance.int());
+    try testing.expectEqual(@as(u64, 8), @as(u64, @bitCast(world.state.findAccount(addressOf(1)).?.nonce)));
+
+    const parts = world.flight.parts.slice(engine.kernels.FeePart)[0..engine.flights.Flight.feeChunks(tx_count)];
+    try testing.expectEqual(@as(usize, 2), parts.len);
+    // Chunk 0: 256 txs, 128 with 1 log (2 topics, 32B) + all 256 with 32B output.
+    try testing.expectEqual(@as(u32, 0), parts[0].corrupt);
+    try testing.expectEqual(@as(u32, 128), parts[0].logs);
+    try testing.expectEqual(@as(u32, 256), parts[0].topics);
+    try testing.expectEqual(@as(u32, 256 * 32 + 128 * 32), parts[0].bytes);
+    try testing.expectEqual(@as(u64, 256 * 21_000), parts[0].gas);
+    try testing.expectEqual(@as(u64, 256 * 10), parts[0].steps);
+    // Chunk 1: 44 txs, 22 with 1 log (2 topics, 32B) + all 44 with 32B output.
+    try testing.expectEqual(@as(u32, 0), parts[1].corrupt);
+    try testing.expectEqual(@as(u32, 22), parts[1].logs);
+    try testing.expectEqual(@as(u32, 44), parts[1].topics);
+    try testing.expectEqual(@as(u32, 44 * 32 + 22 * 32), parts[1].bytes);
+    try testing.expectEqual(@as(u64, 44 * 21_000), parts[1].gas);
+    try testing.expectEqual(@as(u64, 44 * 10), parts[1].steps);
+}

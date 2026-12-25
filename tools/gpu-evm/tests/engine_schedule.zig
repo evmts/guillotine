@@ -165,3 +165,50 @@ test "a raised program starts in its class and returns after a while" {
     const later = try scheduler.plan(&world, &txs, .{ .first = 0, .count = 2 }, to);
     try std.testing.expectEqual(@as(u32, 1), later.run_count);
 }
+
+test "planHint enables native transfer fast path only for distinct senders" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    try world.load(&.{});
+
+    const groups = try allocator.alloc(abi.Group, 10000);
+    const order = try allocator.alloc(u32, 10000);
+    var pool = try schedule.threads.Pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+    var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 10000 });
+    defer scheduler.deinit();
+
+    for ([_]u32{ 1, 32, 256, 9000 }) |count| {
+        const txs = try allocator.alloc(abi.Tx, count);
+        for (txs, 0..) |*tx, i| {
+            tx.* = .{ .from = addressOf(@intCast(i + 1)), .to = addressOf(@intCast(50000 + i)), .gas_limit = 21000 };
+        }
+        const range: schedule.Range = .{ .first = 0, .count = count };
+        const to: schedule.Target = .{ .groups = groups, .order = order };
+
+        // Distinct senders + allow_xfer=true -> xfer fast path enabled.
+        const fast = try scheduler.planHint(&world, txs, range, to, true);
+        try std.testing.expect(fast.xfer);
+        try std.testing.expectEqual(count, fast.groups);
+        try std.testing.expectEqual(@as(u32, 1), fast.run_count);
+
+        // Distinct senders + allow_xfer=false -> normal groups/order plan.
+        const normal = try scheduler.planHint(&world, txs, range, to, false);
+        try std.testing.expect(!normal.xfer);
+        try expectPlan(normal, to, range, try model(allocator, txs));
+
+        // Duplicate sender disables xfer and materializes merged groups.
+        if (count > 1) {
+            txs[count - 1].from = txs[0].from;
+            const dup = try scheduler.planHint(&world, txs, range, to, true);
+            try std.testing.expect(!dup.xfer);
+            try std.testing.expectEqual(count - 1, dup.groups);
+            try expectPlan(dup, to, range, try model(allocator, txs));
+        }
+    }
+}

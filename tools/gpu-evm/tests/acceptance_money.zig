@@ -459,3 +459,245 @@ test "a contract with empty calldata falls back after a new recipient was claime
     try testing.expectEqual(@as(u256, 0), r.account(vault).?.balance);
     try testing.expectEqual(rich, r.account(bob).?.balance);
 }
+
+test "native transfer fast path handles fresh, duplicate fresh, zero-value, self, hot recipient and coinbase" {
+    var pre: [16]types.Account = undefined;
+    for (0..13) |i| pre[i] = person(address(@intCast(0x30 + i)));
+    pre[13] = person(bob);
+    pre[14] = person(miner);
+    pre[15] = person(alice);
+
+    const fresh_shared = address(0xe1);
+    const fresh_unique = address(0xe2);
+    const fresh_zero = address(0xe3);
+
+    var txs: [15]types.Transaction = undefined;
+    // 8 distinct senders paying one hot existing recipient (bob).
+    for (0..8) |i| {
+        txs[i] = call(pre[i].address, 0, bob, 10 + i, &.{});
+        txs[i].max_fee = 5;
+        txs[i].priority_fee = 2;
+        txs[i].kind = .dynamic_fee;
+    }
+    // 2 distinct senders creating the same fresh recipient.
+    txs[8] = call(pre[8].address, 0, fresh_shared, 111, &.{});
+    txs[9] = call(pre[9].address, 0, fresh_shared, 222, &.{});
+    // 1 sender creating a unique fresh recipient.
+    txs[10] = call(pre[10].address, 0, fresh_unique, 333, &.{});
+    // 0-value transfer to an absent recipient (must not materialize an account).
+    txs[11] = call(pre[11].address, 0, fresh_zero, 0, &.{});
+    // Self-transfer with nonzero value (only fee is debited, nonce increments).
+    txs[12] = call(pre[12].address, 0, pre[12].address, 777, &.{});
+    // Coinbase as sender.
+    txs[13] = call(miner, 0, fresh_unique, 444, &.{});
+    // Transfer to coinbase.
+    txs[14] = call(alice, 0, miner, 555, &.{});
+    for (txs[8..]) |*tx| tx.max_fee = 3;
+
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    try r.parallel();
+    for (r.receipts) |receipt| {
+        try testing.expectEqual(types.Status.success, receipt.status);
+        try testing.expectEqual(@as(u64, 21_000), receipt.gas_used);
+    }
+    var hot_add: u256 = 0;
+    for (0..8) |i| hot_add += 10 + i;
+    try testing.expectEqual(rich + hot_add, r.account(bob).?.balance);
+    try testing.expectEqual(@as(u256, 333), r.account(fresh_shared).?.balance);
+    try testing.expectEqual(@as(u256, 777), r.account(fresh_unique).?.balance);
+    try testing.expect(r.account(fresh_zero) == null);
+    try testing.expectEqual(rich - 21_000 * 3, r.account(pre[12].address).?.balance);
+    try testing.expectEqual(@as(u64, 1), r.account(pre[12].address).?.nonce);
+    // Fees: 8 txs * 21_000 * 2 (base_fee = 0 -> eff_tip = min(5, 2) = 2) + 7 txs * 21_000 * 3.
+    const fees: u256 = 8 * 21_000 * 2 + 7 * 21_000 * 3;
+    try testing.expectEqual(rich - 444 - 21_000 * 3 + 555 + fees, r.account(miner).?.balance);
+    try testing.expectEqual(@as(u64, 1), r.account(miner).?.nonce);
+}
+
+test "native transfer fast path falls back cleanly on contract, precompile, invalid tx, high balance and wide value" {
+    // 1) Mixed batch with fresh recipients + a transfer with empty calldata to a contract.
+    //    Also verify a subsequent batch sees a clean acct_index (no stale pending entries).
+    {
+        var engine = try h.newEngine();
+        defer engine.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const pre = [_]types.Account{ person(alice), person(bob), person(carol), contract(vault, vault_code) };
+        try engine.load(&pre);
+        const fresh1 = address(0xd1);
+        const fresh2 = address(0xd2);
+        const b1 = [_]types.Transaction{
+            call(alice, 0, fresh1, 100, &.{}),
+            call(bob, 0, vault, 250, &.{}), // contract callee triggers fallback
+            call(carol, 0, fresh1, 50, &.{}),
+        };
+        const out1 = try engine.execute(try engine.encode(&b1), h.block);
+        try testing.expect(out1 == .committed);
+        const r1 = try engine.receipts(alloc, out1);
+        for (r1) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+
+        // Second batch creates fresh2 and sends to fresh1 on the fast path again.
+        const b2 = [_]types.Transaction{
+            call(alice, 1, fresh2, 75, &.{}),
+            call(bob, 1, fresh1, 25, &.{}),
+        };
+        const out2 = try engine.execute(try engine.encode(&b2), h.block);
+        try testing.expect(out2 == .committed);
+        const post = try engine.dump(alloc);
+        var got_fresh1: u256 = 0;
+        var got_fresh2: u256 = 0;
+        var got_vault: u256 = 0;
+        for (post) |acct| {
+            if (std.mem.eql(u8, &acct.address, &fresh1)) got_fresh1 = acct.balance;
+            if (std.mem.eql(u8, &acct.address, &fresh2)) got_fresh2 = acct.balance;
+            if (std.mem.eql(u8, &acct.address, &vault)) got_vault = acct.balance;
+        }
+        try testing.expectEqual(@as(u256, 175), got_fresh1);
+        try testing.expectEqual(@as(u256, 75), got_fresh2);
+        try testing.expectEqual(@as(u256, 250), got_vault);
+    }
+
+    // 2) Precompile recipient (identity = 0x04) with empty calldata triggers fallback.
+    {
+        var precompile: types.Address = @splat(0);
+        precompile[19] = 4;
+        const pre = [_]types.Account{ person(alice), person(bob) };
+        const fresh = address(0xd3);
+        var r = try run(&pre, &.{
+            call(alice, 0, fresh, 10, &.{}),
+            call(bob, 0, precompile, 20, &.{}),
+        });
+        defer r.deinit();
+        try testing.expectEqual(types.Status.success, r.receipts[0].status);
+        try testing.expectEqual(types.Status.success, r.receipts[1].status);
+        try testing.expectEqual(@as(u64, 21_000), r.receipts[0].gas_used);
+        try testing.expectEqual(@as(u64, 21_015), r.receipts[1].gas_used);
+        try testing.expectEqual(@as(u256, 10), r.account(fresh).?.balance);
+        try testing.expectEqual(@as(u256, 20), r.account(precompile).?.balance);
+    }
+
+    // 3) Invalid nonce and sender funded earlier in the same batch trigger fallback.
+    {
+        const pre = [_]types.Account{ person(alice), person(bob) };
+        const fresh = address(0xd4);
+        var r = try run(&pre, &.{
+            call(alice, 0, carol, 100, &.{}),
+            call(carol, 0, fresh, 60, &.{}),
+            call(bob, 5, fresh, 10, &.{}), // bad nonce
+        });
+        defer r.deinit();
+        try testing.expectEqual(types.Status.success, r.receipts[0].status);
+        try testing.expectEqual(types.Status.success, r.receipts[1].status);
+        try testing.expectEqual(types.Status.bad_nonce, r.receipts[2].status);
+        try testing.expectEqual(@as(u256, 40), r.account(carol).?.balance);
+        try testing.expectEqual(@as(u256, 60), r.account(fresh).?.balance);
+    }
+
+    // 4) Balance >= 2^255 and value >= 2^192 trigger fallback cleanly.
+    {
+        const huge: u256 = (@as(u256, 1) << 255) + 500;
+        const wide: u256 = (@as(u256, 1) << 192) + 7;
+        const pre = [_]types.Account{
+            .{ .address = alice, .balance = huge },
+            .{ .address = bob, .balance = wide + 1000 },
+        };
+        var r = try run(&pre, &.{
+            call(alice, 0, carol, 100, &.{}),
+            call(bob, 0, carol, wide, &.{}),
+        });
+        defer r.deinit();
+        try testing.expectEqual(types.Status.success, r.receipts[0].status);
+        try testing.expectEqual(types.Status.success, r.receipts[1].status);
+        try testing.expectEqual(huge - 100, r.account(alice).?.balance);
+        try testing.expectEqual(@as(u256, 1000), r.account(bob).?.balance);
+        try testing.expectEqual(wide + 100, r.account(carol).?.balance);
+    }
+}
+
+test "native transfer fast path grows full account table and pipelines at depth 2" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Small initial account table forces GE_FAULT_FULL in xfer_assign and table growth + retry.
+    var engine = try gpu.engine.Engine.init(testing.allocator, .{
+        .accounts = 4,
+        .slots = 4,
+        .max_txs = 64,
+        .data_bytes = 4096,
+    });
+    defer engine.deinit();
+
+    var pre: [20]types.Account = undefined;
+    var b1_txs: [20]types.Transaction = undefined;
+    var b2_txs: [20]types.Transaction = undefined;
+    for (0..20) |i| {
+        const sender = address(@intCast(0x40 + i));
+        const fresh = address(@intCast(0x80 + i));
+        pre[i] = person(sender);
+        b1_txs[i] = call(sender, 0, fresh, 1000 + i, &.{});
+        b1_txs[i].max_fee = 2;
+        // Batch 2 spends from the freshly created accounts of Batch 1 (depth-2 pipelined xfer -> xfer).
+        b2_txs[i] = call(fresh, 0, sender, 500, &.{});
+        b2_txs[i].max_fee = 0;
+    }
+    try engine.load(&pre);
+
+    const enc1 = try engine.encode(&b1_txs);
+    const enc2 = try engine.encode(&b2_txs);
+    try engine.submit(enc1, h.block);
+    try engine.submit(enc2, h.block);
+    const out1 = try engine.finish();
+    try testing.expect(out1 == .committed);
+    const r1 = try engine.receipts(alloc, out1);
+    for (r1) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    const out2 = try engine.finish();
+    try testing.expect(out2 == .committed);
+    const r2 = try engine.receipts(alloc, out2);
+    for (r2) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+
+    // Now that the account table has room, verify zero-retry depth-2 xfer -> xfer chaining.
+    var b2a_txs: [20]types.Transaction = undefined;
+    var b2b_txs: [20]types.Transaction = undefined;
+    for (0..20) |i| {
+        const sender = address(@intCast(0x40 + i));
+        const fresh = address(@intCast(0x80 + i));
+        b2a_txs[i] = call(sender, 1, fresh, 100, &.{});
+        b2a_txs[i].max_fee = 1;
+        b2b_txs[i] = call(fresh, 1, sender, 50, &.{});
+        b2b_txs[i].max_fee = 0;
+    }
+    const enc2a = try engine.encode(&b2a_txs);
+    const enc2b = try engine.encode(&b2b_txs);
+    try engine.submit(enc2a, h.block);
+    try engine.submit(enc2b, h.block);
+    const out2a = try engine.finish();
+    try testing.expect(out2a == .committed);
+    try testing.expectEqual(@as(u32, 1), out2a.committed.launches);
+    const out2b = try engine.finish();
+    try testing.expect(out2b == .committed);
+    try testing.expectEqual(@as(u32, 1), out2b.committed.launches);
+
+    // Depth-2 pipeline where Batch 3 triggers xfer fallback (contract callee) while Batch 4 is queued behind it.
+    const b3_pre = [_]types.Account{ person(alice), person(bob), contract(vault, vault_code) };
+    try engine.load(&b3_pre);
+    const enc3 = try engine.encode(&.{ call(alice, 0, vault, 99, &.{}), call(bob, 0, carol, 50, &.{}) });
+    const enc4 = try engine.encode(&.{ call(alice, 1, carol, 25, &.{}), call(bob, 1, carol, 25, &.{}) });
+    try engine.submit(enc3, h.block);
+    try engine.submit(enc4, h.block);
+    const out3 = try engine.finish();
+    try testing.expect(out3 == .committed);
+    const out4 = try engine.finish();
+    try testing.expect(out4 == .committed);
+    const post = try engine.dump(alloc);
+    var carol_bal: u256 = 0;
+    var vault_bal: u256 = 0;
+    for (post) |acct| {
+        if (std.mem.eql(u8, &acct.address, &carol)) carol_bal = acct.balance;
+        if (std.mem.eql(u8, &acct.address, &vault)) vault_bal = acct.balance;
+    }
+    try testing.expectEqual(@as(u256, 100), carol_bal);
+    try testing.expectEqual(@as(u256, 99), vault_bal);
+}
