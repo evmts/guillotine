@@ -1,0 +1,8 @@
+{
+  "name": "hot-contract",
+  "about": "synthetic: one contract, called over and over",
+  "seed": 3,
+  "counts": {
+    "uniswap_v3_pool": 1500
+  }
+}

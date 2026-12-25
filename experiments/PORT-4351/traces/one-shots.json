@@ -1,0 +1,19 @@
+{
+  "name": "one-shots",
+  "about": "synthetic, adverse: every contract runs twice, so compiles are wasted",
+  "seed": 2,
+  "counts": {
+    "bswap64": 2,
+    "cold_large_contract": 2,
+    "counter": 2,
+    "fiat_token": 2,
+    "push0_proxy": 2,
+    "seaport": 2,
+    "uniswap_v2_pair": 2,
+    "uniswap_v3_pool": 2,
+    "univ2_router": 2,
+    "usdc_proxy": 2,
+    "usdt": 2,
+    "weth": 2
+  }
+}

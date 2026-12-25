@@ -1,0 +1,19 @@
+{
+  "name": "payments-long",
+  "about": "synthetic: payments with every count times 20",
+  "seed": 1,
+  "counts": {
+    "bswap64": 400,
+    "cold_large_contract": 100,
+    "counter": 2000,
+    "fiat_token": 1200,
+    "push0_proxy": 1500,
+    "seaport": 1000,
+    "uniswap_v2_pair": 6000,
+    "uniswap_v3_pool": 3400,
+    "univ2_router": 3400,
+    "usdc_proxy": 10000,
+    "usdt": 12000,
+    "weth": 9000
+  }
+}

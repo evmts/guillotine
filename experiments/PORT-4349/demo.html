@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>evm2wasm demo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  textarea, input, select { font: 14px ui-monospace, monospace; width: 100%; box-sizing: border-box; padding: .4rem; }
+  button { font: inherit; margin-top: 1rem; padding: .4rem 1.2rem; }
+  table { border-collapse: collapse; margin-top: 1rem; width: 100%; }
+  th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid color-mix(in srgb, currentColor 25%, transparent); overflow-wrap: anywhere; }
+</style>
+<h1>Compile an EVM contract in this tab</h1>
+<p>Paste runtime bytecode. It becomes WebAssembly here, with no server and no toolchain, and runs next to
+the interpreter from <code>@tevm/guillotine-mini</code>. Both must report the same gas and output.</p>
+<label for="sample">Example</label>
+<select id="sample"></select>
+<label for="code">Runtime bytecode</label>
+<textarea id="code" rows="5" spellcheck="false"></textarea>
+<label for="input">Calldata</label>
+<input id="input" spellcheck="false">
+<label for="gas">Frame gas, at most 16,777,216</label>
+<input id="gas" type="number" value="1000000" min="0" max="16777216">
+<button id="run">Compile and run</button>
+<p id="status" role="status"></p>
+<table hidden>
+  <thead><tr><th scope="col">Result</th><th scope="col">evm2wasm</th><th scope="col">interpreter</th></tr></thead>
+  <tbody></tbody>
+</table>
+<script type="module">
+import { compile, fromHex, instantiate, Status, toHex } from "./evm2wasm.mjs";
+import { createKeccak } from "./node_modules/hash-wasm/dist/index.esm.js";
+import { createEvm } from "./node_modules/@tevm/guillotine-mini/dist/index.js";
+const $ = (s) => document.querySelector(s), hash = await createKeccak(256);
+const keccak256 = (b) => { hash.init(); hash.update(b); return hash.digest("binary"); };
+const interpreter = await (await fetch("./node_modules/@tevm/guillotine-mini/zig-out/bin/guillotine_mini.wasm")).arrayBuffer();
+const samples = {};
+for (const name of ["sort", "checkedquote", "quote", "merkle", "recursion", "pointers"]) {
+  const w = await (await fetch(`./fixtures/${name}.json`)).json();
+  samples[name] = [w.accounts[0].code, w.tx.input];
+  $("#sample").add(new Option(name));
+}
+const load = () => { [$("#code").value, $("#input").value] = samples[$("#sample").value]; };
+$("#sample").onchange = load;
+load();
+const each = (call) => { // microseconds per call once warm
+  const end = performance.now() + 200;
+  while (performance.now() < end) call();
+  let n = 0;
+  const start = performance.now();
+  while (performance.now() < start + 200) { for (let i = 0; i < 8; i++) call(); n += 8; }
+  return ((performance.now() - start) * 1000) / n;
+};
+$("#run").onclick = async () => {
+  $("#status").textContent = "Running";
+  try {
+    const hex = /^(0x)?([0-9a-f]{2})*$/i, code = $("#code").value.trim(), data = $("#input").value.trim(), gas = Number($("#gas").value);
+    if (!hex.test(code) || !hex.test(data)) throw new Error("Bytecode and calldata must be whole bytes of hex.");
+    const bytecode = fromHex(code), input = fromHex(data), t0 = performance.now();
+    const compiled = compile(bytecode), contract = await instantiate(compiled, { keccak256 }), status = contract.run(input, gas), first = performance.now() - t0;
+    if (status === Status.Unsupported) throw new Error("This call reached an opcode outside the prototype: accounts, storage, logs, creation and nested calls are not covered.");
+    const ours = [Object.keys(Status).find((k) => Status[k] === status), gas - contract.gasLeft, toHex(contract.output)];
+    const evm = await createEvm({ wasm: interpreter, hardfork: "osaka" }), call = { bytecode, data: input, gas: BigInt(gas) }, r = evm.callSync(call);
+    const theirs = [r.success ? "Success" : "Not successful", gas - Number(r.gasRemaining), r.outputHex], same = r.success === (status === Status.Success) && ours[1] === theirs[1] && ours[2] === theirs[2];
+    const rows = [["Status", ours[0], theirs[0]], ["Frame gas", ours[1].toLocaleString(), theirs[1].toLocaleString()], ["Output", ours[2], theirs[2]],
+      ["Bytecode to first result", `${first.toFixed(1)} ms`, "no compile step"], ["Module", `${(compiled.wasm.length / 1024).toFixed(1)} KB, ${compiled.mode}`, "fixed"],
+      ["Per call, warm", `${each(() => contract.run(input, gas)).toFixed(2)} µs`, `${each(() => evm.callSync(call)).toFixed(2)} µs`]];
+    evm.dispose();
+    $("tbody").replaceChildren(...rows.map(([h, ...cells]) => {
+      const tr = document.createElement("tr"), th = document.createElement("th");
+      th.scope = "row"; th.textContent = h;
+      tr.append(th, ...cells.map((c) => { const td = document.createElement("td"); td.textContent = c; return td; }));
+      return tr;
+    }));
+    $("table").hidden = false;
+    $("#status").textContent = same ? "Same status, gas and output." : "The two engines disagree.";
+  } catch (e) { $("table").hidden = true; $("#status").textContent = e.message; }
+};
+document.body.dataset.ready = "yes";
+</script>
+</html>
