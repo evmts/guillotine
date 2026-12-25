@@ -1,0 +1,20 @@
+[package]
+name = "guillotine-vibe-backend"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "C interface over vetted cryptographic libraries and the process for the native VibeLang engine"
+
+[lib]
+name = "guillotine_vibe_backend"
+crate-type = ["staticlib"]
+
+[dependencies]
+revm-precompile = "=43.0.3"
+keccak-asm = "=0.1.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]

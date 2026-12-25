@@ -1,0 +1,16 @@
+[
+  { "name": "u256-bun", "target": "bun", "transport": "stream", "entry": "adapters/u256_stream.vibe", "host": ["adapters/host.ts"],
+    "ops": ["u256.add", "u256.mul", "u256.sub", "u256.div", "u256.sdiv", "u256.mod", "u256.smod", "u256.addmod", "u256.mulmod", "u256.exp", "u256.signextend", "u256.lt", "u256.gt", "u256.slt", "u256.sgt", "u256.eq", "u256.iszero", "u256.and", "u256.or", "u256.xor", "u256.not", "u256.byte", "u256.shl", "u256.shr", "u256.sar", "u256.clz"] },
+  { "name": "u256-native", "target": "native", "transport": "corpus", "entry": "adapters/u256_native.vibe", "host": [],
+    "ops": ["u256.add", "u256.sub", "u256.lt", "u256.eq", "u256.iszero", "u256.and", "u256.or", "u256.xor", "u256.not"] },
+  { "name": "chain-bun", "target": "bun", "transport": "stream", "entry": "adapters/chain_stream.vibe", "host": ["adapters/host.ts"],
+    "ops": ["chain.add", "chain.mul", "chain.sub", "chain.div", "chain.mod", "chain.addmod", "chain.mulmod"] },
+  { "name": "chain-native", "target": "native", "transport": "corpus", "entry": "adapters/chain_native.vibe", "host": [],
+    "ops": ["chain.add", "chain.sub"] },
+  { "name": "flare-bun", "target": "bun", "transport": "stream", "entry": "example/flare_adapter.vibe", "host": ["adapters/host.ts"],
+    "ops": ["flare.settle", "flare.prioritised", "flare.nominal", "flare.submission_start", "flare.prefix_start"] },
+  { "name": "opda-native", "target": "native", "transport": "corpus", "entry": "example/opda_native.vibe", "host": [],
+    "ops": ["opda.metered", "opda.validate"] },
+  { "name": "opda-bun", "target": "bun", "transport": "stream", "entry": "example/da_adapter.vibe", "host": ["adapters/host.ts"],
+    "ops": ["opda.tx", "opda.block", "opda.validate", "opda.metered", "flz.len", "flz.literals", "flz.match"] }
+]

@@ -1,0 +1,59 @@
+// Stream adapter for the dependent-chain kernels: x = a, then n times x = op(x, b, c) ^ a.
+import { add, sub, mul, div, rem, addmod, mulmod } from "./u256.vibe"
+import { nanoseconds, readLines, writeLines } from "./host.ts"
+
+error BadRequest { line: string }
+
+function chainAdd(n: number, a: bigint, b: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = add(x, b) ^ a } return x }
+function chainMul(n: number, a: bigint, b: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = mul(x, b) ^ a } return x }
+function chainSub(n: number, a: bigint, b: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = sub(x, b) ^ a } return x }
+function chainDiv(n: number, a: bigint, b: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = div(x, b) ^ a } return x }
+function chainMod(n: number, a: bigint, b: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = rem(x, b) ^ a } return x }
+function chainAddmod(n: number, a: bigint, b: bigint, c: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = addmod(x, b, c) ^ a } return x }
+function chainMulmod(n: number, a: bigint, b: bigint, c: bigint): bigint { let x = a; for (let i = 0; i < n; i++) { x = mulmod(x, b, c) ^ a } return x }
+
+effect function chain(op: string, n: number, a: bigint, b: bigint, c: bigint): bigint!BadRequest {
+  if (op === "chain.add") return chainAdd(n, a, b)
+  if (op === "chain.mul") return chainMul(n, a, b)
+  if (op === "chain.sub") return chainSub(n, a, b)
+  if (op === "chain.div") return chainDiv(n, a, b)
+  if (op === "chain.mod") return chainMod(n, a, b)
+  if (op === "chain.addmod") return chainAddmod(n, a, b, c)
+  if (op === "chain.mulmod") return chainMulmod(n, a, b, c)
+  throw new BadRequest({ line: op })
+}
+
+function wordOf(hex: string): bigint { return BigInt("0x" + hex) }
+
+effect function answer(line: string): string!BadRequest {
+  const w = line.split(" ")
+  const timed = w[1] === "bench"
+  const at = timed ? 3 : 1
+  if (w.length !== at + 5) throw new BadRequest({ line })
+  const repeat = timed ? Number("0x" + w[2]) : 1
+  const n = Number("0x" + w[at + 1])
+  const a = wordOf(w[at + 2])
+  const b = wordOf(w[at + 3])
+  const c = wordOf(w[at + 4])
+  let x = 0n
+  const start = nanoseconds()
+  for (let i = 0; i < repeat; i++) { x = try chain(w[at], n, a, b, c) }
+  const spent = nanoseconds() - start
+  const word = x.toString(16).padStart(64, "0")
+  return timed ? `${w[0]} ok ${spent.toString(16)} ${word}` : `${w[0]} ok ${word}`
+}
+
+effect function main(): void {
+  const out = ["vibelang-parity 1 chain-vibelang-bun chain.add,chain.mul,chain.sub,chain.div,chain.mod,chain.addmod,chain.mulmod,bench"]
+  const lines = readLines()
+  for (const line of lines) {
+    const reply = answer(line) catch (e) => match (e) {
+      when BadRequest: `${line.split(" ")[0]} err BAD_REQUEST`;
+    }
+    out.push(reply)
+  }
+  out.push(`end ${lines.length}`)
+  writeLines(out)
+}
+
+runSync(main())

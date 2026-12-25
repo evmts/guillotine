@@ -1,0 +1,13 @@
+// Keccak-256 from a vetted library (backend.vibe). The port contains no hash
+// implementation of its own.
+
+import { keccak } from "./backend.vibe"
+import { wordLoad } from "./u256.vibe"
+
+const digest = new Uint8Array(32)
+
+// Writes keccak256(m[o..o+n)) to the word s[d..d+8).
+export function keccakWord(m: Uint8Array, o: number, n: number, s: Uint32Array, d: number): void {
+  keccak(m.subarray(o, o + n), digest)
+  wordLoad(s, d, digest, 0)
+}

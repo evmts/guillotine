@@ -1,0 +1,26 @@
+// Two functions of src/layer2/optimism/da_footprint.zig for the native target. The preview has no
+// 64-bit integers, so a u64 is four 16-bit numbers, least significant first.
+
+function digit(v: number): string { return "0123456789abcdef".slice(v & 15, (v & 15) + 1) }
+function hex4(v: number): string { return `${digit(v >> 12)}${digit(v >> 8)}${digit(v >> 4)}${digit(v)}` }
+
+/** 1 when a > b. */
+export function above(a0: number, a1: number, a2: number, a3: number, b0: number, b1: number, b2: number, b3: number): number {
+  if (a3 !== b3) { if (a3 > b3) { return 1 } return 0 }
+  if (a2 !== b2) { if (a2 > b2) { return 1 } return 0 }
+  if (a1 !== b1) { if (a1 > b1) { return 1 } return 0 }
+  if (a0 > b0) { return 1 }
+  return 0
+}
+
+/** gasMetered: the larger of gas used and blob gas used. */
+export effect function metered(id: number, a0: number, a1: number, a2: number, a3: number, b0: number, b1: number, b2: number, b3: number): void {
+  if (above(a0, a1, a2, a3, b0, b1, b2, b3) === 1) { console.log(`${id} ok ${hex4(a3)}${hex4(a2)}${hex4(a1)}${hex4(a0)}`) }
+  else { console.log(`${id} ok ${hex4(b3)}${hex4(b2)}${hex4(b1)}${hex4(b0)}`) }
+}
+
+/** validateBlockDaFootprint: the footprint must not exceed the gas limit. */
+export effect function validate(id: number, a0: number, a1: number, a2: number, a3: number, b0: number, b1: number, b2: number, b3: number): void {
+  if (above(a0, a1, a2, a3, b0, b1, b2, b3) === 1) { console.log(`${id} err DA_FOOTPRINT_EXCEEDS_GAS_LIMIT`) }
+  else { console.log(`${id} ok -`) }
+}

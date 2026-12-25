@@ -1,0 +1,667 @@
+// Imports a block as the network sends it, in RLP: checks its header against its parent,
+// recovers the senders, runs everything and compares what comes out with the header.
+// Transaction decoding ports lib/voltaire/src/primitives/transaction.zig read backwards:
+// the bytes a sender signs are those of the decoded fields, under a new list header.
+//
+// Not checked: proof of work, difficulty and uncle headers of blocks before the merge.
+
+import { GAS_PER_BLOB, beginBlock, blobBaseFee, blockBlobs, blockBloom, blockGasUsed, fitBlock, maxBlobs, nextExcessBlobGas, putGas, receiptsRoot, requestsHash, sealRequests, sealTransaction } from "./block.vibe"
+import { MAX_GAS } from "./evm.vibe"
+import { BERLIN, BYZANTIUM, CANCUN, CONSTANTINOPLE, HOMESTEAD, LONDON, MERGE, OSAKA, PRAGUE, SHANGHAI, SPURIOUS_DRAGON } from "./hardfork.vibe"
+import {
+  CTX_BASEFEE, CTX_BLOBBASEFEE, CTX_CHAIN, CTX_COINBASE, CTX_DIFFICULTY, CTX_GASLIMIT, CTX_NUMBER, CTX_PREVRANDAO, CTX_TIMESTAMP, blobHashes, blockHashes, context,
+  setHashCounts,
+} from "./interpreter.vibe"
+import { keccakWord } from "./keccak.vibe"
+import { itemIsList, itemNext, itemSize, itemStart, rlpCheck, rlpItem } from "./rlp.vibe"
+import { account, codeOf, codeSize } from "./state.vibe"
+import {
+  HostMemory, Rejected, TX_BLOB_CAP, TX_NONCE, TX_PRICE, TX_TIP, TX_VALUE, addAccess, addAuthorization, beginTx, describeTx, endWithdrawals, recoverSigner, runSystemCall,
+  runTransaction, setTxBlobCap, setTxBlobs, setTxData, setTxNonce, setTxPrice, signedHash, txWords, withdraw,
+} from "./transaction.vibe"
+import { putHeader, stateRoot, trieAdd, trieReset, trieRoot } from "./trie.vibe"
+import { wordAdd, wordByteLen, wordCopy, wordDiv, wordEq, wordIsZero, wordLoad, wordLt, wordLtX, wordMul, wordSet, wordSub } from "./u256.vibe"
+
+// ---- Reading ----
+
+let raw: Uint8Array = new Uint8Array(0)
+// The list being read: raw[rawAt..rawEnd) is left of it.
+let rawAt = 0
+let rawEnd = 0
+// The first thing found wrong.
+let rawFault = ""
+
+function wrongBlock(why: string): void {
+  if (rawFault === "") rawFault = why
+}
+
+// Reads the next item of the list. False, with the fault set, when there is none of
+// that kind.
+function nextItem(list: boolean): boolean {
+  if (rawFault === "" && (rlpItem(raw, rawAt, rawEnd) !== "" || itemIsList !== list)) wrongBlock("InvalidStructure")
+  if (rawFault !== "") return false
+  rawAt = itemNext
+  return true
+}
+
+const wide32 = new Uint8Array(32)
+
+// Reads an integer of at most `size` bytes to s[o..o+8).
+function nextInteger(s: Uint32Array, o: number, size: number): void {
+  if (!nextItem(false)) return
+  if (itemSize > size || (itemSize > 0 && raw[itemStart] === 0)) {
+    wrongBlock("InvalidInteger")
+    return
+  }
+  wide32.fill(0)
+  wide32.set(raw.subarray(itemStart, itemNext), 32 - itemSize)
+  wordLoad(s, o, wide32, 0)
+}
+
+const numberWord = new Uint32Array(8)
+
+// An integer below 2^64, or 2^53 - 1 for one that is larger.
+function nextNumber(): number {
+  wordSet(numberWord, 0, 0)
+  nextInteger(numberWord, 0, 8)
+  return numberWord[1] > 0x1fffff ? 9007199254740991 : numberWord[0] + numberWord[1] * 4294967296
+}
+
+// Reads a string of exactly `size` bytes, at most 32, to s[o..o+8).
+function nextBytes(s: Uint32Array, o: number, size: number): void {
+  if (!nextItem(false)) return
+  if (itemSize !== size) {
+    wrongBlock("InvalidLength")
+    return
+  }
+  wide32.fill(0)
+  wide32.set(raw.subarray(itemStart, itemNext), 32 - size)
+  wordLoad(s, o, wide32, 0)
+}
+
+// ---- Headers ----
+
+const HEAD_PARENT = 0
+const HEAD_UNCLES = 8
+const HEAD_COINBASE = 16
+const HEAD_STATE = 24
+const HEAD_TXS = 32
+const HEAD_RECEIPTS = 40
+const HEAD_DIFFICULTY = 48
+const HEAD_MIX = 56
+const HEAD_NONCE = 64
+const HEAD_BASEFEE = 72
+const HEAD_WITHDRAWALS = 80
+const HEAD_BEACON = 88
+const HEAD_REQUESTS = 96
+const HEAD_TIME = 104
+const HEAD_GASLIMIT = 112
+const HEAD_HASH = 120
+const HEAD_WORDS = 128
+// The words of the header being read, then those of its parent.
+const head = new Uint32Array(256)
+const headBloom = new Uint8Array(256)
+let headNumber = 0
+let headGasUsed = 0
+let headBlobGas = 0
+let headExcess = 0
+let headExtra = 0
+let lastNumber = 0
+let lastGasUsed = 0
+let lastBlobGas = 0
+let lastExcess = 0
+let lastHasBaseFee = false
+let hashCount = 0
+
+// Reads the header raw[at..], whose fields are those of the fork.
+function readHeader(rules: number): void {
+  const start = rawAt
+  if (!nextItem(true)) return
+  const next = rawAt
+  const end = rawEnd
+  keccakWord(raw, start, next - start, head, HEAD_HASH)
+  rawAt = itemStart
+  rawEnd = itemNext
+  head.fill(0, 0, HEAD_HASH)
+  headBlobGas = 0
+  headExcess = 0
+  nextBytes(head, HEAD_PARENT, 32)
+  nextBytes(head, HEAD_UNCLES, 32)
+  nextBytes(head, HEAD_COINBASE, 20)
+  nextBytes(head, HEAD_STATE, 32)
+  nextBytes(head, HEAD_TXS, 32)
+  nextBytes(head, HEAD_RECEIPTS, 32)
+  if (nextItem(false)) {
+    if (itemSize === 256) headBloom.set(raw.subarray(itemStart, itemNext), 0)
+    else wrongBlock("InvalidLength")
+  }
+  nextInteger(head, HEAD_DIFFICULTY, 32)
+  headNumber = nextNumber()
+  nextInteger(head, HEAD_GASLIMIT, 8)
+  headGasUsed = nextNumber()
+  nextInteger(head, HEAD_TIME, 8)
+  headExtra = nextItem(false) ? itemSize : 0
+  nextBytes(head, HEAD_MIX, 32)
+  nextBytes(head, HEAD_NONCE, 8)
+  if (rules >= LONDON) nextInteger(head, HEAD_BASEFEE, 32)
+  if (rules >= SHANGHAI) nextBytes(head, HEAD_WITHDRAWALS, 32)
+  if (rules >= CANCUN) {
+    headBlobGas = nextNumber()
+    headExcess = nextNumber()
+    nextBytes(head, HEAD_BEACON, 32)
+  }
+  if (rules >= PRAGUE) nextBytes(head, HEAD_REQUESTS, 32)
+  if (rawAt !== rawEnd) wrongBlock("InvalidStructure")
+  rawAt = next
+  rawEnd = end
+}
+
+// Makes the header just read the parent of the next block.
+function followHeader(rules: number): void {
+  for (let i = 0; i < HEAD_WORDS; i++) head[HEAD_WORDS + i] = head[i]
+  lastNumber = headNumber
+  lastGasUsed = headGasUsed
+  lastBlobGas = headBlobGas
+  lastExcess = headExcess
+  lastHasBaseFee = rules >= LONDON
+  blockHashes.copyWithin(8, 0, 2040)
+  wordCopy(blockHashes, 0, head, HEAD_HASH)
+  hashCount = Math.min(hashCount + 1, 256)
+}
+
+const feeSum = new Uint32Array(24)
+const limits = new Uint32Array(24)
+
+// Whether the gas limit is less than 1/1024 of the parent's away from it, and 5000 or more.
+function limitFits(rules: number): boolean {
+  wordCopy(limits, 0, head, HEAD_WORDS + HEAD_GASLIMIT)
+  // At the fork to EIP-1559 it doubles.
+  if (rules >= LONDON && !lastHasBaseFee) wordAdd(limits, 0, 0)
+  wordCopy(limits, 8, head, HEAD_GASLIMIT)
+  wordSet(limits, 16, 5000)
+  if (wordLt(limits, 8, 16)) return false
+  if (wordLt(limits, 8, 0)) wordSub(limits, 8, 0, 8)
+  else wordSub(limits, 8, 8, 0)
+  // The step, in the place of the parent's limit.
+  wordSet(limits, 16, 1024)
+  wordDiv(limits, 16, 0, 16)
+  return wordLt(limits, 8, 16)
+}
+
+// Sets feeSum[0..8) to the base fee that EIP-1559 gives a child of the last block.
+function nextBaseFee(): void {
+  if (!lastHasBaseFee) {
+    wordSet(feeSum, 0, 1000000000)
+    return
+  }
+  wordCopy(feeSum, 0, head, HEAD_WORDS + HEAD_BASEFEE)
+  // The target, then how far the gas used is from it.
+  wordSet(limits, 0, 2)
+  wordCopy(limits, 8, head, HEAD_WORDS + HEAD_GASLIMIT)
+  wordDiv(limits, 0, 8, 0)
+  wordSet(limits, 8, lastGasUsed)
+  const more = wordLt(limits, 0, 8)
+  if (more) wordSub(limits, 8, 8, 0)
+  else wordSub(limits, 8, 0, 8)
+  if (wordIsZero(limits, 8) || wordIsZero(limits, 0)) return
+  wordCopy(feeSum, 8, limits, 8)
+  wordMul(feeSum, 8, 0, 8)
+  wordCopy(feeSum, 16, limits, 0)
+  wordDiv(feeSum, 8, 8, 16)
+  wordSet(feeSum, 16, 8)
+  wordDiv(feeSum, 8, 8, 16)
+  if (more) {
+    if (wordIsZero(feeSum, 8)) wordSet(feeSum, 8, 1)
+    wordAdd(feeSum, 0, 8)
+  } else wordSub(feeSum, 0, 0, 8)
+}
+
+function requireRule(holds: boolean, why: string): void {
+  if (!holds) wrongBlock(why)
+}
+
+// The rules of a header by itself and next to its parent's.
+function checkHeader(rules: number): void {
+  requireRule(wordEq(head, HEAD_PARENT, head, HEAD_WORDS + HEAD_HASH), "InvalidParentHash")
+  requireRule(headNumber === lastNumber + 1, "InvalidNumber")
+  requireRule(wordLtX(head, HEAD_WORDS + HEAD_TIME, head, HEAD_TIME), "InvalidTimestamp")
+  requireRule(headExtra <= 32, "InvalidExtraData")
+  requireRule(limitFits(rules), "InvalidGasLimit")
+  wordSet(limits, 0, headGasUsed)
+  requireRule(!wordLtX(head, HEAD_GASLIMIT, limits, 0), "InvalidGasUsed")
+  if (rules >= LONDON) {
+    nextBaseFee()
+    requireRule(wordEq(head, HEAD_BASEFEE, feeSum, 0), "InvalidBaseFee")
+  }
+  if (rules >= MERGE) {
+    requireRule(wordIsZero(head, HEAD_DIFFICULTY) && wordIsZero(head, HEAD_NONCE), "InvalidDifficulty")
+  }
+  if (rules >= CANCUN) {
+    requireRule(headExcess === nextExcessBlobGas(rules, lastExcess, lastBlobGas, head, HEAD_WORDS + HEAD_BASEFEE), "InvalidExcessBlobGas")
+    requireRule(headBlobGas % GAS_PER_BLOB === 0 && headBlobGas <= maxBlobs(rules) * GAS_PER_BLOB, "InvalidBlobGasUsed")
+  }
+}
+
+// ---- Transactions ----
+
+const itemKey = new Uint8Array(16)
+const rootWord = new Uint32Array(8)
+
+// Checks that the items of the list raw[at..end) make the trie root head[want..want+8).
+// The value of an item is its RLP, but that of a typed transaction is its bytes.
+function checkItems(at: number, end: number, want: number, why: string): void {
+  trieReset()
+  let p = at
+  for (let i = 0; rawFault === "" && p < end; i++) {
+    if (rlpItem(raw, p, end) !== "") {
+      wrongBlock("InvalidStructure")
+      return
+    }
+    const from = itemIsList ? p : itemStart
+    trieAdd(itemKey, putGas(itemKey, 0, i), raw, from, itemNext - from)
+    p = itemNext
+  }
+  trieRoot(rootWord, 0)
+  requireRule(wordEq(rootWord, 0, head, want), why)
+}
+
+const txWord = new Uint32Array(40)
+let signedBytes = new Uint8Array(4096)
+
+// Sets signedHash to the hash of the list of raw[from..to), with the chain id and two
+// empty fields when `replay`, after the type byte unless it is 0.
+function hashSigned(type: number, from: number, to: number, replay: boolean): void {
+  const chain = replay ? 32 - leadingZeros(CTX_CHAIN) : 0
+  const tail = !replay ? 0 : 2 + (chain === 1 && context[CTX_CHAIN] < 128 ? 1 : chain + 1)
+  const size = to - from + tail
+  if (signedBytes.length < size + 16) signedBytes = new Uint8Array(size * 2 + 16)
+  signedBytes[0] = type
+  const start = type === 0 ? 0 : 1
+  let p = putHeader(signedBytes, start, 0xc0, size)
+  signedBytes.set(raw.subarray(from, to), p)
+  p = p + to - from
+  if (replay) {
+    if (tail === 3) signedBytes[p] = context[CTX_CHAIN]
+    else {
+      signedBytes[p] = 0x80 + chain
+      for (let i = 0; i < chain; i++) signedBytes[p + chain - i] = context[CTX_CHAIN + (i >> 2)] >>> (8 * (i & 3))
+    }
+    p = p + tail - 2
+    signedBytes[p] = 0x80
+    signedBytes[p + 1] = 0x80
+    p = p + 2
+  }
+  keccakWord(signedBytes, 0, p, signedHash, 0)
+}
+
+function leadingZeros(at: number): number { return 32 - wordByteLen(context, at) }
+
+function readAccessList(): void {
+  if (!nextItem(true)) return
+  const next = rawAt
+  const end = rawEnd
+  rawAt = itemStart
+  rawEnd = itemNext
+  while (rawFault === "" && rawAt < rawEnd) {
+    if (!nextItem(true)) return
+    const after = rawAt
+    const stop = rawEnd
+    rawAt = itemStart
+    rawEnd = itemNext
+    nextBytes(txWord, 0, 20)
+    const id = account(txWord, 0)
+    addAccess(id, false, txWord, 0)
+    if (nextItem(true)) {
+      requireRule(rawAt === rawEnd, "InvalidStructure")
+      rawAt = itemStart
+      rawEnd = itemNext
+    }
+    while (rawFault === "" && rawAt < rawEnd) {
+      nextBytes(txWord, 0, 32)
+      addAccess(id, true, txWord, 0)
+    }
+    rawAt = after
+    rawEnd = stop
+  }
+  rawAt = next
+  rawEnd = end
+}
+
+function readBlobHashes(): void {
+  if (!nextItem(true)) return
+  const next = rawAt
+  const end = rawEnd
+  rawAt = itemStart
+  rawEnd = itemNext
+  let n = 0
+  while (rawFault === "" && rawAt < rawEnd) {
+    // More than the EVM keeps, and more than any block may have.
+    if (n < 256) nextBytes(blobHashes, n * 8, 32)
+    else nextBytes(txWord, 0, 32)
+    n++
+  }
+  setTxBlobs(n)
+  setHashCounts(hashCount, Math.min(n, 256))
+  rawAt = next
+  rawEnd = end
+}
+
+function readAuthorizations(): void {
+  if (!nextItem(true)) return
+  const next = rawAt
+  const end = rawEnd
+  rawAt = itemStart
+  rawEnd = itemNext
+  requireRule(rawAt < rawEnd, "EmptyAuthorizationList")
+  while (rawFault === "" && rawAt < rawEnd) {
+    if (!nextItem(true)) return
+    const after = rawAt
+    const stop = rawEnd
+    rawAt = itemStart
+    rawEnd = itemNext
+    nextInteger(txWord, 0, 32)
+    nextBytes(txWord, 8, 20)
+    nextInteger(txWord, 16, 8)
+    nextInteger(numberWord, 0, 1)
+    const parity = numberWord[0]
+    nextInteger(txWord, 24, 32)
+    nextInteger(txWord, 32, 32)
+    requireRule(rawAt === rawEnd, "InvalidStructure")
+    addAuthorization(txWord, parity)
+    rawAt = after
+    rawEnd = stop
+  }
+  rawAt = next
+  rawEnd = end
+}
+
+// The account of the next address field, or -1 for an empty one.
+function nextTarget(): number {
+  if (!nextItem(false)) return -1
+  if (itemSize === 0) return -1
+  requireRule(itemSize === 20, "InvalidLength")
+  if (rawFault !== "") return -1
+  wide32.fill(0)
+  wide32.set(raw.subarray(itemStart, itemNext), 12)
+  wordLoad(txWord, 0, wide32, 0)
+  return account(txWord, 0)
+}
+
+const TX_R = 24
+const legacyV = new Uint32Array(24)
+
+// The y parity of a legacy signature's v, or 2 for none. Sets `replay`, whether the
+// signature covers the chain id (EIP-155).
+let replay = false
+function legacyParity(rules: number): number {
+  replay = false
+  if (legacyV[0] === 27 || legacyV[0] === 28) if (wordByteLen(legacyV, 0) === 1) return legacyV[0] - 27
+  if (rules < SPURIOUS_DRAGON) return 2
+  wordCopy(legacyV, 8, context, CTX_CHAIN)
+  wordAdd(legacyV, 8, 8)
+  wordSet(legacyV, 16, 35)
+  wordAdd(legacyV, 8, 16)
+  if (wordLtX(legacyV, 0, legacyV, 8)) return 2
+  wordSub(legacyV, 0, 0, 8)
+  if (wordByteLen(legacyV, 0) > 1) return 2
+  replay = true
+  return legacyV[0]
+}
+
+// Reads the next transaction of the block and describes it.
+function readTransaction(rules: number): void {
+  beginTx()
+  setHashCounts(hashCount, 0)
+  if (rlpItem(raw, rawAt, rawEnd) !== "") wrongBlock("InvalidStructure")
+  if (rawFault !== "") return
+  const next = itemNext
+  const end = rawEnd
+  let type = 0
+  if (itemIsList) rawEnd = itemNext
+  else {
+    type = itemSize > 0 ? raw[itemStart] : 0
+    requireRule(type >= 1 && type <= 4, "InvalidTransactionType")
+    if (rawFault !== "") return
+    rawAt = itemStart + 1
+    rawEnd = itemNext
+    requireRule(rlpCheck(raw, rawAt, rawEnd, false) === "", "InvalidStructure")
+  }
+  // A type is only known from its fork on.
+  requireRule(type === 0 || rules >= (type === 1 ? BERLIN : type === 2 ? LONDON : type === 3 ? CANCUN : PRAGUE), "InvalidTransactionType")
+  if (!nextItem(true)) return
+  rawAt = itemStart
+  rawEnd = itemNext
+  const from = rawAt
+  if (type > 0) {
+    nextInteger(txWord, 0, 32)
+    if (rawFault === "") requireRule(wordEq(txWord, 0, context, CTX_CHAIN), "InvalidChainId")
+  }
+  nextInteger(txWords, TX_NONCE, 8)
+  setTxNonce()
+  if (type >= 2) nextInteger(txWords, TX_TIP, 32)
+  nextInteger(txWords, TX_PRICE, 32)
+  setTxPrice(type >= 2)
+  const limit = nextNumber()
+  const target = nextTarget()
+  nextInteger(txWords, TX_VALUE, 32)
+  if (nextItem(false)) setTxData(raw.subarray(itemStart, itemNext), itemSize)
+  if (type >= 1) readAccessList()
+  if (type === 3) {
+    nextInteger(txWords, TX_BLOB_CAP, 32)
+    setTxBlobCap()
+    readBlobHashes()
+  }
+  if (type === 4) {
+    requireRule(target >= 0, "InvalidAuthorizationTransaction")
+    readAuthorizations()
+  }
+  const to = rawAt
+  nextInteger(legacyV, 0, type > 0 ? 1 : 32)
+  nextInteger(txWord, TX_R, 32)
+  nextInteger(txWord, TX_R + 8, 32)
+  requireRule(rawAt === rawEnd, "InvalidStructure")
+  if (rawFault !== "") return
+  replay = false
+  const parity = type > 0 ? legacyV[0] : legacyParity(rules)
+  hashSigned(type, from, to, replay)
+  const sender = recoverSigner(txWord, TX_R, parity, rules < HOMESTEAD)
+  requireRule(sender >= 0, "InvalidSignature")
+  if (rawFault !== "") return
+  describeTx(type, sender, target, limit)
+  rawAt = next
+  rawEnd = end
+}
+
+// ---- Blocks ----
+
+const BEACON_ROOTS = new Uint32Array([0xd0beac02, 0xb8bb8522, 0xf1319fb7, 0xd732807e, 0xf3df6, 0, 0, 0])
+const HISTORY = new Uint32Array([0x20002935, 0x335b1753, 0x10cb7a02, 0x27f1c53a, 0xf908, 0, 0, 0])
+const systemInput = new Uint8Array(32)
+
+effect function startCall(rules: number, target: number, at: number): void!(Rejected | HostMemory) {
+  if (codeSize(codeOf(target)) === 0) return
+  systemInputOf(at)
+  try runSystemCall(rules, target, systemInput, 32)
+}
+
+function systemInputOf(at: number): void {
+  for (let i = 0; i < 32; i++) systemInput[i] = head[at + ((31 - i) >> 2)] >>> (8 * ((31 - i) & 3))
+}
+
+const paid = new Uint32Array(24)
+
+function reward(acct: number, whole: number, eighths: number): void {
+  // Below 2^63 wei: whole ether, then the share in eighths.
+  wordSet(paid, 0, whole * 1000000000)
+  wordSet(paid, 8, 1000000000)
+  wordMul(paid, 0, 0, 8)
+  wordSet(paid, 8, eighths)
+  wordMul(paid, 0, 0, 8)
+  wordSet(paid, 8, 32 * 8)
+  wordDiv(paid, 0, 0, 8)
+  withdraw(acct, paid, 0)
+}
+
+// Pays the miner and those of the uncles in raw[at..end), in parts of 1/256.
+function payRewards(rules: number, at: number, end: number): void {
+  const ether = rules >= CONSTANTINOPLE ? 2 : rules >= BYZANTIUM ? 3 : 5
+  let uncles = 0
+  let p = at
+  while (rawFault === "" && p < end) {
+    requireRule(rlpItem(raw, p, end) === "" && itemIsList, "InvalidStructure")
+    if (rawFault !== "") return
+    const next = itemNext
+    rawAt = itemStart
+    rawEnd = itemNext
+    nextItem(false)
+    nextItem(false)
+    nextBytes(txWord, 0, 20)
+    for (let i = 0; i < 5; i++) nextItem(false)
+    const number = nextNumber()
+    const age = headNumber - number
+    requireRule(age >= 1 && age <= 6 && uncles < 2, "InvalidUncles")
+    if (rawFault !== "") return
+    reward(account(txWord, 0), ether, 32 * (8 - age))
+    uncles++
+    p = next
+  }
+  reward(account(head, HEAD_COINBASE), ether, 256 + 8 * uncles)
+  endWithdrawals(true)
+}
+
+// Credits the withdrawals in raw[at..end).
+function payWithdrawals(at: number, end: number): void {
+  rawAt = at
+  rawEnd = end
+  let kept = true
+  while (rawFault === "" && rawAt < rawEnd) {
+    if (!nextItem(true)) return
+    const next = rawAt
+    rawAt = itemStart
+    rawEnd = itemNext
+    nextInteger(numberWord, 0, 8)
+    nextInteger(numberWord, 0, 8)
+    nextBytes(txWord, 0, 20)
+    nextInteger(paid, 0, 8)
+    requireRule(rawAt === rawEnd, "InvalidStructure")
+    if (rawFault !== "") return
+    wordSet(paid, 8, 1000000000)
+    wordMul(paid, 0, 0, 8)
+    kept = kept && withdraw(account(txWord, 0), paid, 0)
+    rawAt = next
+    rawEnd = end
+  }
+  requireRule(kept, "HostFailure")
+  endWithdrawals(kept)
+}
+
+// The header's claims about what the block came to.
+function checkOutcome(rules: number): void {
+  requireRule(blockGasUsed === headGasUsed, "InvalidGasUsed")
+  let same = true
+  for (let i = 0; i < 256; i++) if (blockBloom[i] !== headBloom[i]) same = false
+  requireRule(same, "InvalidLogsBloom")
+  receiptsRoot(rootWord, 0)
+  requireRule(wordEq(rootWord, 0, head, HEAD_RECEIPTS), "InvalidReceiptsRoot")
+  if (rules >= CANCUN) requireRule(blockBlobs * GAS_PER_BLOB === headBlobGas, "InvalidBlobGasUsed")
+  if (rules >= PRAGUE) {
+    wordLoad(rootWord, 0, requestsHash, 0)
+    requireRule(wordEq(rootWord, 0, head, HEAD_REQUESTS), "InvalidRequestsHash")
+  }
+  stateRoot(rootWord, 0)
+  requireRule(wordEq(rootWord, 0, head, HEAD_STATE), "InvalidStateRoot")
+}
+
+// Makes the block m[0..n) the parent of the next one, without looking past its header.
+// Returns how the header is wrong, or "".
+export function importGenesis(rules: number, m: Uint8Array, n: number): string {
+  raw = m
+  rawAt = 0
+  rawEnd = n
+  rawFault = ""
+  hashCount = 0
+  if (nextItem(true)) {
+    rawAt = itemStart
+    rawEnd = itemNext
+  }
+  readHeader(rules)
+  if (headGasUsed > MAX_GAS) wrongBlock("GasRange")
+  if (rawFault === "") followHeader(rules)
+  return rawFault
+}
+
+// The most bytes a block may have since Osaka (EIP-7934).
+const MAX_BLOCK_BYTES = 8388608
+
+// Imports the block m[0..n). A block that is invalid is Rejected, with the state left as
+// it was where the fault showed: the world is of no use after that.
+export effect function importBlock(rules: number, m: Uint8Array, n: number): void!(Rejected | HostMemory) {
+  raw = m
+  rawFault = rules >= OSAKA && n > MAX_BLOCK_BYTES ? "BlockTooLarge" : ""
+  if (rawFault === "" && rlpCheck(m, 0, n, false) !== "") rawFault = "InvalidStructure"
+  rawAt = 0
+  rawEnd = n
+  if (nextItem(true)) {
+    rawAt = itemStart
+    rawEnd = itemNext
+  }
+  readHeader(rules)
+  const txsAt = nextItem(true) ? itemStart : 0
+  const txsEnd = rawAt
+  if (rawFault === "") checkItems(txsAt, txsEnd, HEAD_TXS, "InvalidTransactionsRoot")
+  const unclesAt = nextItem(true) ? itemStart : 0
+  const unclesEnd = rawAt
+  if (rawFault === "") {
+    keccakWord(raw, txsEnd, unclesEnd - txsEnd, rootWord, 0)
+    requireRule(wordEq(rootWord, 0, head, HEAD_UNCLES), "InvalidUncles")
+  }
+  let withdrawalsAt = 0
+  if (rules >= SHANGHAI && nextItem(true)) {
+    withdrawalsAt = itemStart
+    checkItems(itemStart, itemNext, HEAD_WITHDRAWALS, "InvalidWithdrawalsRoot")
+  }
+  const withdrawalsEnd = rawAt
+  if (rawAt !== rawEnd) wrongBlock("InvalidStructure")
+  if (rules >= MERGE) requireRule(unclesAt === unclesEnd, "InvalidUncles")
+  if (rawFault === "") checkHeader(rules)
+  if (rawFault !== "") throw new Rejected({ reason: rawFault })
+
+  enterBlock(rules)
+  if (rules >= CANCUN) try startCall(rules, account(BEACON_ROOTS, 0), HEAD_BEACON)
+  if (rules >= PRAGUE) try startCall(rules, account(HISTORY, 0), HEAD_PARENT)
+  let at = txsAt
+  while (at < txsEnd) {
+    rawAt = at
+    rawEnd = txsEnd
+    readTransaction(rules)
+    at = rawAt
+    if (rawFault === "") wrongBlock(fitBlock(rules))
+    if (rawFault !== "") throw new Rejected({ reason: rawFault })
+    const ok = try runTransaction(rules)
+    wrongBlock(sealTransaction(rules, ok))
+    if (rawFault !== "") throw new Rejected({ reason: rawFault })
+  }
+  if (rules < MERGE) payRewards(rules, unclesAt, unclesEnd)
+  if (rules >= SHANGHAI) payWithdrawals(withdrawalsAt, withdrawalsEnd)
+  if (rules >= PRAGUE) try sealRequests(rules)
+  if (rawFault === "") checkOutcome(rules)
+  if (rawFault !== "") throw new Rejected({ reason: rawFault })
+  followHeader(rules)
+}
+
+function enterBlock(rules: number): void {
+  beginBlock()
+  setHashCounts(hashCount, 0)
+  wordSet(context, CTX_NUMBER, headNumber)
+  wordCopy(context, CTX_TIMESTAMP, head, HEAD_TIME)
+  wordCopy(context, CTX_DIFFICULTY, head, HEAD_DIFFICULTY)
+  wordCopy(context, CTX_PREVRANDAO, head, HEAD_MIX)
+  wordCopy(context, CTX_COINBASE, head, HEAD_COINBASE)
+  wordCopy(context, CTX_GASLIMIT, head, HEAD_GASLIMIT)
+  wordCopy(context, CTX_BASEFEE, head, HEAD_BASEFEE)
+  if (rules >= CANCUN) blobBaseFee(context, CTX_BLOBBASEFEE, rules, headExcess)
+  else wordSet(context, CTX_BLOBBASEFEE, 0)
+}
+
+// The hash of the last block that was imported.
+export function lastBlockHash(out: Uint32Array, d: number): void { wordCopy(out, d, head, HEAD_WORDS + HEAD_HASH) }

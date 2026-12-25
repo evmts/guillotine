@@ -1,0 +1,37 @@
+// Port of src/chains/flare/fees.zig, as a worked example of a claim (README, Worked example).
+// Coreth IsPrioritisedContractCall and SAE settleFees.
+
+export const NOMINAL = 21000n * 25000000000n
+export const SUBMISSION_START = 1711454400n
+export const PREFIX_START = 1728572400n
+const PRICE_SUBMITTER = "1000000000000000000000000000000000000003"
+const SUBMISSION = "2ca6571daa15ce734bbd0bf27d5c9d16787fc33f"
+const WORD = 1n << 256n
+
+export error InvalidUsage { used: bigint }
+export error InvalidPrice { price: bigint }
+export error Overflow { value: bigint }
+
+/** Addresses and bytes are lower-case hex without 0x. */
+export function prioritised(time: bigint, to: string | null, limit: bigint, input: string, output: string): boolean {
+  if (to === null || limit > 3000000n) return false
+  const prefix = input.length >= 8 ? input.slice(0, 8) : "00000000"
+  if (to === PRICE_SUBMITTER) return time <= PREFIX_START || prefix === "8fc6f667" || prefix === "e2db5a52"
+  if (to !== SUBMISSION || time <= SUBMISSION_START || /^0*$/.test(output)) return false
+  if (time <= PREFIX_START) return true
+  return input.length <= 9000 && ["6c532fae", "9d00c9fd", "e1b157e7", "57eed580", "833bf6c0"].includes(prefix)
+}
+
+export type Settlement = { base: bigint, tip: bigint, refund: bigint }
+
+export effect function settle(limit: bigint, used: bigint, base: bigint, price: bigint, priority: boolean): Settlement!InvalidUsage | InvalidPrice | Overflow {
+  if (used > limit) throw new InvalidUsage({ used })
+  if (price < base) throw new InvalidPrice({ price })
+  const upfront = limit * price
+  if (upfront >= WORD) throw new Overflow({ value: upfront })
+  const full = price * used
+  const paid = priority && full > NOMINAL ? NOMINAL : full
+  const due = base * used
+  const principal = paid < due ? paid : due
+  return { base: principal, tip: paid - principal, refund: upfront - paid }
+}

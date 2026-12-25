@@ -1,0 +1,309 @@
+// Merkle Patricia trie roots. Ports src/storage/state_root.zig: the trie is built from
+// the sorted keys, without a node store. Nodes are encoded on a stack of bytes.
+
+import { keccakWord } from "./keccak.vibe"
+import { proofAdd, proofReset } from "./proof.vibe"
+import {
+  acctBal, acctCount, acctNonce, acctSlots, addressBytes, codeBytes, codeOf, codeSize, codeStart, inState, slotKey, slotNext, slotVal,
+} from "./state.vibe"
+import { wordByteLen, wordIsZero, wordStore } from "./u256.vibe"
+
+let entryCount = 0
+let entryKeys = new Uint8Array(32768)
+let entryOrder = new Uint32Array(1024)
+let entrySpare = new Uint32Array(1024)
+let entryStart = new Uint32Array(1024)
+let entrySize = new Uint32Array(1024)
+let entryNibbles = new Uint32Array(1024)
+let entryBytes = new Uint8Array(65536)
+let entryEnd = 0
+
+// Node encodings under construction.
+let nodes = new Uint8Array(65536)
+const digestWord = new Uint32Array(8)
+const plain = new Uint8Array(32)
+
+function wider8(a: Uint8Array, n: number): Uint8Array<ArrayBuffer> {
+  const b = new Uint8Array(n)
+  b.set(a, 0)
+  return b
+}
+
+function wider32(a: Uint32Array): Uint32Array<ArrayBuffer> {
+  const b = new Uint32Array(a.length * 2)
+  b.set(a, 0)
+  return b
+}
+
+export function trieReset(): void {
+  entryCount = 0
+  entryEnd = 0
+}
+
+// Adds the value v[o..o+n) under the key k[0..kn), of at most 32 bytes. A key added
+// again replaces its value; none may be a proper prefix of another.
+export function trieAdd(k: Uint8Array, kn: number, v: Uint8Array, o: number, n: number): void {
+  const i = entryCount
+  if (i === entryOrder.length) {
+    entryKeys = wider8(entryKeys, i * 64)
+    entryOrder = wider32(entryOrder)
+    entrySpare = wider32(entrySpare)
+    entryStart = wider32(entryStart)
+    entrySize = wider32(entrySize)
+    entryNibbles = wider32(entryNibbles)
+  }
+  if (entryEnd + n > entryBytes.length) entryBytes = wider8(entryBytes, (entryEnd + n) * 2)
+  entryKeys.fill(0, i * 32, i * 32 + 32)
+  entryKeys.set(k.subarray(0, kn), i * 32)
+  entryNibbles[i] = 2 * kn
+  entryBytes.set(v.subarray(o, o + n), entryEnd)
+  entryStart[i] = entryEnd
+  entrySize[i] = n
+  entryEnd = entryEnd + n
+  entryCount = i + 1
+}
+
+// Order of two entries' keys: negative, zero or positive.
+function compareKeys(a: number, b: number): number {
+  for (let i = 0; i < 32; i++) {
+    const d = entryKeys[a * 32 + i] - entryKeys[b * 32 + i]
+    if (d !== 0) return d
+  }
+  return 0
+}
+
+// Sorts entryOrder[0..entryCount) by key, stable, by merging runs.
+function sortEntries(): void {
+  const n = entryCount
+  for (let i = 0; i < n; i++) entryOrder[i] = i
+  for (let width = 1; width < n; width = width * 2) {
+    for (let lo = 0; lo < n; lo = lo + 2 * width) {
+      const mid = Math.min(lo + width, n)
+      const hi = Math.min(lo + 2 * width, n)
+      let a = lo
+      let b = mid
+      for (let i = lo; i < hi; i++) {
+        if (a < mid && (b >= hi || compareKeys(entryOrder[a], entryOrder[b]) <= 0)) {
+          entrySpare[i] = entryOrder[a]
+          a++
+        } else {
+          entrySpare[i] = entryOrder[b]
+          b++
+        }
+      }
+    }
+    const swap = entryOrder
+    entryOrder = entrySpare
+    entrySpare = swap
+  }
+}
+
+function nibbleOf(entry: number, i: number): number {
+  const b = entryKeys[entry * 32 + (i >> 1)]
+  return i % 2 === 0 ? b >> 4 : b & 15
+}
+
+function reserveNodes(end: number): void {
+  if (end > nodes.length) nodes = wider8(nodes, end * 2)
+}
+
+// Writes an RLP header for `size` bytes at m[p..], returns its end. `base` is 0x80
+// for a string and 0xc0 for a list.
+export function putHeader(m: Uint8Array, p: number, base: number, size: number): number {
+  if (size < 56) {
+    m[p] = base + size
+    return p + 1
+  }
+  let n = 1
+  for (let rest = Math.floor(size / 256); rest > 0; rest = Math.floor(rest / 256)) n++
+  m[p] = base + 55 + n
+  let rest = size
+  for (let i = n; i > 0; i--) {
+    m[p + i] = rest % 256
+    rest = Math.floor(rest / 256)
+  }
+  return p + 1 + n
+}
+
+function putString(v: Uint8Array, o: number, size: number, p: number): number {
+  reserveNodes(p + size + 9)
+  const at = size === 1 && v[o] < 0x80 ? p : putHeader(nodes, p, 0x80, size)
+  nodes.set(v.subarray(o, o + size), at)
+  return at + size
+}
+
+const compact = new Uint8Array(33)
+
+// Writes nibbles from..to of a key in hex-prefix encoding.
+function putPath(entry: number, from: number, to: number, leaf: boolean, p: number): number {
+  const odd = (to - from) % 2 === 1
+  compact[0] = (leaf ? 0x20 : 0) + (odd ? 0x10 + nibbleOf(entry, from) : 0)
+  let size = 1
+  for (let i = odd ? from + 1 : from; i < to; i = i + 2) {
+    compact[size] = nibbleOf(entry, i) * 16 + nibbleOf(entry, i + 1)
+    size++
+  }
+  return putString(compact, 0, size, p)
+}
+
+// Room for the header of a node, which its payload's size decides.
+const HEADER_ROOM = 9
+
+// Encodes the node of the sorted entries lo..hi, whose keys agree in `depth`
+// nibbles, at nodes[p..] and returns its end.
+function putNode(lo: number, hi: number, depth: number, p: number): number {
+  const first = entryOrder[lo]
+  const last = entryOrder[hi - 1]
+  let q = p + HEADER_ROOM
+  reserveNodes(q + 600)
+  if (lo === hi - 1) {
+    q = putPath(first, depth, entryNibbles[first], true, q)
+    q = putString(entryBytes, entryStart[first], entrySize[first], q)
+  } else {
+    let end = depth
+    while (nibbleOf(first, end) === nibbleOf(last, end)) end++
+    if (end > depth) {
+      q = putPath(first, depth, end, false, q)
+      q = putRef(lo, hi, end, q)
+    } else {
+      let start = lo
+      for (let n = 0; n < 16; n++) {
+        let stop = start
+        while (stop < hi && nibbleOf(entryOrder[stop], depth) === n) stop++
+        if (stop === start) {
+          reserveNodes(q + 1)
+          nodes[q] = 0x80
+          q++
+        } else q = putRef(start, stop, depth + 1, q)
+        start = stop
+      }
+      // No key ends here, so a branch never carries a value.
+      reserveNodes(q + 1)
+      nodes[q] = 0x80
+      q++
+    }
+  }
+  const size = q - p - HEADER_ROOM
+  const at = putHeader(nodes, p, 0xc0, size)
+  nodes.copyWithin(at, p + HEADER_ROOM, q)
+  return at + size
+}
+
+// The key whose proof is being collected, of provenNibbles nibbles, or -1 for none.
+const provenKey = new Uint8Array(32)
+let provenNibbles = -1
+
+// Keeps the node at nodes[p..end), over entries that agree in `depth` nibbles, if it is
+// on the way to the proven key.
+function keepNode(entry: number, depth: number, p: number, end: number): void {
+  if (provenNibbles < depth) return
+  for (let i = 0; i < depth; i++) {
+    const b = provenKey[i >> 1]
+    if ((i % 2 === 0 ? b >> 4 : b & 15) !== nibbleOf(entry, i)) return
+  }
+  proofAdd(nodes, p, end - p)
+}
+
+// Sets out[d..d+8) to the root over the added entries, and the nodes of proof.vibe to the
+// proof of k[0..kn), of at most 32 bytes: the root node last, embedded nodes left out.
+export function trieProof(k: Uint8Array, kn: number, out: Uint32Array, d: number): void {
+  proofReset()
+  provenKey.set(k.subarray(0, kn), 0)
+  provenNibbles = 2 * kn
+  trieRoot(out, d)
+  provenNibbles = -1
+}
+
+// Writes the reference to a node: itself below 32 bytes, else its hash.
+function putRef(lo: number, hi: number, depth: number, p: number): number {
+  const end = putNode(lo, hi, depth, p)
+  if (end - p < 32) return end
+  keepNode(entryOrder[lo], depth, p, end)
+  keccakWord(nodes, p, end - p, digestWord, 0)
+  nodes[p] = 0xa0
+  wordStore(nodes, p + 1, digestWord, 0)
+  return p + 33
+}
+
+// Sets out[d..d+8) to the root over the added entries.
+export function trieRoot(out: Uint32Array, d: number): void {
+  if (entryCount === 0) {
+    plain[0] = 0x80
+    keccakWord(plain, 0, 1, out, d)
+    return
+  }
+  sortEntries()
+  let unique = 1
+  for (let i = 1; i < entryCount; i++) {
+    const again = compareKeys(entryOrder[unique - 1], entryOrder[i]) === 0
+    if (!again) unique++
+    entryOrder[unique - 1] = entryOrder[i]
+  }
+  // Encoding may move `nodes`.
+  const end = putNode(0, unique, 0, 0)
+  keepNode(entryOrder[0], 0, 0, end)
+  keccakWord(nodes, 0, end, out, d)
+}
+
+const rowKey = new Uint8Array(32)
+const rowValue = new Uint8Array(128)
+const wordBytes = new Uint8Array(32)
+
+// Writes the word w[o..o+8) at rowValue[p..] as an RLP integer, returns its end.
+function putWordValue(w: Uint32Array, o: number, p: number): number {
+  const n = wordByteLen(w, o)
+  wordStore(wordBytes, 0, w, o)
+  if (n === 1 && wordBytes[31] < 0x80) {
+    rowValue[p] = wordBytes[31]
+    return p + 1
+  }
+  rowValue[p] = 0x80 + n
+  rowValue.set(wordBytes.subarray(32 - n, 32), p + 1)
+  return p + 1 + n
+}
+
+function hashedKey(n: number): void {
+  keccakWord(wordBytes, 0, n, digestWord, 0)
+  wordStore(rowKey, 0, digestWord, 0)
+}
+
+let storageRoots = new Uint32Array(2048)
+const nonceWord = new Uint32Array(8)
+
+// Sets out[d..d+8) to the state root over every account in the state.
+export function stateRoot(out: Uint32Array, d: number): void {
+  if (storageRoots.length < acctCount * 8) storageRoots = new Uint32Array(acctCount * 16)
+  for (let id = 0; id < acctCount; id++) {
+    if (!inState(id)) continue
+    trieReset()
+    for (let row = acctSlots[id]; row !== 0; row = slotNext[row - 1]) {
+      const at = (row - 1) * 8
+      if (wordIsZero(slotVal, at)) continue
+      wordStore(wordBytes, 0, slotKey, at)
+      hashedKey(32)
+      trieAdd(rowKey, 32, rowValue, 0, putWordValue(slotVal, at, 0))
+    }
+    trieRoot(storageRoots, id * 8)
+  }
+  trieReset()
+  for (let id = 0; id < acctCount; id++) {
+    if (!inState(id)) continue
+    nonceWord[0] = acctNonce[id * 2]
+    nonceWord[1] = acctNonce[id * 2 + 1]
+    // A two-byte list header, as the payload always has 66 bytes or more.
+    let p = putWordValue(nonceWord, 0, 2)
+    p = putWordValue(acctBal, id * 8, p)
+    rowValue[p] = 0xa0
+    wordStore(rowValue, p + 1, storageRoots, id * 8)
+    const code = codeOf(id)
+    keccakWord(codeBytes, codeStart(code), codeSize(code), digestWord, 0)
+    rowValue[p + 33] = 0xa0
+    wordStore(rowValue, p + 34, digestWord, 0)
+    rowValue[0] = 0xf8
+    rowValue[1] = p + 64
+    addressBytes(id, wordBytes, 0)
+    hashedKey(20)
+    trieAdd(rowKey, 32, rowValue, 0, p + 66)
+  }
+  trieRoot(out, d)
+}

@@ -1,0 +1,15 @@
+// The baseline's two tests of these functions, for the native target. 30_000_000 is 0x01c9_c380.
+import { above } from "./opda_native.vibe"
+
+function line(pass: boolean, id: number): void {
+  if (pass) { console.log(`ok ${id} vector`) } else { console.log(`not ok ${id} vector`) }
+}
+
+effect function main(): void {
+  line(above(0xc380, 0x1c9, 0, 0, 0xc380, 0x1c9, 0, 0) === 0, 1)
+  line(above(0xc381, 0x1c9, 0, 0, 0xc380, 0x1c9, 0, 0) === 1, 2)
+  line(above(10, 0, 0, 0, 12, 0, 0, 0) === 0, 3)
+  line(above(0, 0, 0, 1, 0xffff, 0xffff, 0xffff, 0) === 1, 4)
+  console.log("end 4")
+}
+runSync(main())

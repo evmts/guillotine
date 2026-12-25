@@ -1,0 +1,81 @@
+// Port of src/layer2/optimism/da_footprint.zig and fast_lz.zig for the Bun target.
+
+const U64 = (1n << 64n) - 1n
+const U32 = 0xffffffff
+export error DaFootprintExceedsGasLimit { footprint: bigint }
+
+export function literals(r: number, size: number): number {
+  const rest = r % 32
+  return Math.min(size + 33 * Math.floor(r / 32) + (rest === 0 ? 0 : rest + 1), U32)
+}
+
+export function flzMatch(length: number, size: number): number {
+  const l = length - 1
+  return Math.min(size + 3 * Math.floor(l / 262) + (l % 262 >= 6 ? 3 : 2), U32)
+}
+
+function u24(b: Uint8Array, i: number): number { return b[i] + b[i + 1] * 256 + b[i + 2] * 65536 }
+function slot(v: number): number { return Math.imul(v, 0x9e3779b9) >>> 19 }
+
+/** Bytes that agree, plus the first that does not when one is found before the limit. */
+function agree(b: Uint8Array, before: number, now: number, limit: number): number {
+  let l = 0
+  while (now + l < limit) {
+    l += 1
+    if (b[before + l - 1] !== b[now + l - 1]) return l
+  }
+  return l
+}
+
+export function flzCompressLen(b: Uint8Array): number {
+  if (b.length < 13) return literals(b.length, 0)
+  const end = b.length - 13
+  const seen = new Uint32Array(8192)
+  let at = 2
+  let anchor = 0
+  let size = 0
+  while (at < end) {
+    let found = -1
+    while (at < end && found < 0) {
+      const three = u24(b, at)
+      const before = seen[slot(three)]
+      seen[slot(three)] = at
+      if (at - before < 8192 && three === u24(b, before)) found = before
+      at += 1
+    }
+    if (found < 0 || at >= end) break
+    at -= 1
+    if (at > anchor) size = literals(at - anchor, size)
+    const length = agree(b, found + 3, at + 3, end + 9)
+    size = flzMatch(length, size)
+    at += length
+    seen[slot(u24(b, at))] = at
+    seen[slot(u24(b, at + 1))] = at + 1
+    at += 2
+    anchor = at
+  }
+  return literals(b.length - anchor, size)
+}
+
+export function txDaFootprint(tx: Uint8Array, scalar: bigint): bigint {
+  if (tx.length > 0 && tx[0] === 0x7e) return 0n
+  const estimate = BigInt(flzCompressLen(tx)) * 836500n - 42585600n
+  return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar
+}
+
+export function blockDaFootprint(txs: Uint8Array[], scalar: bigint): bigint {
+  let total = 0n
+  for (const tx of txs) total += txDaFootprint(tx, scalar)
+  return saturateFootprint(total)
+}
+
+// Expose the final clamp for boundary testing without allocating a multi-terabyte block.
+export function saturateFootprint(total: bigint): bigint {
+  return total > U64 ? U64 : total
+}
+
+export effect function validateBlockDaFootprint(footprint: bigint, limit: bigint): void!DaFootprintExceedsGasLimit {
+  if (footprint > limit) throw new DaFootprintExceedsGasLimit({ footprint })
+}
+
+export function gasMetered(used: bigint, blob: bigint): bigint { return used > blob ? used : blob }

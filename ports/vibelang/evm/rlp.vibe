@@ -1,0 +1,69 @@
+// Reads RLP. Ports lib/voltaire/src/primitives/rlp.zig: the same encodings are
+// refused, under the names that file gives the errors. Items are places in the input,
+// not copies.
+
+const MAX_DEPTH_RLP = 32
+
+// The item rlpItem read: whether it is a list, its payload and where the next begins.
+export let itemIsList = false
+export let itemStart = 0
+export let itemSize = 0
+export let itemNext = 0
+
+// Reads the header of the item at m[at..end). Returns how it is wrong, or "".
+export function rlpItem(m: Uint8Array, at: number, end: number): string {
+  if (at >= end) return "InputTooShort"
+  const prefix = m[at]
+  itemIsList = prefix >= 0xc0
+  if (prefix < 0x80) {
+    itemStart = at
+    itemSize = 1
+    itemNext = at + 1
+    return ""
+  }
+  const direct = prefix - (prefix >= 0xc0 ? 0xc0 : 0x80)
+  if (direct < 56) {
+    if (end - at - 1 < direct) return "InputTooShort"
+    if (direct === 1 && prefix < 0xc0 && m[at + 1] < 0x80) return "NonCanonicalSize"
+    itemStart = at + 1
+    itemSize = direct
+  } else {
+    const digits = direct - 55
+    if (end - at - 1 < digits) return "InputTooShort"
+    if (m[at + 1] === 0) return "LeadingZeros"
+    let size = 0
+    // No input is as long as five digits can say.
+    for (let i = 1; i <= digits; i++) size = Math.min(size * 256 + m[at + i], 1099511627776)
+    if (size < 56) return "NonCanonicalSize"
+    if (end - at - 1 - digits < size) return "InputTooShort"
+    itemStart = at + 1 + digits
+    itemSize = size
+  }
+  itemNext = itemStart + itemSize
+  return ""
+}
+
+// Checks the whole item at m[at..end), and that nothing follows it unless `more`.
+// Returns how it is wrong, or "". Leaves the outermost item read.
+export function rlpCheck(m: Uint8Array, at: number, end: number, more: boolean): string {
+  const wrong = checkNested(m, at, end, 0)
+  if (wrong !== "") return wrong
+  rlpItem(m, at, end)
+  return itemNext < end && !more ? "InvalidRemainder" : ""
+}
+
+function checkNested(m: Uint8Array, at: number, end: number, depth: number): string {
+  if (at < end && depth >= MAX_DEPTH_RLP) return "RecursionDepthExceeded"
+  const wrong = rlpItem(m, at, end)
+  if (wrong !== "") return wrong
+  if (!itemIsList) return ""
+  let p = itemStart
+  const stop = itemNext
+  while (p < stop) {
+    const inner = checkNested(m, p, stop, depth + 1)
+    if (inner !== "") return inner
+    rlpItem(m, p, stop)
+    p = itemNext
+  }
+  return ""
+}

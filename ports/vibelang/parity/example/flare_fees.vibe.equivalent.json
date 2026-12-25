@@ -1,0 +1,6 @@
+{
+  "9000 -> 9001 in return input.length <= 9000 && [\"6c532fae\", \"9d00c9fd\", \"e1b157e7\", \"57eed580\", \"833bf6c0\"].includes(prefix)": "the length counts hex digits, which are even",
+  "< -> <= in const principal = paid < due ? paid : due": "equal values give the same minimum",
+  "\"00000000\" -> \"00000010\" in const prefix = input.length >= 8 ? input.slice(0, 8) : \"00000000\"": "no rule names either selector",
+  "> -> >= in const paid = priority && full > NOMINAL ? NOMINAL : full": "equal values give the same minimum"
+}

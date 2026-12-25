@@ -1,0 +1,70 @@
+{
+  "check-memory-audit": {
+    "outcome": "pass",
+    "tests": null,
+    "why": null
+  },
+  "test-codecopy-return": {
+    "outcome": "pass",
+    "tests": {
+      "passed": 1,
+      "total": 1,
+      "skipped": 0
+    },
+    "why": null
+  },
+  "test-erc20-gas": {
+    "outcome": "does-not-compile",
+    "tests": null,
+    "why": "test/erc20_deployment_gas_issue.zig:59:36: no field named 'TracerType' in struct 'evm_config.EvmConfig'"
+  },
+  "test-jump-table": {
+    "outcome": "does-not-compile",
+    "tests": null,
+    "why": "test/jump_table_issue.zig:59:23: expected 2 argument(s), found 1"
+  },
+  "test-layer2": {
+    "outcome": "pass",
+    "tests": {
+      "passed": 47,
+      "total": 47,
+      "skipped": 0
+    },
+    "why": null
+  },
+  "test-lean-diff": {
+    "outcome": "does-not-compile",
+    "tests": null,
+    "why": "test/fuzz/lean_differential_fuzz.zig:2857:69: expected type 'u256', found '?u64'"
+  },
+  "test-lib": {
+    "outcome": "pass",
+    "tests": null,
+    "why": null,
+    "cached": 1
+  },
+  "test-microarch": {
+    "outcome": "pass",
+    "tests": {
+      "passed": 4,
+      "total": 4,
+      "skipped": 0
+    },
+    "why": null
+  },
+  "test-precompiles": {
+    "outcome": "pass",
+    "tests": {
+      "passed": 14,
+      "total": 14,
+      "skipped": 0
+    },
+    "why": null
+  },
+  "verify-smt": {
+    "outcome": "pass",
+    "tests": null,
+    "why": null,
+    "rewrites": 83
+  }
+}

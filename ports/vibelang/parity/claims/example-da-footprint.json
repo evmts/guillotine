@@ -1,0 +1,27 @@
+{
+  "schema": "vibelang-parity-claim-v1",
+  "id": "example-da-footprint",
+  "owner": "parity harness",
+  "target": "native",
+  "notes": "Worked example of a native claim. Two of the module's functions; the others take byte strings, which the native preview does not have.",
+  "implementation": ["ports/vibelang/parity/example/opda_native.vibe"],
+  "suites": [{ "id": "opda", "file": "ports/vibelang/parity/example/opda_test.vibe" }],
+  "modules": [
+    {
+      "path": "src/layer2/optimism/da_footprint.zig",
+      "blob": "95e3c42d3f895863d34cc77a035069db600bfafb",
+      "api": { "fn validateBlockDaFootprint": "validate", "fn gasMetered": "metered" },
+      "tests": { "block DA footprint limit": "suite-opda-native#2 vector", "gasMetered is max of gas used and blob gas used": "suite-opda-native#3 vector" }
+    }
+  ],
+  "obligations": {
+    "positive": { "evidence": ["suite-opda-native#1 vector"] },
+    "negative": { "evidence": ["suite-opda-native#2 vector"] },
+    "e2e": { "gap": "no Optimism block fixture" },
+    "fuzz": { "evidence": ["diff-opda-native"] },
+    "differential": { "evidence": ["diff-opda-native"] },
+    "formal": { "gap": "txDaFootprint is not ported" },
+    "fixtures": { "gap": "no official fixture for this limit" },
+    "benchmark": { "gap": "no workload calls this module through the C ABI" }
+  }
+}

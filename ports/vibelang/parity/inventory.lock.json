@@ -1,0 +1,91 @@
+{
+  "schema": "vibelang-parity-inventory-lock-v1",
+  "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+  "files": 3392,
+  "classes": {
+    "generated": {
+      "scope": "excluded",
+      "files": 2246,
+      "lines": 36190,
+      "tests": 2722,
+      "api": 1,
+      "exports": 0,
+      "formal": 0
+    },
+    "thirdparty": {
+      "scope": "excluded",
+      "files": 39,
+      "lines": 5715,
+      "tests": 51,
+      "api": 232,
+      "exports": 0,
+      "formal": 0
+    },
+    "fuzz": {
+      "scope": "port",
+      "files": 50,
+      "lines": 27495,
+      "tests": 244,
+      "api": 270,
+      "exports": 0,
+      "formal": 0
+    },
+    "bench": {
+      "scope": "port",
+      "files": 83,
+      "lines": 23174,
+      "tests": 34,
+      "api": 474,
+      "exports": 48,
+      "formal": 0
+    },
+    "test": {
+      "scope": "port",
+      "files": 324,
+      "lines": 60232,
+      "tests": 1907,
+      "api": 217,
+      "exports": 0,
+      "formal": 0
+    },
+    "build": {
+      "scope": "port",
+      "files": 4,
+      "lines": 2402,
+      "tests": 1,
+      "api": 9,
+      "exports": 0,
+      "formal": 0
+    },
+    "tool": {
+      "scope": "port",
+      "files": 22,
+      "lines": 3155,
+      "tests": 32,
+      "api": 266,
+      "exports": 177,
+      "formal": 0
+    },
+    "production": {
+      "scope": "port",
+      "files": 624,
+      "lines": 236262,
+      "tests": 5185,
+      "api": 10764,
+      "exports": 119,
+      "formal": 488
+    }
+  },
+  "suites": {
+    "artifact": 16,
+    "bench": 63,
+    "check": 3,
+    "differential": 9,
+    "formal": 7,
+    "fuzz": 5,
+    "official": 13,
+    "test": 35
+  },
+  "modulesSha256": "d1918a6c759680ba7e5dcaeabe27aa2fe384a66cfcbba3f3ede5043ea8ddacee",
+  "suitesSha256": "70e265abcf422869d99de051d8b4867e0540aa1dd260b9908ded0d760af1f51b"
+}

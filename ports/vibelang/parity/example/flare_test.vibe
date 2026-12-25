@@ -1,0 +1,42 @@
+// The baseline's own test of src/chains/flare/fees.zig, plus the error paths, for the example port.
+import { InvalidPrice, InvalidUsage, Overflow, PREFIX_START, SUBMISSION_START, prioritised, settle } from "./flare_fees.vibe"
+
+const TO_SUBMISSION = "2ca6571daa15ce734bbd0bf27d5c9d16787fc33f"
+const TO_SUBMITTER = "1000000000000000000000000000000000000003"
+const MAX = (1n << 256n) - 1n
+
+effect function outcome(limit: bigint, used: bigint, base: bigint, price: bigint, priority: boolean): string {
+  const text = split(limit, used, base, price, priority) catch (e) => match (e) {
+    when InvalidUsage: "usage";
+    when InvalidPrice: "price";
+    when Overflow: "overflow";
+  }
+  return text
+}
+effect function split(limit: bigint, used: bigint, base: bigint, price: bigint, priority: boolean): string!InvalidUsage | InvalidPrice | Overflow {
+  const s = try settle(limit, used, base, price, priority)
+  return `${s.base} ${s.tip} ${s.refund}`
+}
+
+effect function main(): void {
+  const lines: string[] = []
+  const check = (name: string, pass: boolean): void => { lines.push(`${pass ? "ok" : "not ok"} ${name}`) }
+  const time = PREFIX_START + 1n
+  const data = "6c532fae" + "00".repeat(4497)
+  check("a submission with a known selector and output is eligible", prioritised(time, TO_SUBMISSION, 3000000n, data.slice(0, 9000), "01"))
+  check("the gas limit bounds eligibility", !prioritised(time, TO_SUBMISSION, 3000001n, data.slice(0, 8), "01"))
+  check("long input is not eligible", !prioritised(time, TO_SUBMISSION, 1n, data, "01"))
+  check("a zero output is not eligible", !prioritised(time, TO_SUBMISSION, 1n, data.slice(0, 8), "00"))
+  check("nothing is eligible at the submission start", !prioritised(SUBMISSION_START, TO_SUBMISSION, 1n, "", "78"))
+  check("the price submitter needs no selector before the prefix rule", prioritised(PREFIX_START, TO_SUBMITTER, 1n, "", ""))
+  check("the price submitter needs a selector after it", !prioritised(time, TO_SUBMITTER, 1n, "", ""))
+  check("a contract creation is never eligible", !prioritised(time, null, 1n, "", ""))
+  check("wei is split without loss", (try outcome(5n, 3n, 10n, 11n, false)) === "30 3 22")
+  check("the nominal fee caps a priority payment", (try outcome(30000n, 30000n, 1n, 25000000000n, true)) === "30000 524999999970000 225000000000000")
+  check("rejects more gas used than bought", (try outcome(5n, 6n, 1n, 1n, false)) === "usage")
+  check("rejects a price below the base fee", (try outcome(5n, 5n, 2n, 1n, false)) === "price")
+  check("reports overflow of the purchase", (try outcome(2n, 1n, 0n, MAX, true)) === "overflow")
+  lines.push(`end ${lines.length}`)
+  console.log(lines.join("\n"))
+}
+runSync(main())

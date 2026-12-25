@@ -1,0 +1,15 @@
+{
+  "1 -> 2 in let found = -1": "The sentinel is only tested for negativity and must be overwritten with a valid offset before use.",
+  "100000000n -> 100000001n in return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar": "The division floors both minimum estimates to 100 before applying the scalar.",
+  "13 -> 14 in if (b.length < 13) return literals(b.length, 0)": "For exactly 13 bytes end is zero and the loop is skipped. Both paths return literals(13, 0).",
+  "42585600n -> 42585601n in const estimate = BigInt(flzCompressLen(tx)) * 836500n - 42585600n": "The estimate is always 400 modulo 500, so subtracting one cannot cross a multiple of one million. The minimum still applies to small values.",
+  "8192 -> 8193 in const seen = new Uint32Array(8192)": "The unsigned 19-bit shift restricts hash indices to 0 through 8191.",
+  "< -> <= in if (b.length < 13) return literals(b.length, 0)": "For exactly 13 bytes end is zero and the loop is skipped. Both paths return literals(13, 0).",
+  "< -> <= in while (at < end && found < 0) {": "An extra iteration at end always hits the at >= end break before emitting a match. The local table is never consulted again.",
+  "< -> <= in while (at < end) {": "An extra iteration at end always hits the at >= end break before emitting a match. The local table is never consulted again.",
+  "> -> >= in export function gasMetered(used: bigint, blob: bigint): bigint { return used > blob ? used : blob }": "At equality both arms return the same bigint.",
+  "> -> >= in if (at > anchor) size = literals(at - anchor, size)": "literals(0, size) returns size for every reachable size.",
+  "> -> >= in if (tx.length > 0 && tx[0] === 0x7e) return 0n": "On an empty Uint8Array the first byte is undefined and cannot equal the deposit byte.",
+  "> -> >= in return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar": "At equality both arms return the same bigint.",
+  "> -> >= in return total > U64 ? U64 : total": "At equality both arms return the same bigint."
+}
