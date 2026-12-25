@@ -1,0 +1,248 @@
+// Metal bridge: buffers with GPU addresses, runtime libraries, pipelines and serial command buffers.
+//
+// Kernels reach their buffers through 64-bit addresses stored in a table, so Metal cannot track
+// hazards. All buffers belong to one residency set, a memory barrier follows every dispatch, and
+// one fence orders the encoders of consecutive command buffers.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "bridge.h"
+
+@interface GEDevice : NSObject {
+@public
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLResidencySet> residency;
+    id<MTLFence> fence;
+    NSData *error;
+}
+@end
+@implementation GEDevice
+@end
+
+@interface GECommands : NSObject {
+@public
+    GEDevice *owner;
+    id<MTLCommandBuffer> buffer;
+    id<MTLComputeCommandEncoder> encoder;
+}
+@end
+@implementation GECommands
+@end
+
+static void fail(GEDevice *d, NSString *text) {
+    NSMutableData *data = [[text dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    [data appendBytes:"" length:1];
+    d->error = data;
+}
+
+static void fail_with(GEDevice *d, NSString *what, NSError *error) {
+    fail(d, [NSString stringWithFormat:@"%@: %@", what, error != nil ? error.localizedDescription : @"unknown error"]);
+}
+
+void *ge_open(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil || ![device supportsFamily:MTLGPUFamilyMetal3]) return NULL;
+        if (device.argumentBuffersSupport != MTLArgumentBuffersTier2) return NULL;
+        GEDevice *d = [GEDevice new];
+        d->device = device;
+        d->queue = [device newCommandQueue];
+        d->fence = [device newFence];
+        MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+        descriptor.label = @"gpu-evm";
+        d->residency = [device newResidencySetWithDescriptor:descriptor error:nil];
+        if (d->queue == nil || d->fence == nil || d->residency == nil) return NULL;
+        [d->queue addResidencySet:d->residency];
+        return (__bridge_retained void *)d;
+    }
+}
+
+void ge_close(void *device) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge_transfer GEDevice *)device;
+        [d->queue removeResidencySet:d->residency];
+        [d->residency endResidency];
+    }
+}
+
+void ge_describe(void *device, ge_info *out) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        memset(out, 0, sizeof(*out));
+        strlcpy(out->name, d->device.name.UTF8String, sizeof(out->name));
+        out->working_set = d->device.recommendedMaxWorkingSetSize;
+        out->max_buffer = d->device.maxBufferLength;
+        for (uint32_t n = 1; n <= 9; ++n) {
+            if ([d->device supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) out->apple_family = n;
+        }
+    }
+}
+
+const char *ge_error(void *device) {
+    GEDevice *d = (__bridge GEDevice *)device;
+    return d->error != nil ? (const char *)d->error.bytes : "";
+}
+
+void ge_release(void *handle) {
+    @autoreleasepool {
+        id object = (__bridge_transfer id)handle;
+        (void)object;
+    }
+}
+
+int ge_buffer_create(void *device, void *memory, uint64_t bytes, ge_buffer *out) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        MTLResourceOptions options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+        id<MTLBuffer> buffer = memory == NULL
+            ? [d->device newBufferWithLength:bytes options:options]
+            : [d->device newBufferWithBytesNoCopy:memory length:bytes options:options deallocator:nil];
+        if (buffer == nil) {
+            fail(d, [NSString stringWithFormat:@"cannot create a buffer of %llu bytes", bytes]);
+            return 1;
+        }
+        [d->residency addAllocation:buffer];
+        [d->residency commit];
+        [d->residency requestResidency];
+        out->ptr = buffer.contents;
+        out->len = bytes;
+        out->address = buffer.gpuAddress;
+        out->handle = (__bridge_retained void *)buffer;
+        return 0;
+    }
+}
+
+void ge_buffer_destroy(void *device, ge_buffer *buffer) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        id<MTLBuffer> object = (__bridge_transfer id<MTLBuffer>)buffer->handle;
+        [d->residency removeAllocation:object];
+        [d->residency commit];
+        memset(buffer, 0, sizeof(*buffer));
+    }
+}
+
+void *ge_library_from_data(void *device, const void *bytes, size_t len) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        dispatch_data_t data = dispatch_data_create(bytes, len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError *error = nil;
+        id<MTLLibrary> library = [d->device newLibraryWithData:data error:&error];
+        if (library == nil) {
+            fail_with(d, @"cannot load the kernel library", error);
+            return NULL;
+        }
+        return (__bridge_retained void *)library;
+    }
+}
+
+void *ge_library_from_source(void *device, const char *source, size_t len) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        NSString *text = [[NSString alloc] initWithBytes:source length:len encoding:NSUTF8StringEncoding];
+        if (text == nil) {
+            fail(d, @"kernel source is not valid UTF-8");
+            return NULL;
+        }
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_2;
+        NSError *error = nil;
+        id<MTLLibrary> library = [d->device newLibraryWithSource:text options:options error:&error];
+        if (library == nil) {
+            fail_with(d, @"cannot compile kernel source", error);
+            return NULL;
+        }
+        return (__bridge_retained void *)library;
+    }
+}
+
+void *ge_pipeline_create(void *device, void *library, const char *name, const uint32_t *constants,
+                         uint32_t constant_count, uint32_t *simd_width, uint32_t *max_threads) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        id<MTLLibrary> source = (__bridge id<MTLLibrary>)library;
+        MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+        for (uint32_t i = 0; i < constant_count; ++i) {
+            [values setConstantValue:&constants[i] type:MTLDataTypeUInt atIndex:i];
+        }
+        NSError *error = nil;
+        id<MTLFunction> function = [source newFunctionWithName:@(name) constantValues:values error:&error];
+        if (function == nil) {
+            fail_with(d, [NSString stringWithFormat:@"cannot find kernel %s", name], error);
+            return NULL;
+        }
+        id<MTLComputePipelineState> pipeline = [d->device newComputePipelineStateWithFunction:function error:&error];
+        if (pipeline == nil) {
+            fail_with(d, [NSString stringWithFormat:@"cannot build kernel %s", name], error);
+            return NULL;
+        }
+        *simd_width = (uint32_t)pipeline.threadExecutionWidth;
+        *max_threads = (uint32_t)pipeline.maxTotalThreadsPerThreadgroup;
+        return (__bridge_retained void *)pipeline;
+    }
+}
+
+void *ge_commands_begin(void *device) {
+    @autoreleasepool {
+        GEDevice *d = (__bridge GEDevice *)device;
+        GECommands *c = [GECommands new];
+        c->owner = d;
+        c->buffer = [d->queue commandBuffer];
+        c->encoder = [c->buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+        if (c->encoder == nil) {
+            fail(d, @"cannot create a command encoder");
+            return NULL;
+        }
+        [c->encoder waitForFence:d->fence];
+        return (__bridge_retained void *)c;
+    }
+}
+
+static void bind(GECommands *c, void *pipeline, void *table, const void *params, size_t params_len) {
+    [c->encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)pipeline];
+    [c->encoder setBuffer:(__bridge id<MTLBuffer>)table offset:0 atIndex:0];
+    if (params_len > 0) [c->encoder setBytes:params length:params_len atIndex:1];
+}
+
+void ge_commands_dispatch(void *commands, void *pipeline, void *table, const void *params, size_t params_len,
+                          uint32_t threads, uint32_t group) {
+    @autoreleasepool {
+        GECommands *c = (__bridge GECommands *)commands;
+        bind(c, pipeline, table, params, params_len);
+        [c->encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+        [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void ge_commands_dispatch_indirect(void *commands, void *pipeline, void *table, const void *params,
+                                   size_t params_len, void *args, uint64_t args_offset, uint32_t group) {
+    @autoreleasepool {
+        GECommands *c = (__bridge GECommands *)commands;
+        bind(c, pipeline, table, params, params_len);
+        [c->encoder dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)args
+                                      indirectBufferOffset:args_offset
+                                     threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+        [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void ge_commands_commit(void *commands) {
+    @autoreleasepool {
+        GECommands *c = (__bridge GECommands *)commands;
+        [c->encoder updateFence:c->owner->fence];
+        [c->encoder endEncoding];
+        [c->buffer commit];
+    }
+}
+
+int ge_commands_wait(void *commands, uint64_t *gpu_start, uint64_t *gpu_end) {
+    @autoreleasepool {
+        GECommands *c = (__bridge_transfer GECommands *)commands;
+        [c->buffer waitUntilCompleted];
+        *gpu_start = (uint64_t)(c->buffer.GPUStartTime * 1e9);
+        *gpu_end = (uint64_t)(c->buffer.GPUEndTime * 1e9);
+        if (c->buffer.status == MTLCommandBufferStatusCompleted) return 0;
+        fail_with(c->owner, @"command buffer failed", c->buffer.error);
+        return 1;
+    }
+}
