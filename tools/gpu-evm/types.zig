@@ -21,6 +21,20 @@ pub const Access = struct { address: Address, keys: []const u256 = &.{} };
 /// EIP-2718 transaction type. The engine refuses the types it cannot run.
 pub const Kind = enum(u8) { legacy = 0, access_list = 1, dynamic_fee = 2, blob = 3, set_code = 4 };
 
+/// EIP-7702 authorization. The engine uses `authority`, which the caller recovers like the sender of a
+/// transaction. The CPU references read the signature and recover the signer themselves.
+pub const Authorization = struct {
+    chain_id: u256 = 0,
+    /// Zero removes a delegation.
+    address: Address,
+    nonce: u64,
+    /// Null when the signature is not valid: the entry is skipped, its gas is still paid.
+    authority: ?Address,
+    y_parity: u8 = 0,
+    r: u256 = 0,
+    s: u256 = 0,
+};
+
 /// A decoded transaction whose sender has already been recovered.
 pub const Transaction = struct {
     kind: Kind = .legacy,
@@ -36,6 +50,11 @@ pub const Transaction = struct {
     value: u256 = 0,
     data: []const u8 = &.{},
     access_list: []const Access = &.{},
+    /// Blob transactions: fee cap per unit of blob gas and versioned hashes.
+    max_blob_fee: u256 = 0,
+    blob_hashes: []const Hash = &.{},
+    /// Set-code transactions.
+    authorizations: []const Authorization = &.{},
 };
 
 pub const Fork = enum(u32) { cancun = 0, prague = 1, osaka = 2 };
@@ -105,6 +124,8 @@ pub const Status = enum(u32) {
     bad_initcode = 40,
     bad_nonce_max = 41,
     bad_type = 42,
+    bad_blob = 43,
+    bad_auth = 44,
     /// A rejection whose reason the engine does not expose.
     invalid = 63,
     unsupported_precompile = 64,

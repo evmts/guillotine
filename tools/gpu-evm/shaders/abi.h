@@ -51,8 +51,18 @@ struct Tx {               // 36 words, 144 bytes
     uint data_len;        // 31  bytes; the payload is followed by >= 36 zero bytes
     uint acl_off;         // 32  word offset in the aux arena
     uint acl_words;       // 33  words: repeated Addr, key count, U256 keys[]
-    uint reserved[2];     // 34
+    uint reserved[2];     // 34  first calldata word (scheduler), number of blob hashes or authorizations
 };
+// Behind the access list in the aux arena, at acl_off + acl_words. acl_off is valid without a list too.
+// - Type 3: fee cap per blob gas as U256, then every versioned hash as U256 number.
+// - Type 4: GE_AUTH_WORDS words per authorization, see GE_AUTH_*.
+#define GE_AUTH_WORDS 24u
+#define GE_AUTH_VALID 0u    // 1 when the signature gave a signer, else 0
+#define GE_AUTH_NONCE 1u    // 2 words
+#define GE_AUTH_SIGNER 3u   // Addr
+#define GE_AUTH_ADDRESS 8u  // Addr, zero removes the delegation
+#define GE_AUTH_CHAIN 16u   // U256
+#define GE_BLOB_GAS 131072u
 
 // A group is an ordered list of transactions that one GPU thread executes
 // sequentially. order[first .. first+count] lists transaction indices, ascending.
@@ -109,8 +119,9 @@ struct Receipt {          // 16 words, 64 bytes
     Addr created;         // 8   address created by a creation transaction
     uint steps;           // 13  opcodes executed (statistics)
     uint detail;          // 14  opcode, precompile or limit behind the status
-    uint group;           // 15
+    uint group;           // 15  group id, plus GE_RC_COINBASE
 };
+#define GE_RC_COINBASE 0x80000000u  // the transaction observed the coinbase account
 // One log in the arena: Addr (5 words), topic count, data bytes, topics as U256
 // numbers, then the data bytes padded to a word.
 #define GE_LOG_HEADER 7u
@@ -134,6 +145,9 @@ struct Access {           // 24 words, 96 bytes
 #define GE_ACC_CODE 8u        // account code observed
 #define GE_ACC_CODE_WRITE 16u // account code written
 #define GE_ACC_NEW 32u        // the key was absent from the table during execution
+#define GE_ACC_ADD 64u        // blind credit: `value` is added to a balance nobody in the group observed
+#define GE_ACC_SPEND 128u     // nonce owned, balance only known to suffice: `value` is the change (rule 11)
+#define GE_ACC_PAY 256u       // like SPEND without the nonce: key.l[3] share, key.l[4] budget (rule 13)
 
 // Counters: atomic words on the device, plain words on the host.
 #define GE_CT_ACCESS 0u       // Access records reserved
@@ -187,6 +201,8 @@ struct Access {           // 24 words, 96 bytes
 #define GE_ST_BAD_INITCODE 40u
 #define GE_ST_BAD_NONCE_MAX 41u
 #define GE_ST_BAD_TYPE 42u
+#define GE_ST_BAD_BLOB 43u       // blob list, blob fee cap, or a creation with blobs
+#define GE_ST_BAD_AUTH 44u       // empty authorization list, or a creation with one
 // Refused by the engine: the batch is not applied.
 #define GE_ST_UNSUPPORTED_FIRST 64u
 #define GE_ST_UNSUPPORTED_PRECOMPILE 64u
@@ -263,7 +279,14 @@ struct Params {           // 64 words, 256 bytes
 // writers finished, every observer loads the cell; a writer other than itself is a conflict.
 // All writers of a location are chained and every observer is linked to the last one, so the
 // reported pairs connect every group that must be merged.
-// Account records own two locations: balance/nonce (2*id) and code (2*id + 1).
+// A slot has one cell. An account has GE_CELL_ACCT cells: last writer of balance/nonce, last
+// writer of the code, last blind creditor of the balance, last observer of balance/nonce
+// (writers included). See DESIGN.md, correctness rule 10.
+#define GE_CELL_ACCT 4u
+#define GE_CELL_BAL 0u
+#define GE_CELL_CODE 1u
+#define GE_CELL_ADD 2u
+#define GE_CELL_SEEN 3u
 #define GE_CELL_WORDS 1u
 #define GE_CELL_SHIFT 20u
 #define GE_CELL_MASK 0xfffffu

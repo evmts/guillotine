@@ -1,0 +1,167 @@
+//! Groups of the first round against a slow model.
+const std = @import("std");
+const gpu = @import("gpu");
+const abi = gpu.abi;
+const schedule = gpu.schedule;
+
+/// The smallest transaction with the same sender, by quadratic search.
+fn model(arena: std.mem.Allocator, txs: []const abi.Tx) ![]u32 {
+    const root = try arena.alloc(u32, txs.len);
+    for (root, txs, 0..) |*r, tx, i| {
+        r.* = for (txs[0..i], 0..) |other, k| {
+            if (std.meta.eql(other.from, tx.from)) break @intCast(k);
+        } else @intCast(i);
+    }
+    return root;
+}
+
+fn addressOf(n: u32) abi.Addr {
+    return .{ .w = .{ n, n *% 77, 0, 5, n << 20 } };
+}
+
+fn random(txs: []abi.Tx, prng: std.Random, accounts: u32) void {
+    for (txs) |*tx| {
+        tx.* = .{ .from = addressOf(prng.uintLessThan(u32, accounts)), .gas_limit = 21000 };
+        if (prng.uintLessThan(u32, 16) == 0) tx.flags = abi.tx_create else {
+            tx.to = addressOf(prng.uintLessThan(u32, accounts));
+        }
+        if (prng.boolean()) tx.value = .from(prng.uintAtMost(u256, 3));
+        if (prng.uintLessThan(u32, 3) == 0) {
+            tx.to = addressOf(1_000_000 + prng.uintLessThan(u32, 4));
+            tx.data_len = 68;
+            tx.reserved[0] = prng.uintLessThan(u32, 3);
+        }
+    }
+}
+
+fn expectPlan(plan: schedule.Plan, to: schedule.Target, range: schedule.Range, root: []const u32) !void {
+    var seen: u32 = 0;
+    var next = to.group_base;
+    var class: u8 = 0;
+    for (plan.list()) |run| {
+        try std.testing.expectEqual(next, run.first);
+        try std.testing.expect(run.count > 0 and run.how.class >= class);
+        class = run.how.class;
+        next += run.count;
+    }
+    try std.testing.expectEqual(to.group_base + plan.groups, next);
+    for (to.groups[to.group_base..][0..plan.groups]) |group| {
+        const members = to.order[group.first..][0..group.count];
+        try std.testing.expect(group.count > 0);
+        const name = root[members[0] - range.first];
+        for (members, 0..) |tx, i| {
+            if (i > 0) try std.testing.expect(members[i - 1] < tx);
+            try std.testing.expectEqual(name, root[tx - range.first]);
+        }
+        // The group holds every transaction of its set.
+        var size: usize = 0;
+        for (root) |r| size += @intFromBool(r == name);
+        try std.testing.expectEqual(size, members.len);
+        seen += group.count;
+    }
+    try std.testing.expectEqual(range.count, seen);
+}
+
+test "a group holds all transactions of one sender" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    try world.load(&.{.{ .address = addressOf(1_000_000).wire(), .code = "\x60\x01" }});
+    const groups = try allocator.alloc(abi.Group, 5000);
+    const order = try allocator.alloc(u32, 5000);
+    var prng = std.Random.DefaultPrng.init(0x5c4ed);
+    for ([_]u32{ 1, 5 }) |width| {
+        var pool = try schedule.threads.Pool.init(std.testing.allocator, width);
+        defer pool.deinit();
+        var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 4500 });
+        defer scheduler.deinit();
+        for ([_]u32{ 1, 2, 30, 300, 1000 }) |count| for ([_]u32{ 3, 50, 3000 }) |accounts| {
+            const first = prng.random().uintLessThan(u32, 7);
+            const txs = try allocator.alloc(abi.Tx, first + count);
+            random(txs, prng.random(), accounts);
+            const range: schedule.Range = .{ .first = first, .count = count };
+            const to: schedule.Target = .{ .groups = groups, .order = order, .group_base = 11, .order_base = 23 };
+            const plan = try scheduler.plan(&world, txs, range, to);
+            try expectPlan(plan, to, range, try model(allocator, txs[first..]));
+        };
+    }
+}
+
+test "independent transactions of one program are neighbours" {
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    try world.load(&.{
+        .{ .address = addressOf(1_000_000).wire(), .code = "\x60\x01" },
+        .{ .address = addressOf(1_000_001).wire(), .code = "\x60\x02" },
+        .{ .address = addressOf(1_000_002).wire(), .code = "\x60\x01" },
+    });
+    var pool = try schedule.threads.Pool.init(std.testing.allocator, 4);
+    defer pool.deinit();
+    var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 1 << 16 });
+    defer scheduler.deinit();
+    const n = 50_000;
+    const txs = try std.testing.allocator.alloc(abi.Tx, n);
+    defer std.testing.allocator.free(txs);
+    const groups = try std.testing.allocator.alloc(abi.Group, n);
+    defer std.testing.allocator.free(groups);
+    const order = try std.testing.allocator.alloc(u32, n);
+    defer std.testing.allocator.free(order);
+    for (txs, 0..) |*tx, i| {
+        const id: u32 = @intCast(i);
+        tx.* = .{ .from = addressOf(id + 1), .to = addressOf(2_000_000 + id), .gas_limit = 21000 };
+        if (i % 4 == 3) continue;
+        tx.to = addressOf(@intCast(1_000_000 + i % 4));
+        tx.data_len = 4;
+        tx.reserved[0] = 0xabcd;
+    }
+    for (0..3) |_| {
+        const to: schedule.Target = .{ .groups = groups, .order = order };
+        const plan = try scheduler.plan(&world, txs, .{ .first = 0, .count = n }, to);
+        try std.testing.expectEqual(@as(u32, n), plan.groups);
+        try std.testing.expectEqual(@as(u32, 1), plan.run_count);
+        var changes: u32 = 0;
+        var last: u32 = 99;
+        for (groups) |group| {
+            const i = order[group.first] % 4;
+            const kind: u32 = if (i == 2) 0 else i; // the first and the third contract share their code
+            changes += @intFromBool(kind != last);
+            last = kind;
+        }
+        try std.testing.expectEqual(@as(u32, 3), changes);
+    }
+}
+
+test "a raised program starts in its class and returns after a while" {
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    try world.load(&.{});
+    var pool = try schedule.threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 16 });
+    defer scheduler.deinit();
+    var groups: [2]abi.Group = undefined;
+    var order: [2]u32 = undefined;
+    const to: schedule.Target = .{ .groups = &groups, .order = &order };
+    const txs = [_]abi.Tx{
+        .{ .from = addressOf(1), .to = addressOf(7), .gas_limit = 1, .data_len = 4 },
+        .{ .from = addressOf(2), .to = addressOf(8), .gas_limit = 1 },
+    };
+    _ = try scheduler.plan(&world, &txs, .{ .first = 0, .count = 2 }, to);
+    scheduler.known.raise(scheduler.kindOf(&txs[0]), .{ .class = 2, .heavy = true });
+    const plan = try scheduler.plan(&world, &txs, .{ .first = 0, .count = 2 }, to);
+    try std.testing.expectEqual(@as(u32, 2), plan.run_count);
+    try std.testing.expectEqual(schedule.How{}, plan.runs[0].how);
+    try std.testing.expectEqual(schedule.How{ .class = 2, .heavy = true }, plan.runs[1].how);
+    try std.testing.expectEqual(@as(u32, 0), order[groups[1].first]);
+    for (0..1000) |_| _ = try scheduler.plan(&world, &txs, .{ .first = 0, .count = 2 }, to);
+    const later = try scheduler.plan(&world, &txs, .{ .first = 0, .count = 2 }, to);
+    try std.testing.expectEqual(@as(u32, 1), later.run_count);
+}

@@ -173,7 +173,13 @@ void *ge_pipeline_create(void *device, void *library, const char *name, const ui
         }
         id<MTLComputePipelineState> pipeline = [d->device newComputePipelineStateWithFunction:function error:&error];
         if (pipeline == nil) {
-            fail_with(d, [NSString stringWithFormat:@"cannot build kernel %s", name], error);
+            NSString *what = [NSString stringWithFormat:@"cannot build kernel %s", name];
+            if ([error.localizedDescription containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"]) {
+                // The usual cause: a function that is not inlined and returns a large struct by value.
+                what = [what stringByAppendingString:@" (the Metal compiler crashed, see MTLCompilerService in "
+                                                     @"~/Library/Logs/DiagnosticReports)"];
+            }
+            fail_with(d, what, error);
             return NULL;
         }
         *simd_width = (uint32_t)pipeline.threadExecutionWidth;

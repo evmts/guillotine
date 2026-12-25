@@ -1,0 +1,294 @@
+//! Acceptance tests of balances: credits and payments that commute, readers in between, the coinbase.
+const std = @import("std");
+const gpu = @import("gpu");
+const h = @import("acceptance_host.zig");
+const types = gpu.types;
+const testing = std.testing;
+
+const alice = h.alice;
+const bob = h.bob;
+const carol = h.carol;
+const vault = h.vault;
+const reader = h.reader;
+const factory = h.factory;
+const miner = h.miner;
+const rich = h.rich;
+const address = h.address;
+const number = h.number;
+const reader_code = h.reader_code;
+const vault_code = h.vault_code;
+const factory_code = h.factory_code;
+const word = h.word;
+const run = h.run;
+const refused = h.refused;
+const person = h.person;
+const contract = h.contract;
+const call = h.call;
+const hasher_code = h.hasher_code;
+const payer = h.payer;
+const purse_code = h.purse_code;
+const madeAddress = h.madeAddress;
+
+test "blind credits do not conflict, and a reader sees the credits before it" {
+    var pre: [66]types.Account = undefined;
+    var txs: [65]types.Transaction = undefined;
+    for (0..64) |i| {
+        pre[i] = person(address(@intCast(0x20 + i)));
+        txs[i] = call(pre[i].address, 0, vault, i + 1, &.{});
+    }
+    pre[64] = contract(vault, vault_code);
+    // Every addition of 1 to this balance carries through seven limbs.
+    pre[64].balance = (1 << 224) - 1;
+    pre[65] = contract(reader, reader_code);
+    var credits = try run(&pre, txs[0..64]);
+    defer credits.deinit();
+    try testing.expectEqual((1 << 224) - 1 + 64 * 65 / 2, credits.account(vault).?.balance);
+    try credits.parallel();
+    try testing.expect(credits.stats.groups > 1);
+
+    // The reader comes after 32 credits.
+    std.mem.copyBackwards(types.Transaction, txs[33..65], txs[32..64]);
+    txs[32] = call(pre[0].address, 1, reader, 0, &word(number(vault)));
+    var mixed = try run(&pre, &txs);
+    defer mixed.deinit();
+    try testing.expectEqual((1 << 224) - 1 + 32 * 33 / 2, try mixed.output(32));
+    try testing.expectEqual((1 << 224) - 1 + 64 * 65 / 2, mixed.account(vault).?.balance);
+    try mixed.speculated();
+}
+
+test "a blind credit creates an account" {
+    const pre = [_]types.Account{ person(alice), person(bob) };
+    var r = try run(&pre, &.{ call(alice, 0, carol, 3, &.{}), call(bob, 0, carol, 4, &.{}) });
+    defer r.deinit();
+    try testing.expectEqual(@as(u256, 7), r.account(carol).?.balance);
+    try r.parallel();
+}
+
+test "a ring of transfers in which everybody sends and receives has no conflict" {
+    var pre: [64]types.Account = undefined;
+    var txs: [64]types.Transaction = undefined;
+    for (0..64) |i| pre[i] = person(address(@intCast(0x20 + i)));
+    for (&txs, 0..) |*tx, i| {
+        tx.* = call(pre[i].address, 0, pre[(i + 1) % 64].address, 5 + i, &.{});
+        tx.max_fee = 1;
+    }
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    for (pre, 0..) |one, i| {
+        const got = r.account(one.address).?;
+        try testing.expectEqual(rich - 21_000 - (5 + i) + (5 + (i + 63) % 64), got.balance);
+        try testing.expectEqual(@as(u64, 1), got.nonce);
+    }
+    try testing.expectEqual(@as(u256, 64 * 21_000), r.account(miner).?.balance);
+    try testing.expectEqual(@as(u32, 64), r.stats.groups);
+    try r.parallel();
+}
+
+test "a sender may spend what it received earlier in the batch, not what it receives later" {
+    const pre = [_]types.Account{ person(alice), person(bob) };
+    const fund = call(alice, 0, carol, 100, &.{});
+    const spend = call(carol, 0, bob, 60, &.{});
+    var after = try run(&pre, &.{ fund, spend });
+    defer after.deinit();
+    try testing.expectEqual(types.Status.success, after.receipts[1].status);
+    try testing.expectEqual(@as(u256, 40), after.account(carol).?.balance);
+    try testing.expectEqual(rich + 60, after.account(bob).?.balance);
+    try after.speculated();
+    var before = try run(&pre, &.{ spend, fund });
+    defer before.deinit();
+    try testing.expectEqual(types.Status.bad_balance, before.receipts[0].status);
+    try testing.expectEqual(@as(u256, 100), before.account(carol).?.balance);
+    try testing.expectEqual(rich, before.account(bob).?.balance);
+}
+
+test "a balance that one group spends from and another one reads" {
+    const pre = [_]types.Account{ person(alice), person(bob), person(carol), contract(reader, reader_code) };
+    var r = try run(&pre, &.{
+        call(alice, 0, carol, 5, &.{}),
+        call(bob, 0, reader, 0, &word(number(alice))),
+        call(alice, 1, carol, 6, &.{}),
+    });
+    defer r.deinit();
+    try testing.expectEqual(rich - 5, try r.output(1));
+    try testing.expectEqual(rich - 11, r.account(alice).?.balance);
+    try r.speculated();
+}
+
+test "a coinbase that sends commutes with the fees" {
+    const pre = [_]types.Account{ person(alice), person(bob), person(miner) };
+    var txs = [_]types.Transaction{
+        call(alice, 0, carol, 1, &.{}), call(miner, 0, carol, 3, &.{}), call(bob, 0, carol, 1, &.{}),
+    };
+    for (&txs) |*tx| tx.max_fee = 10;
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    // The coinbase pays its own fee to itself.
+    try testing.expectEqual(rich - 3 + 2 * 210_000, r.account(miner).?.balance);
+    try testing.expectEqual(@as(u256, 5), r.account(carol).?.balance);
+    try r.parallel();
+}
+
+test "a transaction that reads the coinbase sees the fees before it" {
+    const pre = [_]types.Account{ person(alice), person(bob), person(carol), contract(reader, reader_code) };
+    var txs = [_]types.Transaction{
+        call(alice, 0, bob, 1, &.{}),
+        call(bob, 0, reader, 0, &word(number(miner))),
+        call(carol, 0, bob, 1, &.{}),
+    };
+    for (&txs) |*tx| tx.max_fee = 10;
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    try testing.expectEqual(@as(u256, 210_000), try r.output(1));
+    const gas = r.receipts[0].gas_used + r.receipts[1].gas_used + r.receipts[2].gas_used;
+    try testing.expectEqual(@as(u256, gas) * 10, r.account(miner).?.balance);
+
+    // A refusal after the split takes back what was already committed.
+    txs[2].kind = .blob;
+    try refused(&pre, &txs, 2, .unsupported_tx);
+}
+
+/// `count` senders, each with a contract of its own that passes the value on to `target`.
+fn payers(
+    comptime target: types.Address,
+    comptime count: usize,
+) struct { [2 * count]types.Account, [count]types.Transaction } {
+    var pre: [2 * count]types.Account = undefined;
+    var txs: [count]types.Transaction = undefined;
+    for (&txs, 0..) |*tx, i| {
+        pre[2 * i] = person(address(@intCast(0x20 + i)));
+        pre[2 * i + 1] = contract(address(@intCast(0xa0 + i)), payer(target));
+        tx.* = call(pre[2 * i].address, 0, pre[2 * i + 1].address, i + 1, &.{});
+        tx.max_fee = 10;
+    }
+    return .{ pre, txs };
+}
+
+test "contracts that pay one existing account do not conflict" {
+    const accounts, const txs = payers(bob, 32);
+    const pre = accounts ++ [_]types.Account{person(bob)};
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    for (r.receipts) |receipt| {
+        try testing.expectEqual(types.Status.success, receipt.status);
+        try testing.expectEqual(r.receipts[0].gas_used, receipt.gas_used);
+    }
+    try testing.expectEqual(rich + 32 * 33 / 2, r.account(bob).?.balance);
+    try r.parallel();
+}
+
+test "payments of contracts to the coinbase do not split the batch" {
+    const accounts, const txs = payers(miner, 32);
+    const pre = accounts ++ [_]types.Account{person(miner)};
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    var gas: u64 = 0;
+    for (r.receipts) |receipt| {
+        try testing.expectEqual(types.Status.success, receipt.status);
+        gas += receipt.gas_used;
+    }
+    try testing.expectEqual(rich + 32 * 33 / 2 + 10 * @as(u256, gas), r.account(miner).?.balance);
+    try r.parallel();
+}
+
+test "only the first payment to an absent account pays for its creation" {
+    const pre, const txs = payers(carol, 4);
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    for (r.receipts) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    try testing.expectEqual(r.receipts[1].gas_used + 25_000, r.receipts[0].gas_used);
+    try testing.expectEqual(r.receipts[1].gas_used, r.receipts[2].gas_used);
+    try testing.expectEqual(r.receipts[1].gas_used, r.receipts[3].gas_used);
+    try testing.expectEqual(@as(u256, 10), r.account(carol).?.balance);
+    try r.speculated();
+}
+
+test "an address with a balance that is created and destroyed becomes empty for later transactions" {
+    const made = madeAddress();
+    const pre = [_]types.Account{
+        person(alice),                 person(bob),                          contract(factory, factory_code),
+        contract(reader, hasher_code), .{ .address = made, .balance = 100 },
+    };
+    var r = try run(&pre, &.{
+        call(bob, 0, reader, 0, &word(number(made))),
+        call(alice, 0, factory, 0, &.{}),
+        call(bob, 1, reader, 0, &word(number(made))),
+    });
+    defer r.deinit();
+    const no_code: u256 = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+    try testing.expectEqual(no_code, try r.output(0));
+    try testing.expectEqual(number(made), try r.output(1));
+    try testing.expectEqual(@as(u256, 0), try r.output(2));
+    try testing.expect(r.account(made) == null);
+    try testing.expectEqual(rich + 100, r.account(alice).?.balance);
+    try r.speculated();
+}
+
+test "withdrawals from one contract that has enough do not conflict" {
+    var pre: [33]types.Account = undefined;
+    var txs: [32]types.Transaction = undefined;
+    var words: [32][32]u8 = undefined;
+    for (&txs, 0..) |*tx, i| {
+        pre[i] = person(address(@intCast(0x20 + i)));
+        words[i] = word(i + 1);
+        tx.* = call(pre[i].address, 0, vault, 0, &words[i]);
+    }
+    pre[32] = contract(vault, purse_code);
+    pre[32].balance = 1000;
+    var r = try run(&pre, &txs);
+    defer r.deinit();
+    for (r.receipts, pre[0..32], 1..) |receipt, one, amount| {
+        try testing.expectEqual(types.Status.success, receipt.status);
+        try testing.expectEqual(rich + amount, r.account(one.address).?.balance);
+    }
+    try testing.expectEqual(@as(u256, 1000 - 32 * 33 / 2), r.account(vault).?.balance);
+    try r.parallel();
+}
+
+test "block order decides which withdrawal fails when the contract does not have enough for all" {
+    var bank = contract(vault, purse_code);
+    bank.balance = 100;
+    const pre = [_]types.Account{ person(alice), person(bob), person(carol), bank };
+    var r = try run(&pre, &.{
+        call(alice, 0, vault, 0, &word(40)),
+        call(bob, 0, vault, 0, &word(40)),
+        call(carol, 0, vault, 0, &word(40)),
+    });
+    defer r.deinit();
+    try testing.expectEqual(types.Status.success, r.receipts[0].status);
+    try testing.expectEqual(types.Status.success, r.receipts[1].status);
+    try testing.expectEqual(types.Status.revert, r.receipts[2].status);
+    try testing.expectEqual(@as(u256, 20), r.account(vault).?.balance);
+    try testing.expectEqual(rich, r.account(carol).?.balance);
+    try r.speculated();
+}
+
+test "a group that takes out what it put in needs nothing from the contract" {
+    const pre = [_]types.Account{ person(alice), person(bob), contract(vault, purse_code) };
+    var r = try run(&pre, &.{
+        call(alice, 0, vault, 70, &.{}),
+        call(bob, 0, vault, 30, &.{}),
+        call(alice, 1, vault, 0, &word(70)),
+        call(bob, 1, vault, 0, &word(25)),
+    });
+    defer r.deinit();
+    for (r.receipts) |receipt| try testing.expectEqual(types.Status.success, receipt.status);
+    try testing.expectEqual(@as(u256, 5), r.account(vault).?.balance);
+    try testing.expectEqual(rich, r.account(alice).?.balance);
+    try testing.expectEqual(rich - 5, r.account(bob).?.balance);
+    try r.parallel();
+}
+
+test "a reader between two withdrawals sees the first one" {
+    var bank = contract(vault, purse_code);
+    bank.balance = 100;
+    const pre = [_]types.Account{ person(alice), person(bob), person(carol), bank, contract(reader, reader_code) };
+    var r = try run(&pre, &.{
+        call(alice, 0, vault, 0, &word(10)),
+        call(bob, 0, reader, 0, &word(number(vault))),
+        call(carol, 0, vault, 0, &word(20)),
+    });
+    defer r.deinit();
+    try testing.expectEqual(@as(u256, 90), try r.output(1));
+    try testing.expectEqual(@as(u256, 70), r.account(vault).?.balance);
+    try r.speculated();
+}

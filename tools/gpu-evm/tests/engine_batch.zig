@@ -1,0 +1,131 @@
+//! Encoding of transactions into ABI arrays.
+const std = @import("std");
+const gpu = @import("gpu");
+const abi = gpu.abi;
+const types = gpu.types;
+const batch = gpu.batch;
+
+const Buffers = struct {
+    txs: []abi.Tx,
+    data: []align(4) u8,
+    aux: []u32,
+
+    fn init(arena: std.mem.Allocator, count: usize, data: usize, aux: usize) !Buffers {
+        const self: Buffers = .{
+            .txs = try arena.alloc(abi.Tx, count),
+            .data = try arena.alignedAlloc(u8, .@"4", data),
+            .aux = try arena.alloc(u32, aux),
+        };
+        @memset(self.data, 0xaa);
+        return self;
+    }
+
+    fn arrays(self: Buffers) batch.Arrays {
+        return .{ .txs = self.txs, .data = self.data, .aux = self.aux };
+    }
+};
+
+fn transaction(arena: std.mem.Allocator, random: std.Random) !types.Transaction {
+    const data = try arena.alloc(u8, random.uintLessThan(usize, 200) * random.uintLessThan(usize, 2));
+    random.bytes(data);
+    const list = try arena.alloc(types.Access, random.uintLessThan(usize, 4) * random.uintLessThan(usize, 2));
+    for (list) |*entry| {
+        const keys = try arena.alloc(u256, random.uintLessThan(usize, 4));
+        for (keys) |*key| key.* = random.int(u256);
+        entry.* = .{ .address = undefined, .keys = keys };
+        random.bytes(&entry.address);
+    }
+    var tx: types.Transaction = .{
+        .kind = random.enumValue(types.Kind),
+        .from = undefined,
+        .to = null,
+        .nonce = random.int(u64),
+        .gas_limit = random.int(u32),
+        .max_fee = random.int(u128),
+        .priority_fee = random.int(u128),
+        .value = random.int(u256),
+        .data = data,
+        .access_list = list,
+    };
+    random.bytes(&tx.from);
+    var to: types.Address = undefined;
+    random.bytes(&to);
+    if (random.boolean()) tx.to = to;
+    return tx;
+}
+
+fn expectSame(tx: types.Transaction, got: abi.Tx, buffers: Buffers) !void {
+    try std.testing.expectEqualSlices(u8, &tx.from, &got.from.wire());
+    if (tx.to) |to| try std.testing.expectEqualSlices(u8, &to, &got.to.wire());
+    const create: u32 = if (tx.to == null) abi.tx_create else 0;
+    try std.testing.expectEqual(@as(u32, @backingInt(tx.kind)) | create, got.flags);
+    try std.testing.expectEqual(tx.gas_limit, got.gas_limit);
+    try std.testing.expectEqual(tx.nonce, @as(u64, @bitCast(got.nonce)));
+    try std.testing.expectEqual(tx.value, got.value.int());
+    try std.testing.expectEqual(tx.max_fee, @as(u128, @bitCast(got.max_fee)));
+    const plain = tx.kind == .legacy or tx.kind == .access_list;
+    try std.testing.expectEqual(if (plain) tx.max_fee else tx.priority_fee, @as(u128, @bitCast(got.tip)));
+    try std.testing.expectEqual(tx.data.len, got.data_len);
+    try std.testing.expectEqual(@as(u32, 0), got.data_off % 4);
+    try std.testing.expectEqualSlices(u8, tx.data, buffers.data[got.data_off..][0..got.data_len]);
+    for (buffers.data[got.data_off + got.data_len ..][0..batch.pad]) |byte| try std.testing.expectEqual(0, byte);
+    var words = buffers.aux[got.acl_off..][0..got.acl_words];
+    for (tx.access_list) |entry| {
+        try std.testing.expectEqual(abi.Addr.from(entry.address), abi.Addr{ .w = words[0..5].* });
+        try std.testing.expectEqual(entry.keys.len, words[5]);
+        for (entry.keys, 0..) |key, k| {
+            try std.testing.expectEqual(key, (abi.U256{ .l = words[6 + 8 * k ..][0..8].* }).int());
+        }
+        words = words[6 + 8 * entry.keys.len ..];
+    }
+    try std.testing.expectEqual(@as(usize, 0), words.len);
+}
+
+test "encoded transactions decode to the input, with one and with many threads" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0xba7c4);
+    for ([_]u32{ 1, 6 }) |width| {
+        var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, width);
+        defer pool.deinit();
+        for ([_]usize{ 0, 1, 1024, 5000 }) |count| {
+            const txs = try arena.allocator().alloc(types.Transaction, count);
+            for (txs) |*tx| tx.* = try transaction(arena.allocator(), prng.random());
+            const small = try Buffers.init(arena.allocator(), count, 80, 4);
+            const probe = batch.encode(&pool, txs, small.arrays());
+            const buffers = try Buffers.init(arena.allocator(), count, probe.data, probe.aux);
+            const done = batch.encode(&pool, txs, buffers.arrays());
+            try std.testing.expect(done.fits and done.reject == null and done.wide_gas == null);
+            try std.testing.expectEqual(count, done.count);
+            for (txs, buffers.txs) |tx, got| try expectSame(tx, got, buffers);
+            try std.testing.expect(batch.verify(&pool, buffers.arrays(), done.data, done.aux) == null);
+            if (count == 0) continue;
+            buffers.txs[count / 2].data_off += 2;
+            const bad = batch.verify(&pool, buffers.arrays(), done.data, done.aux).?;
+            try std.testing.expectEqual(batch.Reject{ .tx = @intCast(count / 2), .reason = .layout }, bad);
+        }
+    }
+}
+
+test "values that the ABI cannot hold name the first transaction and the reason" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, 4);
+    defer pool.deinit();
+    var prng = std.Random.DefaultPrng.init(3);
+    const txs = try arena.allocator().alloc(types.Transaction, 9000);
+    for (txs) |*tx| {
+        tx.* = try transaction(arena.allocator(), prng.random());
+        tx.kind = .dynamic_fee;
+    }
+    const probe = batch.encode(&pool, txs, (try Buffers.init(arena.allocator(), txs.len, 64, 0)).arrays());
+    const buffers = try Buffers.init(arena.allocator(), txs.len, probe.data, probe.aux);
+    txs[8000].max_fee = 1 << 128;
+    txs[4000].priority_fee = 1 << 200;
+    txs[7000].gas_limit = 1 << 32;
+    txs[6000].gas_limit = std.math.maxInt(u64);
+    const done = batch.encode(&pool, txs, buffers.arrays());
+    try std.testing.expectEqual(batch.Reject{ .tx = 4000, .reason = .priority_fee }, done.reject.?);
+    try std.testing.expectEqual(@as(?u32, 6000), done.wide_gas);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), buffers.txs[7000].gas_limit);
+}

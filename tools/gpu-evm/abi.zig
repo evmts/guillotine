@@ -96,6 +96,7 @@ pub const Receipt = extern struct {
     detail: u32 = 0,
     group: u32 = 0,
 };
+pub const rc_coinbase: u32 = 0x8000_0000;
 pub const log_header: u32 = 7;
 
 pub const Access = extern struct {
@@ -112,6 +113,9 @@ pub const acc_bal: u32 = 4;
 pub const acc_code: u32 = 8;
 pub const acc_code_write: u32 = 16;
 pub const acc_new: u32 = 32;
+pub const acc_add: u32 = 64;
+pub const acc_spend: u32 = 128;
+pub const acc_pay: u32 = 256;
 
 /// Word layout of the counter buffer (GE_CT_*).
 pub const Counters = extern struct {
@@ -137,6 +141,7 @@ pub const pf_serial: u32 = 1;
 pub const pf_resume: u32 = 2;
 pub const pf_suspend: u32 = 4;
 pub const cell_words: u32 = 1;
+pub const cell_acct: u32 = 4;
 pub const cell_shift: u5 = 20;
 pub const cell_mask: u32 = 0xf_ffff;
 
