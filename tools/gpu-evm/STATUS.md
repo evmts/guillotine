@@ -3,6 +3,41 @@
 This branch is a work in progress. The results below came from successive development builds on the same
 Apple M4 Pro Mac mini. They establish component behavior. No single revision has passed the full suite.
 
+## Combined review build
+
+The combined Metal changes at `bc99fdbf1` passed 34 acceptance tests on an M4 Pro Mac mini. In particular,
+32 withdrawals from a sufficiently funded contract completed in one round. At `7e9efae75` all 35 passed,
+including a new test for a failed fee credit and recovery by reloading a trusted snapshot.
+
+| Check | Result |
+| --- | --- |
+| CLI | 9 passed, including partial thread startup, empty fuzz runs and missing JIT coverage |
+| Device | 5 passed. The jump bitmap test compared 256 inputs of lengths 0–127 against the host scanner. The old shader overwrote the first canary at length 29. |
+| Host paths | Worker pool 2, receipt decoder 6, encoding 2 and scheduling 3 passed |
+| Execution | Transaction model 1, settlement 3, state 5 and regrouping 2 passed |
+| Differential | 5 engine tests and 5 end-to-end tests passed, including a deliberate mismatch |
+| [Paired measurements](RESULTS.md) | All 48 rows verified. The busy host limits performance conclusions. |
+
+All 50 GPU opcode tests passed during integration. On `7e9efae75` the Debug benchmark completed one
+warm-up and ten measured batches at each of 128, 512 and 65,536 ETH transfers, matching serial Guillotine.
+The two-worker interpreter smoke test passed seeds 1–4 (311 transactions), and all five Cancun ADD cases
+in the official state fixtures passed. This covers a small subset of those fixtures.
+
+## Known failures
+
+- At `788d4023a`, 26 of 34 CPU reference tests passed. The eight disagreements with revm involved
+  nonce limits, creation over existing storage, delegation and gas refunds. The device precompile suite
+  passed 18 of 21. Three MODEXP comparisons failed. These remain open.
+- The engine still runs the interpreter when asked for the compiled tier. Seeds 1–4 in `tests/jit_fuzz.zig`
+  gave 1,516 interpreted and zero compiled transactions. The test now fails with
+  `NoCompiledTransactions`. The fuzz, EEST and benchmark commands also reject missing compiled coverage.
+- The synthetic Osaka cases `--seed 2350 --count 1` and `--seed 40232 --count 1 --limits tight`
+  can overflow the fee recipient's balance after the GPU commits. This is a fatal execution error.
+  The engine blocks state exports and new submissions until a successful reload. It does not automatically
+  restore the prior state on this error. An ordinary refused batch still leaves the state unchanged.
+- The GPU Lean modules `Carry`, `Cells`, `Counterexample` and `Rounds` failed to build on the original
+  and reviewed code. The new rounding proof passed in isolation. The full axiom audit remains blocked.
+
 ## Checks observed on December 24–25, 2026
 
 | Check | Observation |
@@ -14,7 +49,7 @@ Apple M4 Pro Mac mini. They establish component behavior. No single revision has
 | Transaction ordering | All 24 original acceptance tests passed after the retry fix. This includes changes to a slot or account that another transaction observes before the value returns to its initial state. |
 | Expanded acceptance suite | 27 of 28 passed on the first expanded run: concurrent withdrawals from a sufficiently funded contract used two rounds where the test expects one, because no kernel emitted the PAY records of rule 13. |
 
-## Payer records (rule 13), on the revision that adds them
+## Payer records on the isolated correctness branch before integration
 
 Debug host code on the M4 Pro, except where the table says otherwise.
 
@@ -33,21 +68,10 @@ Debug host code on the M4 Pro, except where the table says otherwise.
 
 ## Outstanding checks
 
-- The Lean modules `Carry`, `Cells`, `Counterexample` and `Rounds` do not build with the pinned toolchain, so the
-  axiom audit does not run. They failed before this revision too.
-- `error.BalanceOverflow`: a coinbase within one batch of fees of 2^256 wei makes `execute` fail after the
-  commit instead of refusing the batch. Replay: `--seed 2350 --count 1 --fork osaka`. No real balance is that large.
-- `GE_MUTANT` in `state_records.h` names `tests/differential_mutant.metal`, which does not exist.
-
-- Repeat the expanded acceptance suite, opcode comparisons and generator tests on the same revision.
-  Earlier runs included an unexpected precompile result and an overflow in the opcode test generator.
-- Exercise the jump destination bitmap guard at contract lengths 29, 30 and 31 modulo 32, with a canary
-  immediately after the bitmap. Check the wider group count calculation on 65,536-transaction batches.
-  Earlier large batches failed, including an integer overflow during encoding.
-- Verify the compiled tier separately from the interpreter. Complete differential fuzzing, official state
-  fixtures, and the proof and model checks. Refusals must be counted separately from passes.
-- Run the public build commands on a clean checkout. Repeat performance measurements with an idle host.
-  See [measurement notes](RESULTS.md).
+- Resolve the CPU reference and device precompile disagreements and rerun the complete GPU suite on one clean revision.
+- Exercise real compiled transactions and complete differential fuzzing, official state fixtures and proof checks.
+  Count refusals separately from passes. The mutant kernel mentioned in `state_records.h` is missing.
+- Repeat the verified end-to-end measurements on an idle host.
 
 The example and benchmark accept decoded transactions with a supplied sender. They do not validate an
 entire block or calculate a state root.
