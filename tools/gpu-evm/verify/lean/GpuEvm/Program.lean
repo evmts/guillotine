@@ -459,7 +459,10 @@ theorem Op.run_twin (c : Op) {o o' : Overlay} (h : o.Twin s f t o') (ho : o.Ok b
       · change (((o'.see (.code a)).question base a amount).payer a debit).owned =
           (((o.see (.code a)).question base a amount).payer a debit).owned
         rw [Overlay.payer_owned, Overlay.payer_owned, e1, e1', e4, e4']
-        simp only [Overlay.see, hcode, h.owned]
+        change (if debit ≠ 0 ∧ (o'.top.cur (.code a)).word = 0 then
+          fun l => l = .acct a ∨ o'.owned l else o'.owned) = _
+        rw [hcode, h.owned]
+        rfl
       · change ((((o.see (.code a)).question base a amount).payer a debit).top.pay _ _).Twin s f t
           ((((o'.see (.code a)).question base a amount).payer a debit).top.pay _ _)
         rw [p1, p1', e1, e1']

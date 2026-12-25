@@ -57,7 +57,13 @@ pub const Options = struct {
 };
 
 /// Size of a compiled contract.
-pub const Shape = struct { blocks: u32 = 0, ops: u32 = 0, nodes: u32 = 0, passes: u32 = 0 };
+pub const Shape = struct {
+    blocks: u32 = 0,
+    ops: u32 = 0,
+    nodes: u32 = 0,
+    /// Some paths are not compiled because of the limits in flow.zig.
+    cut: bool = false,
+};
 
 /// Writes one contract as the function `name`.
 pub fn contract(gpa: Allocator, out: *Writer, bytes: []const u8, name: []const u8, options: Options) !Shape {
@@ -72,13 +78,12 @@ pub fn contract(gpa: Allocator, out: *Writer, bytes: []const u8, name: []const u
         .selectors = options.selectors,
         .max_blocks = options.max_blocks,
     });
-    if (graph.cut) return error.TooManyBlocks;
     const program = try builder.build(arena, &scratch, &code, graph, .{
         .fork = options.fork,
         .speculate = options.speculate,
     });
     try Printer.function(arena, out, &program, name);
-    var shape: Shape = .{ .blocks = @intCast(program.blocks.len) };
+    var shape: Shape = .{ .blocks = @intCast(program.blocks.len), .cut = graph.cut };
     for (program.graph.blocks) |block| shape.ops += block.ops;
     for (program.values.nodes.items) |node| shape.nodes += @intFromBool(node.live);
     return shape;

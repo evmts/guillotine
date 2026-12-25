@@ -14,6 +14,12 @@ const engine_shaders = [_][]const u8{ "exec_interp", "settle" };
 const Program = struct { step: []const u8, file: []const u8, exe: []const u8, about: []const u8 };
 const programs = [_]Program{
     .{
+        .step = "gpu-evm-example",
+        .file = "example.zig",
+        .exe = "guillotine-gpu-example",
+        .about = "Run one batch on the Metal GPU and check it against the CPU",
+    },
+    .{
         .step = "gpu-evm",
         .file = "bench.zig",
         .exe = "guillotine-gpu-bench",
@@ -42,10 +48,14 @@ const suites = [_]Suite{
     .{ .name = "txstate", .shaders = &.{"state_unit"} },
     .{ .name = "opcodes", .shaders = &.{"exec_interp"} },
     .{ .name = "ref", .shaders = &.{} },
-    .{ .name = "engine", .shaders = &engine_shaders },
-    .{ .name = "jit", .shaders = &engine_shaders },
-    .{ .name = "differential", .shaders = &engine_shaders },
     .{ .name = "acceptance", .shaders = &engine_shaders },
+    .{ .name = "engine_batch", .shaders = &engine_shaders },
+    .{ .name = "engine_regroup", .shaders = &engine_shaders },
+    .{ .name = "engine_schedule", .shaders = &engine_shaders },
+    .{ .name = "engine_state", .shaders = &engine_shaders },
+    .{ .name = "engine_settle", .shaders = &engine_shaders },
+    .{ .name = "engine_differential", .shaders = &engine_shaders },
+    .{ .name = "differential", .shaders = &engine_shaders },
 };
 
 const Builder = struct {
@@ -119,10 +129,10 @@ fn addReference(b: *std.Build) *std.Build.Step.Run {
     return run;
 }
 
-/// Adds `gpu-evm`, `gpu-evm-fuzz` and `gpu-evm-eest` (run a program), `gpu-evm-build` (install the
+/// Adds `gpu-evm`, `gpu-evm-example`, `gpu-evm-fuzz` and `gpu-evm-eest` (run a program), `gpu-evm-build` (install the
 /// programs) and `test-gpu-evm`.
 pub fn addSteps(b: *std.Build, options: Options) void {
-    const install = b.step("gpu-evm-build", "Build zig-out/bin/guillotine-gpu-{bench,fuzz,eest}");
+    const install = b.step("gpu-evm-build", "Build zig-out/bin/guillotine-gpu-{example,bench,fuzz,eest}");
     const tests = b.step("test-gpu-evm", "Run the GPU EVM tests on the Metal GPU");
     const target = options.target.result;
     if (target.os.tag != .macos or target.cpu.arch != .aarch64 or b.graph.host.result.os.tag != .macos) {

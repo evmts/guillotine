@@ -4,6 +4,7 @@ const GuillotineExe = @import("src/build.zig");
 const lib_build = @import("lib/build.zig");
 const bench_step = @import("bench/bench_step.zig");
 const foundry_accel_step = @import("tools/foundry-accel/build_step.zig");
+const gpu_evm_step = @import("tools/gpu-evm/build_step.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -1741,6 +1742,8 @@ pub fn build(b: *std.Build) void {
         .bn254 = bn254_lib,
         .test_filters = test_filters,
     });
+    // Opt-in: nothing else depends on these steps.
+    gpu_evm_step.addSteps(b, .{ .target = target, .optimize = optimize, .test_filters = test_filters });
 
     // `test` aggregates the self-contained suites. Each name is a step defined above.
     for ([_][]const u8{

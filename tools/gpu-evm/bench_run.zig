@@ -4,6 +4,7 @@
 const std = @import("std");
 const gpu = @import("gpu");
 const bench_engine = @import("bench_engine.zig");
+const Lock = @import("bench_lock.zig").Lock;
 const workloads = gpu.workloads;
 const types = gpu.types;
 const Kind = bench_engine.Kind;
@@ -20,6 +21,8 @@ pub const Case = struct {
     warmup: u32,
     threads: u32,
     tuning: bench_engine.Tuning = .{},
+    /// Directory of the lock files, see bench_lock.zig.
+    lock: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -215,6 +218,9 @@ pub fn measure(gpa: std.mem.Allocator, io: std.Io, plan: *Plan, method: Method, 
     var memory: std.heap.FixedBufferAllocator = .init(slab);
     const laps = try a.alloc(Lap, plan.batches.len);
     const kept = try a.alloc([]types.Receipt, plan.batches.len);
+    const path = if (kind.metal()) plan.case.lock else null;
+    var lock: ?Lock = if (path) |dir| try .acquire(io, dir) else null;
+    errdefer if (lock) |*held| held.release() catch |e| std.log.err("cannot release the GPU: {t}", .{e});
     if (method.depth > 1) {
         try bench_engine.stream(&engine.metal, memory.allocator(), io, plan.batches, method.depth, laps, kept);
     } else for (plan.batches, laps, kept, 0..) |*batch, *lap, *receipts, index| {
@@ -223,6 +229,10 @@ pub fn measure(gpa: std.mem.Allocator, io: std.Io, plan: *Plan, method: Method, 
         lap.* = run.lap;
         receipts.* = run.receipts;
         if (gaps) try compare(plan, kind, index, run.receipts, out);
+    }
+    if (lock) |*held| {
+        defer lock = null;
+        try held.release();
     }
     if (!gaps) for (kept, 0..) |receipts, index| try compare(plan, kind, index, receipts, out);
     try compareState(gpa, plan, kind, &engine, out);

@@ -100,6 +100,7 @@ fn cases(session: *Session) !void {
                     .warmup = args.warmup,
                     .threads = if (args.threads == 0) session.host.cores else args.threads,
                     .tuning = args.tuning,
+                    .lock = args.lock,
                 });
             }
         }

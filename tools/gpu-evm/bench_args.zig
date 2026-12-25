@@ -27,6 +27,7 @@ pub const usage =
     \\  --json FILE               append one JSON object per result
     \\  --note TEXT               stored with every JSON object
     \\  --profile                 list the kinds of transactions with their share and gas
+    \\  --lock DIR                keep other programs that use the lock files in DIR off the GPU while it is measured
     \\  --require-idle            stop when other processes keep the machine busy
     \\
     \\Engines: gpu (Metal, interpreter), gpu-jit (Metal, compiled contracts), serial, serial-jit (Guillotine,
@@ -56,6 +57,7 @@ pub const Args = struct {
     seed: u64 = 1,
     json: ?[]const u8 = null,
     note: []const u8 = "",
+    lock: ?[]const u8 = null,
     require_idle: bool = false,
     profile: bool = false,
 };
@@ -121,6 +123,7 @@ fn option(arena: std.mem.Allocator, args: *Args, name: []const u8, value: []cons
         seed,
         json,
         note,
+        lock,
     };
     if (!std.mem.startsWith(u8, name, "--")) return error.UnknownOption;
     switch (std.meta.stringToEnum(Name, name[2..]) orelse return error.UnknownOption) {
@@ -142,6 +145,7 @@ fn option(arena: std.mem.Allocator, args: *Args, name: []const u8, value: []cons
         .seed => args.seed = try std.fmt.parseInt(u64, value, 10),
         .json => args.json = value,
         .note => args.note = value,
+        .lock => args.lock = value,
     }
 }
 

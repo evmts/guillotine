@@ -120,7 +120,7 @@ fn agrees(gpa: Allocator, seed: u64, count: u32, totals: *fuzz.subject.Totals) !
     const w = &out.writer;
     try w.print("seed {d}, {d} programs, {t}\n", .{ seed, count, scene.plan.fork });
     try bad.format(w);
-    if (bad.report.first()) |first| if (first.index) |index| {
+    if (bad.report.first()) |first| if (first.tx) |index| {
         const tx = bad.txs[index];
         try w.print("transaction {d} calls {x}, gas {d}, value {d}, data {x}\n", .{
             index, tx.to.?, tx.gas_limit, tx.value, tx.data,

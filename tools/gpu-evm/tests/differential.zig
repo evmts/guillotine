@@ -53,6 +53,11 @@ fn statistics(bench: *const Bench, want: scenes.Want) bool {
     };
 }
 
+/// Cancun has no delegations: a call of 0xef0100 is an invalid opcode there.
+fn wanted(case: scenes.Case, fork: types.Fork) scenes.Want {
+    return if (case.want == .refused and fork == .cancun) .any else case.want;
+}
+
 fn directed(config: fuzz.subject.Config, cases: []const scenes.Case) !void {
     var bench: Bench = try .init(config);
     defer bench.deinit();
@@ -67,7 +72,7 @@ fn directed(config: fuzz.subject.Config, cases: []const scenes.Case) !void {
         if (try bench.check(arena.allocator(), try scene.plan())) |failure| {
             bad += 1;
             say(case.name, config, failure);
-        } else if (config.limits == .normal and !statistics(&bench, case.want)) {
+        } else if (config.limits == .normal and !statistics(&bench, wanted(case, config.fork))) {
             bad += 1;
             const totals = bench.engine.totals;
             std.debug.print("\n{s} ({t}): expected {t}, {f}", .{ case.name, config.fork, case.want, totals });

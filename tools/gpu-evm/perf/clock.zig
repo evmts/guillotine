@@ -36,25 +36,30 @@ pub const Clock = struct {
         self.* = undefined;
     }
 
-    /// Keeps the GPU busy without a gap until it reaches the full clock, for one second at most.
+    /// Keeps the GPU busy without a gap until it reaches the full clock, for two seconds at most.
     pub fn ramp(self: *Clock, dev: *gpu.device.Device) !void {
+        const units = 5;
         var queue: [4]gpu.device.Commands = undefined;
-        for (&queue) |*c| c.* = try self.start(dev);
+        for (&queue) |*c| c.* = try self.begin(dev, units);
         var busy: u64 = 0;
         var n: usize = 0;
-        while (busy < std.time.ns_per_s) : (n += 1) {
+        while (busy < 2 * std.time.ns_per_s) : (n += 1) {
             const ns = (try queue[n % 4].wait()).gpu_ns;
             busy += ns;
-            queue[n % 4] = try self.start(dev);
-            if (ns * 100 < full_ns * 103) break;
+            queue[n % 4] = try self.begin(dev, units);
+            if (ns * 100 < full_ns * units * 102) break;
         }
         for (0..4) |i| _ = try queue[(n + 1 + i) % 4].wait();
     }
 
     /// Queues the reference work. Wait for it after the work that follows it.
     pub fn start(self: *Clock, dev: *gpu.device.Device) !gpu.device.Commands {
+        return self.begin(dev, 1);
+    }
+
+    fn begin(self: *Clock, dev: *gpu.device.Device, units: u32) !gpu.device.Commands {
         var commands = try dev.begin();
-        commands.dispatch(self.pipeline, self.out, &.{ 0, 0, 0, 0 }, threads);
+        for (0..units) |_| commands.dispatch(self.pipeline, self.out, &.{ 0, 0, 0, 0 }, threads);
         commands.commit();
         return commands;
     }

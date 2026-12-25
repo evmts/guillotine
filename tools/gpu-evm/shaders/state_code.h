@@ -76,7 +76,8 @@ GE_FN void code_jumpdests(device uint* words, uint len, device uint* bitmap) {
             bits = 0;
         }
     }
-    bitmap[count >> 3] = (count & 7u) != 0 ? bits : 0u;
+    // For lengths of 29 to 31 bytes modulo 32 the loop has written the last word already.
+    if ((count >> 3) <= (len >> 5)) bitmap[count >> 3] = (count & 7u) != 0 ? bits : 0u;
 }
 
 GE_FN U256 code_digest(device uint* block) {

@@ -87,6 +87,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Use Post-Quantum crypto, EIP-8141 Frame Transactions & Hegotá | [src/pages/guides/post-quantum.mdx](./src/pages/guides/post-quantum.mdx) |
 | Run deterministic Block-STM parallel blocks | [src/pages/guides/parallel-execution.mdx](./src/pages/guides/parallel-execution.mdx) · [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Run Foundry fuzz & invariant tests on Guillotine; use `guillotine-rs` and the C ABI from Rust and Reth | [src/pages/guides/foundry-and-reth.mdx](./src/pages/guides/foundry-and-reth.mdx) · [tools/foundry-accel/README.md](../tools/foundry-accel/README.md) |
+| Run transaction batches on a Metal GPU (opt-in, Apple silicon) | [tools/gpu-evm/README.md](../tools/gpu-evm/README.md) |
 | Use Base (Bedrock–Denim), OP Stack, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) · [src/layer2/README.md](../src/layer2/README.md) |
 | Add & benchmark top 20 EVM chains (`src/chains/`) | [dev/CHAINS-PATTERN.md](./dev/CHAINS-PATTERN.md) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |

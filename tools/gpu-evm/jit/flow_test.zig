@@ -67,6 +67,16 @@ test "stack errors and bad jumps are found at compile time" {
     try testing.expect(grow.cut);
 }
 
+test "recursion is cut after a few levels" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    // f: JUMPDEST CALLDATASIZE PUSH 9 JUMPI PUSH 9 PUSH 0 JUMP; 9: JUMPDEST JUMP
+    const code = [_]u8{ 0x5b, 0x36, 0x60, 9, 0x57, 0x60, 9, 0x5f, 0x56, 0x5b, 0x56 };
+    const g = try graph(arena_state.allocator(), &code, .{});
+    try testing.expect(g.cut);
+    try testing.expect(g.blocks.len < 60);
+}
+
 test "only the wanted selectors are compiled" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

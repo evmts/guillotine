@@ -164,7 +164,8 @@ pub const Flight = struct {
             .logs = @intCast(@max(24 * n, 16 << 10)),
             .out = @intCast(@max(8 * n, 16 << 10)),
         };
-        const groups = @min(4 * n + 1024, max_groups);
+        // The type matters: @min with a constant returns the smallest integer that holds the constant.
+        const groups: usize = @min(4 * n + 1024, max_groups);
         const sizes = [buffer_names.len]usize{
             n * @sizeOf(abi.Tx),
             batch.data_start + options.data_bytes + n * (batch.pad + 4) + batch.pad,

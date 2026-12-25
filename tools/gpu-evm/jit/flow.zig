@@ -17,6 +17,11 @@ const Allocator = std.mem.Allocator;
 
 pub const stack_limit = 1024;
 
+/// Limits against code that calls itself: instances of one block, and copies of one jump destination
+/// on the stack. What lies beyond is left to the interpreter.
+const max_instances = 96;
+const max_repeats = 4;
+
 pub const Options = struct {
     fork: types.Fork = .osaka,
     /// Function selectors to compile, at most 127; all when empty. A call with another selector
@@ -84,7 +89,7 @@ const none: u32 = 0xffff_ffff;
 pub const Graph = struct {
     /// Block 0 is the entry of the contract.
     blocks: []Block,
-    /// True when some path was cut because the graph became too large.
+    /// True when a limit was reached. The paths behind it leave the compiled subset.
     cut: bool,
 };
 
@@ -128,14 +133,22 @@ const Flow = struct {
     options: Options,
     blocks: std.ArrayList(Block) = .empty,
     index: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Blocks to simulate, first in first out, so that a cut hits the deepest code.
     work: std.ArrayList(u32) = .empty,
+    head: usize = 0,
+    /// Instances per code offset.
+    count: []u16 = &.{},
     stack: std.ArrayList(Abs) = .empty,
     cut: bool = false,
     tabled: bool = false,
 
     fn run(self: *Flow) !void {
+        self.count = try self.arena.alloc(u16, self.code.bytes.len + 1);
+        @memset(self.count, 0);
         _ = try self.enter(0, selector.all(self.options.selectors));
-        while (self.work.pop()) |id| {
+        while (self.head < self.work.items.len) {
+            const id = self.work.items[self.head];
+            self.head += 1;
             self.blocks.items[id].queued = false;
             try self.simulate(id);
         }
@@ -249,15 +262,29 @@ const Flow = struct {
             try self.join(id, live);
             return .{ .block = id };
         }
-        if (self.blocks.items.len >= self.options.max_blocks) {
+        const count = &self.count[@min(pc, self.count.len - 1)];
+        if (self.blocks.items.len >= self.options.max_blocks or count.* >= max_instances or self.repeats()) {
             self.cut = true;
             return .cold;
         }
+        count.* += 1;
         const first = slot.value_ptr.*;
         const made = try self.create(pc, live, false);
         self.blocks.items[made].next = first;
         self.index.getPtr(self.key(pc)).?.* = made;
         return .{ .block = made };
+    }
+
+    /// True when a jump destination lies on the stack too often, which only recursion does.
+    fn repeats(self: *const Flow) bool {
+        const items = self.stack.items;
+        for (items, 0..) |slot, i| {
+            if (!slot.label) continue;
+            var same: u32 = 0;
+            for (items[0..i]) |other| same += @intFromBool(other.label and other.value == slot.value);
+            if (same >= max_repeats) return true;
+        }
+        return false;
     }
 
     fn create(self: *Flow, pc: u32, live: u128, resumed: bool) !u32 {
