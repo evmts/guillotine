@@ -17,6 +17,7 @@ encode -> schedule ──────────────────> execu
 | [DESIGN.md](DESIGN.md) | execution model, correctness rules, binary interfaces |
 | [RESULTS.md](RESULTS.md) | measurements and how to repeat them |
 | [STATUS.md](STATUS.md) | which checks ran on which revision, known gaps |
+| [ZEVM.md](ZEVM.md) | proposed offline replay experiment, state requirements and workload sizes for zEVM |
 | [verify/](verify/) | proofs of the conflict rules |
 
 ## Requirements
