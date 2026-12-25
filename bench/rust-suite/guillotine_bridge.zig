@@ -233,9 +233,7 @@ fn HandleImpl(
                 .to = if (raw_tx.has_to != 0) Address{ .bytes = raw_tx.to } else null,
                 .nonce = raw_tx.nonce,
                 .gas_limit = raw_tx.gas_limit,
-                .gas_price = gas_price,
-                .max_fee_per_gas = gas_price,
-                .max_priority_fee_per_gas = gas_price,
+                .gas_price = gas_price, // Type 0 uses gas_price alone. Fee caps invalidate the envelope.
                 .value = readU256BE(raw_tx.value),
                 .input = tx_input,
                 .disable_balance_check = false,
