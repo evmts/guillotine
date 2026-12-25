@@ -142,6 +142,7 @@ test {
     _ = @import("connection_pool_integration_test.zig");
     _ = @import("connection_pool_leak_test.zig");
     _ = @import("example_mainnet.zig");
+    _ = @import("http_roundtrip_test.zig");
     _ = @import("provider.zig");
     _ = @import("rate_limiter.zig");
     _ = @import("simple_provider.zig");

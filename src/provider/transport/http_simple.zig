@@ -29,13 +29,15 @@ pub const BoundedAllocatingWriter = struct {
     max_bytes: usize,
     exceeded: bool = false,
     oom: bool = false,
+    /// Lent to readers that fill the writer's buffer directly; see `rebase`.
+    stage: [8 * 1024]u8 = undefined,
     writer: std.Io.Writer,
 
     pub fn init(allocator: Allocator, max_bytes: usize) BoundedAllocatingWriter {
         return .{
             .allocator = allocator,
             .max_bytes = max_bytes,
-            .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+            .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .rebase = rebase } },
         };
     }
 
@@ -43,6 +45,7 @@ pub const BoundedAllocatingWriter = struct {
         self.buf.deinit(self.allocator);
     }
 
+    /// The bytes accepted so far. Call `writer.flush()` first: a reader may have left some in `stage`.
     pub fn written(self: *const BoundedAllocatingWriter) []const u8 {
         return self.buf.items;
     }
@@ -56,6 +59,20 @@ pub const BoundedAllocatingWriter = struct {
             self.oom = true;
             return error.WriteFailed;
         };
+    }
+
+    /// `std.http` body readers ask for writable space and read the socket into it, which the
+    /// default implementation asserts an unbuffered writer never sees. Commit the staged bytes
+    /// under the ceiling, then lend `stage`. The writer must not move after its first write.
+    fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
+        const self: *BoundedAllocatingWriter = @alignCast(@fieldParentPtr("writer", w));
+        if (preserve > self.stage.len or capacity > self.stage.len - preserve) return error.WriteFailed;
+        const kept = @min(preserve, w.end);
+        const head = w.end - kept;
+        try self.appendBounded(w.buffer[0..head]);
+        @memmove(self.stage[0..kept], w.buffer[head..w.end]);
+        w.buffer = &self.stage;
+        w.end = kept;
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -254,6 +271,10 @@ pub const HttpTransport = struct {
                 error.OutOfMemory => TransportError.OutOfMemory,
                 else => TransportError.NetworkError,
             };
+        };
+
+        response_buffer.writer.flush() catch {
+            return if (response_buffer.oom) TransportError.OutOfMemory else TransportError.InvalidResponse;
         };
 
         if (response.status == .too_many_requests) {
@@ -937,4 +958,41 @@ test "HttpTransport request reports a URL it cannot parse as a network error, wi
     try std.testing.expectError(TransportError.NetworkError, transport.request("eth_chainId", "[]"));
     // One request was attempted: the id counter advanced once.
     try std.testing.expectEqual(@as(u64, 2), transport.request_id.load(.monotonic));
+}
+
+test "BoundedAllocatingWriter lends reader space and keeps every byte up to its ceiling" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x8200);
+    const random = prng.random();
+    for (0..64) |_| {
+        const max = random.intRangeAtMost(usize, 1, 40_000);
+        var bounded = BoundedAllocatingWriter.init(allocator, max);
+        defer bounded.deinit();
+        var expected = std.ArrayList(u8).empty;
+        defer expected.deinit(allocator);
+        while (expected.items.len < max) {
+            var chunk: [3000]u8 = undefined;
+            const n = @min(random.intRangeAtMost(usize, 1, chunk.len), max - expected.items.len);
+            random.bytes(chunk[0..n]);
+            if (random.boolean()) {
+                try bounded.writer.writeAll(chunk[0..n]);
+            } else {
+                const space = try bounded.writer.writableSliceGreedyPreserve(@min(n, bounded.writer.end), n);
+                @memcpy(space[0..n], chunk[0..n]);
+                bounded.writer.advance(n);
+            }
+            try expected.appendSlice(allocator, chunk[0..n]);
+        }
+        try bounded.writer.flush();
+        try std.testing.expectEqualSlices(u8, expected.items, bounded.written());
+        try std.testing.expect(!bounded.exceeded);
+
+        // One byte over the ceiling is refused at the flush and never reaches the heap.
+        const space = try bounded.writer.writableSliceGreedy(1);
+        space[0] = 0;
+        bounded.writer.advance(1);
+        try std.testing.expectError(error.WriteFailed, bounded.writer.flush());
+        try std.testing.expect(bounded.exceeded);
+        try std.testing.expectEqual(max, bounded.written().len);
+    }
 }

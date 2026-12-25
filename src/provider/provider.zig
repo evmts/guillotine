@@ -94,11 +94,17 @@ pub const Provider = struct {
                 },
             };
         };
+        response_body.writer.flush() catch {
+            return if (response_body.oom) error.OutOfMemory else error.InvalidResponse;
+        };
         if (response.status.class() != .success) return error.InvalidResponse;
         const responseBody = response_body.written();
         if (responseBody.len > max_response_bytes) return error.InvalidResponse;
 
-        const parsed = std.json.parseFromSlice(JsonRpcResponse, self.allocator, responseBody, .{}) catch |err| {
+        // Nodes add members, such as the `data` of a revert error, that this client does not read.
+        const parsed = std.json.parseFromSlice(JsonRpcResponse, self.allocator, responseBody, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.InvalidResponse,
@@ -107,7 +113,7 @@ pub const Provider = struct {
         defer parsed.deinit();
 
         if (parsed.value.@"error") |err| {
-            std.log.err("JSON-RPC error: {s}", .{err.message});
+            std.log.warn("JSON-RPC error {d}: {s}", .{ err.code, err.message });
             return error.JsonRpcError;
         }
 
@@ -218,7 +224,12 @@ pub const Provider = struct {
         const result = try self.request("eth_getBlockByNumber", std.json.Value{ .array = params });
         defer self.allocator.free(result);
 
-        const parsed = try std.json.parseFromSlice(BlockJson, self.allocator, result, .{});
+        const parsed = std.json.parseFromSlice(BlockJson, self.allocator, result, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidResponse,
+        };
         defer parsed.deinit();
 
         const block_num = try validation.parseHexU64(parsed.value.number);
@@ -244,7 +255,12 @@ pub const Provider = struct {
         const result = try self.request("eth_getBlockByNumber", std.json.Value{ .array = params });
         defer self.allocator.free(result);
 
-        const parsed = try std.json.parseFromSlice(BlockJson, self.allocator, result, .{});
+        const parsed = std.json.parseFromSlice(BlockJson, self.allocator, result, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidResponse,
+        };
         defer parsed.deinit();
 
         const block_num = try validation.parseHexU64(parsed.value.number);
@@ -343,46 +359,46 @@ pub const Provider = struct {
     ) ProviderError![]u8 {
         try validation.validateBlockTag(blockTag);
 
-        var callObj = std.json.ObjectMap.init(self.allocator);
-        defer callObj.deinit();
+        var callObj: std.json.ObjectMap = .empty;
+        defer callObj.deinit(self.allocator);
 
         var fromHex: ?[]u8 = null;
         defer if (fromHex) |buf| self.allocator.free(buf);
         if (from) |f| {
             fromHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&f.bytes});
-            try callObj.put("from", std.json.Value{ .string = fromHex.? });
+            try callObj.put(self.allocator, "from", std.json.Value{ .string = fromHex.? });
         }
 
         const toHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&to.bytes});
         defer self.allocator.free(toHex);
-        try callObj.put("to", std.json.Value{ .string = toHex });
+        try callObj.put(self.allocator, "to", std.json.Value{ .string = toHex });
 
         var gasHex: ?[]u8 = null;
         defer if (gasHex) |buf| self.allocator.free(buf);
         if (gas) |g| {
             gasHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{g});
-            try callObj.put("gas", std.json.Value{ .string = gasHex.? });
+            try callObj.put(self.allocator, "gas", std.json.Value{ .string = gasHex.? });
         }
 
         var gasPriceHex: ?[]u8 = null;
         defer if (gasPriceHex) |buf| self.allocator.free(buf);
         if (gasPrice) |gp| {
             gasPriceHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{gp});
-            try callObj.put("gasPrice", std.json.Value{ .string = gasPriceHex.? });
+            try callObj.put(self.allocator, "gasPrice", std.json.Value{ .string = gasPriceHex.? });
         }
 
         var valueHex: ?[]u8 = null;
         defer if (valueHex) |buf| self.allocator.free(buf);
         if (value) |v| {
             valueHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{v});
-            try callObj.put("value", std.json.Value{ .string = valueHex.? });
+            try callObj.put(self.allocator, "value", std.json.Value{ .string = valueHex.? });
         }
 
         var dataHex: ?[]u8 = null;
         defer if (dataHex) |buf| self.allocator.free(buf);
         if (data.len > 0) {
             dataHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{data});
-            try callObj.put("data", std.json.Value{ .string = dataHex.? });
+            try callObj.put(self.allocator, "data", std.json.Value{ .string = dataHex.? });
         }
 
         var params = std.json.Array.init(self.allocator);
