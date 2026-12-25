@@ -309,6 +309,10 @@ fn summary(arena: Allocator, run: *Run, workers: []const Worker) !u8 {
     try w.print("{d} batches, {d} transactions, {d} gas, {d} logs\n", .{
         total.batches, total.txs, total.gas, total.logs,
     });
+    engine.requireCoverage(run.options.engine) catch {
+        try out.writer.writeAll("compiled tier requested but no transaction ran on it\n");
+        bad = true;
+    };
     if (engine.init_ns > 0) try engine.format(w);
     for ([_][]const u64{ &total.statuses, &total.refused }, [_][]const u8{ "receipts", "refused" }) |counts, title| {
         try w.print("{s}:", .{title});
@@ -343,4 +347,13 @@ test "fuzz timeout validation agrees with wider millisecond arithmetic" {
         const valid = @as(u128, seconds) * 1000 <= std.math.maxInt(u64);
         try std.testing.expectEqual(valid, parse(&.{ "fuzz", "--seconds", value }) != null);
     }
+}
+
+test "interpreted transactions alone cannot verify the compiled tier" {
+    var totals: subject.Totals = .{ .interpreted = 1516 };
+    try totals.requireCoverage(.interpreter);
+    try totals.requireCoverage(.reference);
+    try std.testing.expectError(error.NoCompiledTransactions, totals.requireCoverage(.compiled));
+    totals.add(.{ .compiled = 1 });
+    try totals.requireCoverage(.compiled);
 }

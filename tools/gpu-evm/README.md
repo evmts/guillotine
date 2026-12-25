@@ -80,6 +80,9 @@ A failing fuzz case prints its seed and a reduced case that can be pasted into a
 Keep `.zig-cache/gpu-evm-ref` in place when using the installed programs. Their CPU reference libraries load
 from absolute paths in that directory. After moving the checkout or clearing the cache, rebuild the programs.
 
+The current engine runs the interpreter. A fuzz or state-test run with `--engine compiled` exits with
+a failure if no transaction ran on the compiled tier, even if every interpreted result matched the CPU.
+
 ## Use from Zig
 
 ```zig

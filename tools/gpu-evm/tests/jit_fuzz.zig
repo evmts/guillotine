@@ -153,6 +153,7 @@ test "random programs" {
         first, first + count - 1, failures, totals.compiled, totals.interpreted, totals.retries, totals.rounds,
     });
     try std.testing.expectEqual(@as(u32, 0), failures);
+    try totals.requireCoverage(.compiled);
 }
 
 test "compiled scenes seed each storage key at most once" {

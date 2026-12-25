@@ -364,6 +364,10 @@ fn report(arena: Allocator, run: *Run, workers: []const Worker, elapsed: u64) !u
         bad = bad or total.failed > 0;
         if (total.cases > 0) try total.print(&out.writer, @tagName(fork));
     }
+    engine.requireCoverage(run.options.engine) catch {
+        try out.writer.writeAll("compiled tier requested but no transaction ran on it\n");
+        bad = true;
+    };
     if (engine.init_ns > 0) try engine.format(&out.writer);
     try out.writer.print("{t}: {d} cases in {d}.{d:0>3} s, {d} broken files, {d} threads\n", .{
         run.options.engine, cases, elapsed / 1000, elapsed % 1000, broken, run.options.threads,

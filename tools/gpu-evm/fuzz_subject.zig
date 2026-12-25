@@ -55,6 +55,11 @@ pub const Totals = struct {
     run_ns: u64 = 0,
     dump_ns: u64 = 0,
 
+    /// A compiled campaign may retry on the interpreter, but cannot claim coverage from retries alone.
+    pub fn requireCoverage(self: Totals, requested: Name) error{NoCompiledTransactions}!void {
+        if (requested == .compiled and self.compiled == 0) return error.NoCompiledTransactions;
+    }
+
     pub fn add(self: *Totals, other: Totals) void {
         inline for (comptime std.meta.fieldNames(Totals)) |name| @field(self, name) += @field(other, name);
     }
