@@ -270,7 +270,13 @@ test "access list model check: reverting to a closed checkpoint breaks refinemen
     inline for (.{ false, true }) |inline_fast| {
         const report = try explore(inline_fast, &invalid_ops, true);
         try std.testing.expectEqual(@as(?anyerror, error.Addresses), report.failure);
-        try std.testing.expectEqual(Kind.revert_closed, report.trace[report.len - 1][0]);
-        try std.testing.expectEqual(@as(usize, 6), report.len);
+        // Reusing the closed, empty checkpoint erases address 15. The next
+        // legal revert exposes the loss because its saved length cannot grow
+        // the truncated list back to the one-address snapshot.
+        const witness = [_]Op{
+            .{ .open, 0 }, .{ .commit, 0 },        .{ .address, 15 },
+            .{ .open, 0 }, .{ .revert_closed, 0 }, .{ .revert, 0 },
+        };
+        try std.testing.expectEqualSlices(Op, &witness, report.trace[0..report.len]);
     }
 }

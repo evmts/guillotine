@@ -52,6 +52,7 @@ test {
     // EVM integration & state atomicity tests
     _ = @import("evm/transfer_test.zig");
     _ = @import("evm/access_list_test.zig");
+    _ = @import("evm/access_list_model_check_test.zig");
     _ = @import("evm/erc20_deployment_issue.zig");
     _ = @import("evm/selfdestruct_records_test.zig");
     _ = @import("evm/allocation_failure_snapshot_test.zig");
