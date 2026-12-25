@@ -5324,6 +5324,34 @@ produces next_excess >= classic `parent_excess + parent_used - target_blob_gas`
 
 theorem(
     Theorem(
+        name="block_stm_beneficiary_tip_repeatability",
+        claim="""For any one earlier writer in the prefix, each accepted read includes exactly its
+final contribution. A nonzero late tip omitted from the first scan invalidates the attempt.""",
+        notes="""get_account stores sumTips once per attempt and reset drops it. Model one writer
+at a time, excluding the transaction's own reward and local account writes. Assume
+stable account origin, no checked-add overflow, no pending estimates, and that each
+published nonzero reward marks its writer bit before final validation. For a visited
+writer check compares the observed value. For an unvisited marked writer validate
+rejects a nonzero contribution. Since a later balance read cannot add to the set,
+these two cases exhaust the prefix. This does not model scheduler liveness.""",
+        logic="QF_BV",
+        decls="""(declare-const visited Bool)
+(declare-const marked Bool)
+(declare-const seen Word)
+(declare-const finalTip Word)
+(define-fun first () Word (ite visited seen (_ bv0 256)))
+(define-fun accepted () Bool
+  (ite visited (= seen finalTip) (or (not marked) (= finalTip (_ bv0 256)))))""",
+        hyps=[("Nonzero final tips have a writer bit", "(or marked (= finalTip (_ bv0 256)))")],
+        goal="""(and (=> accepted (= first finalTip))
+     (=> (and (not visited) (distinct finalTip (_ bv0 256))) (not accepted)))""",
+        sources=src("src/block/speculative_db.zig", "get_account", "sumTips", "reset")
+        + src("src/block/read_set.zig", "validate", "same"),
+    )
+)
+
+theorem(
+    Theorem(
         name="block_stm_mark_dirty_and_stride_bounds",
         claim="""1) In block/scheduler.zig markDirty: `~(own | (own - 1))` where `own = 1 << (index % 64)`
    has bit j set iff j > index % 64.

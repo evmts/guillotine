@@ -45,6 +45,10 @@ pub const SpeculativeDb = struct {
     /// sparse `reward_writers` bitset (`maxInt` when no reward scan occurred).
     coinbase_reward_since: u32 = std.math.maxInt(u32),
     coinbase_reward: u256 = 0,
+    /// Sum of the earlier tips at this incarnation's first beneficiary read.
+    /// Later reads repeat it: a tip published in between then stays out of the
+    /// read set, where validation finds it, instead of hiding the older balance.
+    coinbase_tips: ?u256 = null,
     designators: std.AutoHashMapUnmanaged(Hash, Addr) = .empty,
     reads: mv.KeyMap(Observed) = .empty,
     overlay: mv.WriteSet = .{},
@@ -95,6 +99,7 @@ pub const SpeculativeDb = struct {
         self.read_coinbase_balance = false;
         self.coinbase_reward_since = std.math.maxInt(u32);
         self.coinbase_reward = 0;
+        self.coinbase_tips = null;
         self.transient_start = 0;
         self.next_id = 1;
         self.scanned_accounts = false;
@@ -197,43 +202,12 @@ pub const SpeculativeDb = struct {
             const seen = try self.observeHashed(key, hash);
             account = if (seen.value) |v| v.account else self.baseAccount(addr);
             if (beneficiary) {
-                const from_tx: u32 = if (seen.origin) |v| v.tx_idx else 0;
-                if (from_tx < self.tx_idx) {
-                    if (self.tx_idx / 64 < self.memory.stride) {
-                        self.coinbase_reward_since = @min(self.coinbase_reward_since, from_tx);
-                        self.memory.note(mv.reward_scan, self.tx_idx);
-                        var word_idx: usize = from_tx / 64;
-                        const end_word: usize = (self.tx_idx - 1) / 64;
-                        while (word_idx <= end_word) : (word_idx += 1) {
-                            var bits = self.memory.reward_writers[word_idx].load(.seq_cst);
-                            if (word_idx == from_tx / 64) {
-                                bits &= (~@as(u64, 0)) << @intCast(from_tx % 64);
-                            }
-                            if (word_idx == end_word and (self.tx_idx % 64) != 0) {
-                                bits &= (@as(u64, 1) << @intCast(self.tx_idx % 64)) - 1;
-                            }
-                            while (bits != 0) {
-                                const bit: u6 = @intCast(@ctz(bits));
-                                bits &= bits - 1;
-                                const i: u32 = @intCast(word_idx * 64 + bit);
-                                if ((try self.observe(.{ .reward = i })).value) |v|
-                                    rewards = std.math.add(u256, rewards, v.reward) catch {
-                                        self.note(error.DatabaseCorrupted);
-                                        return error.DatabaseCorrupted;
-                                    };
-                            }
-                        }
-                    } else {
-                        var i: u32 = from_tx;
-                        while (i < self.tx_idx) : (i += 1) {
-                            if ((try self.observe(.{ .reward = i })).value) |v|
-                                rewards = std.math.add(u256, rewards, v.reward) catch {
-                                    self.note(error.DatabaseCorrupted);
-                                    return error.DatabaseCorrupted;
-                                };
-                        }
-                    }
-                }
+                const tips = self.coinbase_tips orelse try self.sumTips(if (seen.origin) |v| v.tx_idx else 0);
+                self.coinbase_tips = tips;
+                rewards = std.math.add(u256, rewards, tips) catch {
+                    self.note(error.DatabaseCorrupted);
+                    return error.DatabaseCorrupted;
+                };
             }
         }
         if (beneficiary and rewards != 0) {
@@ -245,6 +219,44 @@ pub const SpeculativeDb = struct {
             return cb;
         }
         return account;
+    }
+
+    /// Observe and add the tips of transactions `from_tx` up to this one.
+    fn sumTips(self: *Self, from_tx: u32) Error!u256 {
+        var tips: u256 = 0;
+        if (from_tx >= self.tx_idx) return tips;
+        if (self.tx_idx / 64 >= self.memory.stride) {
+            var i: u32 = from_tx;
+            while (i < self.tx_idx) : (i += 1) tips = try self.addTip(tips, i);
+            return tips;
+        }
+        self.coinbase_reward_since = @min(self.coinbase_reward_since, from_tx);
+        self.memory.note(mv.reward_scan, self.tx_idx);
+        var word_idx: usize = from_tx / 64;
+        const end_word: usize = (self.tx_idx - 1) / 64;
+        while (word_idx <= end_word) : (word_idx += 1) {
+            var bits = self.memory.reward_writers[word_idx].load(.seq_cst);
+            if (word_idx == from_tx / 64) {
+                bits &= (~@as(u64, 0)) << @intCast(from_tx % 64);
+            }
+            if (word_idx == end_word and (self.tx_idx % 64) != 0) {
+                bits &= (@as(u64, 1) << @intCast(self.tx_idx % 64)) - 1;
+            }
+            while (bits != 0) {
+                const bit: u6 = @intCast(@ctz(bits));
+                bits &= bits - 1;
+                tips = try self.addTip(tips, @intCast(word_idx * 64 + bit));
+            }
+        }
+        return tips;
+    }
+
+    fn addTip(self: *Self, tips: u256, writer: u32) Error!u256 {
+        const seen = (try self.observe(.{ .reward = writer })).value orelse return tips;
+        return std.math.add(u256, tips, seen.reward) catch {
+            self.note(error.DatabaseCorrupted);
+            return error.DatabaseCorrupted;
+        };
     }
 
     /// True when the beneficiary holds a nonce, code or balance before this
@@ -909,4 +921,82 @@ test "SpeculativeDb sparse reward_writers bitset invalidates higher coinbase rea
     try writer.publish(65, 0, null, &affected);
     try std.testing.expect((affected[70 / 64] & (@as(u64, 1) << @intCast(70 % 64))) != 0);
     try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+}
+
+test "SpeculativeDb repeats its first coinbase balance and fails validation when a lower tip lands between reads" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(4);
+
+    const cb: Addr = @splat(0xcb);
+    try base.set_balance(cb, 100);
+    var reader = SpeculativeDb.start(allocator, &memory, &base, 2, cb);
+    defer reader.deinit();
+    const before = try reader.get_balance(cb);
+
+    // Tx 0 publishes its tip while tx 2 is still executing.
+    var writer = SpeculativeDb.start(allocator, &memory, &base, 0, cb);
+    defer writer.deinit();
+    try writer.deferReward(5);
+    var affected = [_]u64{0};
+    try writer.publish(0, 0, null, &affected);
+
+    // Serial execution sees 105 twice, so an incarnation that saw 100 must rerun.
+    const after = try reader.get_balance(cb);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+    try std.testing.expectEqual(@as(u256, 100), before);
+    try std.testing.expectEqual(before, after);
+
+    // A rolled-back beneficiary write and this transaction's own tip keep the prefix.
+    const depth = reader.snapshot_depth();
+    _ = try reader.create_snapshot();
+    try reader.set_balance(cb, 1);
+    try std.testing.expectEqual(@as(u256, 1), try reader.get_balance(cb));
+    reader.revert_to_depth(depth);
+    try reader.deferReward(7);
+    try std.testing.expectEqual(@as(u256, 107), try reader.get_balance(cb));
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+
+    // The next incarnation reads the published tip every time and is valid.
+    reader.reset(&memory, &base, 2, cb);
+    try std.testing.expectEqual(@as(u256, 105), try reader.get_balance(cb));
+    try std.testing.expectEqual(@as(u256, 105), try reader.get_balance(cb));
+    try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+}
+
+test "SpeculativeDb late tips across sparse words agree with a serial prefix after reset" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(60024);
+    const random = prng.random();
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    const cb: Addr = @splat(0x42);
+    for (0..128) |_| {
+        const index = random.intRangeAtMost(u32, 2, 191);
+        const late = random.intRangeAtMost(u32, 1, index - 1);
+        const known: u256 = random.int(u64);
+        const extra: u256 = random.int(u64) + @as(u256, 1);
+        try memory.reset(index + 1);
+        var affected: [3]u64 = @splat(0);
+        var writer = SpeculativeDb.start(allocator, &memory, &base, 0, cb);
+        defer writer.deinit();
+        try writer.deferReward(known);
+        try writer.publish(0, 0, null, affected[0..memory.stride]);
+        var reader = SpeculativeDb.start(allocator, &memory, &base, index, cb);
+        defer reader.deinit();
+        try std.testing.expectEqual(known, try reader.get_balance(cb));
+        writer.reset(&memory, &base, late, cb);
+        try writer.deferReward(extra);
+        try writer.publish(late, 0, null, affected[0..memory.stride]);
+        try std.testing.expectEqual(known, try reader.get_balance(cb));
+        try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+        reader.reset(&memory, &base, index, cb);
+        try std.testing.expectEqual(known + extra, try reader.get_balance(cb));
+        try std.testing.expectEqual(SpeculativeDb.Verdict.valid, try reader.validate());
+    }
 }

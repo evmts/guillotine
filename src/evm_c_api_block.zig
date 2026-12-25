@@ -744,6 +744,10 @@ test "block execution equals serial tx_runner execution with access list and EIP
     const carol = Address{ .bytes = @splat(0xc3) };
     const bob = Address{ .bytes = @splat(0xb2) };
     const counter = Address{ .bytes = @splat(0xc1) };
+    const reader = Address{ .bytes = @splat(0xc2) };
+    // Return two consecutive BALANCE(COINBASE) results. The block API defers tips,
+    // while the serial oracle credits them directly after each transaction.
+    const reads = [_]u8{ 0x41, 0x31, 0x5f, 0x52, 0x41, 0x31, 0x60, 32, 0x52, 0x60, 64, 0x5f, 0xf3 };
     const delegate = Address{ .bytes = @splat(0xd7) };
     const coinbase = Address{ .bytes = @splat(0xcb) };
     // PUSH1 0 SLOAD PUSH1 1 ADD DUP1 PUSH1 0 SSTORE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
@@ -811,6 +815,7 @@ test "block execution equals serial tx_runner execution with access list and EIP
         Build.tx(1, carol, 1, counter, 0),
         Build.tx(2, alice, 2, counter, 0),
         Build.tx(0, carol, 2, counter, 0),
+        Build.tx(2, alice, 3, reader, 0),
     };
     raw[1].authorizations = &tuple;
     raw[1].authorizations_len = tuple.len;
@@ -840,7 +845,11 @@ test "block execution equals serial tx_runner execution with access list and EIP
         }
     };
     const senders = [_]Address{ alice, carol };
-    const contracts = [_]struct { Address, []const u8 }{ .{ counter, &counter_code }, .{ delegate, &delegate_code } };
+    const contracts = [_]struct { Address, []const u8 }{
+        .{ counter, &counter_code },
+        .{ delegate, &delegate_code },
+        .{ reader, &reads },
+    };
 
     // The oracle: the same transactions through `tx_runner.executeTx`, in order.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -861,6 +870,12 @@ test "block execution equals serial tx_runner execution with access list and EIP
         result.* = try tx_runner.executeTx(evm.MainnetEvm, testing.allocator, serial, decoded);
         filled += 1;
     }
+    const balances = expected[raw.len - 1].output;
+    try testing.expectEqual(@as(usize, 64), balances.len);
+    try testing.expectEqualSlices(u8, balances[0..32], balances[32..64]);
+    var tips: u256 = 0;
+    for (expected[0 .. raw.len - 1]) |prior| tips += @as(u256, prior.gas_used) * 2;
+    try testing.expectEqual(tips, std.mem.readInt(u256, balances[0..32], .big));
     // The authority now delegates, and the call to it stored 42 in its own storage.
     try testing.expectEqual(delegate, (try oracle.get_account(authority.bytes)).?.delegated_address.?);
     try testing.expectEqual(@as(u256, 42), try oracle.get_storage(authority.bytes, 0));

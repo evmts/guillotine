@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Parallel block execution
+
+- A contract reading the beneficiary balance twice could observe two different tips in the same attempt if a lower transaction published its fee between the reads. Keep the first tip total until validation. A change from an earlier transaction forces a retry.
+
 ### JSON-RPC provider responses
 
 - **`src/provider`:** `Provider` and `HttpTransport` no longer panic on an HTTP response that does not fit in the socket buffer with its head. `getBlockByNumber`, `getBlockByTag`, `call` and the `example_mainnet` program compile again and accept the block members nodes really send. A JSON-RPC error that carries `data`, such as a reverted `eth_call`, is `error.JsonRpcError` instead of `error.InvalidResponse`, and its message is logged as a warning instead of an error.
