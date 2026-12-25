@@ -70,6 +70,7 @@ const response = try transport.request("eth_chainId", "[]");
 defer response.deinit(allocator);
 ```
 
+- On POSIX systems, Zig interrupts blocking calls with SIGIO. Keep the signal disposition stable and any earlier `std.Io.Threaded` instance alive while requests run. Ignoring SIGIO or using a handler with `SA_RESTART` or `SA_RESETHAND` prevents reliable cancellation, so timed requests fail before connecting. Use an isolated process for clients embedded in a host that changes signal handling concurrently.
 - The request timeout covers one attempt, from connecting to the last byte of the response. The connection timeout covers its DNS, TCP and TLS part. Zero sets no limit.
 - `error.Timeout`, connection failures, HTTP 429 and other unsuccessful statuses are retried `max_retries` times, so a call can take several timeouts plus the backoff between them.
 - A JSON‑RPC error is not a Zig error here. Check `response.error_info`.

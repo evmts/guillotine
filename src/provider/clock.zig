@@ -26,9 +26,18 @@ var network_threaded: ?std.Io.Threaded = null;
 pub fn networkIo() std.Io {
     std.Io.Threaded.mutexLockUncancelable(&network_mutex);
     defer std.Io.Threaded.mutexUnlock(&network_mutex);
-    if (network_threaded == null) network_threaded = .init(std.heap.page_allocator, .{});
-    // Operations can signal a worker before an explicit task cancellation.
-    ensureInterruptHandler();
+    if (network_threaded == null) {
+        // Threaded.init installs its own handler. Preserve a host application's
+        // existing SIGIO handler, including its choice of SA_RESTART.
+        var previous: posix.Sigaction = undefined;
+        if (comptime has_sigio) posix.sigaction(.IO, null, &previous);
+        network_threaded = .init(std.heap.page_allocator, .{});
+        if (comptime has_sigio) {
+            if (previous.handler.handler != posix.SIG.DFL)
+                posix.sigaction(.IO, &previous, null);
+        }
+    }
+    _ = ensureLocked();
     return network_threaded.?.io();
 }
 
@@ -39,14 +48,27 @@ pub const has_sigio = posix.Sigaction != void and posix.SIG != void and @hasFiel
 ///
 /// The default action of SIGIO ends the process on Linux. `std.Io.Threaded.deinit` puts back
 /// the action its `init` found, so another instance can remove the handler `networkIo` needs.
-pub fn ensureInterruptHandler() void {
-    if (comptime !has_sigio) return;
+pub fn ensureInterruptHandler() bool {
+    std.Io.Threaded.mutexLockUncancelable(&network_mutex);
+    defer std.Io.Threaded.mutexUnlock(&network_mutex);
+    return ensureLocked();
+}
+
+/// Host code must not change SIGIO or destroy an older Threaded instance during a
+/// request. The mutex serializes the provider's own signal operations only.
+fn ensureLocked() bool {
+    if (comptime !has_sigio) return true;
     var action: posix.Sigaction = undefined;
     posix.sigaction(.IO, null, &action);
     const handler = action.handler.handler;
-    if (handler != posix.SIG.DFL and handler != posix.SIG.IGN) return;
+    if (handler == posix.SIG.IGN) return false;
+    if (handler != posix.SIG.DFL) {
+        // A restarting handler would leave a blocked worker asleep past its deadline.
+        return action.flags & (posix.SA.RESTART | posix.SA.RESETHAND) == 0;
+    }
     action = .{ .handler = .{ .handler = interrupt }, .mask = posix.sigemptyset(), .flags = 0 };
     posix.sigaction(.IO, &action, null);
+    return true;
 }
 
 fn interrupt(_: posix.SIG) callconv(.c) void {}

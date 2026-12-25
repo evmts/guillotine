@@ -139,9 +139,10 @@ pub fn post(
     var response = try req.receiveHead(&.{});
     const window: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
-        .zstd => try client.allocator.alloc(u8, std.compress.zstd.default_window_len),
         .deflate, .gzip => try client.allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
+        // Zig 0.17.1 advertises only identity, gzip and deflate. Keep this guard
+        // even if the standard client expands its default negotiation later.
+        .zstd, .compress => return error.UnsupportedCompressionMethod,
     };
     defer client.allocator.free(window);
 
@@ -396,10 +397,10 @@ pub const HttpTransport = struct {
 
         const io = self.client.io;
         // Another threaded I/O instance can restore SIGIO between requests.
-        clock.ensureInterruptHandler();
+        if (!clock.ensureInterruptHandler()) return error.SystemResources;
         var task = io.concurrent(Exchange.run, .{exchange}) catch return error.SystemResources;
         exchange.wait(io, connect_limit, request_limit) catch |err| {
-            clock.ensureInterruptHandler();
+            _ = clock.ensureInterruptHandler();
             const result = task.cancel(io);
             // The caller itself was canceled: let the retry loop's next sleep see that too.
             if (err == error.Canceled) io.recancel();
