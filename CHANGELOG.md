@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### JSON-RPC provider responses
+
+- **`src/provider`:** `Provider` and `HttpTransport` no longer panic on an HTTP response that does not fit in the socket buffer with its head. `getBlockByNumber`, `getBlockByTag`, `call` and the `example_mainnet` program compile again and accept the block members nodes really send. A JSON-RPC error that carries `data`, such as a reverted `eth_call`, is `error.JsonRpcError` instead of `error.InvalidResponse`, and its message is logged as a warning instead of an error.
+
 ### CI reliability and FFI fuzz campaign split
 
 - **SMT `jit_arm64_mul2x2_equiv`**: Added `(set-option :smt.arith.solver 2)` to select an alternative NIA engine after the default timed out on CI. Proof, hypotheses, claim, and solver pin are unchanged. Also fixed the SMT fallback retry to skip retrying the identical solver on a solver-pinned timeout.
