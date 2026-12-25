@@ -12,6 +12,7 @@ const eips_mod = @import("eips_and_hardforks/eips.zig");
 const AuthorizationProcessorFor = @import("eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
 const call_result_mod = @import("frame/call_result.zig");
 const frame_tx_state_mod = @import("frame/frame_tx_state.zig");
+const fork_gas = @import("frame/fork_gas.zig");
 
 const Address = primitives.Address;
 const Authorization = primitives.Authorization.Authorization;
@@ -606,12 +607,11 @@ fn settlePostExecution(
 ) TxError!struct { gas_used: u64, refund: u64 } {
     const db = vm.database;
     vm.tracer.assert(gas_left <= tx.gas_limit, "settlePostExecution: gas_left exceeds tx.gas_limit");
-    const raw_used = tx.gas_limit -| gas_left;
     const raw_refund = auth_refund + if (keep_effects) vm.gas_refund_counter else 0;
     const eips = EvmType.eips_config;
-    const applied_refund = eips.eip_3529_gas_refund_cap(raw_used, raw_refund);
-    vm.tracer.assert(applied_refund <= raw_used, "settlePostExecution: applied_refund exceeds raw_used");
-    const gas_used = @max(raw_used - applied_refund, floor);
+    const settled = fork_gas.settleGas(tx.gas_limit, gas_left, raw_refund, floor, eips.is_eip_active(3529));
+    vm.tracer.assert(settled.refund <= tx.gas_limit -| gas_left, "settlePostExecution: refund exceeds raw gas");
+    const gas_used = settled.gas_used;
     vm.tracer.assert(gas_used <= tx.gas_limit, "settlePostExecution: gas_used exceeds tx.gas_limit");
 
     if (!tx.disable_balance_check) {
@@ -663,7 +663,7 @@ fn settlePostExecution(
             vm.pruneTouchedEmptyAccounts() catch return error.HostFailure;
         }
     }
-    return .{ .gas_used = gas_used, .refund = applied_refund };
+    return .{ .gas_used = gas_used, .refund = settled.refund };
 }
 
 /// Execute a protocol system call (EIP-4788, EIP-2935, EIP-7002, EIP-7251) from `SYSTEM_ADDRESS`.
@@ -1867,6 +1867,46 @@ test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settle
     try testing.expectEqual(@as(u256, 0xaa), r5.logs[0].topics[1]);
     try testing.expectEqual(@as(usize, 32), r5.logs[0].data.len);
     try testing.expectEqual(@as(u8, 0x42), r5.logs[0].data[31]);
+
+    // 8) EIP-7623: 100 non-zero calldata bytes cost 21_000 + 1_600 intrinsic, below the 21_000 + 4_000 floor.
+    const calldata: [100]u8 = @splat(0xab);
+    const alice_pre_floor = try db.get_balance(alice.bytes);
+    var r6 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .nonce = 6,
+        .gas_limit = 100_000,
+        .max_fee_per_gas = 10,
+        .input = &calldata,
+    });
+    defer r6.deinit(allocator);
+    try testing.expect(r6.success);
+    try testing.expectEqual(@as(u64, 25_000), r6.gas_used);
+    try testing.expectEqual(alice_pre_floor - 25_000 * 10, try db.get_balance(alice.bytes));
+
+    // 9) EIP-3529: two cold clears spend 21_000 + 2 * 5_005 = 31_010 and earn 9_600; the 1/5 cap binds at 6_202.
+    const clear_contract = Address.fromU256(0x9004);
+    // PUSH0, PUSH1 1, SSTORE, PUSH0, PUSH1 2, SSTORE, STOP
+    const clear_code = [_]u8{ 0x5f, 0x60, 0x01, 0x55, 0x5f, 0x60, 0x02, 0x55, 0x00 };
+    const clear_code_hash = try db.set_code(&clear_code);
+    try db.set_account(clear_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = clear_code_hash, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_storage(clear_contract.bytes, 1, 1);
+    try db.set_storage(clear_contract.bytes, 2, 1);
+    const alice_pre_cap = try db.get_balance(alice.bytes);
+    var r7 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = clear_contract,
+        .nonce = 7,
+        .gas_limit = 100_000,
+        .max_fee_per_gas = 10,
+    });
+    defer r7.deinit(allocator);
+    try testing.expect(r7.success);
+    try testing.expectEqual(@as(u64, 6_202), r7.refund);
+    try testing.expectEqual(@as(u64, 24_808), r7.gas_used);
+    try testing.expectEqual(alice_pre_cap - 24_808 * 10, try db.get_balance(alice.bytes));
 }
 
 test "tx_runner fails closed on system calls, enforces envelope rules, and blocks balance bypass on executeTx" {

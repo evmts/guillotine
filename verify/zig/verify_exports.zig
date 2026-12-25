@@ -548,12 +548,28 @@ export fn arb_alias_roundtrip_lo_fast(addr: U256Abi) u128 {
     return @truncate(std.mem.readInt(u160, &roundtrip.bytes, .big));
 }
 
-export fn eip3529_refund_cap_ref(gas_used: u64, refund: u64) u64 {
-    const cap = gas_used / 5;
-    return if (refund <= cap) refund else cap;
+// Transaction gas settlement: `fast` runs the production `fork_gas.settleGas` that
+// `tx_runner` calls. The refund pair states the cap as `quotient * refund <= spent`;
+// the gas pair then states the subtraction and the floor without `-|`, `@min` or `@max`.
+export fn settle_gas_refund_ref(gas_limit: u64, gas_left: u64, refund: u64, floor: u64, eip3529_raw: u8) u64 {
+    _ = floor;
+    const spent: u64 = if (gas_left < gas_limit) gas_limit - gas_left else 0;
+    const quotient: u64 = if (eip3529_raw != 0) 5 else 2;
+    return if (@as(u128, refund) * quotient <= spent) refund else spent / quotient;
 }
-export fn eip3529_refund_cap_fast(gas_used: u64, refund: u64) u64 {
-    return @min(refund, gas_used / 5);
+export fn settle_gas_refund_fast(gas_limit: u64, gas_left: u64, refund: u64, floor: u64, eip3529_raw: u8) u64 {
+    return fork_gas.settleGas(gas_limit, gas_left, refund, floor, eip3529_raw != 0).refund;
+}
+
+export fn settle_gas_used_ref(gas_limit: u64, gas_left: u64, refund: u64, floor: u64, eip3529_raw: u8) u64 {
+    const spent: u64 = if (gas_left < gas_limit) gas_limit - gas_left else 0;
+    const cap = spent / @as(u64, if (eip3529_raw != 0) 5 else 2);
+    const applied = if (refund < cap) refund else cap;
+    const net = spent - applied;
+    return if (net < floor) floor else net;
+}
+export fn settle_gas_used_fast(gas_limit: u64, gas_left: u64, refund: u64, floor: u64, eip3529_raw: u8) u64 {
+    return fork_gas.settleGas(gas_limit, gas_left, refund, floor, eip3529_raw != 0).gas_used;
 }
 
 // ============================================================================

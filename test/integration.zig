@@ -52,6 +52,7 @@ test {
     // EVM integration & state atomicity tests
     _ = @import("evm/transfer_test.zig");
     _ = @import("evm/access_list_test.zig");
+    _ = @import("evm/access_list_model_check_test.zig");
     _ = @import("evm/erc20_deployment_issue.zig");
     _ = @import("evm/selfdestruct_records_test.zig");
     _ = @import("evm/allocation_failure_snapshot_test.zig");
@@ -61,6 +62,9 @@ test {
     _ = @import("evm/host_oom_abort_test.zig");
     _ = @import("evm/gas_and_code_bounds_test.zig");
     _ = @import("evm/custom_evm_config_test.zig");
+
+    // Block-STM protocol tests
+    _ = @import("block/block_stm_interleaving_test.zig");
 
     // Trace validation, C ABI, and frame debug printer tests
     _ = @import("trace_validation_test.zig");

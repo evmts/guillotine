@@ -31,6 +31,7 @@ pub const arithmetic_u256_fuzz = @import("arithmetic_u256_fuzz.zig");
 pub const differential_evm_fuzz = @import("differential_evm_fuzz.zig");
 pub const precompiles_fuzz = @import("precompiles_fuzz.zig");
 pub const trie_fuzz = @import("trie_fuzz.zig");
+pub const trie_canonical_root_fuzz = @import("trie_canonical_root_fuzz.zig");
 pub const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
 pub const c_api_fuzz = @import("c_api_fuzz.zig");
 pub const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
@@ -59,6 +60,7 @@ test {
     _ = differential_evm_fuzz;
     _ = precompiles_fuzz;
     _ = trie_fuzz;
+    _ = trie_canonical_root_fuzz;
     _ = eip_hardfork_fuzz;
     _ = c_api_fuzz;
     _ = superinstruction_fuzz;
