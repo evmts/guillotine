@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Chain host test shard** Split `chains-host-tests` into a primary shard (`src/chains_package.zig`, remaining hosts) and a secondary shard (`src/chains_secondary_host_tests.zig` for gnosis, cronos, mantle, polygon, avalanche, flare, monad) to reduce peak compile memory. The secondary compilation is serialized after the primary so parallel defaults never stack both high-memory compiles. All host tests are preserved.
 - **FFI fuzz campaign partition**: The monolithic `ffi` fuzz suite (17 targets) is split at comptime into `ffi_c` (5 C API + 3 C API extension targets), `ffi_evmc` (3 pure EVMC targets), and `ffi_storage` (6 storage/trie targets) via `-Dfuzz-suite=ffi_c|ffi_evmc|ffi_storage`. The aggregate `ffi` and `all` suites preserve the original 17 targets in order. Each sub-suite compiles independently (lazy imports) after a CI KILL was recorded during LLVM compilation of the monolithic FFI build. `scripts/test_ffi_partition.py` validates the partition, switch arms, and CI wiring. `fuzz.yml` and CI smoke steps schedule each sub-suite independently.
 
+### Opcode `0x44` on four chain hosts
+
+- **BSC, Polygon, Avalanche and Flare hosts:** opcode `0x44` returns the block's `difficulty`, as `bnb-chain/bsc`, `0xPolygon/bor`, `ava-labs/coreth` and `go-flare` do. The hosts dropped `difficulty`, so contracts read `prev_randao`, or zero at a fork before the Merge. `Block` in `src/chains/tx_types.zig` has a new `difficulty` field, and `guillotine_evm_create_for_chain` and `guillotine_set_block_info` pass it on. **Callers that execute blocks of these chains must now set `difficulty`.**
+
 ### Performance engineering toolkit (`scripts/perf-toolkit.py`)
 
 - **New `perf-toolkit.py` v2** — four composable subcommands (pure stdlib Python >= 3.9.6, JSON artifact I/O):

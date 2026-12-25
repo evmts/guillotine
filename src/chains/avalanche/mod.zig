@@ -31,6 +31,8 @@ pub fn chainSpec(comptime network: Network, comptime fork: Fork) spec.ChainSpec 
         },
         .base_fee_sink = .{ .collector = BLACKHOLE },
         .disable_refunds = fork.active(.ApricotPhase1),
+        // Coreth `OverrideNewEVMArgs` sets Random to the header difficulty from Shanghai.
+        .prevrandao_is_difficulty = true,
         .block_time_ms = if (fork.active(.Granite)) 1000 else 2000,
         .block_gas_limit = if (fork.active(.Cortina)) 15_000_000 else 8_000_000,
         .precompile_entries = if (fork.active(.Granite)) &.{.{

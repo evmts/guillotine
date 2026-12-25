@@ -181,3 +181,41 @@ test "Avalanche Warp event, indexed predicate and failed verification" {
     try std.testing.expectEqual(6 * 512, read.gas_used - failed.gas_used);
     try std.testing.expectEqual(21000 + 4 * 16 + 32 * 4 + 125000 + 6 * 512 + 2 * 250 + 750, failed.gas_used);
 }
+
+test "Avalanche opcode 0x44 returns the header difficulty before and after Durango" {
+    const alloc = std.testing.allocator;
+    const sender = common.Address.fromU256(0x1234);
+    const target = common.Address.fromU256(0xc0de);
+    // DIFFICULTY; MSTORE(0); RETURN(0, 32)
+    const code = [_]u8{ 0x44, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    inline for ([_]ava.Fork{ .Cortina, .Granite }) |fork| {
+        var db = evm.Database.init(alloc);
+        defer db.deinit();
+        var acc = evm.Account.zero();
+        acc.balance = 1_000_000;
+        try db.set_account(sender.bytes, acc);
+        acc.balance = 0;
+        acc.code_hash = try db.set_code(&code);
+        try db.set_account(target.bytes, acc);
+        var host = try AvalancheHost(.mainnet, fork, .optimized).init(alloc, &db, .{
+            .number = 70_000_000,
+            .timestamp = ava.Network.mainnet.activation(fork),
+            .chain_id = 43114,
+            .coinbase = ava.BLACKHOLE,
+            .gas_limit = 15_000_000,
+            .base_fee = 1,
+            .difficulty = 1,
+        });
+        defer host.deinit();
+        var res = try host.execute(.{
+            .kind = .legacy,
+            .sender = sender,
+            .to = target,
+            .gas_limit = 50_000,
+            .fee = .{ .legacy = 1 },
+        });
+        defer res.deinit(alloc);
+        try std.testing.expect(res.success);
+        try std.testing.expectEqual(1, std.mem.readInt(u256, res.output[0..32], .big));
+    }
+}

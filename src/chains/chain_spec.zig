@@ -137,6 +137,9 @@ pub const ChainSpec = struct {
     gas_accounting: GasAccountingModel = .gas_used,
     /// Coreth disables the refund counter from Apricot Phase 1 onward.
     disable_refunds: bool = false,
+    /// Opcode `0x44` reads the header difficulty at every fork, including forks that map to
+    /// the Merge or later: the chain's client never adopted EIP-4399 beacon randomness.
+    prevrandao_is_difficulty: bool = false,
     /// Whether EIP-4788 beacon roots run on this chain.
     enable_beacon_roots: bool = false,
     /// Whether EIP-2935 historical block hashes run on this chain.

@@ -543,7 +543,9 @@ typedef struct GuillotineChainTxMeta {
 
 /* Chain hosts use canonical registry consensus rules. Unknown chains fail closed.
  * L2 user transactions require their actual wire envelope. Metadata and envelope
- * bytes are borrowed only during the call. Zero metadata denotes a user tx. */
+ * bytes are borrowed only during the call. Zero metadata denotes a user tx.
+ * On BSC, Polygon, Avalanche and Flare opcode 0x44 returns the block's `difficulty`
+ * at every fork, never its `prev_randao`. */
 EvmHandle *guillotine_evm_create_for_chain(const BlockInfoFFI *block_info, uint64_t chain_id, const GuillotineExecutionOptions *options);
 EvmResult *guillotine_execute_chain_tx(EvmHandle *handle, const TxParamsFFI *params, const GuillotineChainTxMeta *meta);
 

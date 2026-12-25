@@ -32,6 +32,9 @@ pub const Block = struct {
     gas_limit: u64,
     coinbase: Address,
     base_fee: u256,
+    /// Header difficulty. Opcode `0x44` reads it before the Merge, and at every fork on a
+    /// chain whose spec sets `prevrandao_is_difficulty`.
+    difficulty: u256 = 0,
     prev_randao: [32]u8 = @splat(0),
     blob_base_fee: u256 = 0,
     excess_blob_gas: u64 = 0,

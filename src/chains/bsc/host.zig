@@ -507,3 +507,32 @@ test "E2E BSC: portable, optimized, and JIT EvmProfiles produce bit-identical pa
         }
     }
 }
+
+test "E2E BSC: opcode 0x44 returns the Parlia header difficulty in every execution tier" {
+    // DIFFICULTY; MSTORE(0); RETURN(0, 32)
+    const code = [_]u8{ 0x44, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    inline for ([_]EvmProfile{ .portable, .optimized, .jit_aggressive }) |profile| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+        try seedEoa(&db, SENDER, 10 * ETHER, 0);
+        try seedContract(&db, CONTRACT, &code);
+        var blk = blockAt(bsc.hardforks.MAINNET.pasteur_time);
+        blk.difficulty = 2;
+        // BEP-520 stores the millisecond part of the block time in the mix digest.
+        std.mem.writeInt(u256, &blk.prev_randao, 450, .big);
+        var host = try BscHost(.mainnet, .PASTEUR, profile).init(testing.allocator, &db, blk);
+        defer host.deinit();
+        var nonce: u64 = 0;
+        while (nonce < 6) : (nonce += 1) {
+            if (nonce == 4) {
+                blk.difficulty = 1;
+                try host.setBlock(blk);
+            }
+            var receipt = try host.execute(legacyCall(CONTRACT, nonce, 100_000, &.{}));
+            defer receipt.deinit(testing.allocator);
+            try testing.expect(receipt.success);
+            const expected: u256 = if (nonce < 4) 2 else 1;
+            try testing.expectEqual(expected, std.mem.readInt(u256, receipt.output[0..32], .big));
+        }
+    }
+}

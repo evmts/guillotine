@@ -379,3 +379,13 @@ test "ChainId registry roundtrip and ChainSpec validation" {
     }
     try testing.expect(ChainId.fromNumericId(0) == null);
 }
+
+test "Opcode 0x44 returns the header difficulty only on chains without beacon randomness" {
+    inline for (ChainId.ALL) |cid| {
+        const expected = switch (cid) {
+            .bsc, .bsc_chapel, .polygon, .polygon_amoy, .avalanche, .avalanche_fuji, .flare => true,
+            else => false,
+        };
+        try testing.expectEqual(expected, (comptime specFor(cid)).prevrandao_is_difficulty);
+    }
+}

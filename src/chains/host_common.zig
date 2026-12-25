@@ -63,16 +63,19 @@ fn rollbackSnapshot(db: *Database, snap_id: u64) void {
     };
 }
 
-fn makeBlockInfo(block: Block) evm.BlockInfo {
+fn makeBlockInfo(comptime spec: ChainSpec, block: Block) evm.BlockInfo {
+    var randao = block.prev_randao;
+    // Post-Merge forks read `prev_randao` for opcode 0x44 in every execution tier.
+    if (comptime spec.prevrandao_is_difficulty) std.mem.writeInt(u256, &randao, block.difficulty, .big);
     return .{
         .chain_id = block.chain_id,
         .number = block.number,
         .timestamp = block.timestamp,
-        .difficulty = 0,
+        .difficulty = block.difficulty,
         .gas_limit = block.gas_limit,
         .coinbase = block.coinbase,
         .base_fee = block.base_fee,
-        .prev_randao = block.prev_randao,
+        .prev_randao = randao,
         .blob_base_fee = block.blob_base_fee,
         .excess_blob_gas = block.excess_blob_gas,
         .block_hashes = block.block_hashes,
@@ -179,7 +182,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             const vm = try EvmType.init(
                 allocator,
                 database,
-                makeBlockInfo(block),
+                makeBlockInfo(spec, block),
                 context,
                 0,
                 primitives.ZERO_ADDRESS,
@@ -198,7 +201,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
 
         pub fn setBlock(self: *Self, block: Block) void {
             self.block = block;
-            self.vm.setBlockInfo(makeBlockInfo(block));
+            self.vm.setBlockInfo(makeBlockInfo(spec, block));
             self.vm.context.coinbase = block.coinbase;
         }
 
@@ -1012,7 +1015,7 @@ test "ChainHost validates and bills blobs at the current VM block extension pric
     };
     var random = std.Random.DefaultPrng.init(4844);
     for (0..32) |_| {
-        var info = makeBlockInfo(host.block);
+        var info = makeBlockInfo(Host.Spec, host.block);
         const price: u256 = @as(u256, random.random().int(u32)) + 1;
         info.blob_base_fee = price;
         host.vm.setBlockInfo(info);
@@ -1022,5 +1025,29 @@ test "ChainHost validates and bills blobs at the current VM block extension pric
         const valid = try host.validateTx(tx);
         try testing.expectEqual(price * 131_072, valid.blob_fee);
         try testing.expectEqual(price * 131_072 + 50_000, valid.upfront_fee);
+    }
+}
+
+test "Opcode 0x44 block context keeps randomness on Ethereum and difficulty on BSC" {
+    const eth = comptime evm.chains.registry.specFor(.ethereum);
+    const bsc = comptime evm.chains.registry.specFor(.bsc);
+    var prng = std.Random.DefaultPrng.init(0x44);
+    for (0..256) |_| {
+        var block = Block{
+            .chain_id = 1,
+            .number = 1,
+            .timestamp = 1,
+            .gas_limit = 30_000_000,
+            .coinbase = Address.fromU256(0x9999),
+            .base_fee = 0,
+            .difficulty = prng.random().int(u256),
+        };
+        prng.random().bytes(&block.prev_randao);
+        const beacon = makeBlockInfo(eth, block);
+        try testing.expectEqual(block.difficulty, beacon.difficulty);
+        try testing.expectEqualSlices(u8, &block.prev_randao, &beacon.prev_randao);
+        const parlia = makeBlockInfo(bsc, block);
+        try testing.expectEqual(block.difficulty, parlia.difficulty);
+        try testing.expectEqual(block.difficulty, std.mem.readInt(u256, &parlia.prev_randao, .big));
     }
 }

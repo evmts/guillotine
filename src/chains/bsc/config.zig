@@ -54,6 +54,9 @@ pub fn chainSpec(comptime chain: BscChain, comptime spec: BscSpecId) ChainSpec {
         .base_fee_sink = .burn,
         .collect_blob_fee = true,
         .gas_accounting = .gas_used,
+        // bnb-chain/bsc `opDifficulty`: Parlia headers carry a nonzero difficulty (2 in turn,
+        // 1 out of turn) and no randomness, so 0x44 stays DIFFICULTY.
+        .prevrandao_is_difficulty = true,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = true,
         .enable_validator_deposits = false,
