@@ -1,0 +1,11 @@
+export const BYTES_PER_BLOB = 131072;
+export const BYTES_PER_COMMITMENT = 48;
+export const BYTES_PER_PROOF = 48;
+export const BYTES_PER_FIELD_ELEMENT = 32;
+export const BYTES_PER_CELL = 2048;
+export const FIELD_ELEMENTS_PER_BLOB = 4096;
+export const FIELD_ELEMENTS_PER_CELL = 64;
+export const CELLS_PER_EXT_BLOB = 128;
+export const G1_SETUP_BYTES = 4096 * 48;
+export const G2_SETUP_BYTES = 65 * 96;
+export const TRUSTED_SETUP_BYTES = 2 * G1_SETUP_BYTES + G2_SETUP_BYTES;

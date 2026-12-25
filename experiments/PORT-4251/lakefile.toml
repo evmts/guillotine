@@ -1,0 +1,24 @@
+name = "RewriteCert"
+defaultTargets = ["GuillotineSpec", "RewriteCert", "rewrite-cert", "guillotine-lean-ref"]
+
+# The specification is the repository's own, unmodified. This package has no
+# external dependencies, so it builds offline without Mathlib, EthLib or Zean.
+[[lean_lib]]
+name = "GuillotineSpec"
+srcDir = "../../verify/lean"
+globs = ["GuillotineSpec.+"]
+
+[[lean_lib]]
+name = "RewriteCert"
+globs = ["RewriteCert.+"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_exe]]
+name = "rewrite-cert"
+root = "Main"
+
+# The repository's existing differential oracle, used as the baseline in eval/.
+[[lean_exe]]
+name = "guillotine-lean-ref"
+root = "GuillotineSpec.Main"
+srcDir = "../../verify/lean"
