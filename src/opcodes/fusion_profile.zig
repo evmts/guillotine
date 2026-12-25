@@ -61,6 +61,11 @@ pub const FusionMask = struct {
         .PUSH_DUP2_INLINE,        .PUSH_DUP1_INLINE,
         .CONST_FOLD5_AND_MASK160, .CONST_FOLD5_WIDE,
         .DUP_AND,                 .SWAP2_SWAP1,
+        // Repeated same-depth DUPn + arithmetic/bitwise runs (7)
+        .DUP_ADD_REPEAT,          .DUP_MUL_REPEAT,
+        .DUP_SUB_REPEAT,          .DUP_AND_REPEAT,
+        .DUP_OR_REPEAT,           .DUP_XOR_REPEAT,
+        .DUP_SWAP1_SUB_REPEAT,
     });
 
     pub fn initMany(comptime tags: []const OpcodeSynthetic) FusionMask {
