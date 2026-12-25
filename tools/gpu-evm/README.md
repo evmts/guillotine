@@ -82,6 +82,8 @@ from absolute paths in that directory. After moving the checkout or clearing the
 
 The current engine runs the interpreter. A fuzz or state-test run with `--engine compiled` exits with
 a failure if no transaction ran on the compiled tier, even if every interpreted result matched the CPU.
+The benchmark also withholds `gpu-jit` rows when the measured batches contain no compiled transactions.
+It exits nonzero if any requested measurement fails. Other successful rows are still available.
 
 ## Use from Zig
 

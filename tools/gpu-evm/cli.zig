@@ -20,6 +20,7 @@ pub fn runWorkers(threads: []std.Thread, workers: anytype) !void {
 
 test {
     _ = @import("example.zig");
+    _ = @import("bench.zig");
     _ = @import("eest.zig");
     _ = @import("fuzz.zig");
 }

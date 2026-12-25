@@ -18,6 +18,7 @@ const Session = struct {
     load: bench_host.Load,
     out: *std.Io.Writer,
     json: ?*std.Io.Writer,
+    incomplete: bool = false,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -56,7 +57,7 @@ pub fn main(init: std.process.Init) !u8 {
     const path = args.json orelse {
         try cases(&session);
         try out.writeAll(bench_report.definitions);
-        return 0;
+        return @intFromBool(session.incomplete);
     };
     const file = try std.Io.Dir.cwd().createFile(init.io, path, .{ .truncate = false });
     defer file.close(init.io);
@@ -67,7 +68,7 @@ pub fn main(init: std.process.Init) !u8 {
     try cases(&session);
     try json.interface.flush();
     try out.writeAll(bench_report.definitions);
-    return 0;
+    return @intFromBool(session.incomplete);
 }
 
 fn list(out: *std.Io.Writer) !u8 {
@@ -132,13 +133,46 @@ fn measure(session: *Session, case: bench_run.Case) !void {
 
 fn one(session: *Session, arena: std.mem.Allocator, plan: *bench_run.Plan, method: bench_run.Method) !void {
     const result = bench_run.measure(session.gpa, session.io, plan, method, session.out) catch |e| {
+        session.incomplete = true;
         try session.out.print("  {t:<13} no result: {t}\n", .{ method.kind, e });
         try session.out.flush();
         return;
     };
+    if (!hasCoverage(result)) {
+        session.incomplete = true;
+        try session.out.writeAll("  gpu-jit       no result: no compiled transactions in measured batches\n");
+        return;
+    }
     try bench_report.row(session.out, arena, plan, result);
     if (session.args.profile and method.kind.metal()) try bench_report.breakdown(session.out, arena, result);
     if (session.json) |json| {
         try bench_report.json(json, arena, session.host, session.load, session.args.note, plan, result);
+    }
+}
+
+/// Only measured batches can support a compiled throughput claim.
+fn hasCoverage(result: bench_run.Result) bool {
+    if (result.kind != .@"gpu-jit") return true;
+    for (result.laps) |lap| {
+        if (lap.compiled != 0) return true;
+    }
+    return false;
+}
+
+test "benchmark requires compiled work for GPU JIT rows only" {
+    const Lap = @import("bench_engine.zig").Lap;
+    var laps = [_]Lap{ .{ .interpreted = 32 }, .{ .interpreted = 32 } };
+    var result: bench_run.Result = .{ .kind = .@"gpu-jit", .threads = 1, .laps = &laps };
+    try std.testing.expect(!hasCoverage(result));
+    for ([_]u64{ 1, 2, 31, 32 }) |n| {
+        laps[1] = .{ .compiled = n, .interpreted = 32 - n };
+        try std.testing.expect(hasCoverage(result));
+    }
+    result.laps = &.{};
+    try std.testing.expect(!hasCoverage(result));
+    for (std.enums.values(@import("bench_engine.zig").Kind)) |kind| {
+        if (kind == .@"gpu-jit") continue;
+        result.kind = kind;
+        try std.testing.expect(hasCoverage(result));
     }
 }
