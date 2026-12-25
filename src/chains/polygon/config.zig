@@ -66,6 +66,8 @@ pub fn chainSpec(comptime chain: PolygonChain, comptime spec: BorSpecId) ChainSp
         .block_time_ms = spec.blockTimeMs(),
         .base_fee_sink = .{ .collector = system_contracts.burntContractForSpec(chain, spec) },
         .gas_accounting = .gas_used,
+        // 0xPolygon/bor `newMergeInstructionSet` leaves 0x44 as DIFFICULTY.
+        .prevrandao_is_difficulty = true,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = false,
         .enable_validator_deposits = false,

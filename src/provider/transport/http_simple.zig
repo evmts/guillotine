@@ -1,5 +1,6 @@
 //! Bounded HTTP JSON-RPC transport with retry backoff and rate limiting.
 const std = @import("std");
+const builtin = @import("builtin");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const RateLimiter = @import("../rate_limiter.zig").RateLimiter;
@@ -29,13 +30,15 @@ pub const BoundedAllocatingWriter = struct {
     max_bytes: usize,
     exceeded: bool = false,
     oom: bool = false,
+    /// Lent to readers that fill the writer's buffer directly; see `rebase`.
+    stage: [8 * 1024]u8 = undefined,
     writer: std.Io.Writer,
 
     pub fn init(allocator: Allocator, max_bytes: usize) BoundedAllocatingWriter {
         return .{
             .allocator = allocator,
             .max_bytes = max_bytes,
-            .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+            .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .rebase = rebase } },
         };
     }
 
@@ -43,6 +46,7 @@ pub const BoundedAllocatingWriter = struct {
         self.buf.deinit(self.allocator);
     }
 
+    /// The bytes accepted so far. Call `writer.flush()` first: a reader may have left some in `stage`.
     pub fn written(self: *const BoundedAllocatingWriter) []const u8 {
         return self.buf.items;
     }
@@ -56,6 +60,20 @@ pub const BoundedAllocatingWriter = struct {
             self.oom = true;
             return error.WriteFailed;
         };
+    }
+
+    /// `std.http` body readers ask for writable space and read the socket into it, which the
+    /// default implementation asserts an unbuffered writer never sees. Commit the staged bytes
+    /// under the ceiling, then lend `stage`. The writer must not move after its first write.
+    fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
+        const self: *BoundedAllocatingWriter = @alignCast(@fieldParentPtr("writer", w));
+        if (preserve > self.stage.len or capacity > self.stage.len - preserve) return error.WriteFailed;
+        const kept = @min(preserve, w.end);
+        const head = w.end - kept;
+        try self.appendBounded(w.buffer[0..head]);
+        @memmove(self.stage[0..kept], w.buffer[head..w.end]);
+        w.buffer = &self.stage;
+        w.end = kept;
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -83,12 +101,107 @@ pub fn computeBackoffMs(retry_delay_ms: u32, retry_num: u8) u64 {
     return @as(u64, retry_delay_ms) *| (@as(u64, 1) << shift);
 }
 
+pub const PostError = http.Client.FetchError;
+
+pub const PostOptions = struct {
+    headers: http.Client.Request.Headers = .{},
+    extra_headers: []const http.Header = &.{},
+    /// Set once the request has a connection.
+    connected: ?*std.Io.Event = null,
+};
+
+/// POST `payload` and stream the decoded response body into `response_writer`.
+///
+/// This replaces `http.Client.fetch`, which panics when the connection fails in the middle of
+/// a response body and cannot tell when it has connected.
+pub fn post(
+    client: *http.Client,
+    url: []const u8,
+    payload: []const u8,
+    response_writer: *std.Io.Writer,
+    options: PostOptions,
+) PostError!http.Status {
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = options.headers,
+        .extra_headers = options.extra_headers,
+    });
+    defer req.deinit();
+    if (options.connected) |connected| connected.set(client.io);
+
+    req.transfer_encoding = .{ .content_length = payload.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(payload);
+    try body.end();
+    try req.connection.?.flush();
+
+    var response = try req.receiveHead(&.{});
+    const window: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try client.allocator.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try client.allocator.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    defer client.allocator.free(window);
+
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, window);
+    _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
+        // `bodyErr` explains malformed framing. It is null when the socket itself failed.
+        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+        else => |e| return e,
+    };
+    return response.head.status;
+}
+
+/// One JSON-RPC POST. It runs as its own task, which can be canceled inside a blocked socket call.
+const Exchange = struct {
+    transport: *HttpTransport,
+    payload: []const u8,
+    response_writer: *std.Io.Writer,
+    /// Set once the request has a connection, or has failed to get one.
+    connected: std.Io.Event = .unset,
+    finished: std.Io.Event = .unset,
+
+    const Error = PostError || error{ SystemResources, Timeout };
+
+    fn run(self: *Exchange) Error!http.Status {
+        const client = &self.transport.client;
+        defer self.finished.set(client.io);
+        defer self.connected.set(client.io);
+        return post(client, self.transport.url, self.payload, self.response_writer, .{
+            .headers = .{
+                .content_type = .{ .override = "application/json" },
+                .user_agent = .{ .override = self.transport.user_agent },
+            },
+            .connected = &self.connected,
+        });
+    }
+
+    /// Wait for the exchange to finish. The request limit also bounds the connecting step.
+    fn wait(
+        self: *Exchange,
+        io: std.Io,
+        connect_limit: std.Io.Timeout,
+        request_limit: std.Io.Timeout,
+    ) std.Io.Event.WaitTimeoutError!void {
+        const connect_first = request_limit == .none or (connect_limit != .none and
+            connect_limit.deadline.raw.nanoseconds < request_limit.deadline.raw.nanoseconds);
+        try self.connected.waitTimeout(io, if (connect_first) connect_limit else request_limit);
+        try self.finished.waitTimeout(io, request_limit);
+    }
+};
+
 pub const HttpTransport = struct {
     allocator: Allocator,
     client: http.Client,
     url: []const u8,
     user_agent: []const u8,
+    /// Limit on one attempt, from connecting to the last byte of the response. Zero sets no limit.
     request_timeout_ms: u32,
+    /// Limit on the part of an attempt that connects: DNS, TCP and TLS. Zero sets no limit.
     connection_timeout_ms: u32,
     max_retries: u8,
     retry_delay_ms: u32,
@@ -96,7 +209,7 @@ pub const HttpTransport = struct {
     rate_limiter: ?RateLimiter,
 
     pub fn init(allocator: Allocator, url: []const u8) !HttpTransport {
-        const client = http.Client{ .allocator = allocator, .io = clock.io() };
+        const client = http.Client{ .allocator = allocator, .io = clock.networkIo() };
 
         return HttpTransport{
             .allocator = allocator,
@@ -120,7 +233,7 @@ pub const HttpTransport = struct {
         max_retries: u8,
         retry_delay_ms: u32,
     ) !HttpTransport {
-        const client = http.Client{ .allocator = allocator, .io = clock.io() };
+        const client = http.Client{ .allocator = allocator, .io = clock.networkIo() };
 
         return HttpTransport{
             .allocator = allocator,
@@ -146,7 +259,7 @@ pub const HttpTransport = struct {
         rate_limit_per_second: u32,
         burst_size: u32,
     ) !HttpTransport {
-        const client = http.Client{ .allocator = allocator, .io = clock.io() };
+        const client = http.Client{ .allocator = allocator, .io = clock.networkIo() };
 
         const limiter = try RateLimiter.init(.{
             .tokens_per_second = @as(u64, rate_limit_per_second),
@@ -235,16 +348,12 @@ pub const HttpTransport = struct {
         var response_buffer = BoundedAllocatingWriter.init(self.allocator, max_response_bytes);
         defer response_buffer.deinit();
 
-        const response = self.client.fetch(.{
-            .method = .POST,
-            .location = .{ .url = self.url },
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
-                .user_agent = .{ .override = self.user_agent },
-            },
+        var exchange: Exchange = .{
+            .transport = self,
             .payload = json_payload,
             .response_writer = &response_buffer.writer,
-        }) catch |err| {
+        };
+        const status = self.exchange_within_limits(&exchange) catch |err| {
             if (response_buffer.oom) return TransportError.OutOfMemory;
             if (response_buffer.exceeded) return TransportError.InvalidResponse;
             return switch (err) {
@@ -256,11 +365,15 @@ pub const HttpTransport = struct {
             };
         };
 
-        if (response.status == .too_many_requests) {
+        response_buffer.writer.flush() catch {
+            return if (response_buffer.oom) TransportError.OutOfMemory else TransportError.InvalidResponse;
+        };
+
+        if (status == .too_many_requests) {
             return TransportError.RateLimitExceeded;
         }
 
-        if (response.status.class() != .success) {
+        if (status.class() != .success) {
             return TransportError.NetworkError;
         }
 
@@ -270,6 +383,36 @@ pub const HttpTransport = struct {
             error.OutOfMemory => TransportError.OutOfMemory,
             else => TransportError.InvalidResponse,
         };
+    }
+
+    /// Run `exchange`, and return `error.Timeout` once it passes one of the configured limits.
+    fn exchange_within_limits(self: *HttpTransport, exchange: *Exchange) Exchange.Error!http.Status {
+        const start = clock.nanoTimestamp();
+        const request_limit = limit_after(start, self.request_timeout_ms);
+        const connect_limit = limit_after(start, self.connection_timeout_ms);
+        const unlimited = request_limit == .none and connect_limit == .none;
+        // A single-threaded build has no second thread to watch the clock from.
+        if (builtin.single_threaded or unlimited) return exchange.run();
+
+        const io = self.client.io;
+        // Another threaded I/O instance can restore SIGIO between requests.
+        clock.ensureInterruptHandler();
+        var task = io.concurrent(Exchange.run, .{exchange}) catch return error.SystemResources;
+        exchange.wait(io, connect_limit, request_limit) catch |err| {
+            clock.ensureInterruptHandler();
+            const result = task.cancel(io);
+            // The caller itself was canceled: let the retry loop's next sleep see that too.
+            if (err == error.Canceled) io.recancel();
+            // The exchange can still complete between the limit and the cancelation.
+            return result catch return error.Timeout;
+        };
+        return task.await(io);
+    }
+
+    fn limit_after(start: i96, timeout_ms: u32) std.Io.Timeout {
+        if (timeout_ms == 0) return .none;
+        const end = start + @as(i96, timeout_ms) * std.time.ns_per_ms;
+        return .{ .deadline = .{ .raw = .{ .nanoseconds = end }, .clock = .awake } };
     }
 
     fn is_transient_error(self: *HttpTransport, err: TransportError) bool {
@@ -937,4 +1080,41 @@ test "HttpTransport request reports a URL it cannot parse as a network error, wi
     try std.testing.expectError(TransportError.NetworkError, transport.request("eth_chainId", "[]"));
     // One request was attempted: the id counter advanced once.
     try std.testing.expectEqual(@as(u64, 2), transport.request_id.load(.monotonic));
+}
+
+test "BoundedAllocatingWriter lends reader space and keeps every byte up to its ceiling" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x8200);
+    const random = prng.random();
+    for (0..64) |_| {
+        const max = random.intRangeAtMost(usize, 1, 40_000);
+        var bounded = BoundedAllocatingWriter.init(allocator, max);
+        defer bounded.deinit();
+        var expected = std.ArrayList(u8).empty;
+        defer expected.deinit(allocator);
+        while (expected.items.len < max) {
+            var chunk: [3000]u8 = undefined;
+            const n = @min(random.intRangeAtMost(usize, 1, chunk.len), max - expected.items.len);
+            random.bytes(chunk[0..n]);
+            if (random.boolean()) {
+                try bounded.writer.writeAll(chunk[0..n]);
+            } else {
+                const space = try bounded.writer.writableSliceGreedyPreserve(@min(n, bounded.writer.end), n);
+                @memcpy(space[0..n], chunk[0..n]);
+                bounded.writer.advance(n);
+            }
+            try expected.appendSlice(allocator, chunk[0..n]);
+        }
+        try bounded.writer.flush();
+        try std.testing.expectEqualSlices(u8, expected.items, bounded.written());
+        try std.testing.expect(!bounded.exceeded);
+
+        // One byte over the ceiling is refused at the flush and never reaches the heap.
+        const space = try bounded.writer.writableSliceGreedy(1);
+        space[0] = 0;
+        bounded.writer.advance(1);
+        try std.testing.expectError(error.WriteFailed, bounded.writer.flush());
+        try std.testing.expect(bounded.exceeded);
+        try std.testing.expectEqual(max, bounded.written().len);
+    }
 }

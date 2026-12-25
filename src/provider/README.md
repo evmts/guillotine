@@ -1,155 +1,76 @@
 # Provider
 
-Tiny JSON‑RPC helper for examples and tests.
+Ethereum JSON‑RPC clients over `std.http.Client`, for examples, tests and tools.
 
-## Overview
+| Client | Results | Timeouts | Retries | Rate limit |
+|---|---|---|---|---|
+| `Provider` | Typed values | None | None | None |
+| `transport.HttpTransport` | Raw JSON | Request and connection | Exponential backoff | Optional |
 
-`provider.zig` implements a minimal subset of Ethereum JSON‑RPC over `std.http.Client`. It is not a production provider—there’s no retry policy, batching, pooling, or backoff logic. The goal is to keep examples small and dependency‑free.
+Neither client batches requests, caches results or supports subscriptions.
 
-## Implemented methods
+## `Provider`
 
 - `eth_blockNumber` → `getBlockNumber() !u64`
-- `eth_getBalance` → `getBalance(addr: Address) !u256`
-- `eth_getTransactionCount` → `getTransactionCount(addr: Address) !u64`
-- `eth_getBlockByNumber` → `getBlockByNumber(block: u64, full_txs: bool) !Block`
-- generic `request(method: []const u8, params: ?std.json.Value) ![]const u8`
+- `eth_getBalance` → `getBalance(addr) !u256`, `getBalanceAtBlock(addr, block_tag) !u256`
+- `eth_getTransactionCount` → `getTransactionCount(addr) !u64`, `getTransactionCountAtBlock(addr, block_tag) !u64`
+- `eth_getBlockByNumber` → `getBlockByNumber(number, full_txs) !Block`, `getBlockByTag(block_tag, full_txs) !Block`
+- `eth_getTransactionReceipt` → `getTransactionReceipt(tx_hash) ![]const u8`
+- `eth_getCode` → `getCode(addr, block_tag) ![]u8`
+- `eth_getStorageAt` → `getStorageAt(addr, slot, block_tag) !u256`
+- `eth_call` → `call(from, to, gas, gas_price, value, data, block_tag) ![]u8`, where `from`, `gas`, `gas_price` and `value` may be null
+- any other method → `request(method, params) ![]const u8`
 
-Returned `Block` only includes `hash`, `number`, and `timestamp`, matching what the current examples need.
-
-## Example
+`Block` holds only `hash`, `number` and `timestamp`. The caller frees returned slices with the provider's allocator, and calls `deinit(allocator)` on a `Block`.
 
 ```zig
 const std = @import("std");
-const provider = @import("provider.zig");
-const primitives = @import("primitives");
-const Address = primitives.Address.Address;
+const provider = @import("provider");
+const Address = @import("voltaire").Address;
 
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-defer _ = gpa.deinit();
-const alloc = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
-var p = try provider.Provider.init(alloc, "https://rpc.example");
-defer p.deinit();
+    var p = try provider.Provider.init(allocator, "http://localhost:8545");
+    defer p.deinit();
 
-const number = try p.getBlockNumber();
-const bal = try p.getBalance(Address{ .bytes = [_]u8{0} ** 20 });
+    const number = try p.getBlockNumber();
+    const block = try p.getBlockByNumber(number, false);
+    defer block.deinit(allocator);
+
+    const address = try Address.fromHex("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+    const balance = try p.getBalance(address);
+    std.log.info("block {s}: {d} wei", .{ block.hash, balance });
+}
 ```
 
-## Notes
+`example_mainnet.zig` is a longer program that the tests compile.
 
-- Error handling is intentionally simple (basic JSON‑RPC error mapping).
-- If you need a full‑featured client (timeouts, retries, batching, subscriptions), integrate an external library or extend this module in a separate package.
+## `transport.HttpTransport`
 
-// Multiple providers for redundancy
-const providers = &[_][]const u8{
-    "https://mainnet.infura.io/v3/YOUR_KEY",
-    "https://eth-mainnet.alchemyapi.io/v2/YOUR_KEY",
-    "https://mainnet.etherscan.io/api",
-};
+Parameters are a JSON array in text form. `ProviderConfig` checks the settings; pass them on yourself, because the transport takes plain values.
 
-const redundant_provider = try provider.Provider.init_with_fallbacks(
-    allocator, 
-    providers
-);
-```
-
-### Development Configuration
 ```zig
-// Local development node
-const dev_provider = try provider.Provider.init(
+var config = try provider.ProviderConfig.init(allocator, "http://localhost:8545");
+defer config.deinit(allocator);
+
+var transport = try provider.transport.HttpTransport.init_with_rate_limiter(
     allocator,
-    "http://localhost:8545"
+    config.url,
+    config.timeout_ms,
+    config.connect_timeout_ms,
+    config.max_retries,
+    config.retry_delay_ms,
+    config.rate_limit_per_second,
+    config.burst_size,
 );
+defer transport.deinit();
 
-// Test provider with mock data
-const test_provider = provider.TestProvider.init(allocator);
-try test_provider.set_balance("0x742d35Cc6641C91B6E4bb6ac...", 1000000000000000000);
-try test_provider.set_nonce("0x742d35Cc6641C91B6E4bb6ac...", 42);
+const response = try transport.request("eth_chainId", "[]");
+defer response.deinit(allocator);
 ```
 
-## Error Handling
-
-### Error Types
-```zig
-const ProviderError = error{
-    NetworkError,          // Connection failures
-    TimeoutError,          // Request timeouts  
-    JsonRpcError,          // Protocol-level errors
-    InvalidResponse,       // Malformed responses
-    RateLimitExceeded,     // Rate limiting
-    AuthenticationFailed,  // API key issues
-    InsufficientFunds,     // Transaction failures
-    InvalidTransaction,    // Transaction validation errors
-};
-```
-
-### Error Recovery
-```zig
-// Automatic retry with exponential backoff
-const result = p.get_balance(address, "latest") catch |err| switch (err) {
-    error.NetworkError => {
-        // Wait and retry with different provider
-        std.time.sleep(1_000_000_000); // 1 second
-        return try fallback_provider.get_balance(address, "latest");
-    },
-    error.RateLimitExceeded => {
-        // Implement backoff strategy
-        std.time.sleep(5_000_000_000); // 5 seconds
-        return try p.get_balance(address, "latest");
-    },
-    else => return err,
-};
-```
-
-## Performance Characteristics
-
-### Latency Optimization
-- **Connection Reuse**: HTTP keep-alive for reduced connection overhead
-- **Request Pipelining**: Multiple concurrent requests over single connection
-- **Caching**: Intelligent caching of immutable data (historical blocks, receipts)
-- **Compression**: gzip compression support for large responses
-
-### Throughput Features
-- **Batch Processing**: Group multiple RPC calls into single HTTP request
-- **Concurrent Requests**: Asynchronous request handling for high throughput
-- **Connection Pooling**: Multiple connections for parallel request processing
-- **Stream Processing**: Efficient handling of large result sets
-
-### Resource Management
-- **Memory Efficiency**: Minimal memory allocation and zero-copy where possible
-- **Connection Limits**: Configurable limits to prevent resource exhaustion  
-- **Request Queuing**: Fair queuing and prioritization for concurrent requests
-- **Graceful Degradation**: Automatic scaling under high load conditions
-
-## Testing and Development
-
-### Unit Testing
-```zig
-test "provider basic operations" {
-    var test_provider = provider.TestProvider.init(std.testing.allocator);
-    defer test_provider.deinit();
-    
-    // Setup mock data
-    try test_provider.set_balance("0x123...", 1000000000000000000);
-    
-    // Test operations
-    const balance = try test_provider.get_balance("0x123...", "latest");
-    try std.testing.expect(balance == 1000000000000000000);
-}
-```
-
-### Integration Testing
-```zig
-test "mainnet integration" {
-    const provider = try Provider.init(std.testing.allocator, "https://mainnet.infura.io...");
-    defer provider.deinit();
-    
-    // Test real network calls
-    const latest_block = try provider.get_block_by_number("latest", false);
-    defer latest_block.deinit(std.testing.allocator);
-    
-    try std.testing.expect(latest_block.number > 0);
-}
-```
-
-The provider module offers a robust, production-ready solution for Ethereum blockchain connectivity with comprehensive RPC support, intelligent error handling, and performance optimizations suitable for high-throughput applications.
+- The request timeout covers one attempt, from connecting to the last byte of the response. The connection timeout covers its DNS, TCP and TLS part. Zero sets no limit.
+- `error.Timeout`, connection failures, HTTP 429 and other unsuccessful statuses are retried `max_retries` times, so a call can take several timeouts plus the backoff between them.
+- A JSON‑RPC error is not a Zig error here. Check `response.error_info`.
+- The transport ignores the user agent, custom headers and pool settings of `ProviderConfig`.

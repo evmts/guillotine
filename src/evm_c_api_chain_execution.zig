@@ -43,6 +43,7 @@ pub fn blockFor(comptime chain: registry.ChainId, info: *const api.BlockInfoFFI)
     });
     if (@hasField(B, "coinbase")) block.coinbase = .{ .bytes = info.coinbase };
     if (@hasField(B, "proposer")) block.proposer = .{ .bytes = info.coinbase };
+    if (@hasField(B, "difficulty")) block.difficulty = info.difficulty;
     if (@hasField(B, "prev_randao")) block.prev_randao = info.prev_randao;
     if (@hasField(B, "chain_id")) block.chain_id = chain.numericId();
     return block;

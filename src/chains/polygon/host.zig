@@ -407,3 +407,34 @@ test "E2E Polygon: portable, optimized, and JIT EvmProfiles produce bit-identica
         }
     }
 }
+
+test "E2E Polygon: opcode 0x44 returns the Bor header difficulty before and after the Merge forks" {
+    // DIFFICULTY; MSTORE(0); RETURN(0, 32)
+    const code = [_]u8{ 0x44, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    inline for ([_]BorSpecId{ .INDORE, .LISOVO_PRO }) |fork| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+        try seedEoa(&db, SENDER, 10 * ETHER, 0);
+        try seedContract(&db, CONTRACT, &code);
+        var blk = defaultBlock(poly.hardforks.MAINNET.lisovo, 0);
+        blk.difficulty = 21;
+        blk.prev_randao = @splat(0xab);
+        var host = try PolygonHost(.mainnet, fork, .optimized).init(testing.allocator, &db, blk);
+        defer host.deinit();
+        for ([_]u256{ 21, 1 }, 0..) |difficulty, nonce| {
+            blk.difficulty = difficulty;
+            host.setBlock(blk);
+            var receipt = try host.execute(.{
+                .kind = .legacy,
+                .sender = SENDER,
+                .to = CONTRACT,
+                .nonce = nonce,
+                .gas_limit = 100_000,
+                .fee = .{ .legacy = 1 },
+            });
+            defer receipt.deinit(testing.allocator);
+            try testing.expect(receipt.success);
+            try testing.expectEqual(difficulty, std.mem.readInt(u256, receipt.output[0..32], .big));
+        }
+    }
+}

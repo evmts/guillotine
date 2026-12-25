@@ -18,8 +18,11 @@ pub const RateLimiter = struct {
     /// Rate at which tokens are added (per second)
     tokens_per_second: u64,
 
-    /// Current token count (fractional tokens stored as nanosecond precision)
+    /// Whole tokens available now
     current_tokens: u64,
+
+    /// Credit toward the next token, in billionths of a token. Zero while the bucket is full.
+    fraction: u64,
 
     /// Last time tokens were added
     last_refill: i96,
@@ -54,6 +57,7 @@ pub const RateLimiter = struct {
             .max_tokens = config.max_tokens,
             .tokens_per_second = config.tokens_per_second,
             .current_tokens = config.max_tokens,
+            .fraction = 0,
             .last_refill = clock.nanoTimestamp(),
             .mutex = .init,
         };
@@ -62,6 +66,11 @@ pub const RateLimiter = struct {
     /// Try to acquire a token without blocking
     /// Returns true if token was acquired, false if rate limit would be exceeded
     pub fn tryAcquire(self: *RateLimiter) bool {
+        return self.acquireOrDelay() == null;
+    }
+
+    /// Take a token, or return the nanoseconds until the next one is due.
+    fn acquireOrDelay(self: *RateLimiter) ?u64 {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
@@ -69,10 +78,11 @@ pub const RateLimiter = struct {
 
         if (self.current_tokens >= 1) {
             self.current_tokens -= 1;
-            return true;
+            return null;
         }
 
-        return false;
+        // Rounded up, so the token is there when the wait ends. `fraction` is below one token.
+        return (std.time.ns_per_s - self.fraction - 1) / self.tokens_per_second + 1;
     }
 
     /// Acquire a token, blocking if necessary
@@ -83,38 +93,34 @@ pub const RateLimiter = struct {
         }
     }
 
-    /// Wait and acquire a token, sleeping until one is available
-    /// This method will spin-wait with small sleeps until a token is available
+    /// Wait and acquire a token, sleeping until the next one is due
+    /// Sleeps again when another thread takes that token first
     pub fn waitAndAcquire(self: *RateLimiter) std.Io.Cancelable!void {
-        while (!self.tryAcquire()) {
-            // Calculate sleep time based on token refill rate
-            const nanos_per_token = std.time.ns_per_s / self.tokens_per_second;
-            // Sleep for slightly longer than one token's worth of time
-            const sleep_nanos = nanos_per_token + (nanos_per_token / 10);
-            try clock.sleep(sleep_nanos);
-        }
+        while (self.acquireOrDelay()) |delay_ns| try clock.sleep(delay_ns);
     }
 
     /// Refill tokens based on elapsed time since last refill
     /// Must be called with mutex held
     fn refillTokens(self: *RateLimiter) void {
-        const now = clock.nanoTimestamp();
-        const elapsed = now - self.last_refill;
+        self.refillAt(clock.nanoTimestamp());
+    }
 
-        if (elapsed <= 0) {
+    fn refillAt(self: *RateLimiter, now: i96) void {
+        if (now <= self.last_refill) return;
+        const elapsed: u128 = @intCast(now - self.last_refill);
+        self.last_refill = now;
+
+        // Billionths of a token. The remainder carries over, so the rate holds however
+        // often the bucket is refilled.
+        const credit = elapsed *| self.tokens_per_second +| self.fraction;
+        const tokens = credit / std.time.ns_per_s;
+        if (tokens >= self.max_tokens - self.current_tokens) {
+            self.current_tokens = self.max_tokens;
+            self.fraction = 0;
             return;
         }
-
-        // Calculate tokens to add based on elapsed time
-        // tokens = (elapsed_nanos / nanos_per_second) * tokens_per_second
-        const nanos_per_second: i96 = std.time.ns_per_s;
-        const tokens_to_add_wide = @divFloor(elapsed * @as(i96, @intCast(self.tokens_per_second)), nanos_per_second);
-
-        if (tokens_to_add_wide > 0) {
-            const tokens_to_add: u64 = @intCast(tokens_to_add_wide);
-            self.current_tokens = @min(self.max_tokens, self.current_tokens + tokens_to_add);
-            self.last_refill = now;
-        }
+        self.current_tokens += @intCast(tokens);
+        self.fraction = @intCast(credit % std.time.ns_per_s);
     }
 
     /// Reset the rate limiter to full capacity
@@ -123,6 +129,7 @@ pub const RateLimiter = struct {
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
         self.current_tokens = self.max_tokens;
+        self.fraction = 0;
         self.last_refill = clock.nanoTimestamp();
     }
 
@@ -355,19 +362,17 @@ test "RateLimiter waitAndAcquire" {
         .tokens_per_second = 10, // 10 tokens/sec = 100ms per token
     });
 
-    // Consume all tokens
-    try limiter.acquire();
-    try limiter.acquire();
-
+    // Consume all tokens. The next one is due 100ms after the first leaves the full bucket.
     const start = clock.nanoTimestamp();
+    try limiter.acquire();
+    try limiter.acquire();
 
     // This should wait for a token to become available
     try limiter.waitAndAcquire();
 
     const elapsed = clock.nanoTimestamp() - start;
 
-    // Should have waited at least 90ms (with 10ms tolerance)
-    try std.testing.expect(elapsed >= 90 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed >= 100 * std.time.ns_per_ms);
 }
 
 test "RateLimiter high throughput rate" {
@@ -421,4 +426,56 @@ test "RateLimiter fractional token accumulation" {
     const late: u64 = @intCast(@divFloor((clock.nanoTimestamp() - start) * 2, std.time.ns_per_s) + 1);
     try std.testing.expect(refilled >= 1);
     try std.testing.expect(refilled <= 1 + late);
+}
+
+test "RateLimiter keeps the fraction of a token between refills" {
+    var limiter = try RateLimiter.init(.{ .max_tokens = 10, .tokens_per_second = 10 });
+    while (limiter.tryAcquire()) {}
+
+    // Poll every 150 ms for three seconds: 1.5 tokens are due each time, 30 in total.
+    const start = clock.nanoTimestamp();
+    var acquired: u64 = 0;
+    for (0..20) |_| {
+        limiter.last_refill -= 150 * std.time.ns_per_ms;
+        while (limiter.tryAcquire()) acquired += 1;
+    }
+    const late: u64 = @intCast(@divFloor((clock.nanoTimestamp() - start) * 10, std.time.ns_per_s) + 1);
+    try std.testing.expect(acquired >= 30);
+    try std.testing.expect(acquired <= 30 + late);
+}
+
+test "RateLimiter refill does not overflow at the largest rate" {
+    const max: u64 = std.math.maxInt(u64);
+    var limiter = try RateLimiter.init(.{ .max_tokens = max, .tokens_per_second = max });
+    try limiter.acquire();
+    limiter.last_refill -= std.time.ns_per_day;
+    try std.testing.expectEqual(max, limiter.getAvailableTokens());
+}
+
+test "RateLimiter refill matches exact arithmetic over random steps" {
+    var prng = std.Random.DefaultPrng.init(0x7_0c_e2);
+    const random = prng.random();
+    for (0..200) |_| {
+        const rate = random.intRangeAtMost(u64, 1, 10_000);
+        var limiter = try RateLimiter.init(.{ .max_tokens = std.math.maxInt(u64), .tokens_per_second = rate });
+        limiter.current_tokens = 0;
+        const start = limiter.last_refill;
+        var now = start;
+        for (0..50) |_| {
+            now += random.intRangeAtMost(u32, 0, 400 * std.time.ns_per_ms);
+            limiter.refillAt(now);
+            // One division over the whole history has no rounding to carry between steps.
+            const due: u64 = @intCast(@divFloor(@as(i256, now - start) * rate, std.time.ns_per_s));
+            try std.testing.expectEqual(due, limiter.current_tokens);
+        }
+    }
+}
+
+test "RateLimiter waits only for the missing part of a token" {
+    var limiter = try RateLimiter.init(.{ .max_tokens = 1, .tokens_per_second = 10 });
+    limiter.current_tokens = 0;
+    limiter.fraction = std.time.ns_per_s / 4 * 3;
+    // A refill time in the future holds the bucket still.
+    limiter.last_refill = std.math.maxInt(i96);
+    try std.testing.expectEqual(@as(?u64, 25 * std.time.ns_per_ms), limiter.acquireOrDelay());
 }

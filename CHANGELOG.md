@@ -7,12 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### JSON-RPC provider responses
+
+- **`src/provider`:** `Provider` and `HttpTransport` no longer panic on an HTTP response that does not fit in the socket buffer with its head. `getBlockByNumber`, `getBlockByTag`, `call` and the `example_mainnet` program compile again and accept the block members nodes really send. A JSON-RPC error that carries `data`, such as a reverted `eth_call`, is `error.JsonRpcError` instead of `error.InvalidResponse`, and its message is logged as a warning instead of an error.
+
+### JSON-RPC provider limits
+
+- **`src/provider`:** `HttpTransport` now enforces its request and connection timeouts. Both were stored and never read, so a stalled node blocked the caller for as long as it kept the connection open. A timed out attempt is retried like other transient errors, and zero sets no limit. `RateLimiter` carries the fraction of a token over to the next refill, so the configured rate is reached at any polling interval, and it no longer overflows at very large rates. A connection that fails in the middle of a response body is a transport error in `HttpTransport` and `Provider` instead of a panic. The examples in `src/provider/README.md` and `src/provider/root.zig` use the API that exists.
+
 ### CI reliability and FFI fuzz campaign split
 
 - **SMT `jit_arm64_mul2x2_equiv`**: Added `(set-option :smt.arith.solver 2)` to select an alternative NIA engine after the default timed out on CI. Proof, hypotheses, claim, and solver pin are unchanged. Also fixed the SMT fallback retry to skip retrying the identical solver on a solver-pinned timeout.
 - **Linux CI lane split**: The monolithic Linux `build-test` job is split into 7 independent clean VM lanes (`build-rust`, `test-unit`, `engine`, `integration`, `smoke-core-storage`, `smoke-c`, `smoke-evmc`) to reduce accumulated resource use per runner and isolate failures. Each lane has its own Zig cache key, resource diagnostics (`df`/`free`/`time -v`), and bounded Cargo workers. Cargo cache keys are shared across lanes. macOS keeps one job.
 - **Chain host test shard** Split `chains-host-tests` into a primary shard (`src/chains_package.zig`, remaining hosts) and a secondary shard (`src/chains_secondary_host_tests.zig` for gnosis, cronos, mantle, polygon, avalanche, flare, monad) to reduce peak compile memory. The secondary compilation is serialized after the primary so parallel defaults never stack both high-memory compiles. All host tests are preserved.
 - **FFI fuzz campaign partition**: The monolithic `ffi` fuzz suite (17 targets) is split at comptime into `ffi_c` (5 C API + 3 C API extension targets), `ffi_evmc` (3 pure EVMC targets), and `ffi_storage` (6 storage/trie targets) via `-Dfuzz-suite=ffi_c|ffi_evmc|ffi_storage`. The aggregate `ffi` and `all` suites preserve the original 17 targets in order. Each sub-suite compiles independently (lazy imports) after a CI KILL was recorded during LLVM compilation of the monolithic FFI build. `scripts/test_ffi_partition.py` validates the partition, switch arms, and CI wiring. `fuzz.yml` and CI smoke steps schedule each sub-suite independently.
+
+### Opcode `0x44` on four chain hosts
+
+- **BSC, Polygon, Avalanche and Flare hosts:** opcode `0x44` returns the block's `difficulty`, as `bnb-chain/bsc`, `0xPolygon/bor`, `ava-labs/coreth` and `go-flare` do. The hosts dropped `difficulty`, so contracts read `prev_randao`, or zero at a fork before the Merge. `Block` in `src/chains/tx_types.zig` has a new `difficulty` field, and `guillotine_evm_create_for_chain` and `guillotine_set_block_info` pass it on. **Callers that execute blocks of these chains must now set `difficulty`.**
 
 ### Performance engineering toolkit (`scripts/perf-toolkit.py`)
 

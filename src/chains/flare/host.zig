@@ -480,3 +480,41 @@ test "Flare E2E SSTORE cannot overwrite the imported asset partition" {
     try std.testing.expectEqual(66, try db.get_storage(target.bytes, 0));
     try std.testing.expectEqual(7, try db.get_storage(target.bytes, evm.Database.asset_bit));
 }
+
+test "Flare E2E opcode 0x44 returns the header difficulty before and after Durango" {
+    const alloc = std.testing.allocator;
+    const sender = Address.fromU256(0xa11ce);
+    const target = Address.fromU256(0xc0de);
+    // DIFFICULTY; MSTORE(0); RETURN(0, 32)
+    const code = [_]u8{ 0x44, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    inline for ([_]flare.Fork{ .Cortina, .Helicon }, [_]u64{ 1754395199, 1794405600 }) |fork, time| {
+        var db = evm.Database.init(alloc);
+        defer db.deinit();
+        var account = evm.Account.zero();
+        account.balance = 1_000_000_000_000_000_000;
+        try db.set_account(sender.bytes, account);
+        account.balance = 0;
+        account.code_hash = try db.set_code(&code);
+        try db.set_account(target.bytes, account);
+        var host = try FlareHost(fork, .portable).init(alloc, &db, .{
+            .chain_id = 14,
+            .number = 100,
+            .timestamp = time,
+            .gas_limit = 15_000_000,
+            .coinbase = sys.COINBASE,
+            .base_fee = 500_000_000_000,
+            .difficulty = 1,
+        });
+        defer host.deinit();
+        var receipt = try host.execute(.{
+            .sender = sender,
+            .to = target,
+            .gas_limit = 100_000,
+            .kind = .legacy,
+            .fee = .{ .legacy = 500_000_000_000 },
+        });
+        defer receipt.deinit(alloc);
+        try std.testing.expect(receipt.success);
+        try std.testing.expectEqual(1, std.mem.readInt(u256, receipt.output[0..32], .big));
+    }
+}

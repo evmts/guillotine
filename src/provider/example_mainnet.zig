@@ -3,13 +3,11 @@ const std = @import("std");
 const Provider = @import("provider.zig").Provider;
 const Address = @import("voltaire").Address;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     // Initialize provider with mainnet RPC endpoint
-    const rpcUrl = std.os.getenv("ETH_RPC_URL") orelse "https://eth.llamarpc.com";
+    const rpcUrl = init.environ_map.get("ETH_RPC_URL") orelse "https://eth.llamarpc.com";
     var provider = try Provider.init(allocator, rpcUrl);
     defer provider.deinit();
 
@@ -18,7 +16,7 @@ pub fn main() !void {
     std.log.info("Current block number: {}", .{blockNumber});
 
     // Get ETH balance of Vitalik's address
-    const vitalikAddress = try Address.fromString("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
+    const vitalikAddress = try Address.fromHex("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045");
     const balance = try provider.getBalance(vitalikAddress);
     std.log.info("Vitalik's balance: {} wei", .{balance});
 
@@ -38,6 +36,7 @@ pub fn main() !void {
     std.log.info("Chain ID: {s}", .{result});
 }
 
-test "example_mainnet exposes main entrypoint" {
-    try std.testing.expect(@typeInfo(@TypeOf(main)) == .@"fn");
+test "example_mainnet compiles its main entrypoint" {
+    // Taking the address makes the compiler analyze the body, which `@TypeOf` alone does not.
+    _ = &main;
 }

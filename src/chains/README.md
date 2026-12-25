@@ -26,6 +26,10 @@ First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profi
 - **`worldchain/`** — **World Chain** (`480` mainnet, `4801` Sepolia), an OP Stack Superchain L2 extending `src/layer2/optimism/`, pinned to `superchain-registry` and `worldcoin/world-chain` v2.9.0: Ecotone through Jovian timestamps, two-second blocks, four-vault OP Stack fees, and Priority Blockspace for Humans (strict `handleAggregatedOps` decoding, monthly World ID nonce quota, depth-30 Semaphore proof verification, seven-day root window, 70% verified blockspace, `spendNullifierHashes`). Karst fails closed.
 - **`xlayer/`** — **X Layer** (`196` mainnet, `1952` testnet), pinned to `okx/xlayer-reth` and extending `src/layer2/optimism/`: OKX OP Stack L2 with native OKB gas, Isthmus at the re-genesis block `42,810,021` and Jovian at `1764691201`, one-second blocks at 210M gas, the four OP Stack fee vaults, OKB-minting deposits, and base-fee vectors from Mainnet headers.
 
+## Opcode `0x44`
+
+Set `Block.difficulty` and `Block.prev_randao` from the block header. On BSC, Polygon, Avalanche and Flare, `0x44` returns `difficulty` at every fork, because those networks never took it from a beacon chain (`ChainSpec.prevrandao_is_difficulty`). Every other chain host returns `prev_randao` from the Merge on.
+
 ## Verification
 
 - `zig build test-chains` — Runs all pure chain unit tests (`src/chains/test_root.zig`, compiled through `src/chains_test_root.zig`) and real-EVM host E2E tests (`src/chains_package.zig`).

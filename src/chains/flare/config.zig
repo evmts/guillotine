@@ -22,6 +22,8 @@ pub fn chainSpec(comptime fork: forks.Fork) spec.ChainSpec {
         .base_fee_sink = .{ .collector = system.BURN },
         .priority_fee_collector = system.BURN,
         .disable_refunds = true,
+        // Coreth `OverrideNewEVMArgs` sets Random to the header difficulty from Shanghai.
+        .prevrandao_is_difficulty = true,
         .block_time_ms = 1800,
         .block_gas_limit = if (fork.active(.Cortina)) 15_000_000 else 8_000_000,
         .precompile_entries = pre.entries(fork),

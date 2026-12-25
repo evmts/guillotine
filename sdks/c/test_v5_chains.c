@@ -70,6 +70,39 @@ static void test_arbitrum_deposit_logs(void) {
     guillotine_evm_destroy(vm);
 }
 
+/* Ethereum returns prev_randao. BSC, Polygon, Avalanche and Flare return difficulty. */
+static void test_opcode_0x44(void) {
+    /* DIFFICULTY, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN */
+    const uint8_t code[] = {0x44, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3};
+    const uint64_t chains[] = {1, 56, 137, 43114, 14};
+    for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); ++i) {
+        BlockInfoFFI block = {.number = 90000000, .timestamp = 1794405600, .gas_limit = 30000000, .chain_id = chains[i], .difficulty = 2};
+        if (chains[i] == 43114 || chains[i] == 14) block.coinbase[0] = 1;
+        memset(block.prev_randao, 0x77, 32);
+        EvmHandle *vm = guillotine_evm_create_for_chain(&block, chains[i], NULL);
+        if (!vm) fprintf(stderr, "chain %zu: %s\n", i, guillotine_get_last_error());
+        assert(vm);
+        CallParams call = {.gas = 100000};
+        call.caller[19] = 0xc1;
+        call.to[19] = 0xc2;
+        assert(guillotine_set_code(vm, call.to, code, sizeof(code)));
+        for (int updated = 0; updated < 2; ++updated) {
+            if (updated) {
+                block.difficulty = 1;
+                assert(guillotine_set_block_info(vm, &block));
+            }
+            uint8_t expected[32] = {0};
+            if (chains[i] == 1) memset(expected, 0x77, 32);
+            else expected[31] = (uint8_t)block.difficulty;
+            EvmResult *result = guillotine_simulate(vm, &call);
+            assert(result && result->success && result->output_len == 32);
+            assert(!memcmp(result->output, expected, 32));
+            guillotine_free_result(result);
+        }
+        guillotine_evm_destroy(vm);
+    }
+}
+
 int main(void) {
     size_t count = guillotine_chain_count();
     assert(count > 0);
@@ -118,6 +151,7 @@ int main(void) {
     guillotine_init();
     test_ethereum_blob_settlement();
     test_arbitrum_deposit_logs();
+    test_opcode_0x44();
     BlockInfoFFI block = {0};
     block.chain_id = UINT64_MAX;
     block.gas_limit = 30000000;
