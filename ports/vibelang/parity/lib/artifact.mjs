@@ -46,19 +46,57 @@ export function readElf(file) {
   return { machine: b.readUInt16LE(18), sections: sections.map((s) => s.name), imports: [...imports].sort(byText), defined: [...defined].sort(byText), needed: needed.sort(byText), size: b.length };
 }
 
+/** Apple tools inspect a thin MH_EXECUTE product without running it. Reject
+ * incomplete diagnostics and extra loaders. A Bun bundle has its own segment. */
+function readMachO(file) {
+  const header = Buffer.alloc(32);
+  const fd = fs.openSync(file, "r");
+  try {
+    if (fs.readSync(fd, header) !== header.length || header.readUInt32LE() !== 0xfeedfacf || header.readUInt32LE(12) !== 2) return null;
+  } finally { fs.closeSync(fd); }
+  const inspect = (tool, flag) => {
+    const r = spawnSync(tool, [flag, path.resolve(file)], { encoding: "utf8", timeout: 15000 });
+    if (r.status !== 0 || r.stderr.trim()) fail("ARTIFACT", `cannot inspect ${file} with ${tool}`);
+    return r.stdout;
+  };
+  const commands = inspect("/usr/bin/otool", "-l").split(/^Load command \d+$/m).slice(1);
+  if (!commands.length || commands.length !== header.readUInt32LE(16)) fail("ARTIFACT", "incomplete Mach-O load commands");
+  const size = fs.statSync(file).size;
+  const bun = commands.some((c) => /^\s*cmd LC_SEGMENT_64$/m.test(c) && /sectname __bun\s+segname __BUN\s/.test(c));
+  if (bun) return { sections: [".bun"], size };
+  const needed = [], imports = [], defined = [];
+  for (const c of commands) {
+    const cmd = /^\s*cmd (\S+)/m.exec(c)?.[1];
+    if (!cmd) fail("ARTIFACT", "missing Mach-O load command");
+    if (cmd === "LC_LOAD_DYLINKER" || cmd.includes("DYLIB")) {
+      const name = /^\s*name (.+) \(offset \d+\)$/m.exec(c)?.[1];
+      if (!name) fail("ARTIFACT", "missing Mach-O library name");
+      needed.push(name);
+    }
+  }
+  for (const row of inspect("/usr/bin/nm", "-P").trim().split("\n")) {
+    const [raw, type] = row.trim().split(/\s+/);
+    if (!raw || !type) fail("ARTIFACT", "incomplete Mach-O symbol table");
+    (type === "U" ? imports : defined).push(raw.replace(/^_/, ""));
+  }
+  return { sections: [], size, imports: imports.sort(byText), defined, needed };
+}
+
 /** What an executable is: "aot-native", "bun-standalone", or a rejection. Never a guess. */
 export function identify(file) {
   const elf = readElf(file);
-  if (!elf) return { kind: "unsupported", reason: "not an ELF executable" };
-  if (elf.sections.includes(".bun")) return { kind: "bun-standalone", size: elf.size, note: "JavaScript on JavaScriptCore inside a Bun executable; not native code" };
-  const foreign = elf.imports.filter((x) => !NATIVE_IMPORTS.has(x));
+  const image = elf ?? (process.platform === "darwin" ? readMachO(file) : null);
+  if (!image) return { kind: "unsupported", reason: "unsupported executable format" };
+  if (image.sections.includes(".bun")) return { kind: "bun-standalone", size: image.size, note: "JavaScript on JavaScriptCore inside a Bun executable; not native code" };
+  const apple = new Set(["__stack_chk_guard", "__stderrp", "__stdoutp", "__error"]);
+  const foreign = image.imports.filter((x) => !NATIVE_IMPORTS.has(x) && (elf || !apple.has(x)));
   if (foreign.length) return { kind: "unsupported", reason: `imports outside the native runtime: ${foreign.slice(0, 8).join(", ")}` };
-  const libs = elf.needed.filter((x) => !NATIVE_LIBS.test(x));
+  const libs = image.needed.filter((x) => elf ? !NATIVE_LIBS.test(x) : !["/usr/lib/dyld", "/usr/lib/libSystem.B.dylib"].includes(x));
   if (libs.length) return { kind: "unsupported", reason: `links ${libs.join(", ")}` };
-  const zig = elf.defined.filter((x) => /guillotine|voltaire|zevm|^evm_|\bzig\b|__zig/i.test(x));
+  const zig = image.defined.filter((x) => /guillotine|voltaire|zevm|^evm_|\bzig\b|__zig/i.test(x));
   if (zig.length) return { kind: "unsupported", reason: `contains baseline symbols: ${zig.slice(0, 8).join(", ")}` };
-  if (!elf.defined.includes("g_pool") || !elf.defined.includes("main")) return { kind: "unsupported", reason: "lacks the vibelang aot native runtime" };
-  return { kind: "aot-native", size: elf.size, imports: elf.imports };
+  if (!image.defined.includes("g_pool") || !image.defined.includes("main")) return { kind: "unsupported", reason: "lacks the vibelang aot native runtime" };
+  return { kind: "aot-native", size: image.size, imports: image.imports };
 }
 
 const FORBIDDEN = [

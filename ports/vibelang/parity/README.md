@@ -38,8 +38,8 @@ inspects the executable that comes out:
 
 | kind | how it is recognized | meaning |
 | --- | --- | --- |
-| `aot-native` | ELF with the native runtime's symbols, libc and libm only | machine code from `--target=native --preview-native` |
-| `bun-standalone` | ELF with a `.bun` section | JavaScript on a JIT; reported as `bun`, never as native |
+| `aot-native` | ELF with the native runtime's symbols and allowed C libraries, or thin Mach-O with those symbols and libSystem on macOS | machine code from `--target=native --preview-native` |
+| `bun-standalone` | ELF with a `.bun` section or Mach-O with `__BUN,__bun` on macOS | JavaScript on a JIT; reported as `bun`, never as native |
 | `unsupported` | anything else, or a baseline symbol inside | refused |
 
 The source closure is checked too: no `eval`, `Function`, FFI, subprocess, `@ts-` directives or

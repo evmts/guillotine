@@ -18,6 +18,17 @@ test("scripts, foreign binaries and renamed runtimes are not AOT output", () => 
   assert.match(identify(cc("zigsym", "int g_pool; int guillotine_call(void){return 0;} int main(void){return guillotine_call();}")).reason, /baseline symbols: guillotine_call/);
   assert.match(identify(cc("dl", "#include <dlfcn.h>\nint g_pool; int main(void){return dlopen(0,1)!=0;}")).reason, /dlopen/);
 });
+test("a runtime-shaped test executable passes the symbol check only", () => {
+  const image = identify(cc("runtime", "int g_pool; int main(void){return g_pool;}"));
+  assert.equal(image.kind, "aot-native", image.reason);
+});
+test("non-executable Mach-O objects and short headers are refused", () => {
+  const header = Buffer.alloc(32);
+  header.writeUInt32LE(0xfeedfacf);
+  header.writeUInt32LE(1, 12);
+  assert.equal(identify(write("object", header)).kind, "unsupported");
+  assert.equal(identify(write("short", header.subarray(0, 4))).kind, "unsupported");
+});
 test("a Bun executable is named as one", () => {
   const js = write("x.ts", "console.log(1)");
   const out = path.join(dir, "bunexe");
