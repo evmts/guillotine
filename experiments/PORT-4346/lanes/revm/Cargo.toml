@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "lane-revm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Same revm revision and features as bench/compare/runners/rust-revm; the allocator and the LTO mode
+# match the evm2 lane so that the engines are the only difference.
+[dependencies]
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,49 @@
+[workspace]
+
+[package]
+name = "txcapsule"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Order-free, state-exact replay of block transactions from self-contained capsules"
+
+[dependencies]
+# Same pinned engine and feature set as bench/blocks/runners/evm2.
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", default-features = false, features = [
+    "std",
+    "map-foldhash",
+    "parse",
+    "asm-keccak",
+    "gmp",
+    "secp256k1",
+    "blst",
+    "bn254-mcl",
+    "p256-aws-lc-rs",
+] }
+# Same pin as bench/blocks/runners/revm. Independent engine for `verify --engine revm`.
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", default-features = false, features = [
+    "std",
+    "secp256k1",
+    "blst",
+    "asm-keccak",
+], optional = true }
+alloy-consensus = { version = "2", default-features = false }
+alloy-eips = { version = "2", default-features = false }
+alloy-primitives = { version = "1.6", features = ["map-foldhash", "asm-keccak", "serde"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[features]
+default = ["revm"]
+revm = ["dep:revm"]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
+debug = 0

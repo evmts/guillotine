@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "arc-lane"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The same pinned revm and features as bench/chains/arc/compare, so both sides of the
+# comparison run one interpreter build.
+[dependencies]
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"] }
+hex = "0.4"
+# Established batched Keccak-256 with run-time AVX-512/AVX2/SSE2 dispatch.
+p3-keccak = "=0.9.0-rc.2"
+p3-symmetric = "=0.9.0-rc.2"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,45 @@
+# Pinned verdicts at CANCUN: expected, old, new, note. '-' is empty code.
+# UNKNOWN rows are deliberate: the checker is sound, not complete.
+PROVED 6004600801 600c constant folding
+PROVED 602002 60051b MUL 32 is SHL 5
+PROVED 60209004 60051c DIV 32 is SHR 5
+PROVED 60209006 601f16 MOD 32 is AND 31
+PROVED 9001 01 commutative operand swap
+PROVED 9011 10 swapped comparison
+PROVED 9013 12 swapped signed comparison
+PROVED 151515 15 triple ISZERO
+PROVED 101515 10 double ISZERO of a flag
+PROVED 0315 14 zero difference is equality
+PROVED 1815 14 zero XOR is equality
+PROVED 600014 15 compare with zero
+PROVED 60019010 15 x < 1
+PROVED 1919600001 600001 double NOT
+PROVED 19600101 600003 two's complement negation
+PROVED 73ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff16 73ffffffffffffffffffffffffffffffffffffffff16 repeated address mask
+PROVED 60601c73ffffffffffffffffffffffffffffffffffffffff16 60601c mask made redundant by SHR 96
+PROVED 60e01c60201c 506000 SHR 224 then 32 clears the word
+PROVED 600401601c01 602001 merge constant offsets
+PROVED 60041b60011b 60051b merge shifts
+PROVED 8080189050 506000 x XOR x
+PROVED 818101915050 01 stack shuffle around ADD
+PROVED 818101800291900380029003 0260021b (a+b)^2 - (a-b)^2 = 4ab
+PROVED 828282010192505050 0101 three operand sum
+PROVED 6007029060070201 01600702 distribute a constant
+PROVED 6002600a0a 6064 EXP of constants
+REFUTED 60039004 60011c DIV 3 is not SHR 1
+REFUTED 60029005 60011d signed halving of odd negatives
+REFUTED 60209005 60051c signed division is not SHR
+REFUTED 03 9003 operand order
+REFUTED 1515 600001 double ISZERO of a non-flag
+REFUTED 10 9003600010 unsigned compare through SUB
+REFUTED 12 10 signed against unsigned
+REFUTED 60ff1c 60ff1d top bit sign fill
+REFUTED 73ffffffffffffffffffffffffffffffffffffffff16 600001 dropped address mask
+REFUTED 506000 600002 equal values, overflows a full stack
+REFUTED - 5f50 needs a free stack slot
+REFUTED 9090 9191 needs a deeper stack
+REFUTED 807fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a4701401 600001 wrong for exactly one input, a constant in the code
+UNKNOWN 807f9e3779b97f4a7c15f39cc0605cedc8341082276bf3a27251f86c6a11d0c18e95027fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a4701401 600001 wrong for exactly one input, not a constant in the code
+UNKNOWN 7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff9005 600003 true, but SDIV is uninterpreted
+UNKNOWN 818116911701 01 true: (a&b)+(a|b)=a+b, mixes ring and bitwise
+UNSUPPORTED 51 51 memory is outside the fragment
