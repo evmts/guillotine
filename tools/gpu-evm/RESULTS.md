@@ -1,5 +1,8 @@
 # Measurement notes
 
+See the [six-pair benchmark](BENCHMARK.md#december-25-2026-results) for the native
+transfer kernels, combined settlement and host worker changes measured against `4f5ac5543`.
+
 The initial runs checked the GPU against serial Guillotine. They do not establish a speedup.
 The benchmark detected a busy machine. During a separate load sample, four cores were fully busy and ten
 were idle. Even a high-priority thread measured about 1.4 GHz on a chain of dependent additions.

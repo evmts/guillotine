@@ -3,6 +3,27 @@
 This branch is a work in progress. The results below came from successive development builds on the same
 Apple M4 Pro Mac mini. They establish component behavior. No single revision has passed the full suite.
 
+## Metal throughput changes
+
+The native transfer kernels and fused settlement passed all 36 acceptance cases on
+`71f613d40`. The expanded tests on `34447f700` passed all 39. The latter commit changes
+tests only. The engine counts transactions committed by its native transfer kernels in
+`Stats.native_transfers`. This is a subset of the interpreter tier. The public example
+matched serial Guillotine for 4,096 receipts and the final state.
+
+| Check | Outcome on the M4 Pro |
+| --- | --- |
+| GPU opcode tests | 55 passed, including aligned and unaligned memory, jumps and exact step counts across suspensions |
+| Transfer eligibility and host workers | 3 encoding, 4 scheduling and 3 worker-pool tests passed |
+| Commit and receipts | 4 settlement tests and all 8 tests in the receipt decoder module passed. A malformed chunk cannot write into the next worker's allocation. |
+| State and replay | 5 state, 2 regroup, 5 engine differential and 5 end-to-end differential tests passed |
+| Additional checks | 9 CLI, 5 device and 1 transaction-state test passed. Both the 311-transaction smoke test and the 5 official Cancun ADD cases passed. |
+| Benchmark | 6 Python tests passed. See the [paired results](BENCHMARK.md) for the independent transfer runs. |
+
+The experimental interpreter caches remain outside the branch. Both the register-caching
+variant and the threadgroup-memory variant passed opcode tests but slowed down ERC-20
+execution when measured with the GPU initially idle. The open issues below still apply.
+
 ## Combined review build
 
 The combined Metal changes at `bc99fdbf1` passed 34 acceptance tests on an M4 Pro Mac mini. In particular,
