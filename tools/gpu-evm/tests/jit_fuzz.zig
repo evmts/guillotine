@@ -46,10 +46,15 @@ fn build(arena: Allocator, seed: u64, count: u32) !Scene {
     for (programs) |address| {
         const insts = try fuzz.program.generate(arena, r, &world, 3 + r.uintLessThan(u32, 30));
         var storage: std.ArrayList(types.Slot) = .empty;
-        for (keys) |key| if (r.boolean()) try storage.append(arena, .{
-            .key = key,
-            .value = if (r.boolean()) 1 + @as(u256, r.int(u8)) else fuzz.words.word(r) | 1,
-        });
+        // Boundary-biased random words can repeat fixed keys. Preserve all PRNG
+        // draws for seed replay, but enter only the first value for each slot.
+        for (keys) |key| {
+            if (!r.boolean()) continue;
+            const value = if (r.boolean()) 1 + @as(u256, r.int(u8)) else fuzz.words.word(r) | 1;
+            for (storage.items) |slot| {
+                if (slot.key == key) break;
+            } else try storage.append(arena, .{ .key = key, .value = value });
+        }
         try accounts.append(arena, .{
             .address = address,
             .nonce = 1,
@@ -148,4 +153,20 @@ test "random programs" {
         first, first + count - 1, failures, totals.compiled, totals.interpreted, totals.retries, totals.rounds,
     });
     try std.testing.expectEqual(@as(u32, 0), failures);
+}
+
+test "compiled scenes seed each storage key at most once" {
+    for (1..33) |seed| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const scene = try build(arena.allocator(), seed, 24);
+        for (scene.plan.accounts) |account| {
+            for (account.storage, 0..) |slot, i| {
+                for (account.storage[0..i]) |prior| {
+                    errdefer std.debug.print("duplicate slot in seed {d}\n", .{seed});
+                    try std.testing.expect(prior.key != slot.key);
+                }
+            }
+        }
+    }
 }

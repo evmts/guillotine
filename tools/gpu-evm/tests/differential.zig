@@ -128,11 +128,11 @@ const Liar = struct {
     judge: *gpu.ref.Reference,
     lie: gpu.diff.Field,
 
-    fn load(self: *Liar, accounts: []const types.Account) !void {
+    pub fn load(self: *Liar, accounts: []const types.Account) !void {
         return self.judge.load(accounts);
     }
 
-    fn execute(self: *Liar, arena: Allocator, txs: []const types.Transaction, block: types.Block) ![]types.Receipt {
+    pub fn execute(self: *Liar, arena: Allocator, txs: []const types.Transaction, block: types.Block) ![]types.Receipt {
         const receipts = try self.judge.execute(arena, txs, block);
         const receipt = &receipts[1];
         const logs = try arena.dupe(types.Log, receipt.logs);
@@ -158,7 +158,7 @@ const Liar = struct {
         return if (copy.len > 0) copy else &.{0};
     }
 
-    fn dump(self: *Liar, arena: Allocator) ![]types.Account {
+    pub fn dump(self: *Liar, arena: Allocator) ![]types.Account {
         const accounts = try self.judge.dump(arena);
         for (accounts, 0..) |*account, i| {
             if (account.storage.len < 2) continue;
