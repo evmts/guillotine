@@ -1,4 +1,4 @@
-# One complete Cancun development block
+# Two complete Cancun development blocks
 
 Serial Guillotine and Metal agreed on all six transactions and the final state root in
 [the recorded run](m3-max.csv). The GPU took longer on this small block. This replay exercises
@@ -27,7 +27,7 @@ Expect the verified hash `0x7a5415f73924cd612379efcb11394b5add06208b6cc9d2ae6acc
 two passing host tests and ten timing pairs. A refusal, missing receipt, failed assertion,
 CPU/GPU difference or unexpected state root terminates the run before it prints timing pairs.
 
-## What the block covers
+## What the six-transaction block covers
 
 [ZEVM c65784d](https://github.com/evmts/zevm/commit/c65784dd31e945667f70eb0ef04affbb48b57782)
 built and accepted [block 1](cancun.json) on a local chain with ID 31337, Cancun active at
@@ -76,3 +76,52 @@ The Node verifier runs separately before replay. It also performs assertions and
 the batch text. Its cost is excluded from each engine's timing. This single closed
 workload has no contract creation, withdrawals, empty account deletions, blob fees or
 pre-block storage changes. Larger and historical workloads need complete state witnesses.
+
+## 200 transactions with ETH and token transfers
+
+The second [signed archive](mixed.json.gz) is a separate block at height 1.
+It uses 40 funded synthetic senders, five transactions each. Across the block
+100 transfers move ETH and 100 call the transfer contract from ZEVM’s
+[chain benchmark](https://github.com/evmts/zevm/blob/c65784dd31e945667f70eb0ef04affbb48b57782/bench/cross-client/eth_tx.mjs#L330).
+The contract starts with 40 populated balance slots. ZEVM 0.3.0 built the payload,
+accepted it via the V3 Engine API and exposed the recorded receipts.
+The generator binary SHA-256 was
+`9e0583b789be325c46abf3e2f47ee01b5f9bbd0c9ab7841506e3d6e61ed581a7`.
+
+A fresh run with the [ZEVM #118 candidate](https://github.com/evmts/zevm/commit/bf42c27e9eefdb13abbd6e2be43a14e9413aac03)
+reproduced the full JSON and batch byte for byte. The uncompressed JSON SHA-256 is
+`60dcc03616d6d0c83eb41406bd37a1af325605fbc618c1b442775084375a9413`.
+
+After the setup above, run both checks together.
+
+```sh
+node tools/gpu-evm/replay/envelopes.mjs "$deps" --mixed
+GE_OPT=ReleaseFast GE_LINK=.scratch/ref/libguillotine_ref.dylib \
+  tools/gpu-evm/dev.sh run replay.zig shaders/exec_interp.metal shaders/settle.metal -- --mixed
+```
+
+The signed payload hash is
+`0xa4344198af89dc5c82d99a42c44a86041d88505e4c12084f63ff1e0e2662a02f`.
+The verifier checks every signature and reconstructs the [batch](mixed.batch),
+including initial storage and calldata. It recomputes each receipt bloom using
+the emitting address and all three Transfer topics. Each token transfer takes
+32,898 gas including the transaction base charge plus 4 gas per zero calldata
+byte and 16 per nonzero byte for this exact contract and state. Both engines
+must produce 200 successes, 5,448,128 total gas and 100 ordered Transfer events
+with matching source, destination, amount and true return word. The post-state
+root must equal ZEVM’s
+`0x8406a8e522ffb340d900f199d330161eb2c783d21f2051a182c743983eba0ead`.
+
+| Stage | Median | p95 | Transactions/s at median |
+|---|---:|---:|---:|
+| [Serial Guillotine](mixed-m3-max.csv) | 0.430 ms | 0.548 ms | 465,455 |
+| [Metal](mixed-m3-max.csv) | 11.849 ms | 13.066 ms | 16,879 |
+| [Standalone envelope and trie check](mixed-m3-max.json) | 2,360 ms | 2,734 ms | 85 |
+
+This December 25 run used the M3 Max under heavy concurrent load. All twelve
+pairs passed. The table uses ten measured pairs after two warmups. Nearest-rank
+p95 is the slowest of ten samples. Transactions/s uses the unrounded median
+wall time per stage. The standalone Node check is shared and excluded from
+both execution times. Metal took 27.6 times as long as serial execution here.
+Keep the serial path for this workload. This closed-block test does not measure
+live import, missing reads, cold start, or the cost of recovering a refused batch.

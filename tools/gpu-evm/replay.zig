@@ -1,5 +1,5 @@
-//! Replay one complete ZEVM Cancun transaction list, under its original block
-//! context. Signed envelopes and the ZEVM receipts live in replay/cancun.json.
+//! Replay complete ZEVM Cancun blocks with their original block context.
+//! Validate the signed envelopes with replay/envelopes.mjs before timing.
 const std = @import("std");
 const gpu = @import("gpu");
 const Input = gpu.ref.file.Input;
@@ -31,7 +31,9 @@ test "the complete receipt sequence is required, including one revert" {
 test "closed fixture matches ZEVM parent state" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = try fixture(arena.allocator());
+    _ = try fixture(arena.allocator(), .small);
+    const mixed = try fixture(arena.allocator(), .mixed);
+    try std.testing.expectError(error.PartialBlock, checkMixed(mixed.batches[0], &.{}));
 }
 
 fn checkGas(receipts: []const gpu.types.Receipt) !void {
@@ -51,19 +53,52 @@ fn hash(comptime text: []const u8) Hash {
     return result;
 }
 
-fn fixture(arena: Allocator) !Input {
-    const bytes = @embedFile("replay/cancun.batch");
+const Case = enum { small, mixed };
+
+fn fixture(arena: Allocator, case: Case) !Input {
+    const bytes: []const u8 = if (case == .mixed) @embedFile("replay/mixed.batch") else @embedFile("replay/cancun.batch");
     var digest: Hash = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    if (!std.mem.eql(u8, &digest, &hash("6df0049d4dc4c4314990d187259d680c385ef0a3c5281f9ddd047c519811e4ad"))) return error.UnrecognizedFixture;
+    const pin = if (case == .mixed) hash("ffa0319744667e592944e105afb97abf2581aae3074a3443d9816426ff89ea4e") else hash("6df0049d4dc4c4314990d187259d680c385ef0a3c5281f9ddd047c519811e4ad");
+    if (!std.mem.eql(u8, &digest, &pin)) return error.UnrecognizedFixture;
     const input = try gpu.ref.file.parseInput(arena, bytes);
-    if (input.fork != .cancun or input.batches.len != 1 or input.batches[0].len != gas.len) return error.PartialBlock;
+    if (input.fork != .cancun or input.batches.len != 1 or input.batches[0].len != @as(usize, if (case == .mixed) 200 else gas.len)) return error.PartialBlock;
     const root = try gpu.eest.root.state(arena, input.accounts);
-    if (!std.mem.eql(u8, &root, &hash("2eaacb4400c6d1f1f4e5c47260f01cf540a0da1fe0dca847377469a510828e50"))) return error.WrongPrestate;
+    const before = if (case == .mixed) hash("d5c07d3d33addfd61da3964934f4b3a7c444fe664e7fe2673f91daa6fe37f7e9") else hash("2eaacb4400c6d1f1f4e5c47260f01cf540a0da1fe0dca847377469a510828e50");
+    if (!std.mem.eql(u8, &root, &before)) return error.WrongPrestate;
     return input;
 }
 
-fn checkReceipts(receipts: []const gpu.types.Receipt) !void {
+// This contract and pre-state always take the same execution path. The
+// calldata fee still changes when a recipient or amount byte is zero.
+fn checkMixed(txs: []const gpu.types.Transaction, receipts: []const gpu.types.Receipt) !void {
+    if (txs.len != 200 or receipts.len != txs.len) return error.PartialBlock;
+    var total: u64 = 0;
+    var events: usize = 0;
+    for (txs, receipts) |tx, r| {
+        if (r.status != .success or r.created != null or r.gas_refund != 0) return error.ReceiptMismatch;
+        total += r.gas_used;
+        if (tx.data.len == 0) {
+            if (r.gas_used != 21000 or r.logs.len != 0 or r.output.len != 0) return error.UnexpectedResult;
+            continue;
+        }
+        if (tx.data.len != 68 or r.logs.len != 1 or r.output.len != 32 or std.mem.readInt(u256, r.output[0..32], .big) != 1) return error.UnexpectedResult;
+        var expected: u64 = 32898;
+        for (tx.data) |byte| expected += @as(u64, if (byte == 0) 4 else 16);
+        if (r.gas_used != expected) return error.ReceiptMismatch;
+        const log = r.logs[0];
+        if (tx.to == null or !std.mem.eql(u8, &log.address, &tx.to.?) or log.topics.len != 3 or
+            log.topics[0] != 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef or
+            log.topics[1] != std.mem.readInt(u160, &tx.from, .big) or
+            log.topics[2] != std.mem.readInt(u256, tx.data[4..36], .big) or
+            !std.mem.eql(u8, log.data, tx.data[36..68])) return error.LogMismatch;
+        events += 1;
+    }
+    if (events != 100 or total != 0x5321c0) return error.BlockGasMismatch;
+}
+
+fn checkReceipts(case: Case, txs: []const gpu.types.Transaction, receipts: []const gpu.types.Receipt) !void {
+    if (case == .mixed) return checkMixed(txs, receipts);
     try checkGas(receipts);
     for (receipts, 0..) |receipt, i| {
         if (receipt.output.len != 0 or receipt.created != null or receipt.gas_refund != 0) return error.UnexpectedResult;
@@ -99,16 +134,18 @@ fn run(io: std.Io, arena: Allocator, input: Input, engine: anytype) !Run {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const input = try fixture(init.arena.allocator());
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const case: Case = if (args.len == 1) .small else if (args.len == 2 and std.mem.eql(u8, args[1], "--mixed")) .mixed else return error.BadArguments;
+    const input = try fixture(init.arena.allocator(), case);
     const allocator = std.heap.c_allocator;
     var cpu: gpu.ref.Reference = try .init(allocator, input.fork);
     defer cpu.deinit();
     var metal: gpu.engine.Engine = try .init(allocator, .{
         .fork = input.fork,
-        .accounts = 32,
-        .slots = 32,
-        .max_txs = 8,
-        .data_bytes = 256,
+        .accounts = if (case == .mixed) 128 else 32,
+        .slots = if (case == .mixed) 128 else 32,
+        .max_txs = if (case == .mixed) 256 else 8,
+        .data_bytes = if (case == .mixed) 8192 else 256,
     });
     defer metal.deinit();
 
@@ -130,9 +167,9 @@ pub fn main(init: std.process.Init) !void {
             try out.flush();
             return error.Mismatch;
         }
-        try checkReceipts(a.result.receipts);
-        try checkReceipts(b.result.receipts);
-        const expected = hash("8c9e5e0be86508ab373e3dd4e6cc204e4d63bc2a498a703b50aa3277799c68c5");
+        try checkReceipts(case, input.batches[0], a.result.receipts);
+        try checkReceipts(case, input.batches[0], b.result.receipts);
+        const expected = if (case == .mixed) hash("8406a8e522ffb340d900f199d330161eb2c783d21f2051a182c743983eba0ead") else hash("8c9e5e0be86508ab373e3dd4e6cc204e4d63bc2a498a703b50aa3277799c68c5");
         if (!std.mem.eql(u8, &a.root, &expected) or !std.mem.eql(u8, &b.root, &expected)) {
             try out.print("CPU root {x}, GPU root {x}, ZEVM root {x}\n", .{ &a.root, &b.root, &expected });
             try out.flush();

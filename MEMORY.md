@@ -1353,7 +1353,7 @@ queries leave outputs untouched. C coverage: `sdks/c/test_v5_chains.c`; Zig
 coverage: `chain ABI registry mirrors every canonical specification`.
 
 
-The [bounded ZEVM replay](tools/gpu-evm/replay.zig) parses one pinned input in the process arena.
+The [bounded ZEVM replay](tools/gpu-evm/replay.zig) parses one of two pinned inputs in the process arena. The larger fixture bounds execution to 200 transactions and 100 event records.
 Each pair owns its CPU and Metal receipts, state dumps and trie scratch in a separate arena.
 Both outputs remain valid through comparison. Scoped cleanup releases the arena on success or
 failure, and releases the two engines at process exit. The benchmark retains only ten timing pairs.
