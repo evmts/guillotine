@@ -1,0 +1,33 @@
+// The interface of ../backend.vibe for the native target. The library is the Rust
+// crate in this directory: a C interface over vetted libraries and the process,
+// without any algorithm of its own. build.sh links it into the engine.
+
+foreign "c" from "libguillotine_vibe_backend" {
+  pure fn gv_keccak(input: slice<u8>, out: mut slice<u8>): void
+  pure fn gv_library(op: u32, input: slice<u8>, out: mut slice<u8>): i32
+  pure fn gv_argument(i: u32, out: mut slice<u8>): i32
+  pure fn gv_open(path: slice<u8>): i32
+  pure fn gv_read(out: mut slice<u8>): void
+  pure fn gv_write(fd: i32, bytes: slice<u8>): void
+  pure fn gv_clock(): f64
+  pure fn gv_exit(code: i32): void
+}
+
+// Writes the Keccak-256 of `input` to out[0..32).
+export function keccak(input: Uint8Array, out: Uint8Array): void { gv_keccak(input, out) }
+
+// Runs the library operation of precompile `op` on `input`, writes the answer to
+// `out` and returns its length, or -1 when the library refuses the input. KZG and
+// P-256 verification answer one byte for valid and none for invalid.
+export function library(op: number, input: Uint8Array, out: Uint8Array): number { return gv_library(op, input, out) }
+
+// Copies command line argument i to `out` and returns its length, or -1.
+export function hostArgument(i: number, out: Uint8Array): number { return gv_argument(i, out) }
+// Opens the file and returns its size, or -1; hostRead then copies it to `out`.
+export function hostOpen(path: Uint8Array): number { return gv_open(path) }
+export function hostRead(out: Uint8Array): void { gv_read(out) }
+export function hostWrite(fd: number, bytes: Uint8Array): void { gv_write(fd, bytes) }
+// Nanoseconds on a monotonic clock.
+export function hostClock(): number { return Math.floor(gv_clock()) }
+// Ends the process at once, unlike the Bun backend, which finishes main first.
+export function hostExit(code: number): void { gv_exit(code) }

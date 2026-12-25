@@ -1,0 +1,618 @@
+// World state, transaction-scoped access sets and the undo journal.
+//
+// Ports: the maps, journal, checkpoint/revertTo, endTransaction and account
+// helpers of src/tracer/minimal_evm.zig. Zig keeps one hash map per property;
+// here every account and every (account, slot) pair is a row in flat typed
+// arrays, found through an open-addressing index. A row that was only read holds
+// zeros, which reads the same as Zig's missing map entry.
+//
+// Transaction-scoped facts (warm, created, selfdestructed, original and transient
+// values) are stamped with the transaction number, so starting the next
+// transaction forgets all of them at once.
+
+import { wordClear, wordCopy, wordEq, wordIsZero, wordLtX } from "./u256.vibe"
+
+// Accounts: 5 address limbs (least significant first), 8 balance limbs, 2 nonce limbs.
+let acctCap = 256
+export let acctCount = 0
+export let acctAddr = new Uint32Array(1280)
+export let acctBal = new Uint32Array(2048)
+export let acctNonce = new Uint32Array(512)
+let acctCode = new Uint32Array(256)
+let acctWarm = new Uint32Array(256)
+let acctMade = new Uint32Array(256)
+let acctDead = new Uint32Array(256)
+// 1 when the account exists though it may be empty, which only EIP-161 ended.
+let acctBegun = new Uint32Array(256)
+// The account's newest storage row plus one; slotNext chains the others.
+export let acctSlots = new Uint32Array(256)
+let acctIndex = new Uint32Array(1024)
+
+// Storage rows.
+let slotCap = 1024
+export let slotCount = 0
+export let slotAcct = new Uint32Array(1024)
+export let slotKey = new Uint32Array(8192)
+export let slotVal = new Uint32Array(8192)
+export let slotOrig = new Uint32Array(8192)
+export let slotTemp = new Uint32Array(8192)
+let slotOrigTx = new Uint32Array(1024)
+let slotTempTx = new Uint32Array(1024)
+let slotWarm = new Uint32Array(1024)
+export let slotNext = new Uint32Array(1024)
+let slotIndex = new Uint32Array(4096)
+
+// Code bytes, append only. Code 0 is the empty code.
+export let codeBytes = new Uint8Array(65536)
+export let codeJump = new Uint8Array(65536)
+let codeEnd = 0
+let codeCount = 1
+let codeOff = new Uint32Array(1024)
+let codeLen = new Uint32Array(1024)
+// How far each code has been searched for jump destinations.
+let codeSeen = new Uint32Array(1024)
+
+// Undo journal: kind, row, eight limbs of the previous value.
+const J_STORAGE = 1
+const J_TRANSIENT = 2
+const J_BALANCE = 3
+const J_NONCE = 4
+const J_CODE = 5
+const J_CREATED = 6
+const J_DESTROYED = 7
+const J_WARM_ACCT = 8
+const J_WARM_SLOT = 9
+const J_LOG = 10
+const J_BEGUN = 11
+let journal = new Uint32Array(10240)
+export let journalLen = 0
+
+export let refund = 0
+let txNumber = 1
+// Whether some account selfdestructed since the transaction began.
+let anyDestroyed = false
+
+function grow32(a: Uint32Array, n: number): Uint32Array<ArrayBuffer> {
+  const b = new Uint32Array(n)
+  b.set(a, 0)
+  return b
+}
+
+function grow8(a: Uint8Array, n: number): Uint8Array<ArrayBuffer> {
+  const b = new Uint8Array(n)
+  b.set(a, 0)
+  return b
+}
+
+function mix(h: number, v: number): number {
+  const x = Math.imul(h ^ v, 0x9e3779b1)
+  return (x ^ (x >>> 15)) >>> 0
+}
+
+// ---- accounts ----
+
+function hashAddr(a: Uint32Array, o: number): number {
+  return mix(mix(mix(mix(mix(7, a[o]), a[o + 1]), a[o + 2]), a[o + 3]), a[o + 4])
+}
+
+function growAccounts(): void {
+  acctCap = acctCap * 2
+  acctAddr = grow32(acctAddr, acctCap * 5)
+  acctBal = grow32(acctBal, acctCap * 8)
+  acctNonce = grow32(acctNonce, acctCap * 2)
+  acctCode = grow32(acctCode, acctCap)
+  acctWarm = grow32(acctWarm, acctCap)
+  acctMade = grow32(acctMade, acctCap)
+  acctDead = grow32(acctDead, acctCap)
+  acctBegun = grow32(acctBegun, acctCap)
+  acctSlots = grow32(acctSlots, acctCap)
+  acctIndex = new Uint32Array(acctCap * 4)
+  const mask = acctCap * 4 - 1
+  for (let i = 0; i < acctCount; i++) {
+    let h = hashAddr(acctAddr, i * 5) & mask
+    while (acctIndex[h] !== 0) h = (h + 1) & mask
+    acctIndex[h] = i + 1
+  }
+}
+
+// Row of the address in limbs a[o..o+5), created empty when new.
+export function account(a: Uint32Array, o: number): number {
+  const mask = acctCap * 4 - 1
+  let h = hashAddr(a, o) & mask
+  let row = acctIndex[h]
+  while (row !== 0) {
+    const p = (row - 1) * 5
+    if (acctAddr[p] === a[o] && acctAddr[p + 1] === a[o + 1] && acctAddr[p + 2] === a[o + 2] &&
+      acctAddr[p + 3] === a[o + 3] && acctAddr[p + 4] === a[o + 4]) return row - 1
+    h = (h + 1) & mask
+    row = acctIndex[h]
+  }
+  const id = acctCount
+  acctCount = acctCount + 1
+  acctIndex[h] = id + 1
+  for (let i = 0; i < 5; i++) acctAddr[id * 5 + i] = a[o + i]
+  if (acctCount === acctCap) growAccounts()
+  return id
+}
+
+const small = new Uint32Array(5)
+export function accountNumber(n: number): number {
+  small[0] = n
+  return account(small, 0)
+}
+
+export function addressToWord(id: number, s: Uint32Array, d: number): void {
+  for (let i = 0; i < 5; i++) s[d + i] = acctAddr[id * 5 + i]
+  s[d + 5] = 0
+  s[d + 6] = 0
+  s[d + 7] = 0
+}
+
+// Writes the 20 address bytes at m[o..o+20).
+export function addressBytes(id: number, m: Uint8Array, o: number): void {
+  for (let i = 0; i < 20; i++) m[o + 19 - i] = acctAddr[id * 5 + (i >>> 2)] >>> (8 * (i & 3))
+}
+
+export function isZeroAddress(id: number): boolean {
+  const p = id * 5
+  return (acctAddr[p] | acctAddr[p + 1] | acctAddr[p + 2] | acctAddr[p + 3] | acctAddr[p + 4]) === 0
+}
+
+// Precompile number of the account's address, 0 when it is none of the fork.
+export function precompileOf(id: number, last: number, p256: boolean): number {
+  const p = id * 5
+  if ((acctAddr[p + 1] | acctAddr[p + 2] | acctAddr[p + 3] | acctAddr[p + 4]) !== 0) return 0
+  const n = acctAddr[p]
+  if (n >= 1 && n <= last) return n
+  if (p256 && n === 0x100) return n
+  return 0
+}
+
+export function nonceIsZero(id: number): boolean {
+  return acctNonce[id * 2] === 0 && acctNonce[id * 2 + 1] === 0
+}
+
+export function balanceIsZero(id: number): boolean {
+  return wordIsZero(acctBal, id * 8)
+}
+
+export function codeOf(id: number): number {
+  return acctCode[id]
+}
+
+// EIP-161 emptiness: no nonce, no balance, no code.
+export function isEmpty(id: number): boolean {
+  return nonceIsZero(id) && balanceIsZero(id) && codeLen[acctCode[id]] === 0
+}
+
+export function wasCreated(id: number): boolean {
+  return acctMade[id] === txNumber
+}
+
+export function accountExists(id: number): boolean {
+  return wasCreated(id) || !isEmpty(id)
+}
+
+// ---- journal ----
+
+function note(kind: number, row: number, a: Uint32Array, o: number, n: number): void {
+  const p = journalLen * 10
+  if (p + 10 > journal.length) journal = grow32(journal, journal.length * 2)
+  journal[p] = kind
+  journal[p + 1] = row
+  for (let i = 0; i < n; i++) journal[p + 2 + i] = a[o + i]
+  journalLen = journalLen + 1
+}
+
+// Undoes every change made after the journal had `mark` entries.
+export function revertTo(mark: number, refundMark: number): void {
+  while (journalLen > mark) {
+    journalLen = journalLen - 1
+    const p = journalLen * 10
+    const row = journal[p + 1]
+    switch (journal[p]) {
+      case J_STORAGE:
+        wordCopy(slotVal, row * 8, journal, p + 2)
+        break
+      case J_TRANSIENT:
+        wordCopy(slotTemp, row * 8, journal, p + 2)
+        break
+      case J_BALANCE:
+        wordCopy(acctBal, row * 8, journal, p + 2)
+        break
+      case J_NONCE:
+        acctNonce[row * 2] = journal[p + 2]
+        acctNonce[row * 2 + 1] = journal[p + 3]
+        break
+      case J_CODE:
+        acctCode[row] = journal[p + 2]
+        break
+      case J_CREATED:
+        acctMade[row] = 0
+        break
+      case J_DESTROYED:
+        acctDead[row] = 0
+        break
+      case J_WARM_ACCT:
+        acctWarm[row] = 0
+        break
+      case J_BEGUN:
+        acctBegun[row] = 0
+        break
+      case J_LOG:
+        logCount = row
+        break
+      default:
+        slotWarm[row] = 0
+    }
+  }
+  refund = refundMark
+}
+
+export function addRefund(n: number): void {
+  refund = refund + n
+}
+
+// Forgets everything scoped to one transaction.
+export function endTransaction(): void {
+  txNumber = txNumber + 1
+  journalLen = 0
+  refund = 0
+  anyDestroyed = false
+}
+
+export function setBalance(id: number, s: Uint32Array, o: number): void {
+  note(J_BALANCE, id, acctBal, id * 8, 8)
+  wordCopy(acctBal, id * 8, s, o)
+}
+
+export function clearBalance(id: number): void {
+  note(J_BALANCE, id, acctBal, id * 8, 8)
+  wordClear(acctBal, id * 8)
+}
+
+export function balanceBelow(id: number, s: Uint32Array, o: number): boolean {
+  return wordLtX(acctBal, id * 8, s, o)
+}
+
+// Whether a credit of the word s[o..o+8) would pass 2^256.
+export function creditWraps(to: number, s: Uint32Array, o: number): boolean {
+  let carry = 0
+  for (let i = 0; i < 8; i++) carry = acctBal[to * 8 + i] + s[o + i] + carry > 4294967295 ? 1 : 0
+  return carry === 1
+}
+
+// Moves the value word s[o..o+8) between two different accounts. The caller
+// has checked that `from` can pay.
+export function moveBalance(from: number, to: number, s: Uint32Array, o: number): void {
+  note(J_BALANCE, from, acctBal, from * 8, 8)
+  note(J_BALANCE, to, acctBal, to * 8, 8)
+  let borrow = 0
+  let carry = 0
+  for (let i = 0; i < 8; i++) {
+    const v = s[o + i]
+    const d = acctBal[from * 8 + i] - v - borrow
+    borrow = d < 0 ? 1 : 0
+    const c = acctBal[to * 8 + i] + v + carry
+    carry = c > 4294967295 ? 1 : 0
+    acctBal[from * 8 + i] = d
+    acctBal[to * 8 + i] = c
+  }
+}
+
+// Adds the word s[o..o+8) to the balance, which the caller has checked to have room.
+export function addBalance(to: number, s: Uint32Array, o: number): void {
+  note(J_BALANCE, to, acctBal, to * 8, 8)
+  let carry = 0
+  for (let i = 0; i < 8; i++) {
+    const c = acctBal[to * 8 + i] + s[o + i] + carry
+    carry = c > 4294967295 ? 1 : 0
+    acctBal[to * 8 + i] = c
+  }
+}
+
+export function setNonce(id: number, hi: number, lo: number): void {
+  note(J_NONCE, id, acctNonce, id * 2, 2)
+  acctNonce[id * 2] = lo
+  acctNonce[id * 2 + 1] = hi
+}
+
+export function nonceIsMax(id: number): boolean {
+  return acctNonce[id * 2] === 4294967295 && acctNonce[id * 2 + 1] === 4294967295
+}
+
+export function bumpNonce(id: number): void {
+  const lo = acctNonce[id * 2]
+  const hi = acctNonce[id * 2 + 1]
+  if (lo === 4294967295) setNonce(id, hi + 1, 0)
+  else setNonce(id, hi, lo + 1)
+}
+
+export function markCreated(id: number): void {
+  if (acctMade[id] === txNumber) return
+  note(J_CREATED, id, acctMade, id, 1)
+  acctMade[id] = txNumber
+}
+
+// Whether the account is in the state, which an empty one is before EIP-161 once
+// something has reached it.
+export function inState(id: number): boolean { return acctBegun[id] !== 0 || !isEmpty(id) }
+
+export function begin(id: number): void {
+  if (acctBegun[id] !== 0) return
+  note(J_BEGUN, id, acctBegun, id, 1)
+  acctBegun[id] = 1
+}
+
+// True the first time the contract selfdestructs in the transaction.
+export function markDestroyed(id: number): boolean {
+  if (acctDead[id] === txNumber) return false
+  note(J_DESTROYED, id, acctDead, id, 1)
+  acctDead[id] = txNumber
+  anyDestroyed = true
+  return true
+}
+
+// Deletes the accounts that selfdestructed in the current transaction. From
+// Cancun on (EIP-6780) only those the transaction also created.
+export function deleteDestroyed(createdOnly: boolean): void {
+  if (!anyDestroyed) return
+  for (let id = 0; id < acctCount; id++) {
+    if (acctDead[id] !== txNumber || (createdOnly && acctMade[id] !== txNumber)) continue
+    clearBalance(id)
+    setNonce(id, 0, 0)
+    setCode(id, 0)
+    acctBegun[id] = 0
+    for (let row = acctSlots[id]; row !== 0; row = slotNext[row - 1]) wordClear(slotVal, (row - 1) * 8)
+  }
+}
+
+// ---- logs ----
+
+// Undoes every change but keeps the logs, for a simulation's result.
+export function forgetChanges(): void {
+  const logs = logCount
+  revertTo(0, 0)
+  logCount = logs
+}
+
+// The logs of the current transaction: the emitting account, the number of topics
+// and four topic words each, and the data's place in logData.
+export let logCount = 0
+export let logAcct = new Uint32Array(256)
+export let logTopics = new Uint32Array(256)
+export let logTopic = new Uint32Array(8192)
+export let logStart = new Uint32Array(256)
+export let logSize = new Uint32Array(256)
+export let logData = new Uint8Array(65536)
+
+// Appends a log with data m[o..o+n). The caller fills in its topics.
+export function addLog(id: number, topics: number, m: Uint8Array, o: number, n: number): number {
+  const i = logCount
+  if (i === logAcct.length) {
+    logAcct = grow32(logAcct, i * 2)
+    logTopics = grow32(logTopics, i * 2)
+    logTopic = grow32(logTopic, i * 64)
+    logStart = grow32(logStart, i * 2)
+    logSize = grow32(logSize, i * 2)
+  }
+  const at = i === 0 ? 0 : logStart[i - 1] + logSize[i - 1]
+  let cap = logData.length
+  while (cap < at + n) cap = cap * 2
+  if (cap > logData.length) logData = grow8(logData, cap)
+  logData.set(m.subarray(o, o + n), at)
+  note(J_LOG, i, logStart, i, 1)
+  logAcct[i] = id
+  logTopics[i] = topics
+  logStart[i] = at
+  logSize[i] = n
+  logCount = i + 1
+  return i
+}
+
+// Starts a transaction: only now do the logs of the last one go.
+export function clearLogs(): void { logCount = 0 }
+
+// Warms the address. True when it was cold.
+export function warmAccount(id: number): boolean {
+  if (acctWarm[id] === txNumber) return false
+  note(J_WARM_ACCT, id, acctWarm, id, 1)
+  acctWarm[id] = txNumber
+  return true
+}
+
+// ---- storage ----
+
+function hashSlot(acct: number, k: Uint32Array, o: number): number {
+  let h = mix(7, acct)
+  for (let i = 0; i < 8; i++) h = mix(h, k[o + i])
+  return h
+}
+
+function growSlots(): void {
+  slotCap = slotCap * 2
+  slotAcct = grow32(slotAcct, slotCap)
+  slotKey = grow32(slotKey, slotCap * 8)
+  slotVal = grow32(slotVal, slotCap * 8)
+  slotOrig = grow32(slotOrig, slotCap * 8)
+  slotTemp = grow32(slotTemp, slotCap * 8)
+  slotOrigTx = grow32(slotOrigTx, slotCap)
+  slotTempTx = grow32(slotTempTx, slotCap)
+  slotNext = grow32(slotNext, slotCap)
+  slotWarm = grow32(slotWarm, slotCap)
+  slotIndex = new Uint32Array(slotCap * 4)
+  const mask = slotCap * 4 - 1
+  for (let i = 0; i < slotCount; i++) {
+    let h = hashSlot(slotAcct[i], slotKey, i * 8) & mask
+    while (slotIndex[h] !== 0) h = (h + 1) & mask
+    slotIndex[h] = i + 1
+  }
+}
+
+// Row of (account, key word), created with zero values when new.
+export function slot(acct: number, k: Uint32Array, o: number): number {
+  const mask = slotCap * 4 - 1
+  let h = hashSlot(acct, k, o) & mask
+  let row = slotIndex[h]
+  while (row !== 0) {
+    if (slotAcct[row - 1] === acct && wordEq(slotKey, (row - 1) * 8, k, o)) return row - 1
+    h = (h + 1) & mask
+    row = slotIndex[h]
+  }
+  const id = slotCount
+  slotCount = slotCount + 1
+  slotIndex[h] = id + 1
+  slotAcct[id] = acct
+  slotNext[id] = acctSlots[acct]
+  acctSlots[acct] = id + 1
+  wordCopy(slotKey, id * 8, k, o)
+  if (slotCount === slotCap) growSlots()
+  return id
+}
+
+// Whether some storage slot of the account is not zero.
+export function hasStorage(acct: number): boolean {
+  for (let row = acctSlots[acct]; row !== 0; row = slotNext[row - 1]) if (!wordIsZero(slotVal, (row - 1) * 8)) return true
+  return false
+}
+
+// Warms the slot. True when it was cold.
+export function warmSlot(id: number): boolean {
+  if (slotWarm[id] === txNumber) return false
+  note(J_WARM_SLOT, id, slotWarm, id, 1)
+  slotWarm[id] = txNumber
+  return true
+}
+
+// Makes slotOrig hold the value from before the transaction's first write.
+export function loadOriginal(id: number): void {
+  if (slotOrigTx[id] !== txNumber) wordCopy(slotOrig, id * 8, slotVal, id * 8)
+}
+
+// SSTORE: writes the value and pins the original value for EIP-2200.
+export function writeSlot(id: number, s: Uint32Array, o: number): void {
+  loadOriginal(id)
+  slotOrigTx[id] = txNumber
+  setSlot(id, s, o)
+}
+
+// Sets a slot without counting it as a write of the current transaction.
+export function setSlot(id: number, s: Uint32Array, o: number): void {
+  note(J_STORAGE, id, slotVal, id * 8, 8)
+  wordCopy(slotVal, id * 8, s, o)
+}
+
+// Makes slotTemp hold the slot's transient value in this transaction.
+export function loadTransient(id: number): void {
+  if (slotTempTx[id] === txNumber) return
+  slotTempTx[id] = txNumber
+  wordClear(slotTemp, id * 8)
+}
+
+export function writeTransient(id: number, s: Uint32Array, o: number): void {
+  loadTransient(id)
+  note(J_TRANSIENT, id, slotTemp, id * 8, 8)
+  wordCopy(slotTemp, id * 8, s, o)
+}
+
+// ---- code ----
+
+export function codeStart(id: number): number {
+  return codeOff[id]
+}
+
+export function codeSize(id: number): number {
+  return codeLen[id]
+}
+
+// Stores m[o..o+n) as a new code and returns its number.
+export function addCode(m: Uint8Array, o: number, n: number): number {
+  if (n === 0) return 0
+  let cap = codeBytes.length
+  if (codeEnd + n > cap) {
+    while (codeEnd + n > cap) cap = cap * 2
+    codeBytes = grow8(codeBytes, cap)
+    codeJump = grow8(codeJump, cap)
+  }
+  if (codeCount === codeOff.length) {
+    codeOff = grow32(codeOff, codeCount * 2)
+    codeLen = grow32(codeLen, codeCount * 2)
+    codeSeen = grow32(codeSeen, codeCount * 2)
+  }
+  const id = codeCount
+  codeCount = codeCount + 1
+  codeOff[id] = codeEnd
+  codeLen[id] = n
+  codeSeen[id] = codeEnd
+  codeBytes.set(m.subarray(o, o + n), codeEnd)
+  codeJump.fill(0, codeEnd, codeEnd + n)
+  codeEnd = codeEnd + n
+  return id
+}
+
+// Drops the newest code, which nothing refers to any more: init code that ran.
+export function dropCode(id: number): void {
+  if (id === 0 || id !== codeCount - 1) return
+  codeCount = id
+  codeEnd = codeOff[id]
+}
+
+export function setCode(acct: number, code: number): void {
+  note(J_CODE, acct, acctCode, acct, 1)
+  acctCode[acct] = code
+}
+
+// Whether the byte `at` of codeBytes, inside code `id`, is a JUMPDEST and not data of a
+// PUSH. Finding out marks the JUMPDESTs up to there; codes are searched no further.
+export function isJumpDest(id: number, at: number): boolean {
+  let p = codeSeen[id]
+  if (p <= at) {
+    while (p <= at) {
+      const op = codeBytes[p]
+      if (op === 0x5b) codeJump[p] = 1
+      if (op >= 0x60 && op <= 0x7f) p = p + op - 0x5f
+      p = p + 1
+    }
+    codeSeen[id] = p
+  }
+  return codeJump[at] === 1
+}
+
+// Empties the world. Capacity stays.
+export function resetState(): void {
+  acctIndex.fill(0)
+  slotIndex.fill(0)
+  acctBal.fill(0, 0, acctCount * 8)
+  acctNonce.fill(0, 0, acctCount * 2)
+  acctCode.fill(0, 0, acctCount)
+  acctWarm.fill(0, 0, acctCount)
+  acctMade.fill(0, 0, acctCount)
+  acctDead.fill(0, 0, acctCount)
+  acctBegun.fill(0, 0, acctCount)
+  acctSlots.fill(0, 0, acctCount)
+  slotVal.fill(0, 0, slotCount * 8)
+  slotOrigTx.fill(0, 0, slotCount)
+  slotTempTx.fill(0, 0, slotCount)
+  slotWarm.fill(0, 0, slotCount)
+  acctCount = 0
+  slotCount = 0
+  codeEnd = 0
+  codeCount = 1
+  endTransaction()
+}
+
+const delegate = new Uint32Array(5)
+
+// EIP-7702: the account whose code runs in place of id's, or -1 when id's code
+// is no delegation designator, 0xef0100 and an address.
+export function delegateOf(id: number): number {
+  const c = acctCode[id]
+  if (codeLen[c] !== 23) return -1
+  const o = codeOff[c]
+  if (codeBytes[o] !== 0xef || codeBytes[o + 1] !== 1 || codeBytes[o + 2] !== 0) return -1
+  for (let i = 0; i < 5; i++) {
+    const p = o + 19 - 4 * i
+    delegate[i] = ((codeBytes[p] << 24) | (codeBytes[p + 1] << 16) | (codeBytes[p + 2] << 8) | codeBytes[p + 3]) >>> 0
+  }
+  return account(delegate, 0)
+}

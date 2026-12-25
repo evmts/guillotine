@@ -1,0 +1,142 @@
+// Protocol v1 for an EVM port: typed requests, both answers, and the whole adapter loop. A port calls
+// `serveEvm` with its two entry points. No EVM rule belongs here.
+import { nanoseconds, readLines, writeLines } from "./host.ts"
+
+/** Addresses are 40 hex digits, so they can be map keys. */
+export type WireLog = { address: string, topics: bigint[], data: Uint8Array }
+export type WireSlot = { key: bigint, value: bigint }
+export type WireAccount = { address: string, balance: bigint, nonce: bigint, code: Uint8Array, storage: WireSlot[] }
+export type WireAccess = { address: string, keys: bigint[] }
+export type WireAuthorization = { chainId: bigint, address: string, nonce: bigint, yParity: bigint, r: bigint, s: bigint }
+/** `to` is null for a creation, `maxFee` is null unless the type has one. The sender is recovered already. */
+export type WireTransaction = {
+  type: number, sender: string, to: string | null, nonce: bigint, gasLimit: bigint, value: bigint, gasPrice: bigint,
+  maxFee: bigint | null, maxPriorityFee: bigint, data: Uint8Array, accessList: WireAccess[], blobHashes: bigint[],
+  maxBlobFee: bigint, authorizations: WireAuthorization[],
+}
+/** `fork` is 15 Shanghai, 16 Cancun, 17 Prague, 18 Osaka. `blockHashes` starts with the parent. */
+export type WireBlock = {
+  fork: number, number: bigint, timestamp: bigint, gasLimit: bigint, coinbase: string, baseFee: bigint, chainId: bigint,
+  prevRandao: bigint, blobBaseFee: bigint, blockHashes: bigint[], accounts: WireAccount[], transactions: WireTransaction[],
+}
+export type WireCall = { fork: number, gas: bigint, value: bigint, calldata: Uint8Array, code: Uint8Array }
+/** `status` is 1 success, 0 failed, 2 rejected. A call has only 1 and 0. */
+export type WireResult = { status: number, gasUsed: bigint, output: Uint8Array, logs: WireLog[] }
+/** The state after the block, in any order. Empty accounts and zero slots are left out when it is written. */
+export type WireOutcome = { results: WireResult[], accounts: WireAccount[] }
+
+/** One request's words, read from left to right. */
+export type WireReader = { words: string[], at: number }
+
+export function wireNext(r: WireReader): string {
+  const word = r.words[r.at]
+  r.at = r.at + 1
+  return word
+}
+export function wireInt(r: WireReader): bigint { return BigInt("0x" + wireNext(r)) }
+export function wireBytes(r: WireReader): Uint8Array {
+  const word = wireNext(r)
+  if (word === "-") return new Uint8Array(0)
+  const out = new Uint8Array(word.length / 2)
+  for (let i = 0; i < out.length; i = i + 1) out[i] = parseInt(word.slice(2 * i, 2 * i + 2), 16)
+  return out
+}
+export function wireList<T>(r: WireReader, item: (r: WireReader) => T): T[] {
+  const n = Number(wireInt(r))
+  const out: T[] = []
+  for (let i = 0; i < n; i = i + 1) out.push(item(r))
+  return out
+}
+
+export function readWireAccount(r: WireReader): WireAccount {
+  return { address: wireNext(r), balance: wireInt(r), nonce: wireInt(r), code: wireBytes(r), storage: wireList(r, (s) => ({ key: wireInt(s), value: wireInt(s) })) }
+}
+function readWireTransaction(r: WireReader): WireTransaction {
+  const type = Number(wireInt(r))
+  const sender = wireNext(r)
+  const to = wireNext(r)
+  const nonce = wireInt(r)
+  const gasLimit = wireInt(r)
+  const value = wireInt(r)
+  const gasPrice = wireInt(r)
+  const maxFee = wireNext(r)
+  return {
+    type, sender, to: to === "-" ? null : to, nonce, gasLimit, value, gasPrice, maxFee: maxFee === "-" ? null : BigInt("0x" + maxFee), maxPriorityFee: wireInt(r), data: wireBytes(r),
+    accessList: wireList(r, (a) => ({ address: wireNext(a), keys: wireList(a, wireInt) })),
+    blobHashes: wireList(r, wireInt), maxBlobFee: wireInt(r),
+    authorizations: wireList(r, (a) => ({ chainId: wireInt(a), address: wireNext(a), nonce: wireInt(a), yParity: wireInt(a), r: wireInt(a), s: wireInt(a) })),
+  }
+}
+export function readWireBlock(r: WireReader): WireBlock {
+  return {
+    fork: Number(wireInt(r)), number: wireInt(r), timestamp: wireInt(r), gasLimit: wireInt(r), coinbase: wireNext(r), baseFee: wireInt(r), chainId: wireInt(r),
+    prevRandao: wireInt(r), blobBaseFee: wireInt(r), blockHashes: wireList(r, wireInt), accounts: wireList(r, readWireAccount), transactions: wireList(r, readWireTransaction),
+  }
+}
+export function readWireCall(r: WireReader): WireCall {
+  return { fork: Number(wireInt(r)), gas: wireInt(r), value: wireInt(r), calldata: wireBytes(r), code: wireBytes(r) }
+}
+
+export function hexNumber(value: bigint): string { return value.toString(16) }
+export function hexWord(value: bigint): string { return value.toString(16).padStart(64, "0") }
+export function hexBytes(value: Uint8Array): string {
+  if (value.length === 0) return "-"
+  let out = ""
+  for (const b of value) out = out + b.toString(16).padStart(2, "0")
+  return out
+}
+function hexCount(n: number): string { return n.toString(16) }
+
+export function writeWireResult(r: WireResult): string {
+  const out = [hexCount(r.status), hexNumber(r.gasUsed), hexBytes(r.output), hexCount(r.logs.length)]
+  for (const log of r.logs) out.push(log.address, hexCount(log.topics.length), ...log.topics.map(hexWord), hexBytes(log.data))
+  return out.join(" ")
+}
+function byKey(a: WireSlot, b: WireSlot): number { return a.key < b.key ? -1 : 1 }
+function byAddress(a: WireAccount, b: WireAccount): number { return a.address < b.address ? -1 : 1 }
+export function writeWireOutcome(o: WireOutcome): string {
+  const live = o.accounts.map((a) => ({ address: a.address, balance: a.balance, nonce: a.nonce, code: a.code, storage: a.storage.filter((s) => s.value !== 0n).sort(byKey) }))
+    .filter((a) => a.balance !== 0n || a.nonce !== 0n || a.code.length > 0 || a.storage.length > 0).sort(byAddress)
+  const out = [hexCount(o.results.length), ...o.results.map(writeWireResult), hexCount(live.length)]
+  for (const a of live) {
+    out.push(a.address, hexWord(a.balance), hexNumber(a.nonce), hexBytes(a.code), hexCount(a.storage.length))
+    for (const s of a.storage) out.push(hexWord(s.key), hexWord(s.value))
+  }
+  return out.join(" ")
+}
+
+/** A request loaded into fresh state. Only `run` is timed, as in the baseline's driver. */
+export type WireRun<T> = () => T
+
+/** Answer one line, `<id> <op> <word>...` or `<id> bench <rounds> <op> <word>...`. */
+export function answerEvm(line: string, call: (c: WireCall) => WireRun<WireResult>, block: (b: WireBlock) => WireRun<WireOutcome>): string {
+  const words = line.split(" ")
+  const timed = words[1] === "bench"
+  const op = timed ? words[3] : words[1]
+  const rounds = timed ? parseInt(words[2], 16) : 1
+  const at = timed ? 4 : 2
+  let spent = 0
+  let answer = ""
+  for (let i = 0; i < rounds; i = i + 1) {
+    if (op === "evm.call") {
+      const run = call(readWireCall({ words, at }))
+      const start = nanoseconds()
+      const result = run()
+      spent = spent + (nanoseconds() - start)
+      if (i === rounds - 1) answer = writeWireResult(result)
+    } else {
+      const run = block(readWireBlock({ words, at }))
+      const start = nanoseconds()
+      const outcome = run()
+      spent = spent + (nanoseconds() - start)
+      if (i === rounds - 1) answer = writeWireOutcome(outcome)
+    }
+  }
+  return timed ? `${words[0]} ok ${spent.toString(16)} ${answer}` : `${words[0]} ok ${answer}`
+}
+
+/** The whole adapter: `call` and `block` load a request and return its execution. */
+export function serveEvm(name: string, call: (c: WireCall) => WireRun<WireResult>, block: (b: WireBlock) => WireRun<WireOutcome>): void {
+  const lines = readLines()
+  writeLines([`vibelang-parity 1 ${name} evm.call,block.run,bench`, ...lines.map((line) => answerEvm(line, call, block)), `end ${lines.length}`])
+}

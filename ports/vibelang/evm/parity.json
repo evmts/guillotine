@@ -1,0 +1,459 @@
+{
+ "baseline": "evmts/guillotine b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+ "compiler": "smithersai/vibelang 1ac0a8445f6577b0d679a575c30fc0e1915e9347 (maintenance/0.0.x) with the native emitter patch that comes with this port",
+ "statuses": {
+  "ported": "The module's behaviour is in VibeLang.",
+  "partial": "Part of it is; `gaps` says what is not.",
+  "covered": "Its behaviour is in the port by another structure, and is compared; the module's own API is not there.",
+  "vetted dependency": "Deliberately not rewritten.",
+  "reference": "Not engine code, or evidence about the Zig engine.",
+  "not started": "Nothing of it is ported."
+ },
+ "modules": {
+  "src/tracer/minimal_evm.zig": {
+   "sha256": "14daf244d887573ab83f5cb200395e07f071f63825cba01e1066fab4fd12e2f8",
+   "status": "ported",
+   "implementation": ["evm.vibe", "interpreter.vibe", "state.vibe"],
+   "api": ["execute", "configure", "create", "runCallee", "resetState"],
+   "tests": "Its tests for recursion, nested reverts, reuse and warm precompiles are in tests.vibe.",
+   "checks": ["message fuzz", "workloads", "official state tests"],
+   "formal": "verify/lean proves the Zig code's MainTheorem; no proof covers the port.",
+   "benchmarks": "every workload",
+   "gaps": "Host callbacks and the step API of the tracer are not ported."
+  },
+  "src/tracer/minimal_frame.zig": {
+   "sha256": "37103a0f4c70c9c043eee63768407d18a4bd9d4686ab57ce4c9623cf616856c1",
+   "status": "ported",
+   "implementation": ["interpreter.vibe", "u256.vibe", "hardfork.vibe"],
+   "api": ["runCallee", "memoryCost", "staticGas"],
+   "tests": "Its 11 tests are in tests.vibe, except assertions on Zig-only helpers (wordAlignedSize, writeMemory).",
+   "checks": ["message fuzz", "arithmetic fuzz", "workloads", "official state tests"],
+   "formal": "verify/lean proves the Zig code's MainTheorem; no proof covers the port.",
+   "benchmarks": "every workload"
+  },
+  "src/tracer/minimal_evm_precompile_test.zig": {
+   "sha256": "7cfcd866a0f6d716f5978e6bbdba2769a90095b5d0d1c463512e4a4f59f1f1ed",
+   "status": "covered",
+   "implementation": ["precompiles.vibe"],
+   "api": ["runPrecompile"],
+   "tests": "Its vectors are not copied; the repository's own vector files and generated edge inputs run against the oracle.",
+   "checks": ["precompile cases (directed.mjs)", "official state tests"]
+  },
+  "src/tracer/minimal_host.zig": {
+   "sha256": "d06da8a718c57c08bd1e19e63348478862c4595f364ea06819cf2a8ef72f2181",
+   "status": "partial",
+   "implementation": ["state.vibe"],
+   "api": ["setBalance", "setCode", "writeSlot", "addLog"],
+   "tests": "None copied.",
+   "checks": ["message fuzz"],
+   "gaps": "The HostInterface vtable has no counterpart: the port owns its state."
+  },
+  "lib/voltaire/src/primitives/rlp.zig": {
+   "sha256": "3bcb2ae9edeb4608bd8cd1dd986d3db155e6d8e1939ae7bf74530e41e41f1fcd",
+   "status": "ported",
+   "implementation": ["rlp.vibe", "rlpwrite.vibe"],
+   "api": ["rlpItem", "rlpCheck", "writeString", "openList", "closeList"],
+   "tests": "tests.vibe has its decoding tests: all single bytes, both 55/56 byte limits, nesting, streams, depth 31 and 32, and every malformed input.",
+   "checks": ["RLP fuzz (rlp.mjs)", "raw official blocks (rawblocks.mjs)"],
+   "gaps": "Zig encodes any type through anytype; here the caller appends strings and lists in order."
+  },
+  "lib/voltaire/src/primitives/transaction.zig": {
+   "sha256": "d561b34356ae1951f26d7590cee27f2029335a519b5a463f514bdd1fa5047c57",
+   "status": "partial",
+   "implementation": ["rawblock.vibe", "transaction.vibe"],
+   "api": ["importBlock", "recoverSigner"],
+   "tests": "None copied.",
+   "checks": ["raw official blocks (rawblocks.mjs)", "changed signatures (headers.mjs)"],
+   "gaps": "Decoding and sender recovery only: no builder, signing or serialization."
+  },
+  "src/frame/frame_tx_state.zig": {
+   "sha256": "e9f7067e6bb74fc616b620db3074bbb261fb705631e7c7bfafe802e65ae289c4",
+   "status": "partial",
+   "implementation": ["frames.vibe"],
+   "api": ["applyApprove", "keyedNonceSlot", "readFrameParam", "readTxParam", "frameDataLength"],
+   "tests": "tests.vibe testFrames covers authorization, payment, rollback, static verification, keyed nonces, boundaries and replay.",
+   "checks": ["oracle/frames.mjs", "oracle/check-frames.smt2"],
+   "formal": "SMT models the approval bit transitions and packed opcode fields. No proof covers the full interpreter.",
+   "gaps": "Dependency claims and external proof verification are not exposed."
+  },
+  "src/instructions/handlers_frame.zig": {
+   "sha256": "ac48b80cfcf29cd964db67ddb8a661d4c2fddf2aa6c1817a1f38642a39019c67",
+   "status": "covered",
+   "implementation": ["interpreter.vibe", "frames.vibe"],
+   "api": ["setFrameOpcodes", "applyApprove", "readTxParam", "readFrameParam", "frameDataLength"],
+   "tests": "tests.vibe testFrames covers authorization, payment, rollback, static verification, keyed nonces, boundaries and replay.",
+   "checks": ["oracle/frames.mjs", "oracle/check-frames.smt2"],
+   "formal": "SMT models the approval bit transitions and packed opcode fields. No proof covers the full interpreter.",
+   "gaps": "Interpreter handlers implement the seven opcodes without Zig's dispatch ABI."
+  },
+  "src/tx_runner.zig": {
+   "sha256": "bd61d299e6382e01acd0cb9dff00d92b7b85823aeae7c7ea0afc65653e334f3e",
+   "status": "partial",
+   "implementation": ["transaction.vibe", "block.vibe", "frames.vibe"],
+   "api": ["executeFrameTx", "computeFrameSigningHash", "runTransaction", "simulateTransaction", "runSystemCall", "withdraw", "endWithdrawals"],
+   "tests": "The executeTx, envelope, effective price, intrinsic gas, floor, simulation, system call and withdrawal tests are in tests.vibe.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)", "frame transactions (frames.mjs)", "official state tests", "official blockchain tests"],
+   "benchmarks": "block cases",
+   "gaps": "The port handles EIP-8141 through the transaction API and CLI. EIP-8288 proof callbacks, raw type 6 block import, chain-specific hooks and gas limits above 2^52 are outside this implementation."
+  },
+  "src/trie/proof.zig": {
+   "sha256": "be3be6a2ba9c2142e40522e1b37795051838e1ab5a20eecf1ceb07bd578bbadb",
+   "status": "ported",
+   "implementation": ["proof.vibe", "trie.vibe"],
+   "api": ["verifyProof", "proofAdd", "trieProof"],
+   "tests": "tests.vibe: a leaf, an extension, a branch with and without a value, an embedded child and one too long, a missing child, wrong roots and values, and the proofs of 41 keys.",
+   "checks": ["proofs (proof.mjs)", "@ethereumjs/mpt as the source of every sound proof"],
+   "gaps": "ProofRetainer's node-by-node interface has no counterpart: trieProof collects while it computes the root."
+  },
+  "src/storage/state_root.zig": {
+   "sha256": "b98094ddea6956ecfe36db6612d913a6d41d8da5bc39d6a118440132b4a05376",
+   "status": "ported",
+   "implementation": ["trie.vibe"],
+   "api": ["stateRoot", "trieAdd", "trieRoot"],
+   "tests": "tests.vibe: empty root, order and repeats, large leaf, zero slots, empty accounts.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)", "frame transactions (frames.mjs)", "official state tests", "official blockchain tests"]
+  },
+  "src/frame/fork_gas.zig": {
+   "sha256": "675107787027e246275b85f9c67a3983a7fb1ba9079f7dba15efe6d96e760331",
+   "status": "ported",
+   "implementation": ["hardfork.vibe", "interpreter.vibe"],
+   "api": ["staticGas", "introducedIn", "sstoreCost"],
+   "tests": "The fork tables' tests are in tests.vibe in part.",
+   "checks": ["message fuzz over 21 forks", "official state tests"]
+  },
+  "src/eips_and_hardforks/validator_deposits.zig": {
+   "sha256": "d935856b550f7bc2d97cc1c4e28e3c6b299fd04c5af58949cbc0c2205685b7c0",
+   "status": "ported",
+   "implementation": ["block.vibe"],
+   "api": ["addDeposit", "isDeposit"],
+   "tests": "tests.vibe: one deposit and every wrong layout.",
+   "checks": ["official blockchain tests"]
+  },
+  "src/eips_and_hardforks/validator_withdrawals.zig": {
+   "sha256": "90482f4c88f3da5486d8ecf98f2e71e5c0f2d637d820bca7ef8279c265a328ec",
+   "status": "ported",
+   "implementation": ["block.vibe"],
+   "api": ["sealRequests"],
+   "tests": "Constants only; used by the block tests.",
+   "checks": ["official blockchain tests"]
+  },
+  "src/eips_and_hardforks/beacon_roots.zig": {
+   "sha256": "dd1acef1c76e5da8c6864a2891559969c3819239b4dac046eeb485695a65a37c",
+   "status": "covered",
+   "implementation": ["transaction.vibe"],
+   "api": ["runSystemCall"],
+   "tests": "The port runs the deployed bytecode; the Zig native shortcut for the same writes is not needed.",
+   "checks": ["block cases", "official blockchain tests"]
+  },
+  "src/eips_and_hardforks/historical_block_hashes.zig": {
+   "sha256": "3cd9290ae96954cc5fb8ea85e91bf448063bc0d6c8bc8fc5941ba49d8e1c7958",
+   "status": "covered",
+   "implementation": ["transaction.vibe"],
+   "api": ["runSystemCall"],
+   "tests": "The port runs the deployed bytecode; the Zig native shortcut for the same writes is not needed.",
+   "checks": ["block cases", "official blockchain tests"]
+  },
+  "src/eips_and_hardforks/authorization_processor.zig": {
+   "sha256": "cd29593dc92d2cf14599d527be256302a94bf6945265717ee35c4423c2be9781",
+   "status": "ported",
+   "implementation": ["transaction.vibe", "state.vibe"],
+   "api": ["authorize", "delegateOf"],
+   "tests": "tests.vibe in part.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)", "frame transactions (frames.mjs)", "official state tests"]
+  },
+  "src/eips_and_hardforks/hardfork.zig": {
+   "sha256": "97d740d585d8b5ad0f64458398538511639b400103e8e1b92da30ed676df05ae",
+   "status": "ported",
+   "implementation": ["hardfork.vibe"],
+   "api": ["introducedIn"],
+   "tests": "None of its own.",
+   "checks": ["message fuzz over 21 forks"]
+  },
+  "src/eips_and_hardforks/eips.zig": {
+   "sha256": "21042b19eec76e4e40517512b803a5eef7dfde4d0b5f446d018eec6559d3eb4e",
+   "status": "partial",
+   "implementation": ["hardfork.vibe", "transaction.vibe", "block.vibe"],
+   "api": ["nextExcessBlobGas", "blobBaseFee", "sealRequests"],
+   "tests": "tests.vibe has the blob schedule and block size tests; the rest through the rules' own tests.",
+   "checks": ["directed excess lines, BPO1 and BPO2 included", "official blockchain tests"],
+   "gaps": "The EIP override list and get_active_eips are missing."
+  },
+  "src/block/block_info.zig": {
+   "sha256": "f773ff386c57c6b8821c528458f778718cc48bb331b0b8525fcded1151f3e197",
+   "status": "covered",
+   "implementation": ["interpreter.vibe", "engine.vibe"],
+   "api": ["context", "setHashCounts"],
+   "tests": "None copied: the tests cover Zig struct layouts.",
+   "checks": ["message fuzz", "official state tests"],
+   "gaps": "validate() is not ported."
+  },
+  "src/evm.zig": {
+   "sha256": "b8d1f30b91224dc64faa7bac6a34eea37a8505658df3d564a559c8a8ef0b0856",
+   "status": "partial",
+   "implementation": ["interpreter.vibe", "transaction.vibe", "state.vibe"],
+   "api": ["runMessage", "runCreation", "useMainRules"],
+   "tests": "Its behaviour is compared, its tests are not copied.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)", "frame transactions (frames.mjs)", "official state tests", "block cases"],
+   "formal": "verify/lean proves the Zig code's MainTheorem; no proof covers the port.",
+   "benchmarks": "block cases",
+   "gaps": "The dispatch-cached execution engine, inspectors, call-stack options, and runtime precompile overrides are not ported."
+  },
+  "src/storage/database.zig": {
+   "sha256": "e246a6a193642643158460f3e2242bb8b427f46e983eeee0c0d39be7926eda4a",
+   "status": "partial",
+   "implementation": ["state.vibe"],
+   "api": ["account", "slot", "writeSlot", "setCode", "resetState"],
+   "tests": "Through transaction tests.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)", "frame transactions (frames.mjs)", "official state tests"],
+   "gaps": "Forking from a provider, lazy loading, page formats and OOM recovery are not ported."
+  },
+  "src/storage/journal.zig": {
+   "sha256": "294b21cfc5949f9918f922f0b52debba230239f59867a983bb55f3d563c08576",
+   "status": "covered",
+   "implementation": ["state.vibe"],
+   "api": ["revertTo", "endTransaction"],
+   "tests": "Nested revert tests in tests.vibe.",
+   "checks": ["message fuzz", "transaction fuzz (fuzz.mjs chain)"],
+   "gaps": "The configurable journal types have no counterpart."
+  },
+  "src/storage/access_list.zig": {
+   "sha256": "6b8ac0c84f45b490fe06e4d04306b56590152164931a895141b54139c4f24202",
+   "status": "covered",
+   "implementation": ["state.vibe", "transaction.vibe"],
+   "api": ["warmAccount", "warmSlot"],
+   "tests": "Warmth is asserted through gas in tests.vibe.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)"]
+  },
+  "src/storage/created_contracts.zig": {
+   "sha256": "625a36fda71d4585d26b3a5216da59f5e019bfa581f88d999a9b82fde016bb7a",
+   "status": "covered",
+   "implementation": ["state.vibe"],
+   "api": ["markCreated", "wasCreated"],
+   "tests": "None copied.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)"]
+  },
+  "src/storage/self_destruct.zig": {
+   "sha256": "55714260542c808e8aee6e8fd808415d4ad087d701917ed4140d8588f7d3cb69",
+   "status": "covered",
+   "implementation": ["state.vibe"],
+   "api": ["markDestroyed", "deleteDestroyed"],
+   "tests": "None copied.",
+   "checks": ["message fuzz (fuzz.mjs)", "transaction fuzz (fuzz.mjs chain)", "directed transactions (chain.mjs)"]
+  },
+  "lib/voltaire/src/primitives/hardfork.zig": {
+   "sha256": "a5873f14ea64bbd419f417cfbb0f873d1c382d313984439c891c70c9ef220fec",
+   "status": "partial",
+   "implementation": ["hardfork.vibe"],
+   "api": ["OSAKA", "BOGOTA"],
+   "tests": "None copied.",
+   "checks": ["message fuzz over 21 forks"],
+   "gaps": "Names, network schedules and transition tables are not ported."
+  },
+  "lib/voltaire/src/primitives/blob.zig": {
+   "sha256": "73950dbc5e8d068dd5ae180c336eb24f7354c329226b0ec77ff9515930f3d31e",
+   "status": "partial",
+   "implementation": ["block.vibe"],
+   "api": ["blobBaseFee"],
+   "tests": "None copied.",
+   "checks": ["directed excess lines", "official blockchain tests"],
+   "gaps": "Blob encoding, commitments and sidecars are not ported."
+  },
+  "src/core/verified_ops.zig": {
+   "sha256": "a573628e507fa426456520de079da3893e7e4a106ec6caffaf4bf3a391e22fc1",
+   "status": "covered",
+   "implementation": ["u256.vibe", "interpreter.vibe"],
+   "api": ["wordSar", "wordSignextend", "wordByte", "wordClz", "wordMulmod"],
+   "tests": "tests.vibe has the edge values.",
+   "checks": ["arithmetic fuzz"],
+   "formal": "verify/llvm and verify/lean prove the Zig routines. Obligation for the port: the same statements over the emitted C, not done.",
+   "gaps": "Block-guard and jump-table helpers belong to the dispatch engine, which is not ported."
+  }
+ },
+ "groups": [
+  {
+   "prefix": "src/instructions/",
+   "status": "covered",
+   "note": "Opcode semantics are compared through the message fuzz and the official tests against interpreter.vibe; PUSH1/2 arithmetic, bitwise, memory and jump fusions are implemented, other fusions and the tail-call ABI are absent."
+  },
+  {
+   "prefix": "src/precompiles/",
+   "status": "covered",
+   "note": "precompiles.vibe implements gas and framing; the cryptography comes from vetted libraries."
+  },
+  {
+   "prefix": "lib/voltaire/src/precompiles/",
+   "status": "covered",
+   "note": "precompiles.vibe: gas schedules and input framing for 0x01-0x11 and 0x100. The cryptography is not ported on purpose; it comes from vetted libraries (vetted.ts, native/src/lib.rs)."
+  },
+  {
+   "prefix": "lib/voltaire/src/crypto/",
+   "status": "vetted dependency",
+   "note": "No self-written cryptography: noble libraries on Bun, revm-precompile, k256 and keccak-asm on native."
+  },
+  {
+   "prefix": "lib/voltaire/src/primitives/",
+   "status": "not started",
+   "note": "Only what the modules above name."
+  },
+  {
+   "prefix": "lib/voltaire/",
+   "status": "not started",
+   "note": "Package roots."
+  },
+  {
+   "prefix": "lib/",
+   "status": "not started",
+   "note": "Foreign bindings and package roots."
+  },
+  {
+   "prefix": "src/block/",
+   "status": "not started",
+   "note": "Block-STM parallel execution. block.vibe executes a block serially."
+  },
+  {
+   "prefix": "src/tracer/events/",
+   "status": "not started",
+   "note": "Trace event decoding."
+  },
+  {
+   "prefix": "src/tracer/",
+   "status": "not started",
+   "note": "Tracer, inspectors, step events."
+  },
+  {
+   "prefix": "src/storage/",
+   "status": "not started",
+   "note": "Caches, proxies, undo log, code padding and their tests and benchmarks: performance structures of the Zig database."
+  },
+  {
+   "prefix": "src/bytecode/",
+   "status": "covered",
+   "note": "JUMPDEST and PUSH analysis is isJumpDest in state.vibe. The interpreter fuses small immediates. Statistics and full pattern tables are not ported."
+  },
+  {
+   "prefix": "src/preprocessor/",
+   "status": "not started",
+   "note": "Dispatch schedules."
+  },
+  {
+   "prefix": "src/frame/",
+   "status": "not started",
+   "note": "The optimised frame and its configuration; semantics are in interpreter.vibe."
+  },
+  {
+   "prefix": "src/memory/",
+   "status": "covered",
+   "note": "Memory growth, cost and copies are in interpreter.vibe; pools and reservations are not ported."
+  },
+  {
+   "prefix": "src/stack/",
+   "status": "covered",
+   "note": "The stack and its bounds are in interpreter.vibe; configuration variants are not ported."
+  },
+  {
+   "prefix": "src/opcodes/",
+   "status": "covered",
+   "note": "introducedIn and the opcode table of setFork; fusion opcodes are not ported."
+  },
+  {
+   "prefix": "src/core/",
+   "status": "not started",
+   "note": "Verified building blocks of the dispatch engine."
+  },
+  {
+   "prefix": "src/internal/",
+   "status": "not started",
+   "note": "Allocators and invariant helpers."
+  },
+  {
+   "prefix": "src/trie/",
+   "status": "not started",
+   "note": "The node-store trie. trie.vibe computes roots without one."
+  },
+  {
+   "prefix": "src/jit/",
+   "status": "not started",
+   "note": "JIT compiler."
+  },
+  {
+   "prefix": "src/chains/",
+   "status": "not started",
+   "note": "Chain-specific rules."
+  },
+  {
+   "prefix": "src/layer2/",
+   "status": "not started",
+   "note": "Layer 2 execution."
+  },
+  {
+   "prefix": "src/provider/",
+   "status": "not started",
+   "note": "JSON-RPC provider."
+  },
+  {
+   "prefix": "src/solidity/",
+   "status": "not started",
+   "note": "Compiler integration."
+  },
+  {
+   "prefix": "src/cli/",
+   "status": "not started",
+   "note": "Command line tool and TUI."
+  },
+  {
+   "prefix": "src/",
+   "status": "not started",
+   "note": "C API, EVMC and package roots, allocators and logging."
+  },
+  {
+   "prefix": "specs/cases/",
+   "status": "covered",
+   "note": "Generated one-line wrappers around official state tests; eest.mjs runs all of execution-spec-tests v5.1.0 instead."
+  },
+  {
+   "prefix": "specs/",
+   "status": "reference",
+   "note": "Test runners of the Zig engine."
+  },
+  {
+   "prefix": "test/",
+   "status": "reference",
+   "note": "Tests of the Zig engine. Scenarios are covered where the modules above say so; the files are not ported."
+  },
+  {
+   "prefix": "bench/",
+   "status": "reference",
+   "note": "The block and contract workloads are inputs of workload.mjs and block.mjs; harnesses belong to another assignment."
+  },
+  {
+   "prefix": "verify/",
+   "status": "reference",
+   "note": "Formal models of the Zig code. None covers the port."
+  },
+  {
+   "prefix": "tools/",
+   "status": "not started",
+   "note": "Developer tools."
+  },
+  {
+   "prefix": "zig-pkg/",
+   "status": "reference",
+   "note": "Third-party packages."
+  },
+  {
+   "prefix": "fixtures/",
+   "status": "reference",
+   "note": ""
+  },
+  {
+   "prefix": ".smithers/",
+   "status": "reference",
+   "note": ""
+  },
+  {
+   "prefix": "build.zig",
+   "status": "reference",
+   "note": "Build script."
+  }
+ ]
+}

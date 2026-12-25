@@ -1,0 +1,60 @@
+// Stream adapter for the u256 operations (protocol v1, ports/vibelang/parity/README.md).
+import { add, sub, mul, div, rem, sdiv, smod, addmod, mulmod, exp, signextend, lt, gt, slt, sgt, eq, iszero, and, or, xor, not, byteAt, shl, shr, sar, clz } from "./u256.vibe"
+import { readLines, writeLines } from "./host.ts"
+
+error BadRequest { line: string }
+
+const NAMES = ["add", "mul", "sub", "div", "sdiv", "mod", "smod", "addmod", "mulmod", "exp", "signextend", "lt", "gt", "slt", "sgt", "eq", "iszero", "and", "or", "xor", "not", "byte", "shl", "shr", "sar", "clz"]
+
+effect function apply(op: string, a: bigint, b: bigint, c: bigint): bigint!BadRequest {
+  if (op === "u256.add") return add(a, b)
+  if (op === "u256.mul") return mul(a, b)
+  if (op === "u256.sub") return sub(a, b)
+  if (op === "u256.div") return div(a, b)
+  if (op === "u256.sdiv") return sdiv(a, b)
+  if (op === "u256.mod") return rem(a, b)
+  if (op === "u256.smod") return smod(a, b)
+  if (op === "u256.addmod") return addmod(a, b, c)
+  if (op === "u256.mulmod") return mulmod(a, b, c)
+  if (op === "u256.exp") return exp(a, b)
+  if (op === "u256.signextend") return signextend(a, b)
+  if (op === "u256.lt") return lt(a, b)
+  if (op === "u256.gt") return gt(a, b)
+  if (op === "u256.slt") return slt(a, b)
+  if (op === "u256.sgt") return sgt(a, b)
+  if (op === "u256.eq") return eq(a, b)
+  if (op === "u256.iszero") return iszero(a)
+  if (op === "u256.and") return and(a, b)
+  if (op === "u256.or") return or(a, b)
+  if (op === "u256.xor") return xor(a, b)
+  if (op === "u256.not") return not(a)
+  if (op === "u256.byte") return byteAt(a, b)
+  if (op === "u256.shl") return shl(a, b)
+  if (op === "u256.shr") return shr(a, b)
+  if (op === "u256.sar") return sar(a, b)
+  if (op === "u256.clz") return clz(a)
+  throw new BadRequest({ line: op })
+}
+
+function wordOf(hex: string | undefined): bigint { return hex === undefined ? 0n : BigInt("0x" + hex) }
+
+effect function answer(line: string): string!BadRequest {
+  const w = line.split(" ")
+  const value = try apply(w[1], wordOf(w[2]), wordOf(w[3]), wordOf(w[4]))
+  return `${w[0]} ok ${value.toString(16).padStart(64, "0")}`
+}
+
+effect function main(): void {
+  const out = ["vibelang-parity 1 u256-vibelang-bun " + NAMES.map((n) => "u256." + n).join(",")]
+  const lines = readLines()
+  for (const line of lines) {
+    const reply = answer(line) catch (e) => match (e) {
+      when BadRequest: `${line.split(" ")[0]} err BAD_REQUEST`;
+    }
+    out.push(reply)
+  }
+  out.push(`end ${lines.length}`)
+  writeLines(out)
+}
+
+runSync(main())
