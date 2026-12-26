@@ -21,6 +21,22 @@ cargo test --manifest-path bench/full-chain-revm/Cargo.toml
 cargo run --release --manifest-path bench/full-chain-revm/Cargo.toml -- --dry-run
 ```
 
+The tests include a synthetic block. The release command prints JSON with
+`status` set to `dry_run_ok`, the requested block range, a reminder about the
+manual gate and the hardfork schedule at 14 fixed milestones. Changing the
+range does not filter that list.
+
+Use this output to inspect the schedule. The [dry-run branch](src/main.rs)
+returns before opening the block stream or loading a checkpoint. Even a
+missing `--blocks-jsonl` path can produce `dry_run_ok`. That result tells you
+nothing about input validity, receipt parity or whether a run will resume.
+
+Before a manual replay, check that the block file exists and contains the
+expected range. Use a fresh checkpoint path for a new dataset. To resume,
+confirm that the saved range and input match the earlier run. The loader
+accepts a readable checkpoint without comparing its range with the arguments
+and starts fresh if it cannot read or decode the file.
+
 ## Manual Invocation (When Ready)
 
 ```bash
