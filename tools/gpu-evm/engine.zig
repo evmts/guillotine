@@ -22,6 +22,7 @@ pub const launching = @import("engine_launch.zig");
 pub const undo = @import("engine_undo.zig");
 pub const flights = @import("engine_flight.zig");
 pub const rounds = @import("engine_rounds.zig");
+pub const jit_tier = @import("engine_jit.zig");
 const results = @import("engine_receipts.zig");
 
 const Flight = flights.Flight;
@@ -38,7 +39,10 @@ pub const Options = struct {
     max_txs: u32,
     /// Calldata bytes of a batch, without padding. More are possible at the price of a new buffer.
     data_bytes: u32,
+    /// Initial contract tier. Eager compilation still permits interpreter fallback.
     tier: Tier = .interpreter,
+    /// Set false with .interpreter to disable promotion for differential testing.
+    promote_hot_contracts: bool = true,
     /// Hash seed of the state tables.
     seed: u32 = 0,
     /// Host threads for encoding, grouping and decoding. 0: one per core, at most 8.
@@ -81,6 +85,7 @@ const Core = struct {
     world: state.State,
     scheduler: schedule.Scheduler,
     launcher: launching.Launcher,
+    compiler: jit_tier.Manager,
     rounds: rounds.Rounds,
     flights: [max_flights]?*Flight = @splat(null),
     /// Submitted batches, oldest first.
@@ -106,6 +111,7 @@ const Core = struct {
             .world = undefined,
             .scheduler = undefined,
             .launcher = undefined,
+            .compiler = undefined,
             .rounds = undefined,
         };
         core.dev = try .init(allocator);
@@ -130,8 +136,16 @@ const Core = struct {
             .epoch = options.epoch,
         });
         errdefer core.launcher.deinit();
+        core.compiler = .init(
+            allocator,
+            core.dev,
+            options.fork,
+            if (options.tier == .compiled) .compiled else .interpreter,
+        );
+        errdefer core.compiler.deinit();
         try core.queue.ensureTotalCapacity(allocator, max_flights);
         core.rounds = .init(allocator, &core.world, &core.scheduler, &core.launcher);
+        core.rounds.units = &core.compiler.compiler;
         return core;
     }
 
@@ -146,6 +160,7 @@ const Core = struct {
             core.allocator.destroy(flight);
         };
         core.launcher.deinit();
+        core.compiler.deinit();
         core.scheduler.deinit();
         core.world.deinit();
         core.pool.deinit();
@@ -213,6 +228,16 @@ const Core = struct {
         flight.phase = .queued;
         core.queue.appendAssumeCapacity(flight);
         if (idle(flight)) return;
+        // Compile or upgrade contracts only when the device is idle so CodeRec.jit is never mutated in flight.
+        if (core.queue.items.len == 1 and (core.options.tier == .compiled or core.options.promote_hot_contracts)) {
+            try core.compiler.prepare(
+                &core.world,
+                &core.scheduler.known,
+                flight.txs.slice(abi.Tx)[0..flight.input.count],
+                flight.data.ptr[0..flight.data.len],
+                flight.input.all_plain_xfer,
+            );
+        }
         try core.rounds.prepare(flight, .{ .range = .{ .first = 0, .count = flight.input.count } });
         try core.pump();
     }
@@ -302,7 +327,7 @@ const Core = struct {
             if (other.commands != null) break true;
         } else false;
         if (!running) try core.pay();
-        stats.interpreted = flight.input.count;
+        std.debug.assert(stats.compiled + stats.interpreted == flight.input.count);
         stats.bytes_out += @as(u64, flight.input.count) * @sizeOf(abi.Receipt) + (@as(u64, n.log) + n.out) * 4;
         stats.settle_ns += now() - begin;
         stats.wall_ns = now() - flight.started;
@@ -351,6 +376,7 @@ pub const Engine = struct {
         core.owed = 0;
         try core.world.load(accounts);
         core.scheduler.known.clear();
+        core.compiler.reset();
         core.failed = false;
     }
 
@@ -360,10 +386,10 @@ pub const Engine = struct {
         if (txs.len > core.options.max_txs) return error.BatchTooLarge;
         const flight = try core.vacant();
         flight.phase = .free;
-        var input = batch.encode(&core.pool, txs, flight.arrays());
+        var input = batch.encodeWithProbe(&core.pool, txs, flight.arrays(), core.scheduler.senderProbe());
         if (!input.fits) {
             try flight.reserveInput(input.data, input.aux);
-            input = batch.encode(&core.pool, txs, flight.arrays());
+            input = batch.encodeWithProbe(&core.pool, txs, flight.arrays(), core.scheduler.senderProbe());
             if (!input.fits) return error.InputTooLarge;
         }
         return core.seal(flight, input);

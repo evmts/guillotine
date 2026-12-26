@@ -13,6 +13,7 @@ const launching = @import("engine_launch.zig");
 const regroup = @import("engine_regroup.zig");
 const undo = @import("engine_undo.zig");
 const flights = @import("engine_flight.zig");
+const jit = @import("jit.zig");
 
 const Flight = flights.Flight;
 const Part = flights.Part;
@@ -50,6 +51,8 @@ pub const Rounds = struct {
     world: *state.State,
     scheduler: *schedule.Scheduler,
     launcher: *launching.Launcher,
+    /// Compiled units for dispatching runs with `how.unit != 0`.
+    units: ?*const jit.Compiler = null,
     work: regroup.Regroup,
     /// Class and kernel of every group id.
     hows: std.ArrayList(How) = .empty,
@@ -101,8 +104,14 @@ pub const Rounds = struct {
         const count = part.range.count;
         const allow_xfer = part.mode == .parallel and count > 0 and count <= f.caps.access and f.input.all_plain_xfer and self.parts.items.len == 0;
         p.plan = switch (part.mode) {
-            .parallel => try self.scheduler.planHint(self.world, f.txs.slice(abi.Tx), part.range, to, allow_xfer),
-            .single, .serial => schedule.Scheduler.whole(part.range, to, .{ .class = schedule.classFor(count) }),
+            .parallel => if (allow_xfer)
+                self.scheduler.planXferDirect(part.range, to)
+            else
+                try self.scheduler.planFast(self.world, f.txs.slice(abi.Tx), part.range, to, f.input, &f.identity_len),
+            .single, .serial => blk: {
+                f.identity_len = 0;
+                break :blk schedule.Scheduler.whole(part.range, to, .{ .class = schedule.classFor(count) });
+            },
         };
         p.xfer = p.plan.xfer;
         p.groups_used = p.plan.groups;
@@ -146,8 +155,7 @@ pub const Rounds = struct {
             if (p.round == 1 and !p.resumed and !p.settle_only) f.syncCode(self.world);
         }
         if (p.xfer and flags != 0) {
-            materializeXferGroups(f);
-            p.xfer = false;
+            try self.rebuildFromXfer(f);
         }
         const runs = p.plan.list()[p.at..];
         for (runs) |run| f.stats.lane_class = @max(f.stats.lane_class, run.how.class);
@@ -158,6 +166,7 @@ pub const Rounds = struct {
             .resumed = p.resumed,
             .xfer = p.xfer,
             .after = after,
+            .units = self.units,
         });
         f.stats.launches += 1;
     }
@@ -175,7 +184,7 @@ pub const Rounds = struct {
         }
         if (n.fault & kernels.fault_record != 0) return error.CorruptRecord;
         if (n.fault != 0) return self.repair(f);
-        if (f.progress.xfer and c.xfer_fallback != 0) return self.fallbackXfer(f);
+        if (f.progress.xfer and c.xfer_fallback != 0) return try self.fallbackXfer(f);
         self.world.accts.count = n.accts;
         self.world.slots.count = n.slots;
         f.stats.conflicts += n.conflicts;
@@ -184,20 +193,22 @@ pub const Rounds = struct {
         return self.review(f);
     }
 
-    fn materializeXferGroups(f: *Flight) void {
-        const range = f.progress.part.range;
-        const groups = f.groups.slice(abi.Group)[0..range.count];
-        const order = f.order.slice(u32)[0..range.count];
-        for (groups, order, 0..) |*group, *slot, i| {
-            const idx: u32 = @intCast(i);
-            group.* = .{ .first = idx, .count = 1 };
-            slot.* = range.first + idx;
-        }
+    fn rebuildFromXfer(self: *Rounds, f: *Flight) !void {
+        const p = &f.progress;
+        const range = p.part.range;
+        const to: schedule.Target = .{ .groups = f.groups.slice(abi.Group), .order = f.order.slice(u32) };
+        f.identity_len = 0;
+        p.plan = try self.scheduler.plan(self.world, f.txs.slice(abi.Tx), range, to);
+        p.xfer = false;
+        p.groups_used = p.plan.groups;
+        p.live = p.plan.groups;
+        p.order_used = range.count;
+        f.stats.bytes_in += @as(u64, p.plan.groups) * @sizeOf(abi.Group) + @as(u64, range.count) * 4;
     }
 
-    /// Native-transfer fast path rejected at least one tx (e.g., contract callee, precompile,
-    /// invalid tx, or balance >= 2^255). Cleans any pending index slots and falls back to full EVM.
-    fn fallbackXfer(self: *Rounds, f: *Flight) Step {
+    /// Native-transfer fast path rejected at least one tx (e.g., duplicate sender, contract callee,
+    /// precompile, invalid tx, or balance >= 2^255). Cleans pending index slots and schedules full EVM.
+    fn fallbackXfer(self: *Rounds, f: *Flight) !Step {
         const fresh = f.ctl().fresh_accts;
         if (fresh != 0) {
             const index = self.world.accts.index.slice(u32);
@@ -211,10 +222,7 @@ pub const Rounds = struct {
                 if (at < index.len and (index[at] & abi.ix_pending) != 0) index[at] = 0;
             }
         }
-        materializeXferGroups(f);
-        const count = f.progress.part.range.count;
-        f.stats.bytes_in += @as(u64, count) * @sizeOf(abi.Group) + @as(u64, count) * 4;
-        f.progress.xfer = false;
+        try self.rebuildFromXfer(f);
         f.clearCounters();
         return .again;
     }
@@ -226,6 +234,7 @@ pub const Rounds = struct {
         const total = f.ctl().total;
         const sum = try f.sum();
         if (p.xfer) f.stats.native_transfers += p.part.range.count;
+        try self.countTiers(f);
         f.stats.gas += sum.gas;
         f.stats.steps += sum.steps;
         f.stats.groups += p.live;
@@ -242,6 +251,43 @@ pub const Rounds = struct {
         if (last) return .done;
         try self.credit(f);
         return self.next(f);
+    }
+
+    /// Attributes committed transactions of the finished part to compiled vs interpreted tiers.
+    fn countTiers(self: *Rounds, f: *Flight) !void {
+        const p = &f.progress;
+        const count = p.part.range.count;
+        if (count == 0) return;
+        if (p.xfer) {
+            f.stats.interpreted += count;
+            return;
+        }
+        const runs = p.plan.list();
+        if (p.round == 1) {
+            if (runs.len == 1) {
+                if (runs[0].how.unit != 0) f.stats.compiled += count else f.stats.interpreted += count;
+                return;
+            }
+            const groups = f.groups.slice(abi.Group);
+            var compiled: u32 = 0;
+            for (runs) |run| {
+                if (run.how.unit == 0) continue;
+                for (groups[run.first..][0..run.count]) |group| compiled += group.count;
+            }
+            f.stats.compiled += compiled;
+            f.stats.interpreted += count - compiled;
+            return;
+        }
+        try self.hows.resize(self.allocator, p.groups_used);
+        for (runs) |run| @memset(self.hows.items[run.first..][0..run.count], run.how);
+        const groups = f.groups.slice(abi.Group);
+        const live = f.liveWords();
+        var compiled: u32 = 0;
+        for (groups[0..p.groups_used], self.hows.items[0..p.groups_used], live[0..p.groups_used]) |group, how, is_live| {
+            if (is_live != 0 and how.unit != 0) compiled += group.count;
+        }
+        f.stats.compiled += compiled;
+        f.stats.interpreted += count - compiled;
     }
 
     /// Adds the fees of a part to the coinbase account before the next part runs.
@@ -339,6 +385,7 @@ pub const Rounds = struct {
 
     fn regrouped(self: *Rounds, f: *Flight) !Step {
         const p = &f.progress;
+        f.identity_len = 0;
         var tables: regroup.Tables = .{
             .groups = f.groups.slice(abi.Group),
             .order = f.order.slice(u32),

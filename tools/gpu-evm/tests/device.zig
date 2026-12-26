@@ -57,6 +57,21 @@ test "dispatches run in order, see earlier writes and obey indirect sizes" {
         const added: u32 = if (i < 64) 1000 else 0;
         try std.testing.expectEqual(base + @as(u32, @intCast(i)) * 3 + added, value);
     }
+
+    // Back-to-back unretained command buffers stay strictly fence-ordered while in flight, and
+    // idle command buffers complete cleanly without a prior fence wait.
+    var cb1 = try dev.beginUnretained();
+    cb1.dispatch(add, table, std.mem.asBytes(&n), 64);
+    var cb2 = try dev.beginUnretained();
+    cb2.dispatch(add, table, std.mem.asBytes(&n), 64);
+    cb1.commit();
+    cb2.commit();
+    const t1 = try cb1.wait();
+    const t2 = try cb2.wait();
+    try std.testing.expect(t1.gpu_ns > 0 and t2.gpu_ns > 0);
+    for (values.slice(u32)[0..64], 0..) |value, i| {
+        try std.testing.expectEqual(base + @as(u32, @intCast(i)) * 3 + 3000, value);
+    }
 }
 
 test "a compile error reports diagnostics" {

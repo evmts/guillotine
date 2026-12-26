@@ -24,8 +24,13 @@
 
 // ------------------------------------------------------------ accounts
 GE_FN Addr acct_addr(thread const Lane& L, uint ai) {
-    Addr a;
     uint at = ov_acct(ai);
+    if (lane_whole(at)) {
+        device const uint* p = L.g->lane_overlay + lane_ix(L.lane, L.ov, at);
+        uint4 a = *(device const packed_uint4*)p;
+        return Addr{{a.x, a.y, a.z, a.w, p[4]}};
+    }
+    Addr a;
     GE_UNROLL for (uint i = 0; i < 5u; ++i) a.w[i] = ov_get(L, at + i);
     return a;
 }
@@ -63,16 +68,9 @@ GE_FN uint acct_add(thread Lane& L, Addr addr, uint hash) {
     if (addr_eq(addr, coinbase)) w |= GE_OV_HOT | ((L.p->flags & GE_PF_SERIAL) != 0 ? 0u : GE_OV_COINBASE);
     if (addr_precompile(addr)) w |= GE_OV_HOT;
     uint at = ov_acct(ai);
-    GE_UNROLL for (uint i = 0; i < 5u; ++i) ov_put(L, at + i, addr.w[i]);
-    ov_put(L, at + GE_OA_ID, id);
-    ov_put(L, at + GE_OA_STATE, w);
-    ov_put(L, at + GE_OA_CODE, r.code);
+    ov_store(L, at, U256{{addr.w[0], addr.w[1], addr.w[2], addr.w[3], addr.w[4], id, w, r.code}});
     ov_store(L, at + GE_OA_BAL, r.balance);
-    ov_put(L, at + GE_OA_NONCE, r.nonce[0]);
-    ov_put(L, at + GE_OA_NONCE + 1u, r.nonce[1]);
-    ov_put(L, at + GE_OA_HASH, hash);
-    ov_put(L, at + GE_OA_HASH + 1u, GE_NONE);
-    ov_put(L, at + GE_OA_SHARE, 0);
+    ov_store(L, at + GE_OA_NONCE, U256{{r.nonce[0], r.nonce[1], 0u, 0u, 0u, hash, GE_NONE, 0u}});
     L.accts = ai + 1u;
     ov_link(L, ov_accts(L));
     return ai;
@@ -325,11 +323,7 @@ GE_FN uint slot_add(thread Lane& L, uint owner, U256 key, uint hash) {
         if (id != GE_NONE) value = L.g->slots[id].value;
     }
     uint at = ov_slot(L, si);
-    ov_put(L, at + GE_OS_OWNER, owner);
-    ov_put(L, at + GE_OS_ID, id);
-    ov_put(L, at + GE_OS_STATE, id == GE_NONE ? GE_ACC_NEW : 0u);
-    ov_put(L, at + GE_OS_HASH, hash);
-    ov_put(L, at + GE_OS_HASH + 1u, GE_NONE);
+    ov_store(L, at, U256{{owner, id, id == GE_NONE ? GE_ACC_NEW : 0u, hash, GE_NONE, 0u, 0u, 0u}});
     ov_store(L, at + GE_OS_KEY, key);
     ov_store(L, at + GE_OS_VALUE, value);
     L.slots = si + 1u;

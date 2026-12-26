@@ -3,16 +3,14 @@
 // General speculative settlement:
 //   chain   first kernel of a batch queued behind a previous in-flight batch
 //   turn    between two exec runs: did the run finish its groups?
-//   claim   fuses plan + claim: validates counters, marks cells, claims & compacts new keys
-//   assign  creates table records for compacted new keys only
-//   mark    resolves table ids and marks cells for compacted new keys only
+//   claim   fuses plan + claim + assign: validates counters, marks cells, claims & creates new keys
+//   mark    publishes table ids and marks cells for compacted new keys only
 //   check   every record compares its cells with its own group
 //   commit  fuses gate + commit + contiguous-chunk fees and receipt log/output sizing
 //
-// Native-transfer fast path (round 1 parallel, distinct senders, empty calldata/access list):
-//   xfer_prepare  verifies full EVM eligibility on GPU, resolves/claims recipients
-//   xfer_assign   creates AccountRecs for compacted fresh recipients only
-//   xfer_commit   applies atomic balance deltas, nonces, receipts and chunk fees in one pass
+// Native-transfer fast path (round 1 parallel, empty calldata/access list):
+//   xfer_prepare  verifies full EVM eligibility + sender uniqueness on GPU, resolves/creates recipients
+//   xfer_commit   publishes fresh index entries, applies balance deltas, nonces, receipts and chunk fees
 //
 // No thread waits for another thread. A kernel only reads what an earlier dispatch finished, or
 // atomic words. The protocol: DESIGN.md (Correctness rules) and abi.h.
@@ -286,7 +284,9 @@ static bool same_entry(constant Gpu& g, device const Access& r, uint entry) {
 }
 
 // Finds or creates the index entry of a new key and returns its position, GE_NONE on failure.
-static uint claim_key(constant Gpu& g, constant Settle& s, uint i) {
+// Sets `is_owner` when this thread inserted the pending entry.
+static uint claim_key(constant Gpu& g, constant Settle& s, uint i, thread bool& is_owner) {
+    is_owner = false;
     device const Access& r = g.access[i];
     bool slot = (r.kind & GE_ACC_SLOT) != 0u;
     device atomic_uint* index = slot ? g.slot_index : g.acct_index;
@@ -300,7 +300,10 @@ static uint claim_key(constant Gpu& g, constant Settle& s, uint i) {
         uint entry = atomic_load_explicit(&index[at], memory_order_relaxed);
         if (entry == 0u) {
             if (atomic_compare_exchange_weak_explicit(&index[at], &entry, mine, memory_order_relaxed,
-                                                      memory_order_relaxed)) return at;
+                                                      memory_order_relaxed)) {
+                is_owner = true;
+                return at;
+            }
             if (entry == 0u) continue;
         }
         if (((entry >> 24) & 127u) == tag && same_entry(g, r, entry)) return at;
@@ -309,7 +312,34 @@ static uint claim_key(constant Gpu& g, constant Settle& s, uint i) {
     return GE_NONE;
 }
 
-// Fuses plan + claim and compacts GE_ACC_NEW indices into Control.fresh_ids.
+static void create(constant Gpu& g, uint i, uint id, bool slot) {
+    device const Access& r = g.access[i];
+    if (slot) {
+        SlotRec made;
+        made.addr = r.addr;
+        GE_UNROLL for (uint k = 0; k < 3u; ++k) made.reserved[k] = 0u;
+        made.key = r.key;
+        GE_UNROLL for (uint k = 0; k < 8u; ++k) made.value.l[k] = 0u;
+        g.slots[id] = made;
+        return;
+    }
+    AccountRec made;
+    made.addr = r.addr;
+    made.code = 0u;
+    made.nonce[0] = made.nonce[1] = 0u;
+    GE_UNROLL for (uint k = 0; k < 8u; ++k) made.balance.l[k] = 0u;
+    g.accts[id] = made;
+}
+
+// One number per thread that asks, reserved with one atomic operation per SIMD group.
+static uint take(device atomic_uint* counter, bool ask) {
+    uint n = simd_sum(uint(ask)), before = simd_prefix_exclusive_sum(uint(ask)), base = 0u;
+    if (simd_is_first() && n != 0u) base = atomic_fetch_add_explicit(counter, n, memory_order_relaxed);
+    return simd_broadcast_first(base) + before;
+}
+
+// Fuses plan + claim + assign: validates counters, marks existing keys, claims & creates new keys,
+// and compacts (record_idx, index_slot) pairs into Control.fresh_ids for `mark`.
 kernel void claim(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
                   uint tid [[thread_position_in_grid]], uint grid [[threads_per_grid]]) {
     device Control& c = control_of(g);
@@ -366,74 +396,52 @@ kernel void claim(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]
                 atomic_fetch_max_explicit((device atomic_uint*)&c.fresh[0], tg, memory_order_relaxed);
             }
             pos = simd_broadcast_first(pos) + before;
+            bool is_owner = false;
+            bool slot = fresh && (kind & GE_ACC_SLOT) != 0u;
             if (fresh) {
-                c.fresh_ids[pos] = i;
-                uint at = claim_key(g, s, i);
-                g.access[i].id = at;
+                uint at = claim_key(g, s, i, is_owner);
                 if (at == GE_NONE) raise(g, GE_FAULT_PROBE);
+                c.fresh_ids[2u * pos] = i;
+                c.fresh_ids[2u * pos + 1u] = at;
+            }
+            uint acct_id = take(&g.counters[GE_CT_ACCTS], is_owner && !slot);
+            uint slot_id = take(&g.counters[GE_CT_SLOTS], is_owner && slot);
+            if (is_owner) {
+                uint id = slot ? slot_id : acct_id;
+                uint cap = slot ? s.slot_cap : s.acct_cap;
+                if (id >= cap) {
+                    raise(g, GE_FAULT_FULL);
+                } else {
+                    create(g, i, id, slot);
+                    g.access[i].id = id;
+                }
             }
         }
     }
-}
-
-static void create(constant Gpu& g, uint i, uint id, bool slot) {
-    device const Access& r = g.access[i];
-    if (slot) {
-        SlotRec made;
-        made.addr = r.addr;
-        GE_UNROLL for (uint k = 0; k < 3u; ++k) made.reserved[k] = 0u;
-        made.key = r.key;
-        GE_UNROLL for (uint k = 0; k < 8u; ++k) made.value.l[k] = 0u;
-        g.slots[id] = made;
-        return;
-    }
-    AccountRec made;
-    made.addr = r.addr;
-    made.code = 0u;
-    made.nonce[0] = made.nonce[1] = 0u;
-    GE_UNROLL for (uint k = 0; k < 8u; ++k) made.balance.l[k] = 0u;
-    g.accts[id] = made;
-}
-
-// One number per thread that asks, reserved with one atomic operation per SIMD group.
-static uint take(device atomic_uint* counter, bool ask) {
-    uint n = simd_sum(uint(ask)), before = simd_prefix_exclusive_sum(uint(ask)), base = 0u;
-    if (simd_is_first() && n != 0u) base = atomic_fetch_add_explicit(counter, n, memory_order_relaxed);
-    return simd_broadcast_first(base) + before;
-}
-
-kernel void assign(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
-                   uint idx [[thread_position_in_grid]]) {
-    device Control& c = control_of(g);
-    if (count_of(g, GE_CT_FAULT) != 0u) return;
-    if (c.fresh_accts > s.acct_cap - c.accts || c.fresh_slots > s.slot_cap - c.slots) {
-        if (idx == 0u) raise(g, GE_FAULT_FULL);
-        return;
-    }
-    bool active = idx < c.fresh_count;
-    uint i = active ? c.fresh_ids[idx] : 0u;
-    uint kind = active ? g.access[i].kind : 0u;
-    bool slot = (kind & GE_ACC_SLOT) != 0u;
-    device atomic_uint* entry = (slot ? g.slot_index : g.acct_index) + (active ? g.access[i].id : 0u);
-    uint seen = active ? atomic_load_explicit(entry, memory_order_relaxed) : 0u;
-    bool owner = active && (seen & GE_IX_PENDING) != 0u && (seen & GE_IX_ID_MASK) == i + 1u;
-    uint acct_id = take(&g.counters[GE_CT_ACCTS], owner && !slot);
-    uint slot_id = take(&g.counters[GE_CT_SLOTS], owner && slot);
-    if (!owner) return;
-    uint id = slot ? slot_id : acct_id;
-    create(g, i, id, slot);
-    atomic_store_explicit(entry, (seen & (127u << 24)) | (id + 1u), memory_order_relaxed);
 }
 
 kernel void mark(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
                  uint idx [[thread_position_in_grid]]) {
     device Control& c = control_of(g);
     if (idx >= c.fresh_count || count_of(g, GE_CT_FAULT) != 0u) return;
-    uint i = c.fresh_ids[idx];
+    uint i = c.fresh_ids[2u * idx];
+    uint at = c.fresh_ids[2u * idx + 1u];
     uint kind = g.access[i].kind, group = g.access[i].group;
     device atomic_uint* index = (kind & GE_ACC_SLOT) != 0u ? g.slot_index : g.acct_index;
-    uint id = (atomic_load_explicit(&index[g.access[i].id], memory_order_relaxed) & GE_IX_ID_MASK) - 1u;
-    g.access[i].id = id;
+    uint entry = atomic_load_explicit(&index[at], memory_order_relaxed);
+    uint id;
+    if ((entry & GE_IX_PENDING) != 0u) {
+        uint owner = (entry & GE_IX_ID_MASK) - 1u;
+        id = g.access[owner].id;
+        if (owner == i) {
+            atomic_store_explicit(&index[at], (entry & (127u << 24)) | (id + 1u), memory_order_relaxed);
+        } else {
+            g.access[i].id = id;
+        }
+    } else {
+        id = (entry & GE_IX_ID_MASK) - 1u;
+        g.access[i].id = id;
+    }
     g.access[i].kind = kind & ~GE_ACC_NEW;
     mark_record(g, s, i, kind, group, id);
 }
@@ -457,6 +465,12 @@ kernel void check(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]
 }
 
 // ------------------------------------------------------------------------------- commit + fees
+static U256 load_u256_fast(device const U256& src_ref) {
+    device const packed_uint4* src = (device const packed_uint4*)&src_ref;
+    uint4 a = src[0], b = src[1];
+    return {{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}};
+}
+
 static void add_balance_val(device U256& balance, U256 sum) {
     device atomic_uint* limbs = (device atomic_uint*)&balance;
     uint carry = 0u;
@@ -471,18 +485,40 @@ static void add_balance_val(device U256& balance, U256 sum) {
     }
 }
 
+static void sub_balance_val(device U256& balance, U256 dec) {
+    device atomic_uint* limbs = (device atomic_uint*)&balance;
+    uint borrow = 0u;
+    GE_UNROLL for (uint k = 0; k < 8u; ++k) {
+        uint sub = dec.l[k] + borrow;
+        uint under = sub < borrow ? 1u : 0u;
+        if (sub != 0u) {
+            uint old = atomic_fetch_sub_explicit(&limbs[k], sub, memory_order_relaxed);
+            under |= old < sub ? 1u : 0u;
+        }
+        borrow = under;
+    }
+}
+
 static void add_balance(device U256& balance, device const U256& sum) {
-    U256 v = sum;
-    add_balance_val(balance, v);
+    add_balance_val(balance, load_u256_fast(sum));
+}
+
+static void add_balance_plain_val(device U256& balance, U256 delta) {
+    U256 out = u256_add(load_u256_fast(balance), delta);
+    device packed_uint4* dst = (device packed_uint4*)&balance;
+    dst[0] = packed_uint4(out.l[0], out.l[1], out.l[2], out.l[3]);
+    dst[1] = packed_uint4(out.l[4], out.l[5], out.l[6], out.l[7]);
+}
+
+static void sub_balance_plain_val(device U256& balance, U256 dec) {
+    U256 out = u256_sub(load_u256_fast(balance), dec);
+    device packed_uint4* dst = (device packed_uint4*)&balance;
+    dst[0] = packed_uint4(out.l[0], out.l[1], out.l[2], out.l[3]);
+    dst[1] = packed_uint4(out.l[4], out.l[5], out.l[6], out.l[7]);
 }
 
 static void add_balance_plain(device U256& balance, device const U256& sum) {
-    U256 cur = balance;
-    U256 delta = sum;
-    U256 out = u256_add(cur, delta);
-    device packed_uint4* dst = (device packed_uint4*)&balance;
-    dst[0] = uint4(out.l[0], out.l[1], out.l[2], out.l[3]);
-    dst[1] = uint4(out.l[4], out.l[5], out.l[6], out.l[7]);
+    add_balance_plain_val(balance, load_u256_fast(sum));
 }
 
 static void store_u256_fast(device U256& dst_ref, device const U256& src_ref) {
@@ -699,7 +735,9 @@ static uint xfer_find_acct(constant Gpu& g, constant Settle& s, uint hash, Addr 
 
 // Looks up `addr` in acct_index, or claims a pending entry pointing to tx_first + i.
 // Returns table id (< 2^31) if present, (0x80000000 | at) if claimed pending, or GE_NONE on probe limit.
-static uint xfer_resolve_to(constant Gpu& g, constant Settle& s, uint i, Addr addr) {
+// Sets `is_owner` when this thread inserted the pending entry.
+static uint xfer_resolve_to(constant Gpu& g, constant Settle& s, uint i, Addr addr, thread bool& is_owner) {
+    is_owner = false;
     uint hash = ge_hash_addr(s.seed, addr);
     uint tag = (hash >> 24) & 127u;
     uint mine = GE_IX_PENDING | (tag << 24) | (i + 1u);
@@ -710,6 +748,7 @@ static uint xfer_resolve_to(constant Gpu& g, constant Settle& s, uint i, Addr ad
         if (entry == 0u) {
             if (atomic_compare_exchange_weak_explicit(&g.acct_index[at], &entry, mine,
                                                       memory_order_relaxed, memory_order_relaxed)) {
+                is_owner = true;
                 return GE_XFER_FRESH_BIT | at;
             }
             if (entry == 0u) continue;
@@ -727,14 +766,16 @@ static uint xfer_resolve_to(constant Gpu& g, constant Settle& s, uint i, Addr ad
     return GE_NONE;
 }
 
-// Stage 1: rigorously verify every tx's native-transfer eligibility, resolve senders & recipients,
-// and claim pending index entries for fresh recipients in a single probe pass.
+// Stage 1: verifies full EVM eligibility and sender uniqueness on GPU, resolves/creates recipients,
+// and marks single-vs-contended account balance accesses in acct_cells.
 kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
                          uint i [[thread_position_in_grid]]) {
     device Control& c = control_of(g);
+    if (c.broken != 0u) return;
     bool active = i < s.tx_count;
     bool bail = false;
     bool is_fresh = false;
+    bool is_owner = false;
     uint from_id = GE_NONE;
     uint to_slot = GE_XFER_NO_CREDIT;
     if (active) {
@@ -756,14 +797,21 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
             if (from_id == GE_NONE) {
                 bail = true;
             } else {
-                AccountRec fr = g.accts[from_id];
-                ulong nonce = ge_join(fr.nonce[1], fr.nonce[0]);
-                U256 need;
-                bool over = u256_add_carry(xfer_fee_mul(limit, cap), x.value, need);
-                if ((fr.code & ~GE_ACCT_STORAGE) != 0u || nonce == ~0ul
-                    || nonce != ge_join(x.nonce[1], x.nonce[0])
-                    || (fr.balance.l[7] >> 31) != 0u || over || u256_lt(fr.balance, need)) {
+                // Claim this epoch's BAL cell for the sender; any duplicate sender in the batch bails.
+                uint prev_bal = atomic_exchange_explicit(
+                    &g.acct_cells[from_id * GE_CELL_ACCT + GE_CELL_BAL], s.epoch | 1u, memory_order_relaxed);
+                if ((prev_bal & ~GE_CELL_MASK) == s.epoch) {
                     bail = true;
+                } else {
+                    AccountRec fr = g.accts[from_id];
+                    ulong nonce = ge_join(fr.nonce[1], fr.nonce[0]);
+                    U256 need;
+                    bool over = u256_add_carry(xfer_fee_mul(limit, cap), x.value, need);
+                    if ((fr.code & ~GE_ACCT_STORAGE) != 0u || nonce == ~0ul
+                        || nonce != ge_join(x.nonce[1], x.nonce[0])
+                        || (fr.balance.l[7] >> 31) != 0u || over || u256_lt(fr.balance, need)) {
+                        bail = true;
+                    }
                 }
             }
         }
@@ -775,7 +823,7 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
                 if (tid != GE_NONE && (g.accts[tid].code & ~GE_ACCT_STORAGE) != 0u) bail = true;
                 to_slot = GE_XFER_NO_CREDIT;
             } else {
-                uint res = xfer_resolve_to(g, s, i, x.to);
+                uint res = xfer_resolve_to(g, s, i, x.to, is_owner);
                 if (res == GE_NONE) {
                     raise(g, GE_FAULT_PROBE);
                 } else if ((res & GE_XFER_FRESH_BIT) != 0u) {
@@ -790,6 +838,12 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
                         bail = true;
                     } else {
                         to_slot = res;
+                        uint prev_add = atomic_exchange_explicit(
+                            &g.acct_cells[res * GE_CELL_ACCT + GE_CELL_ADD], s.epoch | 1u, memory_order_relaxed);
+                        if ((prev_add & ~GE_CELL_MASK) == s.epoch) {
+                            atomic_store_explicit(
+                                &g.acct_cells[res * GE_CELL_ACCT + GE_CELL_SEEN], s.epoch | 1u, memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -804,11 +858,23 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
         uint pos = 0u;
         if (simd_is_first()) {
             pos = atomic_fetch_add_explicit((device atomic_uint*)&c.fresh_accts, fresh_n, memory_order_relaxed);
-            uint tg = (pos + fresh_n + s.width - 1u) / s.width;
-            atomic_fetch_max_explicit((device atomic_uint*)&c.fresh[0], tg, memory_order_relaxed);
         }
         pos = simd_broadcast_first(pos) + before;
         if (is_fresh) c.fresh_ids[pos] = i;
+        uint acct_id = take(&g.counters[GE_CT_ACCTS], is_owner);
+        if (is_owner) {
+            if (acct_id >= s.acct_cap) {
+                raise(g, GE_FAULT_FULL);
+            } else {
+                AccountRec made;
+                made.addr = g.txs[s.tx_first + i].to;
+                made.code = 0u;
+                made.nonce[0] = made.nonce[1] = 0u;
+                GE_UNROLL for (uint k = 0; k < 8u; ++k) made.balance.l[k] = 0u;
+                g.accts[acct_id] = made;
+                g.spare[0][i] = acct_id;
+            }
+        }
     }
     if (active) {
         g.spare[1][2u * i] = from_id;
@@ -816,35 +882,8 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
     }
 }
 
-// Stage 2 (indirect over compacted fresh recipients only; 0 threadgroups when none):
-// creates AccountRecs with zero balance/nonce/code and publishes table ids into acct_index.
-kernel void xfer_assign(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
-                        uint idx [[thread_position_in_grid]]) {
-    device Control& c = control_of(g);
-    if (c.broken != 0u || c.xfer_fallback != 0u || count_of(g, GE_CT_FAULT) != 0u) return;
-    if (c.fresh_accts > s.acct_cap - c.accts) {
-        if (idx == 0u) raise(g, GE_FAULT_FULL);
-        return;
-    }
-    bool active = idx < c.fresh_accts;
-    uint i = active ? c.fresh_ids[idx] : 0u;
-    uint slot = active ? g.spare[1][2u * i + 1u] : 0u;
-    uint at = slot & ~GE_XFER_FRESH_BIT;
-    device atomic_uint* entry = g.acct_index + (active ? at : 0u);
-    uint seen = active ? atomic_load_explicit(entry, memory_order_relaxed) : 0u;
-    bool owner = active && (seen & GE_IX_PENDING) != 0u && (seen & GE_IX_ID_MASK) == i + 1u;
-    uint acct_id = take(&g.counters[GE_CT_ACCTS], owner);
-    if (!owner) return;
-    AccountRec made;
-    made.addr = g.txs[s.tx_first + i].to;
-    made.code = 0u;
-    made.nonce[0] = made.nonce[1] = 0u;
-    GE_UNROLL for (uint k = 0; k < 8u; ++k) made.balance.l[k] = 0u;
-    g.accts[acct_id] = made;
-    atomic_store_explicit(entry, (seen & (127u << 24)) | (acct_id + 1u), memory_order_relaxed);
-}
-
-// Stage 3: commits sender/recipient balance deltas, sender nonces, receipts and chunk fees.
+// Stage 2: publishes fresh index entries, commits sender/recipient balance deltas, nonces,
+// vectorized receipts and chunk fees in a single pass.
 kernel void xfer_commit(constant Gpu& g [[buffer(0)]], constant Settle& s [[buffer(1)]],
                         uint i [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
                         uint tg [[threadgroup_position_in_grid]]) {
@@ -869,32 +908,50 @@ kernel void xfer_commit(constant Gpu& g [[buffer(0)]], constant Settle& s [[buff
         U256 fee = xfer_fee_mul(21000u, price);
         bool has_credit = to_slot != GE_XFER_NO_CREDIT;
         U256 debit = has_credit ? u256_add(fee, x.value) : fee;
-        add_balance_val(g.accts[from_id].balance, u256_neg(debit));
+        uint from_add = atomic_load_explicit(&g.acct_cells[from_id * GE_CELL_ACCT + GE_CELL_ADD],
+                                             memory_order_relaxed);
+        if ((from_add & ~GE_CELL_MASK) != s.epoch) {
+            sub_balance_plain_val(g.accts[from_id].balance, debit);
+        } else {
+            sub_balance_val(g.accts[from_id].balance, debit);
+        }
         ulong next_nonce = ge_join(x.nonce[1], x.nonce[0]) + 1ul;
         g.accts[from_id].nonce[0] = uint(next_nonce);
         g.accts[from_id].nonce[1] = uint(next_nonce >> 32);
         if (has_credit) {
-            uint to_id = to_slot;
             if ((to_slot & GE_XFER_FRESH_BIT) != 0u) {
-                uint entry = atomic_load_explicit(&g.acct_index[to_slot & ~GE_XFER_FRESH_BIT], memory_order_relaxed);
-                to_id = (entry & GE_IX_ID_MASK) - 1u;
+                uint at = to_slot & ~GE_XFER_FRESH_BIT;
+                uint entry = atomic_load_explicit(&g.acct_index[at], memory_order_relaxed);
+                uint to_id;
+                if ((entry & GE_IX_PENDING) != 0u) {
+                    uint owner = (entry & GE_IX_ID_MASK) - 1u;
+                    to_id = g.spare[0][owner];
+                    if (owner == i) {
+                        atomic_store_explicit(&g.acct_index[at], (entry & (127u << 24)) | (to_id + 1u),
+                                              memory_order_relaxed);
+                    }
+                } else {
+                    to_id = (entry & GE_IX_ID_MASK) - 1u;
+                }
+                add_balance_val(g.accts[to_id].balance, x.value);
+            } else {
+                uint to_id = to_slot;
+                uint to_bal = atomic_load_explicit(&g.acct_cells[to_id * GE_CELL_ACCT + GE_CELL_BAL],
+                                                   memory_order_relaxed);
+                uint to_seen = atomic_load_explicit(&g.acct_cells[to_id * GE_CELL_ACCT + GE_CELL_SEEN],
+                                                    memory_order_relaxed);
+                if ((to_bal & ~GE_CELL_MASK) != s.epoch && (to_seen & ~GE_CELL_MASK) != s.epoch) {
+                    add_balance_plain_val(g.accts[to_id].balance, x.value);
+                } else {
+                    add_balance_val(g.accts[to_id].balance, x.value);
+                }
             }
-            add_balance_val(g.accts[to_id].balance, x.value);
         }
-        Receipt r;
-        r.status = GE_ST_SUCCESS;
-        r.gas_used = 21000u;
-        r.gas_refund = 0u;
-        r.out_off = 0u;
-        r.out_len = 0u;
-        r.log_off = 0u;
-        r.log_count = 0u;
-        r.log_words = 0u;
-        GE_UNROLL for (uint k = 0; k < 5u; ++k) r.created.w[k] = 0u;
-        r.steps = 0u;
-        r.detail = 0u;
-        r.group = i;
-        g.receipts[s.tx_first + i] = r;
+        device packed_uint4* rc = (device packed_uint4*)&g.receipts[s.tx_first + i];
+        rc[0] = packed_uint4(GE_ST_SUCCESS, 21000u, 0u, 0u);
+        rc[1] = packed_uint4(0u, 0u, 0u, 0u);
+        rc[2] = packed_uint4(0u, 0u, 0u, 0u);
+        rc[3] = packed_uint4(0u, 0u, 0u, i);
         GE_UNROLL for (uint k = 0; k < 4u; ++k) {
             ulong product = ulong(eff_tip.l[k]) * 21000ul;
             my_fee[k] += product & 0xfffffffful;

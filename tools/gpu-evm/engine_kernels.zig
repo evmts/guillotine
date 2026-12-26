@@ -108,17 +108,15 @@ pub const Settlers = struct {
     chain: device.Pipeline,
     turn: device.Pipeline,
     claim: device.Pipeline,
-    assign: device.Pipeline,
     mark: device.Pipeline,
     check: device.Pipeline,
     commit: device.Pipeline,
     xfer_prepare: device.Pipeline,
-    xfer_assign: device.Pipeline,
     xfer_commit: device.Pipeline,
 
     const wide = [_][]const u8{
-        "claim",  "assign",       "mark",        "check",
-        "commit", "xfer_prepare", "xfer_assign", "xfer_commit",
+        "claim",  "mark",         "check",
+        "commit", "xfer_prepare", "xfer_commit",
     };
 
     pub fn init(dev: *device.Device, library: device.Library) !Settlers {

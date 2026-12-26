@@ -95,6 +95,7 @@ pub const Gpu = struct {
             .max_txs = config.max_txs,
             .data_bytes = config.data_bytes,
             .tier = if (config.engine == .compiled) .compiled else .interpreter,
+            .promote_hot_contracts = false,
             .seed = config.seed,
             .threads = 1,
             .classes = classes(config.limits),

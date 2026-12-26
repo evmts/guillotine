@@ -6,6 +6,7 @@
 //! SIMD group runs the same program 32 times.
 const std = @import("std");
 const abi = @import("abi.zig");
+const batch = @import("batch.zig");
 const state = @import("state.zig");
 const lanes = @import("engine_lanes.zig");
 pub const threads = @import("engine_pool.zig");
@@ -129,6 +130,97 @@ pub const Scheduler = struct {
         const need = @max(count *| 2, 32);
         const cap = std.math.ceilPowerOfTwo(u32, need) catch return self.cells.len - 1;
         return @min(self.cells.len, @as(usize, cap)) - 1;
+    }
+
+    /// Borrows the sender uniqueness table for fused serial encoding in `batch.encodeWithProbe`.
+    pub fn senderProbe(self: *Scheduler) batch.SenderProbe {
+        return .{
+            .cells = self.cells,
+            .generation = &self.generation,
+            .keys = &self.keys,
+            .max_txs = @intCast(self.parent.len),
+        };
+    }
+
+    /// Optimistic native-transfer plan that skips CPU sender hashing; GPU `xfer_prepare` enforces
+    /// sender uniqueness via `acct_cells` and falls back to `plan` on any duplicate sender.
+    pub fn planXferDirect(self: *Scheduler, range: Range, to: Target) Plan {
+        if (range.count == 0) return .{};
+        self.known.use(programs.transfer);
+        var out: Plan = .{ .groups = range.count, .xfer = true };
+        append(&out, to.group_base, range.count, self.known.list.items[programs.transfer].how);
+        return out;
+    }
+
+    /// Fast scheduling using metadata already proved during `batch.encodeWithProbe`, plus
+    /// reuse of identity singleton `groups`/`order` buffers tracked by `identity_len`.
+    pub fn planFast(
+        self: *Scheduler,
+        world: *const state.State,
+        txs: []const abi.Tx,
+        range: Range,
+        to: Target,
+        input: batch.Encoded,
+        identity_len: *u32,
+    ) !Plan {
+        if (range.count > self.parent.len) return error.TooManyTransactions;
+        if (range.count == 0) return .{};
+        if (input.unique_senders) {
+            if (input.uniform_call) {
+                const kind = self.known.find(input.uniform_to, input.uniform_sel) orelse
+                    self.known.add(world, input.uniform_to, input.uniform_sel);
+                return self.singlesUniformCached(range, to, kind, identity_len);
+            }
+            const slice = txs[range.first..][0..range.count];
+            var missed = false;
+            var uniform = true;
+            var first_kind: u32 = 0;
+            var has_last = false;
+            var last_to: abi.Addr = .{};
+            var last_sel: u32 = 0;
+            var last_kind: u32 = 0;
+            for (slice, 0..) |*tx, i| {
+                const kind = programOf(tx) orelse blk: {
+                    const sel = tx.reserved[0];
+                    if (has_last and sel == last_sel and addrEq(&tx.to, &last_to)) break :blk last_kind;
+                    if (self.known.find(tx.to, sel)) |found| {
+                        last_to = tx.to;
+                        last_sel = sel;
+                        last_kind = found;
+                        has_last = true;
+                        break :blk found;
+                    }
+                    missed = true;
+                    break :blk programs.transfer;
+                };
+                self.kinds[i] = kind;
+                if (i == 0) first_kind = kind else if (kind != first_kind) uniform = false;
+            }
+            if (missed) self.meet(world, slice);
+            if (!missed and uniform) return self.singlesUniformCached(range, to, first_kind, identity_len);
+            identity_len.* = 0;
+            return self.singles(range, to);
+        }
+        if (!self.pool.parallelInput(range.count)) {
+            self.generation +%= 1;
+            if (self.generation == 0) {
+                @memset(self.cells, 0);
+                self.generation = 1;
+            }
+            const slice = txs[range.first..][0..range.count];
+            const mask = self.windowMask(range.count);
+            const scan = self.sendersSerial(slice, mask);
+            if (scan.missed) self.meet(world, slice);
+            if (!scan.joined) {
+                if (!scan.missed and scan.uniform) return self.singlesUniformCached(range, to, scan.first_kind, identity_len);
+                identity_len.* = 0;
+                return self.singles(range, to);
+            }
+            identity_len.* = 0;
+            return self.multiple(range, to);
+        }
+        identity_len.* = 0;
+        return self.plan(world, txs, range, to);
     }
 
     /// Schedules the transactions of `range`.
@@ -303,20 +395,38 @@ pub const Scheduler = struct {
         return .{ .joined = joined, .missed = missed, .uniform = uniform, .first_kind = first_kind };
     }
 
-    /// Fast path when all transactions are independent and belong to the same known program.
-    fn singlesUniform(self: *Scheduler, range: Range, to: Target, kind: u32) Plan {
+    /// Fast path when all transactions are independent and belong to the same known program,
+    /// reusing any prefix of identity singleton `groups`/`order` already written to the flight.
+    fn singlesUniformCached(self: *Scheduler, range: Range, to: Target, kind: u32, identity_len: *u32) Plan {
         const how = self.known.list.items[kind].how;
         self.known.use(kind);
         const groups = to.groups[to.group_base..][0..range.count];
         const order = to.order[to.order_base..][0..range.count];
-        for (groups, order, 0..) |*group, *slot, i| {
-            const idx: u32 = @intCast(i);
-            group.* = .{ .first = to.order_base + idx, .count = 1 };
-            slot.* = range.first + idx;
+        if (range.first == 0 and to.group_base == 0 and to.order_base == 0) {
+            const ready = @min(identity_len.*, range.count);
+            for (groups[ready..], order[ready..], ready..) |*group, *slot, i| {
+                const idx: u32 = @intCast(i);
+                group.* = .{ .first = idx, .count = 1 };
+                slot.* = idx;
+            }
+            if (range.count > identity_len.*) identity_len.* = range.count;
+        } else {
+            identity_len.* = 0;
+            for (groups, order, 0..) |*group, *slot, i| {
+                const idx: u32 = @intCast(i);
+                group.* = .{ .first = to.order_base + idx, .count = 1 };
+                slot.* = range.first + idx;
+            }
         }
         var out: Plan = .{ .groups = range.count };
         append(&out, to.group_base, range.count, how);
         return out;
+    }
+
+    /// Fast path when all transactions are independent and belong to the same known program.
+    fn singlesUniform(self: *Scheduler, range: Range, to: Target, kind: u32) Plan {
+        var none_cached: u32 = 0;
+        return self.singlesUniformCached(range, to, kind, &none_cached);
     }
 
     /// The common case: no transaction depends on another one as far as we can see.

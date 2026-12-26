@@ -61,6 +61,8 @@ pub const Shape = struct {
     blocks: u32 = 0,
     ops: u32 = 0,
     nodes: u32 = 0,
+    /// Reached external call blocks (`CALL`, `DELEGATECALL`, `STATICCALL`).
+    calls: u32 = 0,
     /// Some paths are not compiled because of the limits in flow.zig.
     cut: bool = false,
 };
@@ -85,6 +87,7 @@ pub fn contract(gpa: Allocator, out: *Writer, bytes: []const u8, name: []const u
     try Printer.function(arena, out, &program, name);
     var shape: Shape = .{ .blocks = @intCast(program.blocks.len), .cut = graph.cut };
     for (program.graph.blocks) |block| shape.ops += block.ops;
+    for (program.blocks) |block| shape.calls += @intFromBool(block.reached and block.exit == .call);
     for (program.values.nodes.items) |node| shape.nodes += @intFromBool(node.live);
     return shape;
 }
@@ -97,9 +100,20 @@ pub fn begin(out: *Writer) !void {
 
 /// What follows the contracts jc0 .. jc(count - 1).
 pub fn finish(out: *Writer, count: u32) !void {
-    try out.writeAll("static void j_dispatch(thread Lane& L, thread JFrame& f) {\nswitch (f.fn) {\n");
-    for (0..count) |i| try out.print("case {d}u: return jc{d}(L, f);\n", .{ i, i });
-    try out.writeAll("default: return j_cold(L, f, f.gas, 0u, 0x101u);\n}\n}\n");
+    return finishWith(out, count, true);
+}
+
+/// Like `finish`, specializing the runtime when no contract in the unit executes external calls.
+pub fn finishWith(out: *Writer, count: u32, has_calls: bool) !void {
+    try out.print("#define J_HAS_CALLS {d}\n", .{@intFromBool(has_calls)});
+    try out.writeAll("static inline void j_dispatch(thread Lane& L, thread JFrame& f) {\n");
+    if (count == 1) {
+        try out.writeAll("if (f.fn == 0u) return jc0(L, f);\nreturn j_cold(L, f, f.gas, 0u, 0x101u);\n}\n");
+    } else {
+        try out.writeAll("switch (f.fn) {\n");
+        for (0..count) |i| try out.print("case {d}u: return jc{d}(L, f);\n", .{ i, i });
+        try out.writeAll("default: return j_cold(L, f, f.gas, 0u, 0x101u);\n}\n}\n");
+    }
     var seen: u32 = 0;
     try paste(out, "jit_run.h", &seen);
 }

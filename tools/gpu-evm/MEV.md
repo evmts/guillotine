@@ -57,6 +57,7 @@ Guillotine, checks reserve rollback, checks every quote against the independent
 A refused batch, missing device timing, mismatched output or profitable balanced
 trade fails the run. Each line reports the configuration, host load, timing
 percentiles, candidates per second from median wall time and individual samples.
+Each sample splits its candidate count into `compiled` and `interpreted` executions.
 Large integers outside the JSON safe integer range use decimal strings.
 Check `busy` before comparing rates. These are simulated opportunities evaluated
 per second, separate from the [transfer throughput target](BENCHMARK.md).

@@ -18,14 +18,21 @@ GE_FN uint log_begin(thread Lane& L, Addr addr, uint topics, uint data_len) {
     }
     L.logs = at + words;
     ++L.log_count;
-    GE_UNROLL for (uint i = 0; i < 5u; ++i) log_put(L, at + i, addr.w[i]);
-    log_put(L, at + 5u, topics);
-    log_put(L, at + 6u, data_len);
+    if (L.fault == 0u) {
+        uint cap = lane_log_words(*L.p);
+        device uint* dst = L.g->lane_logs;
+        GE_UNROLL for (uint i = 0; i < 5u; ++i) dst[lane_ix(L.lane, cap, at + i)] = addr.w[i];
+        dst[lane_ix(L.lane, cap, at + 5u)] = topics;
+        dst[lane_ix(L.lane, cap, at + 6u)] = data_len;
+    }
     return (topics << 28) | at;
 }
 GE_FN void log_topic(thread Lane& L, uint log, uint i, U256 topic) {
     uint at = (log & 0x0fffffffu) + GE_LOG_HEADER + 8u * i;
-    GE_UNROLL for (uint k = 0; k < 8u; ++k) log_put(L, at + k, topic.l[k]);
+    if (L.fault != 0u || at + 8u > L.logs) return;
+    uint cap = lane_log_words(*L.p);
+    device uint* dst = L.g->lane_logs;
+    GE_UNROLL for (uint k = 0; k < 8u; ++k) dst[lane_ix(L.lane, cap, at + k)] = topic.l[k];
 }
 // Data bytes 4 * i .. 4 * i + 3 in wire order. Bytes past the end of the data must be zero.
 GE_FN void log_word(thread Lane& L, uint log, uint i, uint w) {

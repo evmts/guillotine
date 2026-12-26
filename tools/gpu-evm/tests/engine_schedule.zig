@@ -212,3 +212,61 @@ test "planHint enables native transfer fast path only for distinct senders" {
         }
     }
 }
+
+test "planFast reuses identity groups for uniform unique-sender batches and invalidates on subranges" {
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    const target = addressOf(0x9999);
+    try world.load(&.{.{ .address = target.wire(), .code = "\x60\x01" }});
+
+    var pool = try schedule.threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 128 });
+    defer scheduler.deinit();
+
+    var txs: [64]abi.Tx = undefined;
+    for (&txs, 0..) |*tx, i| {
+        tx.* = .{
+            .from = addressOf(@intCast(i + 1)),
+            .to = target,
+            .gas_limit = 50_000,
+            .data_len = 68,
+            .reserved = .{ 0xbb9c05a9, 0 },
+        };
+    }
+    var groups: [64]abi.Group = undefined;
+    var order: [64]u32 = undefined;
+    const to: schedule.Target = .{ .groups = &groups, .order = &order };
+    const input: gpu.batch.Encoded = .{
+        .count = 64,
+        .unique_senders = true,
+        .uniform_call = true,
+        .uniform_to = target,
+        .uniform_sel = 0xbb9c05a9,
+    };
+
+    var identity_len: u32 = 0;
+    const p1 = try scheduler.planFast(&world, &txs, .{ .first = 0, .count = 32 }, to, input, &identity_len);
+    try std.testing.expectEqual(@as(u32, 32), p1.groups);
+    try std.testing.expectEqual(@as(u32, 32), identity_len);
+    try std.testing.expectEqual(@as(u32, 31), order[31]);
+
+    // Extending to 64 reuses the first 32 entries and populates 32..64.
+    const p2 = try scheduler.planFast(&world, &txs, .{ .first = 0, .count = 64 }, to, input, &identity_len);
+    try std.testing.expectEqual(@as(u32, 64), p2.groups);
+    try std.testing.expectEqual(@as(u32, 64), identity_len);
+    try std.testing.expectEqual(@as(u32, 63), order[63]);
+
+    // Subrange with first != 0 invalidates identity_len and writes shifted indices.
+    const p3 = try scheduler.planFast(&world, &txs, .{ .first = 10, .count = 20 }, to, input, &identity_len);
+    try std.testing.expectEqual(@as(u32, 20), p3.groups);
+    try std.testing.expectEqual(@as(u32, 0), identity_len);
+    try std.testing.expectEqual(@as(u32, 10), order[0]);
+    try std.testing.expectEqual(@as(u32, 29), order[19]);
+
+    // planXferDirect marks xfer without modifying groups/order.
+    const xfer = scheduler.planXferDirect(.{ .first = 0, .count = 64 }, to);
+    try std.testing.expect(xfer.xfer and xfer.groups == 64 and xfer.run_count == 1);
+}

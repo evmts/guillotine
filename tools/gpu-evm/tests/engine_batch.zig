@@ -192,3 +192,65 @@ test "all_plain_xfer and isPlainXfer classify plain transfers across serial and 
     const with_blob = batch.encode(&pool, txs, buffers.arrays());
     try std.testing.expect(!with_blob.all_plain_xfer and !batch.isPlainXfer(buffers.txs));
 }
+
+test "encodeWithProbe detects unique senders, uniform calls, and mixed plain-to-call fallback" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pool = try gpu.schedule.threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var sched = try gpu.schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = 256 });
+    defer sched.deinit();
+
+    const n: usize = 64;
+    const txs = try alloc.alloc(types.Transaction, n);
+    var target: types.Address = @splat(0);
+    target[19] = 0x42;
+    var payload: [68]u8 = @splat(0);
+    payload[0..4].* = .{ 0xa9, 0x05, 0x9c, 0xbb };
+    payload[67] = 7;
+
+    for (txs, 0..) |*tx, i| {
+        var from: types.Address = @splat(0);
+        std.mem.writeInt(u32, from[16..20], @intCast(i + 1), .big);
+        tx.* = .{
+            .kind = .dynamic_fee,
+            .from = from,
+            .to = target,
+            .nonce = 0,
+            .gas_limit = 60_000,
+            .max_fee = 10,
+            .priority_fee = 2,
+            .data = &payload,
+        };
+    }
+    const buffers = try Buffers.init(alloc, n, batch.data_start + n * 128, 256);
+
+    // Distinct senders + identical (to, selector) -> unique_senders && uniform_call.
+    const uniform = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(uniform.fits and !uniform.all_plain_xfer);
+    try std.testing.expect(uniform.unique_senders and uniform.uniform_call);
+    try std.testing.expectEqual(abi.Addr.from(target), uniform.uniform_to);
+    try std.testing.expectEqual(@as(u32, @bitCast(payload[0..4].*)), uniform.uniform_sel);
+    for (txs, buffers.txs) |tx, got| try expectSame(tx, got, buffers);
+
+    // Different selector clears uniform_call while preserving unique_senders.
+    var other_payload = payload;
+    other_payload[0] = 0x09;
+    txs[n - 1].data = &other_payload;
+    const diff_sel = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(diff_sel.unique_senders and !diff_sel.uniform_call);
+    txs[n - 1].data = &payload;
+
+    // Duplicate sender clears unique_senders while preserving uniform_call.
+    txs[n - 1].from = txs[0].from;
+    const dup = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(!dup.unique_senders and dup.uniform_call);
+    std.mem.writeInt(u32, txs[n - 1].from[16..20], @intCast(n), .big);
+
+    // Plain transfer prefix followed by a contract call falls cleanly into the general loop.
+    for (txs[0..16]) |*tx| tx.data = &.{};
+    const mixed = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(mixed.fits and !mixed.all_plain_xfer and !mixed.unique_senders and !mixed.uniform_call);
+    for (txs, buffers.txs) |tx, got| try expectSame(tx, got, buffers);
+}

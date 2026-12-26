@@ -33,6 +33,17 @@ const none: u64 = std.math.maxInt(u64);
 
 pub const Reject = struct { tx: u32, reason: Reason };
 
+/// Optional hash table borrowed from `schedule.Scheduler` so serial encoding can verify sender
+/// uniqueness in-register without re-reading `abi.Tx` during scheduling.
+pub const SenderProbe = struct {
+    cells: []u64,
+    generation: *u12,
+    keys: *const [4]u64,
+    max_txs: u32,
+};
+
+const ProbeCell = packed struct(u64) { number: u20, tag: u32, generation: u12 };
+
 /// What an encoding pass found out.
 pub const Encoded = struct {
     count: u32 = 0,
@@ -47,6 +58,13 @@ pub const Encoded = struct {
     wide_gas: ?u32 = null,
     /// True when every transaction is a type 0..2 call with a recipient and empty calldata/access list.
     all_plain_xfer: bool = false,
+    /// True when encoding already verified that every sender in `[0..count)` is distinct.
+    unique_senders: bool = false,
+    /// True when every transaction is a non-creation call with non-empty calldata targeting the same
+    /// contract address and 4-byte calldata selector.
+    uniform_call: bool = false,
+    uniform_to: abi.Addr = .{},
+    uniform_sel: u32 = 0,
 };
 
 fn span(len: usize) usize {
@@ -74,7 +92,28 @@ fn address(bytes: *const types.Address) abi.Addr {
 
 fn padZero(room: []u8, len: usize) void {
     room[len..][0..pad].* = @splat(0);
-    if (room.len > len + pad) @memset(room[len + pad ..], 0);
+    if (room.len > len + pad) room[room.len - 4 ..][0..4].* = @splat(0);
+}
+
+fn addrEq(a: *const abi.Addr, b: *const abi.Addr) bool {
+    return ((a.w[0] ^ b.w[0]) | (a.w[1] ^ b.w[1]) | (a.w[2] ^ b.w[2]) | (a.w[3] ^ b.w[3]) | (a.w[4] ^ b.w[4])) == 0;
+}
+
+fn fold(a: u64, b: u64) u64 {
+    const wide = @as(u128, a) * b;
+    return @as(u64, @truncate(wide)) ^ @as(u64, @truncate(wide >> 64));
+}
+
+fn hashSender(keys: *const [4]u64, addr: *const abi.Addr) u64 {
+    const a = @as(u64, addr.w[1]) << 32 | addr.w[0];
+    const b = @as(u64, addr.w[3]) << 32 | addr.w[2];
+    return fold(fold(a ^ keys[0], b ^ keys[1]) ^ addr.w[4], keys[2] ^ keys[3]);
+}
+
+fn probeWindowMask(cells_len: usize, count: usize) usize {
+    const need: u32 = @max(@as(u32, @intCast(count)) *| 2, 32);
+    const cap = std.math.ceilPowerOfTwo(u32, need) catch return cells_len - 1;
+    return @min(cells_len, @as(usize, cap)) - 1;
 }
 
 /// The first four bytes of the calldata as a word in wire order. The scheduler sorts by it.
@@ -181,76 +220,195 @@ fn rejection(value: u64) ?Reject {
 }
 
 /// Single-pass encoding on the caller thread without atomic chunk reservations.
-fn encodeSerial(txs: []const types.Transaction, out: Arrays) Encoded {
-    var data: usize = data_start;
-    var aux: usize = 0;
+/// Plain-transfer batches stream without calldata/ACL/sender-table overhead (GPU `xfer_prepare`
+/// verifies unique senders); non-transfer batches optionally fuse in-register sender uniqueness
+/// and uniform `(to, selector)` detection into the same pass.
+fn encodeSerial(txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe) Encoded {
+    const limit_mask: u256 = ~@as(u256, std.math.maxInt(u128));
     var reject: ?Reject = null;
     var wide_gas: ?u32 = null;
-    var fits = true;
-    var all_plain_xfer = txs.len != 0;
-    const limit: u128 = std.math.maxInt(u128);
-    for (txs, 0..) |*tx, index| {
+    var start: usize = 0;
+
+    // Fast path for plain native-transfer batches: avoids span/ACL/selector/sender-hash work.
+    if (txs.len != 0 and txs[0].to != null and txs[0].data.len == 0 and
+        txs[0].access_list.len == 0 and @backingInt(txs[0].kind) <= 2 and data_start <= out.data.len)
+    {
+        const out_txs = out.txs;
+        while (start < txs.len) : (start += 1) {
+            const tx = &txs[start];
+            const kind: u32 = @backingInt(tx.kind);
+            const to_opt = tx.to;
+            if (to_opt == null or tx.data.len != 0 or tx.access_list.len != 0 or kind > 2) break;
+            const tip = if (kind < 2) tx.max_fee else tx.priority_fee;
+            if (((tx.max_fee | tip) & limit_mask) != 0 and reject == null) {
+                reject = .{
+                    .tx = @intCast(start),
+                    .reason = if ((tx.max_fee & limit_mask) != 0) .max_fee else .priority_fee,
+                };
+            }
+            const gas: u32 = if (tx.gas_limit <= std.math.maxInt(u32)) @intCast(tx.gas_limit) else blk: {
+                if (wide_gas == null) wide_gas = @intCast(start);
+                break :blk std.math.maxInt(u32);
+            };
+            const dst = &out_txs[start];
+            dst.from = address(&tx.from);
+            dst.to = address(&to_opt.?);
+            dst.flags = kind;
+            dst.gas_limit = gas;
+            dst.nonce = @bitCast(tx.nonce);
+            dst.value = .from(tx.value);
+            dst.max_fee = @bitCast(@as(u128, @truncate(tx.max_fee)));
+            dst.tip = @bitCast(@as(u128, @truncate(tip)));
+            dst.data_off = 0;
+            dst.data_len = 0;
+            dst.acl_off = 0;
+            dst.acl_words = 0;
+            dst.reserved = .{ 0, 0 };
+        }
+        if (start == txs.len) {
+            return .{
+                .count = @intCast(txs.len),
+                .data = data_start,
+                .aux = 0,
+                .fits = true,
+                .reject = reject,
+                .wide_gas = wide_gas,
+                .all_plain_xfer = true,
+            };
+        }
+    }
+
+    var data: usize = data_start;
+    var aux: usize = 0;
+    var fits = data_start <= out.data.len;
+    var all_plain_xfer = start == 0 and txs.len != 0;
+    var check_unique = false;
+    var probe_cells: []u64 = &.{};
+    var probe_keys: *const [4]u64 = undefined;
+    var probe_mask: usize = 0;
+    var probe_gen: u12 = 0;
+    if (start == 0 and txs.len != 0) {
+        if (probe) |p| {
+            if (txs.len <= p.max_txs) {
+                p.generation.* +%= 1;
+                if (p.generation.* == 0) {
+                    @memset(p.cells, 0);
+                    p.generation.* = 1;
+                }
+                check_unique = true;
+                probe_cells = p.cells;
+                probe_keys = p.keys;
+                probe_mask = probeWindowMask(p.cells.len, txs.len);
+                probe_gen = p.generation.*;
+            }
+        }
+    }
+    var uniform_call = start == 0 and txs.len != 0 and txs[0].to != null and txs[0].data.len != 0;
+    var uniform_to: abi.Addr = .{};
+    var uniform_sel: u32 = 0;
+    const out_txs = out.txs;
+
+    for (txs[start..], start..) |*tx, index| {
         const data_span = span(tx.data.len);
         const aux_words = if (tx.access_list.len == 0) 0 else listWords(tx.access_list);
         const kind: u32 = @backingInt(tx.kind);
-        if (tx.to == null or tx.data.len != 0 or tx.access_list.len != 0 or kind > 2) all_plain_xfer = false;
+        const to_opt = tx.to;
+        if (to_opt == null or tx.data.len != 0 or tx.access_list.len != 0 or kind > 2) all_plain_xfer = false;
         if (fits and data + data_span <= out.data.len and aux + aux_words <= out.aux.len) {
-            const plain = tx.kind == .legacy or tx.kind == .access_list;
-            const tip = if (plain) tx.max_fee else tx.priority_fee;
-            if (reject == null) {
-                if (tx.max_fee > limit) {
-                    reject = .{ .tx = @intCast(index), .reason = .max_fee };
-                } else if (tip > limit) {
-                    reject = .{ .tx = @intCast(index), .reason = .priority_fee };
-                }
+            const tip = if (kind < 2) tx.max_fee else tx.priority_fee;
+            if (((tx.max_fee | tip) & limit_mask) != 0 and reject == null) {
+                reject = .{
+                    .tx = @intCast(index),
+                    .reason = if ((tx.max_fee & limit_mask) != 0) .max_fee else .priority_fee,
+                };
             }
-            const gas = std.math.cast(u32, tx.gas_limit) orelse blk: {
+            const gas: u32 = if (tx.gas_limit <= std.math.maxInt(u32)) @intCast(tx.gas_limit) else blk: {
                 if (wide_gas == null) wide_gas = @intCast(index);
                 break :blk std.math.maxInt(u32);
             };
-            out.txs[index] = .{
-                .from = address(&tx.from),
-                .to = if (tx.to) |*to| address(to) else .{},
-                .flags = kind | if (tx.to == null) abi.tx_create else 0,
-                .gas_limit = gas,
-                .nonce = @bitCast(tx.nonce),
-                .value = .from(tx.value),
-                .max_fee = @bitCast(@as(u128, @truncate(tx.max_fee))),
-                .tip = @bitCast(@as(u128, @truncate(tip))),
-                .data_off = if (tx.data.len == 0) 0 else @intCast(data),
-                .data_len = @intCast(tx.data.len),
-                .acl_off = if (tx.access_list.len == 0) 0 else @intCast(aux),
-                .acl_words = @intCast(aux_words),
-                .reserved = .{ selector(tx.data), 0 },
-            };
+            const from_addr = address(&tx.from);
+            const to_addr = if (to_opt) |*to| address(to) else abi.Addr{};
+            const sel = selector(tx.data);
+            const dst = &out_txs[index];
+            dst.from = from_addr;
+            dst.to = to_addr;
+            dst.flags = kind | if (to_opt == null) abi.tx_create else 0;
+            dst.gas_limit = gas;
+            dst.nonce = @bitCast(tx.nonce);
+            dst.value = .from(tx.value);
+            dst.max_fee = @bitCast(@as(u128, @truncate(tx.max_fee)));
+            dst.tip = @bitCast(@as(u128, @truncate(tip)));
+            dst.data_off = if (tx.data.len == 0) 0 else @intCast(data);
+            dst.data_len = @intCast(tx.data.len);
+            dst.acl_off = if (tx.access_list.len == 0) 0 else @intCast(aux);
+            dst.acl_words = @intCast(aux_words);
+            dst.reserved = .{ sel, 0 };
             if (tx.data.len != 0) {
                 const room = out.data[data..][0..data_span];
                 @memcpy(room[0..tx.data.len], tx.data);
                 padZero(room, tx.data.len);
             }
             if (tx.access_list.len != 0) _ = writeList(out.aux[aux..], tx.access_list);
+            if (uniform_call) {
+                if (index == 0) {
+                    uniform_to = to_addr;
+                    uniform_sel = sel;
+                } else if (to_opt == null or tx.data.len == 0 or sel != uniform_sel or !addrEq(&to_addr, &uniform_to)) {
+                    uniform_call = false;
+                }
+            }
+            if (check_unique) {
+                const h = hashSender(probe_keys, &from_addr);
+                const tag: u32 = @truncate(h >> 32);
+                const mine: ProbeCell = .{ .number = @intCast(index), .tag = tag, .generation = probe_gen };
+                var at: usize = @as(usize, @truncate(h)) & probe_mask;
+                while (true) {
+                    const cell: ProbeCell = @fromBackingInt(probe_cells[at]);
+                    if (cell.generation != probe_gen) {
+                        probe_cells[at] = @backingInt(mine);
+                        break;
+                    }
+                    if (cell.tag == tag and addrEq(&out_txs[cell.number].from, &from_addr)) {
+                        check_unique = false;
+                        break;
+                    }
+                    at = (at + 1) & probe_mask;
+                }
+            }
         } else {
             fits = false;
+            check_unique = false;
+            uniform_call = false;
         }
         data += data_span;
         aux += aux_words;
     }
+    const ok = fits and data <= out.data.len and aux <= out.aux.len;
     return .{
         .count = @intCast(txs.len),
         .data = data,
         .aux = aux,
-        .fits = fits and data <= out.data.len and aux <= out.aux.len,
+        .fits = ok,
         .reject = reject,
         .wide_gas = wide_gas,
         .all_plain_xfer = all_plain_xfer,
+        .unique_senders = ok and check_unique,
+        .uniform_call = ok and uniform_call,
+        .uniform_to = uniform_to,
+        .uniform_sel = uniform_sel,
     };
 }
 
 /// Writes the transactions into `out`. When `fits` is false the arenas are too small: grow them to
 /// the reported sizes and encode again.
 pub fn encode(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays) Encoded {
+    return encodeWithProbe(pool, txs, out, null);
+}
+
+/// Like `encode`, optionally fusing sender-uniqueness checking using `probe` on the serial path.
+pub fn encodeWithProbe(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe) Encoded {
     @memset(out.data[0..data_start], 0);
-    if (!pool.parallelInput(txs.len)) return encodeSerial(txs, out);
+    if (!pool.parallelInput(txs.len)) return encodeSerial(txs, out, probe);
     var job: Job = .{ .txs = txs, .out = out, .chunks = .{ .len = txs.len, .step = chunk } };
     pool.run(&job, Job.work);
     const data = job.data.load(.monotonic);

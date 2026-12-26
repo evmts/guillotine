@@ -154,8 +154,21 @@ pub const Flight = struct {
     hashes_dirty: bool = true,
     /// True until the `Payee` table behind `Control` has been explicitly cleared on this flight.
     payees_dirty: bool = true,
+    /// Prefix of `groups`/`order` currently holding identity singletons `{i, 1}` / `i`.
+    identity_len: u32 = 0,
+    /// Bumped whenever any flight buffer is reallocated.
+    layout_gen: u64 = 1,
+    bound_gen: [lanes.count + 1]BoundGen = @splat(.{}),
     started: u64 = 0,
     stats: Stats = .{},
+
+    const BoundGen = struct {
+        accts_addr: u64 = 0,
+        world: u64 = 0,
+        code: u64 = 0,
+        flight: u64 = 0,
+        scratch: u64 = 0,
+    };
 
     /// Command buffers of one launch. `exec` is separate only for a profile.
     pub const Launched = struct { exec: ?device.Commands = null, main: device.Commands };
@@ -189,7 +202,7 @@ pub const Flight = struct {
             4 * @as(usize, caps.out),
             @sizeOf(abi.Counters),
             8 * @as(usize, caps.access),
-            4 * @as(usize, caps.access),
+            8 * @as(usize, caps.access),
             kernels.control_bytes,
             kernels.max_parts * @sizeOf(kernels.FeePart),
         };
@@ -259,8 +272,14 @@ pub const Flight = struct {
     pub fn reserveInput(self: *Flight, data: u64, aux: u64) !void {
         const bytes = data + batch.pad;
         if (bytes > std.math.maxInt(u32) or aux > std.math.maxInt(u32) / 4) return error.InputTooLarge;
-        if (bytes > self.data.len) try mem.resize(&self.dev, &self.data, 0, @intCast(bytes + bytes / 4));
-        if (aux * 4 > self.aux.len) try mem.resize(&self.dev, &self.aux, 0, @intCast((aux + aux / 4) * 4));
+        if (bytes > self.data.len) {
+            try mem.resize(&self.dev, &self.data, 0, @intCast(bytes + bytes / 4));
+            self.layout_gen += 1;
+        }
+        if (aux * 4 > self.aux.len) {
+            try mem.resize(&self.dev, &self.aux, 0, @intCast((aux + aux / 4) * 4));
+            self.layout_gen += 1;
+        }
     }
 
     /// Grows the arenas that the counters say were too small. The contents are lost.
@@ -273,16 +292,19 @@ pub const Flight = struct {
         if (access != self.caps.access) {
             try mem.resize(&self.dev, &self.access, 0, @as(usize, access) * @sizeOf(abi.Access));
             try mem.resize(&self.dev, &self.pairs, 0, @as(usize, access) * 8);
-            try mem.resize(&self.dev, &self.fresh, 0, @as(usize, access) * 4);
+            try mem.resize(&self.dev, &self.fresh, 0, @as(usize, access) * 8);
             self.caps.access = access;
+            self.layout_gen += 1;
         }
         if (logs != self.caps.logs) {
             try mem.resize(&self.dev, &self.logs, @as(usize, self.caps.logs) * 4, @as(usize, logs) * 4);
             self.caps.logs = logs;
+            self.layout_gen += 1;
         }
         if (out != self.caps.out) {
             try mem.resize(&self.dev, &self.out, @as(usize, self.caps.out) * 4, @as(usize, out) * 4);
             self.caps.out = out;
+            self.layout_gen += 1;
         }
         return true;
     }
@@ -294,8 +316,17 @@ pub const Flight = struct {
         return @intCast(@min(want, limit));
     }
 
-    /// Writes the address table of a lane class. The table `lanes.count` has no scratch.
-    pub fn bind(self: *const Flight, world: *const state.State, class: u32, scratch: ?*const lanes.Scratch) void {
+    /// Writes the address table of a lane class when any buffer address may have changed.
+    /// The table `lanes.count` has no scratch.
+    pub fn bind(self: *Flight, world: *const state.State, class: u32, scratch: ?*const lanes.Scratch) void {
+        const want: BoundGen = .{
+            .accts_addr = world.accts.records.address,
+            .world = world.layout_gen,
+            .code = world.code.layout_gen,
+            .flight = self.layout_gen,
+            .scratch = if (scratch) |s| s.buffers[0].address else 0,
+        };
+        if (std.meta.eql(self.bound_gen[class], want)) return;
         var table: abi.Gpu = .{
             .txs = self.txs.address,
             .data = self.data.address,
@@ -313,6 +344,7 @@ pub const Flight = struct {
         world.bind(&table);
         if (scratch) |s| s.bind(&table);
         self.tables[class].slice(abi.Gpu)[0] = table;
+        self.bound_gen[class] = want;
     }
 
     /// Zeroes the counters for a new part. The arenas start after the parts before it.

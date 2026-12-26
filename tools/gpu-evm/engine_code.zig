@@ -48,6 +48,8 @@ pub const Arena = struct {
     used: Used = .{},
     /// Codes added by the host, so that accounts with equal code share one record.
     known: std.hash_map.AutoHashMapUnmanaged([8]u32, u32) = .empty,
+    /// Bumped whenever any backing GPU buffer is reallocated.
+    layout_gen: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, caps: Used) !Arena {
         var handle = dev;
@@ -121,14 +123,17 @@ pub const Arena = struct {
         if (need_codes != self.caps.codes) {
             try mem.resize(&self.dev, &self.records, self.used.codes * size, @as(usize, need_codes) * size);
             self.caps.codes = need_codes;
+            self.layout_gen += 1;
         }
         if (need_bytes != self.caps.bytes) {
             try mem.resize(&self.dev, &self.bytes, self.used.bytes, need_bytes);
             self.caps.bytes = need_bytes;
+            self.layout_gen += 1;
         }
         if (need_words != self.caps.words) {
             try mem.resize(&self.dev, &self.words, @as(usize, self.used.words) * 4, @as(usize, need_words) * 4);
             self.caps.words = need_words;
+            self.layout_gen += 1;
         }
     }
 

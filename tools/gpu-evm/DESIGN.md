@@ -28,34 +28,57 @@ credit fees to the coinbase
 
 ### Native transfers
 
-For an unsplit batch with one transaction per sender, empty calldata and no access lists,
-the scheduler can submit three Metal kernels. The interpreter tier records the subset that
-commits here in `Stats.native_transfers`.
+For an unsplit batch with empty calldata and no access lists the scheduler can submit
+two Metal kernels. The interpreter tier counts these commits in `Stats.native_transfers`.
 
-1. `xfer_prepare` checks every transaction against the shared snapshot. It verifies fees,
-   gas, nonce, sender funds and the account code of both endpoints. Contract creation,
-   precompiles, unsupported envelopes and balances outside the conservative arithmetic
-   bounds fall back to the regular pipeline. Pending index entries reserve new recipients.
-2. `xfer_assign` gives each new recipient one zeroed account. The owner of a pending
-   entry publishes the account ID. Multiple senders may share the same entry.
-3. `xfer_commit` applies the independent nonces and atomic balance deltas and writes
-   receipts and fee totals. A self-transfer pays only gas. A zero-value payment to an
-   absent address creates no account.
+1. `xfer_prepare` checks fees, gas, nonce, sender funds and code at both endpoints. A
+   repeated sender mark in the same epoch rejects the fast path. One thread owns
+   each new recipient's pending entry and initializes its account in reserved space.
+2. After a barrier, `xfer_commit` publishes new IDs, applies nonces and balance deltas,
+   and writes receipts and fee totals. A sole writer can update a balance directly.
+   Contended balances use atomic limb operations. Self-transfers pay only gas.
+   A zero-value payment to an absent address creates no account.
 
-If any transaction fails eligibility, neither assignment nor commit proceeds. The host
-removes pending entries and resubmits the whole batch through the interpreter. A sender
-that needs an earlier payment therefore observes it through the existing replay rules.
-Table exhaustion follows the normal repair path. The fast path requires sufficient
-record capacity for one pair and one index per transaction.
+If any transaction fails eligibility, commit does no work. The host removes pending
+entries and rebuilds the full schedule with sender grouping. This also handles a
+sender that depends on an earlier payment. Table exhaustion follows the normal
+repair path. The fast path needs one pair and one index per transaction.
 
 ### General settlement
 
-The claim pass marks existing records immediately and compacts the new keys into an
-index array. Only those keys need assignment and a second marking pass. After conflict
-checking, each commit thread evaluates the same counters before writing state. Each
-group of 256 threads also reduces gas, fees, steps and receipt sizes. Single-part batches
-use these offsets to decode receipts in one pass. A split batch uses the original sizing
-pass because the device retains only the last part's totals.
+The claim pass marks existing records, reserves IDs and initializes new keys.
+The mark pass publishes the new keys and marks their cells. After conflict checking,
+each commit thread checks counters before writing state. Each group of 256 threads
+also reduces gas, fees, steps and receipt sizes. Single-part batches use those offsets
+when decoding receipts. Split batches use a separate sizing pass because the device
+retains only the last part's totals.
+
+### Contract compilation
+
+`engine_jit.Manager` tracks calls with calldata per code ID. With promotion enabled,
+the interpreter tier considers compilation after 128 calls to one code ID or 256
+calls in total. The compiled tier attempts it on the first eligible batch. Only an
+idle queue permits changes to code records. The compiler caches Metal pipelines by
+code and selectors. Standalone contracts can specialize on observed selectors. A
+selector miss can replay through the interpreter and trigger a full compile at the
+next idle boundary. Contracts containing CALL,
+CALLCODE, STATICCALL or DELEGATECALL stay on the GPU interpreter. The scan skips
+PUSH immediates. This guard covers gas and return-data differences found with
+engine seed 6002 and JIT seeds 2 and 3. Both differential suites require actual
+compiled execution on eligible contracts.
+
+`engine_rounds.countTiers` counts the final execution of each group. Replay work does
+not add another committed transaction. Compilation is synchronous and may dominate
+cold latency. Transfer benchmarks exclude warmups. The search benchmark reloads
+state and resets promotion counters per snapshot but can reuse cached units.
+
+The local [SMT checks](verify/smt/settle.py) run with
+`python3 -B tools/gpu-evm/verify/smt/settle.py`. They check subtraction and borrow
+at each 32-bit limb, the single-writer condition after the transfer barrier, and
+tier accounting over a partition of the committed range. They assume atomic
+operations are linearizable, epoch marks are visible after the barrier and groups
+are disjoint. Metal execution and the compiler are tested against the serial
+reference separately.
 
 ## Correctness rules
 

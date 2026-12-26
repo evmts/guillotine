@@ -49,6 +49,8 @@ const Subject = struct {
     launches: u64 = 0,
     parts: u64 = 0,
     batches: u64 = 0,
+    compiled: u64 = 0,
+    interpreted: u64 = 0,
 
     fn of(context: *anyopaque) *Subject {
         return @ptrCast(@alignCast(context));
@@ -79,6 +81,8 @@ const Subject = struct {
                 self.retries += stats.retries;
                 self.launches += stats.launches;
                 self.parts += stats.parts;
+                self.compiled += stats.compiled;
+                self.interpreted += stats.interpreted;
                 return .{ .receipts = try self.engine.receipts(arena, outcome) };
             },
         }
@@ -139,16 +143,19 @@ fn compare(setup: Setup) !void {
             return error.Different;
         }
     }
-    std.debug.print("{s}: {d} batches, {d} txs, {d} rounds, {d} parts, {d} conflicts, {d} retries, {d} launches\n", .{
+    std.debug.print("{s}: {d} batches, {d} txs ({d} compiled, {d} interpreted), {d} rounds, {d} parts, {d} conflicts, {d} retries, {d} launches\n", .{
         setup.name,
         subject.batches,
         stats.txs,
+        subject.compiled,
+        subject.interpreted,
         subject.rounds,
         subject.parts,
         subject.conflicts,
         subject.retries,
         subject.launches,
     });
+    if (setup.options.tier == .compiled) try std.testing.expect(subject.compiled > 0);
 }
 
 const sizes: engine.Options = .{ .accounts = 1024, .slots = 1024, .max_txs = 512, .data_bytes = 1 << 18 };
@@ -188,4 +195,13 @@ test "other forks" {
     try compare(.{ .name = "cancun", .options = options, .seeds = .{ .first = 4000, .count = 40 } });
     options.fork = .prague;
     try compare(.{ .name = "prague", .options = options, .seeds = .{ .first = 5000, .count = 40 } });
+}
+
+test "compiled tier on normal and tiny lanes" {
+    var normal = sizes;
+    normal.tier = .compiled;
+    try compare(.{ .name = "compiled", .options = normal, .seeds = .{ .first = 6000, .count = 12 } });
+    var tight = normal;
+    tight.classes = narrow(32, 200);
+    try compare(.{ .name = "compiled tight", .options = tight, .seeds = .{ .first = 6100, .count = 8 } });
 }

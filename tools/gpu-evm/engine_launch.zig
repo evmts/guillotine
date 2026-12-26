@@ -8,6 +8,7 @@ const state = @import("state.zig");
 const schedule = @import("schedule.zig");
 const kernels = @import("engine_kernels.zig");
 const lanes = @import("engine_lanes.zig");
+const jit = @import("jit.zig");
 const Flight = @import("engine_flight.zig").Flight;
 
 const asBytes = std.mem.asBytes;
@@ -26,6 +27,8 @@ pub const Order = struct {
     xfer: bool = false,
     /// The batch before this one. It is queued, its result is not known yet.
     after: ?*const Flight = null,
+    /// Compiled contract units for runs with `how.unit != 0`.
+    units: ?*const jit.Compiler = null,
 };
 
 /// Epochs are 1..max_epoch.
@@ -96,7 +99,11 @@ pub const Launcher = struct {
         var pipelines: [schedule.max_runs]device.Pipeline = undefined;
         if (!order.xfer) {
             for (order.runs, pipelines[0..order.runs.len]) |run, *pipeline| {
-                pipeline.* = try self.executors.get(run.how.heavy);
+                pipeline.* = if (run.how.unit != 0) blk: {
+                    const units = order.units orelse return error.MissingUnit;
+                    const unit = units.find(run.how.unit) orelse return error.MissingUnit;
+                    break :blk unit.pipeline orelse return error.MissingUnit;
+                } else try self.executors.get(run.how.heavy);
                 flight.bind(world, run.how.class, try self.lanes.get(run.how.class));
             }
         }
@@ -122,7 +129,9 @@ pub const Launcher = struct {
             .block_gas = flight.params.block_gas,
         };
         var settle = self.settings(world, flight, order);
-        var out: Flight.Launched = .{ .main = try self.dev.begin() };
+        // Lifetime proof: Engine waits for every queued command buffer (`settleAll`/`wait`) before
+        // releasing or resizing any flight, lane scratch, world table, pipeline, or device object.
+        var out: Flight.Launched = .{ .main = try self.dev.beginUnretained() };
         if (order.xfer) {
             try self.launchXfer(&out, flight, order, &settle);
             out.main.commit();
@@ -130,7 +139,7 @@ pub const Launcher = struct {
         }
         self.execute(&out.main, world, flight, order, pipelines[0..order.runs.len], &settle);
         if (self.profile) {
-            const next = self.dev.begin() catch |err| {
+            const next = self.dev.beginUnretained() catch |err| {
                 out.main.commit();
                 _ = try out.main.wait();
                 return err;
@@ -161,7 +170,7 @@ pub const Launcher = struct {
             out.main.dispatch(s.xfer_prepare, table, params, n_aligned);
         }
         if (self.profile) {
-            const next = self.dev.begin() catch |err| {
+            const next = self.dev.beginUnretained() catch |err| {
                 out.main.commit();
                 _ = try out.main.wait();
                 return err;
@@ -169,8 +178,11 @@ pub const Launcher = struct {
             out.main.commit();
             out.* = .{ .exec = out.main, .main = next };
         }
-        out.main.dispatchIndirect(s.xfer_assign, table, params, flight.control, @offsetOf(kernels.Control, "fresh"));
-        out.main.dispatch(s.xfer_commit, table, params, n_aligned);
+        if (order.after != null) {
+            out.main.dispatchIndirect(s.xfer_commit, table, params, flight.control, 0);
+        } else {
+            out.main.dispatch(s.xfer_commit, table, params, n_aligned);
+        }
     }
 
     fn settings(self: *const Launcher, world: *const state.State, flight: *const Flight, order: Order) kernels.Settle {
@@ -252,7 +264,6 @@ pub const Launcher = struct {
             32768,
         );
         commands.dispatch(s.claim, table, params, claim_threads);
-        commands.dispatchIndirect(s.assign, table, params, flight.control, fresh);
         commands.dispatchIndirect(s.mark, table, params, flight.control, fresh);
         commands.dispatchIndirect(s.check, table, params, flight.control, records);
         commands.dispatchIndirect(s.commit, table, params, flight.control, @offsetOf(kernels.Control, "commit"));

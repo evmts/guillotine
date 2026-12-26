@@ -8,4 +8,5 @@ test {
     _ = @import("acceptance_asm.zig");
     _ = @import("acceptance_order.zig");
     _ = @import("acceptance_money.zig");
+    _ = @import("acceptance_compiled.zig");
 }

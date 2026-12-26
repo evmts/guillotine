@@ -432,7 +432,18 @@ GE_FN void tx_logs(thread Lane& L, thread Receipt& r) {
         return;
     }
     uint cap = lane_log_words(*L.p);
-    for (uint i = 0; i < n; ++i) L.g->logs[at + i] = L.g->lane_logs[lane_ix(L.lane, cap, i)];
+    device uint* dst = L.g->logs + at;
+    uint i = 0u;
+    if (GE_LANE_CHUNK == 8u) {
+        device const uint* src_base = L.g->lane_logs + (L.lane & ~31u) * lane_cap(cap) + (L.lane & 31u) * GE_LANE_CHUNK;
+        for (; i + 8u <= n; i += 8u) {
+            device const packed_uint4* sp = (device const packed_uint4*)(src_base + i * 32u);
+            device packed_uint4* dp = (device packed_uint4*)(dst + i);
+            dp[0] = uint4(sp[0]);
+            dp[1] = uint4(sp[1]);
+        }
+    }
+    for (; i < n; ++i) dst[i] = L.g->lane_logs[lane_ix(L.lane, cap, i)];
     r.log_off = at;
     r.log_count = L.log_count;
     r.log_words = n;
@@ -441,8 +452,7 @@ GE_FN void tx_logs(thread Lane& L, thread Receipt& r) {
 // Settles a transaction whose code ran: refund cap (EIP-3529), calldata floor (EIP-7623), unused
 // gas, coinbase, deletions, logs, receipt. The caller has undone the frame if it did not succeed.
 GE_FN void tx_end(thread Lane& L, thread const TxRun& t, thread const RunResult& run) {
-    device const Tx& x = L.g->txs[t.tx];
-    uint limit = x.gas_limit;
+    uint limit = L.g->txs[t.tx].gas_limit;
     uint used = limit - min(run.gas_left, limit);
     Receipt r = receipt_new(run.status);
     if (run.status == GE_ST_SUCCESS) {
@@ -450,9 +460,8 @@ GE_FN void tx_end(thread Lane& L, thread const TxRun& t, thread const RunResult&
         r.created = run.created;
     }
     used = min(max(used - r.gas_refund, t.floor), limit);
-    U256 price = fee_price(L.p, x);
-    acct_fund(L, t.sender, fee_mul(limit - used, price));
-    tx_pay_coinbase(L, used, price);
+    if (limit > used) acct_fund(L, t.sender, fee_mul(limit - used, t.price));
+    tx_pay_coinbase(L, used, t.price);
     if (L.destroyed != 0 && L.fault == 0 && run.status == GE_ST_SUCCESS) tx_delete(L);
     if ((t.flags & GE_TX_CREATE) != 0) code_release(L, t.code & GE_CODE_MASK);
     else GE_UNROLL for (uint i = 0; i < 5u; ++i) r.created.w[i] = 0;

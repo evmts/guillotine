@@ -701,3 +701,113 @@ test "native transfer fast path grows full account table and pipelines at depth 
     try testing.expectEqual(@as(u256, 100), carol_bal);
     try testing.expectEqual(@as(u256, 99), vault_bal);
 }
+
+test "GPU xfer detects duplicate senders and handles mixed uncontended, contended, and fresh credits" {
+    // 1) Duplicate senders (sequential nonces and colliding nonces) mixed with fresh recipients
+    // trigger GPU xfer_fallback via acct_cells and execute cleanly on the full EVM path.
+    {
+        const fresh = address(0xe1);
+        const pre = [_]types.Account{ person(alice), person(bob) };
+        var r = try run(&pre, &.{
+            call(bob, 0, fresh, 40, &.{}),
+            call(alice, 0, carol, 100, &.{}),
+            call(alice, 1, fresh, 60, &.{}),
+            call(bob, 0, carol, 5, &.{}), // duplicate nonce from bob
+        });
+        defer r.deinit();
+        try testing.expectEqual(@as(u32, 0), r.stats.native_transfers);
+        try testing.expectEqual(types.Status.success, r.receipts[0].status);
+        try testing.expectEqual(types.Status.success, r.receipts[1].status);
+        try testing.expectEqual(types.Status.success, r.receipts[2].status);
+        try testing.expectEqual(types.Status.bad_nonce, r.receipts[3].status);
+        try testing.expectEqual(@as(u256, 100), r.account(carol).?.balance);
+        try testing.expectEqual(@as(u256, 100), r.account(fresh).?.balance);
+        try testing.expectEqual(@as(u64, 2), r.account(alice).?.nonce);
+        try testing.expectEqual(@as(u64, 1), r.account(bob).?.nonce);
+    }
+
+    // 2) Native 2-kernel xfer commits uncontended plain debits/credits, multi-limb borrows,
+    // contended sender+recipient, multi-credit existing recipient, shared fresh recipient,
+    // self-transfer and zero-value transfer in one launch.
+    {
+        const s0 = address(0xf0);
+        const s1 = address(0xf1);
+        const s2 = address(0xf2);
+        const s3 = address(0xf3);
+        const s4 = address(0xf4);
+        const s5 = address(0xf5);
+        const hot = address(0xf8);
+        const dst_solo = address(0xf9);
+        const dst_fresh = address(0xfa);
+        const dst_zero = address(0xfb);
+        const big_bal: u256 = (@as(u256, 1) << 128) + 100;
+        const hot_bal: u256 = (@as(u256, 1) << 64) - 5;
+        const pre = [_]types.Account{
+            .{ .address = s0, .balance = big_bal },
+            .{ .address = s1, .balance = big_bal },
+            .{ .address = s2, .balance = big_bal },
+            .{ .address = s3, .balance = big_bal },
+            .{ .address = s4, .balance = big_bal },
+            .{ .address = s5, .balance = big_bal },
+            .{ .address = hot, .balance = hot_bal },
+            .{ .address = dst_solo, .balance = (@as(u256, 1) << 64) - 1 },
+        };
+        const txs = [_]types.Transaction{
+            // Uncontended debit with borrow across 2^128 -> uncontended credit with carry across 2^64.
+            call(s0, 0, dst_solo, 500, &.{}),
+            // Two credits to the same existing recipient `hot` (atomic GE_CELL_SEEN path).
+            call(s1, 0, hot, 10, &.{}),
+            call(s2, 0, hot, 20, &.{}),
+            // `s3` sends to `s4` while `s4` sends to fresh `dst_fresh` (contended sender `s4`).
+            call(s3, 0, s4, 777, &.{}),
+            call(s4, 0, dst_fresh, 333, &.{}),
+            // Second credit to the SAME fresh recipient `dst_fresh`.
+            call(s5, 0, dst_fresh, 666, &.{}),
+            // `hot` also sends to itself with non-zero value, and `dst_solo` sends 0 wei to absent `dst_zero`.
+            call(hot, 0, hot, 123, &.{}),
+            call(dst_solo, 0, dst_zero, 0, &.{}),
+        };
+        var r = try run(&pre, &txs);
+        defer r.deinit();
+        try testing.expectEqual(@as(u32, txs.len), r.stats.native_transfers);
+        try testing.expectEqual(@as(u32, 1), r.stats.launches);
+        try testing.expectEqual(big_bal - 500, r.account(s0).?.balance);
+        try testing.expectEqual(big_bal - 10, r.account(s1).?.balance);
+        try testing.expectEqual(big_bal - 20, r.account(s2).?.balance);
+        try testing.expectEqual(big_bal - 777, r.account(s3).?.balance);
+        try testing.expectEqual(big_bal + 777 - 333, r.account(s4).?.balance);
+        try testing.expectEqual(big_bal - 666, r.account(s5).?.balance);
+        try testing.expectEqual(hot_bal + 30, r.account(hot).?.balance);
+        try testing.expectEqual((@as(u256, 1) << 64) - 1 + 500, r.account(dst_solo).?.balance);
+        try testing.expectEqual(@as(u256, 999), r.account(dst_fresh).?.balance);
+        try testing.expect(r.account(dst_zero) == null);
+    }
+
+    // 3) Profile mode splits exec/prepare and settle/commit into two unretained CBs ordered by fence.
+    {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var engine = try gpu.engine.Engine.init(testing.allocator, .{
+            .accounts = 16,
+            .slots = 16,
+            .max_txs = 32,
+            .data_bytes = 2048,
+            .profile = true,
+        });
+        defer engine.deinit();
+        const pre = [_]types.Account{ person(alice), person(bob) };
+        try engine.load(&pre);
+        const b = try engine.encode(&.{ call(alice, 0, carol, 55, &.{}), call(bob, 0, carol, 45, &.{}) });
+        const out = try engine.execute(b, h.block);
+        try testing.expect(out == .committed);
+        try testing.expectEqual(@as(u32, 2), out.committed.native_transfers);
+        const recs = try engine.receipts(arena.allocator(), out);
+        try testing.expectEqual(@as(usize, 2), recs.len);
+        const post = try engine.dump(arena.allocator());
+        var carol_bal: u256 = 0;
+        for (post) |acct| if (std.mem.eql(u8, &acct.address, &carol)) {
+            carol_bal = acct.balance;
+        };
+        try testing.expectEqual(@as(u256, 100), carol_bal);
+    }
+}

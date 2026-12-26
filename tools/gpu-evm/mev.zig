@@ -97,6 +97,8 @@ const Sample = struct {
     gpu_ns: u64,
     device_ns: u64,
     serial_ns: u64,
+    compiled: u32 = 0,
+    interpreted: u32 = 0,
     profitable: usize,
     winner: ?struct {
         market: usize,
@@ -136,6 +138,9 @@ fn measure(
             gpu_rank = try rank(cfg, actual);
             sample.gpu_ns = now(io) - start;
             sample.device_ns = outcome.committed.gpu_ns;
+            sample.compiled = outcome.committed.compiled;
+            sample.interpreted = outcome.committed.interpreted;
+            if (sample.compiled + sample.interpreted != cfg.count()) return error.MissingExecution;
         } else {
             expected = try cpu.execute(arena, book.txs, book.block);
             cpu_rank = try rank(cfg, expected);

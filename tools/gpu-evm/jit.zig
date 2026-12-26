@@ -128,6 +128,7 @@ pub const Compiler = struct {
         const started = now();
         try source.begin(out);
         var count: u32 = 0;
+        var has_calls = false;
         for (sources, unit.entries) |item, *entry| {
             entry.* = .{ .code = item.code };
             var part: std.Io.Writer.Allocating = .init(self.allocator);
@@ -145,9 +146,10 @@ pub const Compiler = struct {
             };
             try out.writeAll(part.written());
             count += 1;
+            if (entry.shape.calls != 0) has_calls = true;
             entry.jit = unit.id << unit_shift | count;
         }
-        try source.finish(out, count);
+        try source.finishWith(out, count, has_calls);
         unit.stats.emit_ns = now() - started;
         return count;
     }

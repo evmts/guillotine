@@ -64,37 +64,45 @@ GE_FN void group_install(thread Lane& L) {
 GE_FN bool record_open(thread const Lane& L, uint w) {
     return L.fault != 0 && (w & GE_OV_STARTED) != 0 && (w >> GE_OV_SEQ) == L.seq;
 }
-// State word of an account with its final written flags.
-GE_FN uint record_acct_flags(thread const Lane& L, uint at) {
-    uint w = ov_get(L, at + GE_OA_STATE);
-#if GE_MUTANT == 1
-    uint id = ov_get(L, at + GE_OA_ID);
-    AccountRec r = L.g->accts[id == GE_NONE ? 0u : id];
-    ulong nonce = id == GE_NONE ? 0ul : ge_join(r.nonce[1], r.nonce[0]);
-    bool same = u256_eq(ov_load(L, at + GE_OA_BAL), acct_base(L, at)) && ov_get64(L, at + GE_OA_NONCE) == nonce;
-    w &= ~(GE_ACC_WRITE | GE_ACC_CODE_WRITE);
-    if (!same) w |= GE_ACC_WRITE;
-    if (ov_get(L, at + GE_OA_CODE) != (id == GE_NONE ? 0u : r.code)) w |= GE_ACC_CODE_WRITE;
-    return w;
-#else
-    return record_open(L, w) ? w : acct_settle(L, at, w);
-#endif
-}
 // An account has one record: exact (GE_ACC_BAL, with GE_ACC_WRITE when some transaction left it
 // changed), or the change of its balance as GE_ACC_SPEND, GE_ACC_PAY or GE_ACC_ADD (DESIGN.md, rules 10,
 // 11 and 13). A touched nonce needs SPEND, whatever else the group asked.
 GE_FN uint record_acct(thread const Lane& L, uint ai, uint to) {
     uint at = ov_acct(ai);
-    if ((ov_get(L, at + GE_OA_STATE) & GE_OV_SEEN) == 0) return to;
-    uint w = record_acct_flags(L, at);
-    uint kind = w & (GE_ACC_CODE | GE_ACC_CODE_WRITE | GE_ACC_NEW);
+    U256 head = ov_load(L, at);
+    uint raw = head.l[GE_OA_STATE];
+    if ((raw & GE_OV_SEEN) == 0) return to;
+    uint id = head.l[GE_OA_ID];
+    uint code = head.l[GE_OA_CODE];
     U256 value = ov_load(L, at + GE_OA_BAL);
+    U256 tail = ov_load(L, at + GE_OA_NONCE);
+    uint w;
+#if GE_MUTANT == 1
+    AccountRec r = L.g->accts[id == GE_NONE ? 0u : id];
+    ulong nonce = id == GE_NONE ? 0ul : ge_join(r.nonce[1], r.nonce[0]);
+    U256 base0 = id == GE_NONE ? u256_zero() : r.balance;
+    bool same = u256_eq(value, base0) && ge_join(tail.l[1], tail.l[0]) == nonce;
+    w = raw & ~(GE_ACC_WRITE | GE_ACC_CODE_WRITE);
+    if (!same) w |= GE_ACC_WRITE;
+    if (code != (id == GE_NONE ? 0u : r.code)) w |= GE_ACC_CODE_WRITE;
+#else
+    w = raw;
+    if (!record_open(L, raw) && (raw & GE_OV_DIRTY) != 0) {
+        if ((raw & GE_ACC_WRITE) == 0) {
+            bool same = u256_eq(value, ov_load(L, at + GE_OA_BAL0)) &&
+                        tail.l[0] == tail.l[2] && tail.l[1] == tail.l[3];
+            if (!same) w |= GE_ACC_WRITE;
+        }
+        if (code != tail.l[4]) w |= GE_ACC_CODE_WRITE;
+    }
+#endif
+    uint kind = w & (GE_ACC_CODE | GE_ACC_CODE_WRITE | GE_ACC_NEW);
     U256 key = u256_zero();
-    uint share = ov_get(L, at + GE_OA_SHARE);
+    uint share = tail.l[7];
     if ((w & GE_ACC_BAL) != 0) {
         kind |= w & (GE_ACC_BAL | GE_ACC_WRITE);
     } else if ((w & (GE_ACC_SPEND | GE_ACC_WRITE)) != 0 || share != 0) {
-        U256 base = acct_base(L, at);
+        U256 base = id == GE_NONE ? u256_zero() : L.g->accts[id].balance;
         value = u256_sub(value, base);
         if ((w & GE_ACC_SPEND) != 0) {
             kind |= GE_ACC_SPEND;
@@ -109,20 +117,21 @@ GE_FN uint record_acct(thread const Lane& L, uint ai, uint to) {
     device Access& a = L.g->access[to];
     a.kind = kind;
     a.group = L.group;
-    a.id = ov_get(L, at + GE_OA_ID);
-    a.addr = acct_addr(L, ai);
-    key.l[0] = ov_get(L, at + GE_OA_NONCE);
-    key.l[1] = ov_get(L, at + GE_OA_NONCE + 1u);
-    key.l[2] = ov_get(L, at + GE_OA_CODE);
+    a.id = id;
+    a.addr = Addr{{head.l[0], head.l[1], head.l[2], head.l[3], head.l[4]}};
+    key.l[0] = tail.l[0];
+    key.l[1] = tail.l[1];
+    key.l[2] = code;
     a.key = key;
     a.value = value;
     return to + 1u;
 }
 GE_FN uint record_slot(thread const Lane& L, uint si, uint to) {
     uint at = ov_slot(L, si);
-    uint w = ov_get(L, at + GE_OS_STATE);
+    U256 head = ov_load(L, at);
+    uint w = head.l[GE_OS_STATE];
     if ((w & GE_OV_SEEN) == 0) return to;
-    uint id = ov_get(L, at + GE_OS_ID);
+    uint id = head.l[GE_OS_ID];
     U256 value = ov_load(L, at + GE_OS_VALUE);
 #if GE_MUTANT == 1
     U256 base = id == GE_NONE ? u256_zero() : L.g->slots[id].value;
@@ -134,7 +143,7 @@ GE_FN uint record_slot(thread const Lane& L, uint si, uint to) {
     a.kind = GE_ACC_SLOT | (w & (GE_ACC_WRITE | GE_ACC_NEW));
     a.group = L.group;
     a.id = id;
-    a.addr = acct_addr(L, ov_get(L, at + GE_OS_OWNER) >> 1);
+    a.addr = acct_addr(L, head.l[GE_OS_OWNER] >> 1);
     a.key = ov_load(L, at + GE_OS_KEY);
     a.value = value;
     return to + 1u;

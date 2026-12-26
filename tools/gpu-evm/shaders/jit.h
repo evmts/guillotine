@@ -204,19 +204,28 @@ GE_FN uint j_slot(thread Lane& L, thread int& gas, int warm, U256 key, uint ai) 
     return s & ~J_COLD;
 }
 // EIP-2200 with the prices of EIP-2929 and the refunds of EIP-3529. Returns the cost without the
-// price of a cold access.
+// price of a cold access. Fuses overlay value, original value and write to avoid redundant loads.
 GE_SLOW uint j_store(thread Lane& L, uint si, U256 next) {
-    U256 now = slot_value(L, si);
+    uint at = ov_slot(L, si);
+    U256 now = ov_load(L, at + GE_OS_VALUE);
     if (u256_eq(now, next)) return 100u;
-    U256 old = slot_original(L, si);
+    uint w = ov_state(L, at + GE_OS_STATE);
+    bool started = (w & GE_OV_STARTED) != 0u;
+    U256 old = started ? ov_load(L, at + GE_OS_VALUE0) : now;
     bool unset = u256_is_zero(old);
-    uint cost = u256_eq(old, now) ? (unset ? 20000u : 2900u) : 100u;
+    uint cost = (!started || u256_eq(old, now)) ? (unset ? 20000u : 2900u) : 100u;
     int back = 0;
     if (!unset && u256_is_zero(next)) back += 4800;
     if (!unset && u256_is_zero(now)) back -= 4800;
     if (u256_eq(old, next)) back += unset ? 19900 : 2800;
     L.refund += back;
-    slot_write(L, si, next);
+    if (!started) {
+        if (slot_changed(L, at, w, now)) w |= GE_ACC_WRITE;
+        ov_store(L, at + GE_OS_VALUE0, now);
+        ov_put(L, at + GE_OS_STATE, w | GE_OV_STARTED | GE_OV_DIRTY);
+    }
+    journal_push_old(L, GE_J_VALUE, at + GE_OS_VALUE, now);
+    ov_store(L, at + GE_OS_VALUE, next);
     return cost;
 }
 GE_FN void j_sstore(thread Lane& L, thread int& gas, uint si, U256 next) { gas -= int(j_store(L, si, next)); }
@@ -312,8 +321,12 @@ GE_FN U256 j_returned_over(thread const Lane& L, thread const JFrame& f, uint i,
     return word;
 }
 // The return data as a range of lane memory. Words move to the end that j_top keeps free.
-GE_SLOW Bytes j_output(thread const Lane& L, thread JFrame& f, Space m) {
+GE_SLOW Bytes j_output(thread Lane& L, thread JFrame& f, Space m) {
     if (f.ret_len != 0u && f.ret_at == GE_NONE) {
+        if (mem_limit(*L.p) < 128u) {
+            lane_fault(L, GE_ST_RETRY_MEMORY, 128u);
+            return bytes_lane(m, 0u, 0u);
+        }
         uint at = j_top(L);
         for (uint i = 0; i * 32u < f.ret_len; ++i) mem_put(m, (at >> 5) + i, f.ret[i & 3u]);
         f.ret_at = at;
@@ -362,8 +375,13 @@ GE_SLOW void j_log(thread Lane& L, uint ai, uint topics, thread const U256* w, u
     uint log = log_begin(L, acct_addr(L, ai), topics, len);
     if (L.fault != 0u) return;
     for (uint i = 0; i < topics; ++i) log_topic(L, log, i, w[i]);
-    JWords in = {w + topics};
-    for (uint i = 0; i * 4u < len; ++i) log_word(L, log, i, in(i));
+    uint data_words = code_words(len);
+    uint base = (log & 0x0fffffffu) + GE_LOG_HEADER + 8u * topics;
+    uint cap = lane_log_words(*L.p);
+    device uint* dst = L.g->lane_logs;
+    for (uint i = 0; i < data_words; ++i) {
+        dst[lane_ix(L.lane, cap, base + i)] = bswap32(w[topics + (i >> 3)].l[7u - (i & 7u)]);
+    }
 }
 GE_SLOW void j_log_memory(thread Lane& L, uint ai, uint topics, thread const U256* w, Space m, uint base, uint off,
                           uint len) {

@@ -1,9 +1,14 @@
 //! Receipts of a batch as `types.Receipt`, with copies of their output and logs.
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("abi.zig");
 const types = @import("types.zig");
 const threads = @import("engine_pool.zig");
 const kernels = @import("engine_kernels.zig");
+
+comptime {
+    std.debug.assert(@sizeOf(u256) == 32 and builtin.cpu.arch.endian() == .little);
+}
 
 const step: usize = 1024;
 /// Below this receipt count, single-threaded decoding avoids pthread wakeup barriers for plain batches.
@@ -50,7 +55,11 @@ fn measureReceipt(from: Source, receipt: *const abi.Receipt, need: *Need) bool {
 fn keepBytes(bytes: []u8, data: []const u8, at: *Need) []const u8 {
     if (data.len == 0) return &.{};
     const room = bytes[at.bytes..][0..data.len];
-    @memcpy(room, data);
+    if (data.len == 32) {
+        room[0..32].* = data[0..32].*;
+    } else {
+        @memcpy(room, data);
+    }
     at.bytes += data.len;
     return room;
 }
@@ -59,9 +68,29 @@ fn keepBytesChecked(bytes: []u8, data: []const u8, at: *Need) ?[]const u8 {
     if (data.len == 0) return &.{};
     if (at.bytes + data.len > bytes.len) return null;
     const room = bytes[at.bytes..][0..data.len];
-    @memcpy(room, data);
+    if (data.len == 32) {
+        room[0..32].* = data[0..32].*;
+    } else {
+        @memcpy(room, data);
+    }
     at.bytes += data.len;
     return room;
+}
+
+fn fillPlainKnownRange(from: Source, receipts: []types.Receipt, first: usize, last: usize) bool {
+    const out_cap: u64 = @as(u64, from.out.len) * 4;
+    const log_cap: u64 = from.logs.len;
+    for (from.receipts[first..last], receipts[first..last]) |*src, *dst| {
+        if (src.status == 0 or src.out_len != 0 or src.log_count != 0) return false;
+        if (@as(u64, src.out_off) * 4 > out_cap or @as(u64, src.log_off) + src.log_words > log_cap) return false;
+        dst.* = .{
+            .status = @fromBackingInt(src.status),
+            .gas_used = src.gas_used,
+            .gas_refund = src.gas_refund,
+            .created = if (hasCreated(&src.created)) src.created.wire() else null,
+        };
+    }
+    return true;
 }
 
 fn fillChunkKnown(
@@ -125,7 +154,12 @@ fn copyLogs(
         const size: usize = @intCast(size_u64);
         const topics = topics_buf[at.topics..][0..topic_count];
         at.topics += topics.len;
-        for (topics, 0..) |*topic, i| topic.* = @bitCast(words[abi.log_header + 8 * i ..][0..8].*);
+        if (topic_count != 0) {
+            @memcpy(
+                std.mem.sliceAsBytes(topics),
+                std.mem.sliceAsBytes(words[abi.log_header..][0..topic_words]),
+            );
+        }
         const data = std.mem.sliceAsBytes(words[abi.log_header + topic_words .. size])[0..len];
         log.* = .{ .address = addr.wire(), .topics = topics, .data = keepBytes(bytes_buf, data, at) };
         words = words[size..];
@@ -163,6 +197,14 @@ const Job = struct {
                     .gas_refund = from.gas_refund,
                     .created = if (hasCreated(&from.created)) from.created.wire() else null,
                 };
+            }
+        }
+    }
+
+    fn fillPlainKnown(job: *Job, _: u32) void {
+        while (job.chunks.take()) |range| {
+            if (!fillPlainKnownRange(job.from, job.receipts, range.first, range.last)) {
+                return job.corrupt.store(true, .monotonic);
             }
         }
     }
@@ -319,12 +361,40 @@ pub fn decodeKnown(
 
     const receipts = try allocator.alloc(types.Receipt, count);
     errdefer allocator.free(receipts);
+    if (total.logs == 0 and total.bytes == 0) {
+        if (count <= parallel_min or pool.width() == 1) {
+            if (!fillPlainKnownRange(from, receipts, 0, count)) return error.CorruptReceipt;
+            return receipts;
+        }
+        var plain_job: Job = .{
+            .from = from,
+            .needs = needs,
+            .receipts = receipts,
+            .chunks = .{ .len = count, .step = step },
+        };
+        pool.run(&plain_job, Job.fillPlainKnown);
+        if (plain_job.corrupt.load(.monotonic)) return error.CorruptReceipt;
+        return receipts;
+    }
     const logs: []types.Log = if (total.logs == 0) &.{} else try allocator.alloc(types.Log, total.logs);
     errdefer if (total.logs != 0) allocator.free(logs);
     const topics: []u256 = if (total.topics == 0) &.{} else try allocator.alloc(u256, total.topics);
     errdefer if (total.topics != 0) allocator.free(topics);
     const bytes: []u8 = if (total.bytes == 0) &.{} else try allocator.alloc(u8, total.bytes);
     errdefer if (total.bytes != 0) allocator.free(bytes);
+
+    if (count <= parallel_min or pool.width() == 1) {
+        var first: usize = 0;
+        var idx: usize = 0;
+        while (first < count) : (idx += 1) {
+            const last = @min(first + chunk_step, count);
+            if (!fillChunkKnown(from, receipts, logs, topics, bytes, first, last, needs[idx], needs[idx + 1])) {
+                return error.CorruptReceipt;
+            }
+            first = last;
+        }
+        return receipts;
+    }
 
     var job: Job = .{
         .from = from,
@@ -335,7 +405,7 @@ pub fn decodeKnown(
         .bytes = bytes,
         .chunks = .{ .len = count, .step = chunk_step },
     };
-    if (count <= parallel_min or pool.width() == 1) job.fillKnown(0) else pool.run(&job, Job.fillKnown);
+    pool.run(&job, Job.fillKnown);
     if (job.corrupt.load(.monotonic)) return error.CorruptReceipt;
     return receipts;
 }
@@ -452,4 +522,64 @@ test "GPU chunk sizing validates offsets and confines writes to the assigned chu
     parts[0].corrupt = 1;
     const fallback = try decodeKnown(&pool, arena.allocator(), source, &parts);
     try std.testing.expectEqualStrings("AB", fallback[255].output);
+}
+
+test "decodeKnown plain fast path and 32-byte ERC-20 style receipts match exact layout" {
+    var pool = try threads.Pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Plain receipts (zero logs, zero bytes): serial fast path validates status and zero lengths.
+    var plain_src: [300]abi.Receipt = @splat(.{ .status = 1, .gas_used = 21_000 });
+    const zero_parts = [_]kernels.FeePart{ .{}, .{} };
+    const plain = try decodeKnown(&pool, arena.allocator(), .{ .receipts = &plain_src, .logs = &.{}, .out = &.{} }, &zero_parts);
+    try std.testing.expectEqual(@as(usize, 300), plain.len);
+    try std.testing.expectEqual(@as(u64, 21_000), plain[299].gas_used);
+    try std.testing.expectEqual(@as(usize, 0), plain[0].output.len);
+    plain_src[42].out_len = 1;
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), .{
+        .receipts = &plain_src,
+        .logs = &.{},
+        .out = &.{0},
+    }, &zero_parts));
+
+    // 32-byte output + 1 log with 3 topics and 32-byte data (ERC-20 Transfer shape).
+    var logs_words: [39]u32 = @splat(0);
+    const addr = abi.Addr.from(.{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+        0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02, 0x03, 0x04, 0x05,
+    });
+    logs_words[0..5].* = addr.w;
+    logs_words[5] = 3;
+    logs_words[6] = 32;
+    logs_words[7] = 0xdeadbeef;
+    logs_words[15] = 0xcafebabe;
+    logs_words[23] = 0x12345678;
+    logs_words[31] = 0x01020304;
+    const out_words = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0x01000000 };
+    const erc20_src: [4]abi.Receipt = @splat(.{
+        .status = 1,
+        .gas_used = 51_000,
+        .out_off = 0,
+        .out_len = 32,
+        .log_off = 0,
+        .log_count = 1,
+        .log_words = 39,
+    });
+    const erc20_parts = [_]kernels.FeePart{.{ .logs = 4, .topics = 12, .bytes = 4 * 64 }};
+    const decoded = try decodeKnown(&pool, arena.allocator(), .{
+        .receipts = &erc20_src,
+        .logs = &logs_words,
+        .out = &out_words,
+    }, &erc20_parts);
+    try std.testing.expectEqual(@as(usize, 4), decoded.len);
+    try std.testing.expectEqual(@as(usize, 32), decoded[0].output.len);
+    try std.testing.expectEqual(@as(u8, 1), decoded[0].output[31]);
+    try std.testing.expectEqualSlices(u8, &addr.wire(), &decoded[0].logs[0].address);
+    try std.testing.expectEqual(@as(u256, 0xdeadbeef), decoded[0].logs[0].topics[0]);
+    try std.testing.expectEqual(@as(u256, 0xcafebabe), decoded[0].logs[0].topics[1]);
+    try std.testing.expectEqual(@as(u256, 0x12345678), decoded[0].logs[0].topics[2]);
+    try std.testing.expectEqual(@as(usize, 32), decoded[0].logs[0].data.len);
+    try std.testing.expectEqual(@as(u8, 0x04), decoded[0].logs[0].data[0]);
 }

@@ -147,6 +147,10 @@ pub const State = struct {
     accts: Accounts,
     slots: Slots,
     code: codes.Arena,
+    /// Bumped whenever an account or slot backing buffer is reallocated.
+    layout_gen: u64 = 1,
+    /// Cached account id for repeated coinbase fee credits.
+    credit_id: u32 = abi.none,
 
     pub fn init(allocator: std.mem.Allocator, dev: device.Device, options: Options) !State {
         var handle = dev;
@@ -178,6 +182,7 @@ pub const State = struct {
         for (accounts) |account| slots += account.storage.len;
         self.accts.count = 0;
         self.slots.count = 0;
+        self.credit_id = abi.none;
         self.code.clear();
         try self.reserve(accounts.len, slots);
         try self.reindex();
@@ -228,8 +233,14 @@ pub const State = struct {
         const acct_cap = try mem.capacity(self.accts.cap, self.accts.count + accts, max_records);
         const slot_cap = try mem.capacity(self.slots.cap, self.slots.count + slots, max_records);
         if (acct_cap == self.accts.cap and slot_cap == self.slots.cap) return;
-        if (acct_cap != self.accts.cap) try self.accts.grow(&self.dev, acct_cap);
-        if (slot_cap != self.slots.cap) try self.slots.grow(&self.dev, slot_cap);
+        if (acct_cap != self.accts.cap) {
+            try self.accts.grow(&self.dev, acct_cap);
+            self.layout_gen += 1;
+        }
+        if (slot_cap != self.slots.cap) {
+            try self.slots.grow(&self.dev, slot_cap);
+            self.layout_gen += 1;
+        }
         try self.reindex();
     }
 
@@ -263,6 +274,7 @@ pub const State = struct {
         if (self.strain % 4 != 0) return;
         try self.accts.widen(&self.dev);
         try self.slots.widen(&self.dev);
+        self.layout_gen += 1;
     }
 
     /// Drops empty accounts and zero slots. Ids change, so no Access record may be in use.
@@ -274,6 +286,7 @@ pub const State = struct {
             kept += 1;
         }
         self.accts.count = kept;
+        self.credit_id = abi.none;
         kept = 0;
         for (self.slots.list()) |rec| {
             if (rec.value.int() == 0) continue;
@@ -303,9 +316,18 @@ pub const State = struct {
     /// Adds to a balance and creates the account when it is missing.
     pub fn credit(self: *State, addr: abi.Addr, amount: u256) !void {
         if (amount == 0) return;
-        const rec = self.findAccount(addr) orelse {
-            _ = try self.addAccount(.{ .addr = addr, .balance = .from(amount) });
-            return;
+        const recs = self.accts.records.slice(abi.AccountRec);
+        const rec: *abi.AccountRec = if (self.credit_id < self.accts.count and
+            std.mem.eql(u32, &recs[self.credit_id].addr.w, &addr.w))
+            &recs[self.credit_id]
+        else blk: {
+            const id = self.accts.find(self.seed, &.{ .addr = addr }) orelse {
+                const new_id = try self.addAccount(.{ .addr = addr, .balance = .from(amount) });
+                self.credit_id = new_id;
+                return;
+            };
+            self.credit_id = id;
+            break :blk &recs[id];
         };
         rec.balance = .from(std.math.add(u256, rec.balance.int(), amount) catch return error.BalanceOverflow);
     }

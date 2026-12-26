@@ -6,7 +6,20 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
+#include <stdatomic.h>
 #include "bridge.h"
+
+@interface GESignal : NSObject {
+@public
+    _Atomic uint32_t done;
+    uint64_t gpu_start;
+    uint64_t gpu_end;
+    MTLCommandBufferStatus status;
+    NSError *error;
+}
+@end
+@implementation GESignal
+@end
 
 @interface GEDevice : NSObject {
 @public
@@ -16,6 +29,7 @@
     id<MTLFence> fence;
     NSData *error;
     uint64_t spin_limit;
+    _Atomic uint32_t in_flight;
 }
 @end
 @implementation GEDevice
@@ -26,14 +40,21 @@
     GEDevice *owner;
     id<MTLCommandBuffer> buffer;
     id<MTLComputeCommandEncoder> encoder;
+    GESignal *signal;
     void *last_pipeline;
     void *last_table;
     size_t last_params_len;
     uint8_t last_params[256];
     BOOL needs_barrier;
+    BOOL has_flight;
 }
 @end
 @implementation GECommands
+- (void)dealloc {
+    if (has_flight && owner != nil) {
+        atomic_fetch_sub_explicit(&owner->in_flight, 1u, memory_order_release);
+    }
+}
 @end
 
 static void fail(GEDevice *d, NSString *text) {
@@ -61,8 +82,9 @@ void *ge_open(void) {
         if (d->queue == nil || d->fence == nil || d->residency == nil) return NULL;
         mach_timebase_info_data_t info;
         mach_timebase_info(&info);
-        d->spin_limit = (4000000ULL * info.denom) / info.numer;
+        d->spin_limit = (2000000ULL * info.denom) / info.numer;
         if (d->spin_limit == 0) d->spin_limit = 1;
+        atomic_init(&d->in_flight, 0u);
         [d->queue addResidencySet:d->residency];
         return (__bridge_retained void *)d;
     }
@@ -199,21 +221,33 @@ void *ge_pipeline_create(void *device, void *library, const char *name, const ui
     }
 }
 
-void *ge_commands_begin(void *device) {
+static void *commands_begin(void *device, BOOL unretained) {
     @autoreleasepool {
         GEDevice *d = (__bridge GEDevice *)device;
         GECommands *c = [GECommands new];
         c->owner = d;
-        c->buffer = [d->queue commandBuffer];
+        c->buffer = unretained ? [d->queue commandBufferWithUnretainedReferences] : [d->queue commandBuffer];
+        if (c->buffer == nil) {
+            fail(d, @"cannot create a command buffer");
+            return NULL;
+        }
         c->encoder = [c->buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
         if (c->encoder == nil) {
             fail(d, @"cannot create a command encoder");
             return NULL;
         }
-        [c->encoder waitForFence:d->fence];
+        uint32_t prev = atomic_fetch_add_explicit(&d->in_flight, 1u, memory_order_acq_rel);
+        c->has_flight = YES;
+        if (prev != 0u) {
+            [c->encoder waitForFence:d->fence];
+        }
         return (__bridge_retained void *)c;
     }
 }
+
+void *ge_commands_begin(void *device) { return commands_begin(device, NO); }
+
+void *ge_commands_begin_unretained(void *device) { return commands_begin(device, YES); }
 
 static void bind(GECommands *c, void *pipeline, void *table, const void *params, size_t params_len) {
     if (c->needs_barrier) [c->encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -261,8 +295,18 @@ void ge_commands_dispatch_indirect(void *commands, void *pipeline, void *table, 
 void ge_commands_commit(void *commands) {
     @autoreleasepool {
         GECommands *c = (__bridge GECommands *)commands;
+        GESignal *sig = [GESignal new];
+        atomic_init(&sig->done, 0u);
+        c->signal = sig;
         [c->encoder updateFence:c->owner->fence];
         [c->encoder endEncoding];
+        [c->buffer addCompletedHandler:^(id<MTLCommandBuffer> buf) {
+            sig->gpu_start = (uint64_t)(buf.GPUStartTime * 1e9);
+            sig->gpu_end = (uint64_t)(buf.GPUEndTime * 1e9);
+            sig->status = buf.status;
+            if (buf.status != MTLCommandBufferStatusCompleted) sig->error = buf.error;
+            atomic_store_explicit(&sig->done, 1u, memory_order_release);
+        }];
         [c->buffer commit];
     }
 }
@@ -271,15 +315,43 @@ int ge_commands_wait(void *commands, uint64_t *gpu_start, uint64_t *gpu_end) {
     @autoreleasepool {
         GECommands *c = (__bridge_transfer GECommands *)commands;
         id<MTLCommandBuffer> cb = c->buffer;
-        if (cb.status < MTLCommandBufferStatusCompleted) {
-            uint64_t deadline = mach_absolute_time() + c->owner->spin_limit;
-            while (cb.status < MTLCommandBufferStatusCompleted && mach_absolute_time() < deadline) {
+        GESignal *sig = c->signal;
+        BOOL signaled = NO;
+        if (sig != nil) {
+            if (atomic_load_explicit(&sig->done, memory_order_acquire) != 0u) {
+                signaled = YES;
+            } else {
+                uint64_t deadline = mach_absolute_time() + c->owner->spin_limit;
+                do {
+                    for (uint32_t k = 0; k < 64u; ++k) {
+                        if (atomic_load_explicit(&sig->done, memory_order_acquire) != 0u) {
+                            signaled = YES;
+                            break;
+                        }
 #if defined(__aarch64__)
-                __asm__ volatile("yield" ::: "memory");
+                        __asm__ volatile("yield" ::: "memory");
 #endif
+                    }
+                } while (!signaled && mach_absolute_time() < deadline);
             }
         }
-        [cb waitUntilCompleted];
+        if (!signaled) {
+            [cb waitUntilCompleted];
+            if (sig != nil && atomic_load_explicit(&sig->done, memory_order_acquire) != 0u) {
+                signaled = YES;
+            }
+        }
+        if (c->has_flight) {
+            c->has_flight = NO;
+            atomic_fetch_sub_explicit(&c->owner->in_flight, 1u, memory_order_release);
+        }
+        if (signaled) {
+            *gpu_start = sig->gpu_start;
+            *gpu_end = sig->gpu_end;
+            if (sig->status == MTLCommandBufferStatusCompleted) return 0;
+            fail_with(c->owner, @"command buffer failed", sig->error);
+            return 1;
+        }
         *gpu_start = (uint64_t)(cb.GPUStartTime * 1e9);
         *gpu_end = (uint64_t)(cb.GPUEndTime * 1e9);
         if (cb.status == MTLCommandBufferStatusCompleted) return 0;

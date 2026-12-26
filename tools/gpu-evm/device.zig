@@ -49,6 +49,7 @@ extern fn ge_pipeline_create(
     max_threads: *u32,
 ) ?*anyopaque;
 extern fn ge_commands_begin(device: *anyopaque) ?*anyopaque;
+extern fn ge_commands_begin_unretained(device: *anyopaque) ?*anyopaque;
 extern fn ge_commands_dispatch(
     commands: *anyopaque,
     pipeline: *anyopaque,
@@ -160,6 +161,12 @@ pub const Device = struct {
     /// Starts a command buffer. Finish it with `commit` and `wait`.
     pub fn begin(self: *Device) !Commands {
         return .{ .handle = ge_commands_begin(self.state.handle) orelse return error.CommandFailed };
+    }
+
+    /// Starts a command buffer without retaining referenced Metal objects. The caller must ensure every
+    /// buffer, pipeline, and device resource outlives `wait`.
+    pub fn beginUnretained(self: *Device) !Commands {
+        return .{ .handle = ge_commands_begin_unretained(self.state.handle) orelse return error.CommandFailed };
     }
 };
 

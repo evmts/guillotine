@@ -21,11 +21,22 @@ pub const Addr = extern struct {
 
     /// Converts from the wire order used by `types.Address`.
     pub fn from(bytes: [20]u8) Addr {
-        return .{ .w = @bitCast(std.mem.readInt(u160, &bytes, .big)) };
+        const hi = std.mem.readInt(u64, bytes[0..8], .big);
+        const mid = std.mem.readInt(u64, bytes[8..16], .big);
+        const lo = std.mem.readInt(u32, bytes[16..20], .big);
+        return .{ .w = .{
+            lo,
+            @truncate(mid),
+            @truncate(mid >> 32),
+            @truncate(hi),
+            @truncate(hi >> 32),
+        } };
     }
     pub fn wire(self: Addr) [20]u8 {
         var out: [20]u8 = undefined;
-        std.mem.writeInt(u160, &out, @bitCast(self.w), .big);
+        std.mem.writeInt(u64, out[0..8], @as(u64, self.w[4]) << 32 | self.w[3], .big);
+        std.mem.writeInt(u64, out[8..16], @as(u64, self.w[2]) << 32 | self.w[1], .big);
+        std.mem.writeInt(u32, out[16..20], self.w[0], .big);
         return out;
     }
 };

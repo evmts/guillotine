@@ -3,6 +3,7 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const state = @import("state.zig");
+const jit = @import("jit.zig");
 
 /// How a group runs: lane class, kernel variant and compiled unit.
 pub const How = packed struct(u32) {
@@ -23,6 +24,8 @@ pub const Program = struct {
     /// First words of the code hash: equal code at different addresses sorts together.
     code: u64,
     how: How,
+    /// Compiled unit id that last triggered `GE_ST_RETRY_JIT` for this program, or 0.
+    failed_unit: u16 = 0,
     /// Batches since `how` was raised for the last time.
     age: u32 = 0,
 };
@@ -104,10 +107,14 @@ pub const Programs = struct {
     /// kernel depend on it, so a stale answer is harmless.
     fn learn(self: *Programs, world: *const state.State, id: u32) void {
         const program = &self.list.items[id];
-        const account = world.findAccount(program.to) orelse return;
+        const account = world.findAccount(program.to) orelse {
+            program.how.unit = 0;
+            return;
+        };
         const code = world.code.record(account.code & abi.code_mask);
         program.code = @as(u64, code.hash.l[1]) << 32 | code.hash.l[0];
-        program.how.unit = std.math.cast(u16, code.jit) orelse 0;
+        const unit = std.math.cast(u16, code.jit >> jit.unit_shift) orelse 0;
+        program.how.unit = if (unit != 0 and unit != program.failed_unit) unit else 0;
     }
 
     /// Reads the codes of all programs again, for example after new units were compiled.
@@ -121,7 +128,10 @@ pub const Programs = struct {
         const program = &self.list.items[id];
         program.how.class = @max(program.how.class, how.class);
         program.how.heavy = program.how.heavy or how.heavy;
-        if (how.unit == 0) program.how.unit = 0;
+        if (how.unit == 0 and program.how.unit != 0) {
+            program.failed_unit = program.how.unit;
+            program.how.unit = 0;
+        }
         program.age = 0;
     }
 
@@ -135,3 +145,22 @@ pub const Programs = struct {
         if (program.how.class > least) program.how.class -= 1 else program.how.heavy = false;
     }
 };
+
+test "raise disables a failing compiled unit until a newer unit replaces it" {
+    var progs: Programs = try .init(std.testing.allocator);
+    defer progs.deinit();
+    const to: abi.Addr = .{ .w = .{ 1, 2, 3, 4, 5 } };
+    const id: u32 = @intCast(progs.list.items.len);
+    progs.list.appendAssumeCapacity(.{ .to = to, .selector = 0xbb9c05a9, .code = 7, .how = .{ .unit = 2 } });
+
+    // Raising with unit = 0 remembers failed_unit = 2.
+    progs.raise(id, .{ .unit = 0 });
+    try std.testing.expectEqual(@as(u16, 0), progs.list.items[id].how.unit);
+    try std.testing.expectEqual(@as(u16, 2), progs.list.items[id].failed_unit);
+
+    // CodeRec.jit encodes (unit_id << unit_shift) | contract_idx.
+    const same_unit = std.math.cast(u16, ((@as(u32, 2) << jit.unit_shift) | 1) >> jit.unit_shift) orelse 0;
+    const next_unit = std.math.cast(u16, ((@as(u32, 3) << jit.unit_shift) | 1) >> jit.unit_shift) orelse 0;
+    try std.testing.expectEqual(@as(u16, 2), same_unit);
+    try std.testing.expectEqual(@as(u16, 3), next_unit);
+}

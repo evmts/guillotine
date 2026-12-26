@@ -35,6 +35,7 @@ void *ge_pipeline_create(void *device, void *library, const char *name, const ui
                          uint32_t constant_count, uint32_t *simd_width, uint32_t *max_threads);
 
 void *ge_commands_begin(void *device);
+void *ge_commands_begin_unretained(void *device);
 void ge_commands_dispatch(void *commands, void *pipeline, void *table, const void *params, size_t params_len,
                           uint32_t threads, uint32_t group);
 void ge_commands_dispatch_indirect(void *commands, void *pipeline, void *table, const void *params,

@@ -1,11 +1,15 @@
 // Execution kernel of a compiled unit. It follows the generated contracts, which provide
-//   static void j_dispatch(thread Lane& L, thread JFrame& f)
+//   static inline void j_dispatch(thread Lane& L, thread JFrame& f)
 //
 // Same protocol as `exec` of the interpreter: lanes fetch groups until GE_CT_NEXT passes
 // Params.group_count or half of the step budget is used. A lane can stop between two transactions:
 // with GE_PF_SUSPEND it stores itself in lane_save and a dispatch with GE_PF_RESUME continues it.
 #ifndef GE_JIT_RUN_H
 #define GE_JIT_RUN_H
+
+#ifndef J_HAS_CALLS
+#define J_HAS_CALLS 1
+#endif
 
 // ------------------------------------------------------------ transactions
 // Moves value between accounts. The caller has checked the balance of the payer. False: the sum
@@ -20,10 +24,14 @@ GE_FN uint j_contract(thread const Lane& L, uint code) {
     uint jit = L.g->codes[code & GE_CODE_MASK].jit;
     return (jit >> 8) == GE_UNIT && (jit & 0xffu) != 0u ? (jit & 0xffu) - 1u : GE_NONE;
 }
+GE_FN bool j_is_precompile(Addr a) {
+    return (a.w[1] | a.w[2] | a.w[3] | a.w[4]) == 0u && precompile_active(a.w[0]);
+}
 // Opens the outermost frame after tx_begin.
-GE_SLOW void j_enter(thread Lane& L, thread const TxRun& t, thread JFrame& f) {
+GE_FN void j_enter(thread Lane& L, thread const TxRun& t, thread JFrame& f) {
+    device const Tx& x = L.g->txs[t.tx];
     f.fn = (t.flags & GE_TX_CREATE) != 0u ? GE_NONE : j_contract(L, t.code);
-    if (f.fn == GE_NONE || t.gas > J_GAS_MAX) {
+    if (f.fn == GE_NONE || t.gas > J_GAS_MAX || j_is_precompile(x.to)) {
         lane_fault(L, GE_ST_RETRY_JIT, J_OTHER_CODE);
         return;
     }
@@ -40,14 +48,15 @@ GE_SLOW void j_enter(thread Lane& L, thread const TxRun& t, thread JFrame& f) {
     f.save = 0u;
     f.floor = max(int(t.gas) - J_LONG, 0);
     f.top = j_top(L);
-    f.address = acct_addr(L, t.target);
-    f.caller = L.g->txs[t.tx].from;
+    f.address = x.to;
+    f.caller = x.from;
     f.value = t.value;
     f.ret_len = 0u;
     f.ret_at = GE_NONE;
     f.mark = state_mark(L);
     if (!j_transfer(L, t.sender, t.target, t.value)) j_halt(L, f, 0, 0u, GE_ST_CALL_BALANCE);
 }
+#if J_HAS_CALLS
 // ------------------------------------------------------------ frames
 #define J_FRAME_WORDS 32u
 #define J_DEPTH_MAX 1024u
@@ -123,11 +132,12 @@ GE_FN bool j_precompile(thread Lane& L, thread JFrame& f, thread int& gas) {
     f.top = area;
     return true;
 }
-GE_FN bool j_is_precompile(Addr a) {
-    return (a.w[1] | a.w[2] | a.w[3] | a.w[4]) == 0u && precompile_active(a.w[0]);
-}
 // Starts the call that the frame has asked for, or completes it when no code has to run.
 GE_SLOW void j_open(thread Lane& L, thread JFrame& f) {
+    if (f.gas < f.floor) {
+        j_stop(L, f, f.gas, 0u);
+        return;
+    }
     uint op = f.call.op;
     bool pays = op == 0xf1u && !u256_is_zero(f.call.value);
     bool cold = false;
@@ -152,9 +162,10 @@ GE_SLOW void j_open(thread Lane& L, thread JFrame& f) {
     f.ret_at = GE_NONE;
     f.top = j_top(L);
     bool refused = f.depth >= J_DEPTH_MAX || (pays && !acct_covers(L, f.self, f.call.value));
-    if (refused || code == 0u) {
+    bool pre = j_is_precompile(f.call.to);
+    if (refused || code == 0u || pre) {
         bool ok = !refused;
-        if (ok && j_is_precompile(f.call.to)) ok = j_precompile(L, f, give);
+        if (ok && pre) ok = j_precompile(L, f, give);
         else if (ok && pays) ok = j_transfer(L, f.self, ai, f.call.value);
         f.gas += ok || refused ? give : 0;
         f.ok = ok ? 1u : 0u;
@@ -223,9 +234,12 @@ GE_FN void j_frames(thread Lane& L, thread JFrame& f) {
         j_close(L, f);
     }
 }
+#else
+GE_FN void j_frames(thread Lane& L, thread JFrame& f) { j_dispatch(L, f); }
+#endif
 
 // Settles the outermost frame, copies its output and writes the receipt.
-GE_SLOW void j_leave(thread Lane& L, thread const TxRun& t, thread const JFrame& f) {
+GE_FN void j_leave(thread Lane& L, thread const TxRun& t, thread const JFrame& f) {
     if (f.status == GE_ST_SUCCESS) state_commit(L, f.mark);
     else state_revert(L, f.mark);
     RunResult r;
@@ -238,12 +252,30 @@ GE_SLOW void j_leave(thread Lane& L, thread const TxRun& t, thread const JFrame&
     if (f.ret_len != 0u) {
         r.out_off = out_begin(L, f.ret_len);
         if (L.fault != 0u) return;
-        Space m = mem_space(L);
-        bool words = f.ret_at == GE_NONE;
-        for (uint i = 0; i * 4u < f.ret_len; ++i) {
-            uint w = words ? bswap32(f.ret[(i >> 3) & 3u].l[7u - (i & 7u)])
-                           : mem_wire_to(m, f.ret_at + i * 4u, f.ret_at + f.ret_len);
-            out_word(L, r.out_off, i, w);
+        device uint* dst = L.g->out + r.out_off;
+        if (f.ret_at == GE_NONE) {
+            if (f.ret_len == 32u) {
+                device packed_uint4* p = (device packed_uint4*)dst;
+                p[0] = uint4(bswap32(f.ret[0].l[7]), bswap32(f.ret[0].l[6]),
+                             bswap32(f.ret[0].l[5]), bswap32(f.ret[0].l[4]));
+                p[1] = uint4(bswap32(f.ret[0].l[3]), bswap32(f.ret[0].l[2]),
+                             bswap32(f.ret[0].l[1]), bswap32(f.ret[0].l[0]));
+            } else {
+                uint words = code_words(f.ret_len);
+                for (uint i = 0; i < words; ++i) {
+                    U256 v = (i >> 3) == 0u ? f.ret[0]
+                           : (i >> 3) == 1u ? f.ret[1]
+                           : (i >> 3) == 2u ? f.ret[2]
+                                            : f.ret[3];
+                    dst[i] = bswap32(v.l[7u - (i & 7u)]);
+                }
+            }
+        } else {
+            Space m = mem_space(L);
+            uint words = code_words(f.ret_len);
+            for (uint i = 0; i < words; ++i) {
+                dst[i] = mem_wire_to(m, f.ret_at + i * 4u, f.ret_at + f.ret_len);
+            }
         }
     }
     tx_end(L, t, r);
@@ -302,34 +334,51 @@ kernel void exec_unit(constant Gpu& g [[buffer(0)]], constant Params& p [[buffer
     int left = int(p.step_budget);
     int enough = left / 2;
     bool ready = true;  // false once the lane is suspended
+    bool direct = (p.flags & GE_PF_RESUME) == 0u && p.group_count <= p.lanes;
+    bool resumed = false;
+    uint resume_at = 0u;
+    Lane L = lane_init(g, p, lane, 0u);
     if ((p.flags & GE_PF_RESUME) != 0u) {
         if (j_saved(g, lane, 0u) == J_SAVED) {
             j_saved(g, lane, 0u) = 0u;
             uint w[GE_LANE_WORDS];
             for (uint i = 0; i < GE_LANE_WORDS; ++i) w[i] = j_saved(g, lane, i + 2u);
-            Lane L = lane_init(g, p, lane, 0u);
             lane_unpack(L, w);
-            ready = j_group(g, p, L, j_saved(g, lane, 1u), left);
+            resume_at = j_saved(g, lane, 1u);
+            resumed = true;
         }
     } else if ((p.flags & GE_PF_SUSPEND) != 0u) {
-        j_saved(g, lane, 0u) = 0u;
+        if (j_saved(g, lane, 0u) == J_SAVED) j_saved(g, lane, 0u) = 0u;
+    }
+    if (direct && lane == 0u) {
+        atomic_store_explicit(&g.counters[GE_CT_NEXT], p.group_count, memory_order_relaxed);
     }
     // Every round hands out one group to each lane that still wants one.
     for (uint round = 0; round <= p.group_count; ++round) {
-        uint want = ready && left > enough ? 1u : 0u;
-        uint total = simd_sum(want);
-        uint before = simd_prefix_exclusive_sum(want);
-        if (total == 0u) break;
-        uint next = 0;
-        if (simd_is_first()) {
-            next = atomic_fetch_add_explicit(&g.counters[GE_CT_NEXT], total, memory_order_relaxed);
+        uint at = 0u;
+        if (resumed) {
+            resumed = false;
+            at = resume_at;
+        } else if (direct) {
+            if (round != 0u || lane >= p.group_count) break;
+            L = lane_init(g, p, lane, p.group_base + lane);
+        } else {
+            uint want = ready && left > enough ? 1u : 0u;
+            uint total = simd_sum(want);
+            uint before = simd_prefix_exclusive_sum(want);
+            if (total == 0u) break;
+            uint next = 0;
+            if (simd_is_first()) {
+                next = atomic_fetch_add_explicit(&g.counters[GE_CT_NEXT], total, memory_order_relaxed);
+            }
+            next = simd_broadcast_first(next);
+            if (next >= p.group_count) break;
+            uint id = next + before;
+            if (want == 0u || id >= p.group_count) continue;
+            L = lane_init(g, p, lane, p.group_base + id);
         }
-        next = simd_broadcast_first(next);
-        if (next >= p.group_count) break;
-        uint id = next + before;
-        if (want == 0u || id >= p.group_count) continue;
-        Lane L = lane_init(g, p, lane, p.group_base + id);
-        ready = j_group(g, p, L, 0u, left);
+        ready = j_group(g, p, L, at, left);
+        if (direct) break;
     }
 }
 #endif
