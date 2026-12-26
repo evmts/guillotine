@@ -127,7 +127,44 @@ bytecode is checked by differential execution, including a zero-gas search
 in `zig build test-gpu-evm`. The host tests exercise 2,000 randomized swaps
 with seed 901.
 
-## Measured run
+## Comparing input reuse and wait modes
+
+At [0150016ff](https://github.com/evmts/guillotine/commit/0150016ffe47798538d02e8c73aa96571e1a339a),
+eight ReleaseFast runs of each configuration on the M4 Pro Mac mini rotated
+the order of the prior GPU build (`0f1ca3326`), the new build with fresh
+encoding, resident inputs, and resident inputs with blocking waits. Each
+run used 3 warmups and 12 timed snapshots per scenario, with the same seeds
+901–912. Only `--markets` changed between grid sizes (64 or 256).
+All 64 runs flagged a busy host. Treat the rates as diagnostics.
+
+The table gives medians of per-run rates and matched wall-time ratios.
+Each cell with two numbers lists dislocated then balanced markets.
+All 15,728,640 timed quotes ran in the compiled tier and passed verification.
+Every snapshot's winner and count of profitable candidates agreed across builds.
+
+| Grid | Configuration | Million candidates/s | vs prior GPU | vs serial |
+| ---: | --- | ---: | ---: | ---: |
+| 4,096 | Fresh encoding | 1.79 / 1.81 | 1.03× / 1.03× | 5.46× / 5.59× |
+| 4,096 | Resident | 2.20 / 2.24 | 1.28× / 1.30× | 6.79× / 6.89× |
+| 4,096 | Resident, blocking | 2.25 / 2.18 | 1.27× / 1.24× | 6.71× / 6.64× |
+| 16,384 | Fresh encoding | 2.69 / 2.70 | 1.02× / 1.03× | 8.60× / 8.47× |
+| 16,384 | Resident | 4.37 / 4.40 | 1.66× / 1.66× | 13.74× / 13.73× |
+| 16,384 | Resident, blocking | 4.39 / 4.35 | 1.66× / 1.67× | 13.73× / 13.69× |
+
+The large grid cleared 10× serial with resident inputs in all eight pairs.
+No configuration reached 10× the prior GPU. On the large grid, median
+input preparation fell from 2.37–2.40 ms to under 2 µs. Blocking reduced
+calling-thread time inside execution from 2.17–2.23 ms to 0.27–0.28 ms.
+Submission still took about 0.23 ms of CPU time. GPU time was about 1.27 ms.
+
+Including the first encode and all slow samples, the large blocking runs
+averaged 4.03 / 4.08 million candidates/s. Results varied with host load.
+A separate invocation of the same large blocking workload during concurrent
+builds spent 20–22 ms waiting and reached only 0.69 / 0.68 million candidates/s.
+Use the default wait for latency-sensitive workloads unless measurements
+on the target host favor blocking.
+
+## Earlier measured run
 
 At `1d172e26f` the default command evaluated 4,096 candidates per snapshot on
 the M4 Pro Mac mini in ReleaseFast. All 98,304 measured candidates used the
