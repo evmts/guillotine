@@ -14,19 +14,16 @@ zig build
 ./zig-out/bin/guillotine --help
 ```
 
-On a development host where local builds are prohibited, run builds and CLI
-smoke tests on the factory host from the repository root:
+If your development machine restricts local builds, run these commands on
+your approved build host. To use the examples below, add the binary to
+`PATH` in the same shell from the repository root.
 
 ```sh
-bash scripts/factory-host-guard.sh offload --kind build --host nyc-02 -- \
-  bash -c 'zig build && ./zig-out/bin/guillotine sim --code 0x602a60005260206000f3'
+export PATH="$PWD/zig-out/bin:$PATH"
 ```
 
-The guard syncs the checkout and runs the command remotely; the executable stays
-on the remote host.
-
-The examples below assume `zig-out/bin` is on your `PATH`. Each invocation uses
-fresh in-memory state; it does not connect to an RPC endpoint or submit transactions.
+Each invocation uses fresh in-memory state and runs without submitting transactions
+or connecting to an RPC endpoint.
 
 ## Execute and inspect bytecode
 
@@ -67,10 +64,15 @@ before interpreting timings; Debug smoke-test timings are not performance claims
 
 ## Compare saved executions
 
-Use `guillotine diff` for a live check against MinimalEvm. To compare two
-saved runs, for example before and after a change, run the Python 3.9+
-script from the repository root. This example writes 42 and 43 to slot zero.
-Both calls spend the same gas and return empty output.
+Two runs can spend exactly the same gas, return the same bytes and still
+write different values. The example below stores **42** on the left and
+**43** on the right. You can use the same procedure to compare a saved
+baseline against a new build. For a live comparison against MinimalEvm,
+use `guillotine diff`.
+
+Run from the repository root with Python 3.9+ and the CLI on your `PATH`.
+These commands write `left.json` and `right.json` in the current directory.
+The comparison intentionally exits with **1** because the traces differ.
 
 ```sh
 guillotine trace --code 0x602a60005500 --tracer struct --stack-items 1024 --json > left.json
@@ -80,15 +82,36 @@ python3 scripts/trace-compare.py left.json right.json
 
 ```text
 different
-first difference at step 1 (stack[0])
+  left: "left.json"
+  right: "right.json"
+recorded steps: left=4 right=4
+first trace difference at step 1 (struct_logs[1].stack[0])
+  previous: PUSH1 pc=0 depth=1
   left: PUSH1 pc=2 depth=1 gas=978997 cost=3 stack[0]=0x2a
   right: PUSH1 pc=2 depth=1 gas=978997 cost=3 stack[0]=0x2b
+outcome matches (success, 43106 gas used)
 state not compared
 ```
 
-Steps and stack indices start at zero. A row shows the stack **before**
-its instruction, top word first. Here the first PUSH1 pushed different
-values. The next row is the first place the difference is visible.
+### Find the instruction that changed
+
+The trace records the stack **before** each instruction, top word first.
+The first `PUSH1` at bytecode offset `pc=0` pushes `0x2a` or `0x2b`.
+That value first appears at step 1, just before the second `PUSH1` pushes
+the storage slot. `SSTORE` then writes the value to slot zero.
+
+Use the reported path to inspect the original traces. For example, with
+`jq` installed, prefix the path with a dot to print both values.
+
+```sh
+jq -r '.struct_logs[1].stack[0]' left.json right.json
+```
+
+Step, stack, log, topic and byte indices start at zero. A step counts
+executed instructions, while `pc` is the byte offset within the current
+call's code. A loop can visit the same `pc` many times. The previous row
+helps locate when the difference became visible, even if its cause was
+earlier. If one trace ends first, only the longer trace has that row.
 
 ### Include observed state
 
@@ -109,6 +132,15 @@ slots explicitly as `"0x0"`. The tool rejects unequal key coverage and
 reports the first differing field in sorted address and field order, even
 if the steps, gas, output and logs all match.
 
+### Fix an incomplete comparison
+
+| Message | What to do |
+| --- | --- |
+| Capture a complete trace | Run both commands with `--tracer struct --stack-items 1024 --json`. Omit `--filter-output`. |
+| Only some recorded steps shown | Repeat the capture with the suggested `--max-steps` value. Check that `truncated` is now false. |
+| Trace reached the capture limit | Use a shorter example. Raising `--max-steps` cannot recover steps the tracer dropped. |
+| Missing account field or slot | Read the named field on both sides. Only supply `0x0` if you observed zero. |
+
 ### Scope and exit codes
 
 - **0** means all supplied observations match. Use the same program inputs,
@@ -117,7 +149,10 @@ if the steps, gas, output and logs all match.
   state. Use `--stack-items 1024` to capture the full stack.
 - **1** means a difference. The report separates chain and hardfork changes,
   the first differing instruction or trace end, execution results and observed
-  state. Add `--json` for the compared values.
+  state. The text report locates the first differing output byte or log
+  field. Add `--json` for complete differing output or logs and the
+  zero-based `instruction.index`. The `instruction` field is `null` when
+  only context, outcome or observed state differs.
 - **2** means invalid input. Use complete, unfiltered struct traces. Each
   UTF-8 JSON file is limited to 8 MiB by default. Use `--max-bytes 33554432`
   for 32 MiB per file, up to 256 MiB. Both traces and any state files are

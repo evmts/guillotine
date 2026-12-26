@@ -46,7 +46,8 @@ class TraceCompareTests(unittest.TestCase):
         if code == 2:
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn(".json", result.stderr)
-            return
+            self.assertEqual(result.stdout, "")
+            return result.stderr
         return result.stdout if text else json.loads(result.stdout)
 
     def test_agreement_scope(self):
@@ -156,6 +157,82 @@ class TraceCompareTests(unittest.TestCase):
                     {ADDRESS: {"storage": {"0x0": "0x1", "0x00": "0x1"}}}]:
             self.run_cli(sample(), sample(), left, bad, code=2)
 
+    def test_readable_location_and_unchanged_machine_fields(self):
+        other = sample()
+        other["struct_logs"][1]["stack"] = ["0x2"]
+        text = self.run_cli(sample(), other, text=True)
+        for part in ["0.json", "1.json", "struct_logs[1].stack[0]", "previous: PUSH1 pc=0",
+                     "stack[0]=0x1", "stack[0]=0x2", "outcome matches (success, 21003 gas used)"]:
+            self.assertIn(part, text)
+        frame = {k: v for k, v in other["struct_logs"][1].items() if k != "stack"}
+        self.assertEqual(self.run_cli(sample(), other), {
+            "status": "different", "context": {}, "outcome": {}, "steps": [2, 2],
+            "state": None, "state_compared": False,
+            "instruction": {"index": 1, "left": frame, "right": frame,
+                            "field": "stack[0]", "values": ["0x1", "0x2"]},
+        })
+        other["struct_logs"][0]["pc"] = 1
+        first = self.run_cli(sample(), other, text=True)
+        self.assertIn("struct_logs[0].pc", first)
+        self.assertNotIn("previous:", first)
+        ended = dict(sample(), total_steps=1, struct_logs=sample()["struct_logs"][:1])
+        text = self.run_cli(sample(), ended, text=True)
+        self.assertIn("struct_logs[1]", text)
+        self.assertNotIn(".end", text)
+        self.assertIn("right: end of trace", text)
+
+    def test_locates_outcome_bytes_and_missing_log_entries(self):
+        log = {"address": ADDRESS, "topics": ["0x" + "ab" * 32], "data": "0x0012"}
+        left = dict(sample(), logs=[log], output="0x0011")
+        for logs, expected in [
+            ([], "logs[0]"),
+            ([dict(log, topics=[])], "logs[0].topics[0]"),
+            ([dict(log, data="0x001a")], "logs[0].data differs at byte 1"),
+            ([dict(log, address="0x" + "00" * 20)], "logs[0].address"),
+        ]:
+            text = self.run_cli(left, dict(sample(), logs=logs, output="0x00"), text=True)
+            self.assertIn(expected, text)
+            self.assertIn("output differs at byte 1", text)
+            self.assertIn("left=0x11 right=absent", text)
+            self.assertIn("recorded instructions match", text)
+        code = "0x" + "00" * 500
+        text = self.run_cli(sample(), sample(), {ADDRESS: {"code": code}},
+                            {ADDRESS: {"code": code + "ff"}}, text=True)
+        self.assertIn("code differs at byte 500", text)
+        self.assertIn("left=absent right=0xff", text)
+        self.assertNotIn(code, text)
+
+    def test_each_displayed_byte_offset_matches_decoded_bytes(self):
+        report = runpy.run_path(str(SCRIPT))["byte_difference"]
+        values = [bytes(v) for n in range(4) for v in itertools.product((0, 1, 16), repeat=n)]
+        for a, b in itertools.permutations(values, 2):
+            index = next(i for i, (x, y) in enumerate(itertools.zip_longest(a, b)) if x != y)
+            x, y = (f"0x{value[index]:02x}" if index < len(value) else "absent" for value in (a, b))
+            self.assertEqual(report("output", "0x" + a.hex(), "0x" + b.hex()),
+                             f"output differs at byte {index} (left={x} right={y})")
+
+    def test_recovery_messages(self):
+        short = dict(sample(), truncated=True, total_steps=300)
+        for document, hints in [
+            ("bad JSON", ["--json", "line 1"]),
+            ({"tracer": "call", "calls": []}, ["--tracer struct"]),
+            (short, ["--max-steps 300"]),
+            (dict(sample(), truncated=True), ["capture limit"]),
+            (dict(sample(), total_steps=10), ["total_steps", "10", "2"]),
+        ]:
+            message = self.run_cli(sample(), document, code=2)
+            for hint in hints:
+                self.assertIn(hint, message)
+        left = {ADDRESS: {"storage": {"0x0": "0x1"}}}
+        right = {ADDRESS: {"balance": "0x0"}}
+        message = self.run_cli(sample(), sample(), left, right, code=2)
+        self.assertIn("2.json", message)
+        self.assertIn(ADDRESS + ".balance", message)
+        self.assertIn("missing", message)
+        message = self.run_cli(sample(), sample(), code=2, limit=100)
+        self.assertIn("--max-bytes", message)
+        self.assertIn("raise", message)
+
     def test_exhaustive_prefix_and_seeded_mutations(self):
         compare = runpy.run_path(str(SCRIPT))["first_instruction"]
         step = sample()["struct_logs"][0]
@@ -209,7 +286,7 @@ class TraceCompareTests(unittest.TestCase):
         ]))
         self.assertIn("error", refused)
         self.assertIn("halt_reason", refused)
-        self.run_cli(refused, refused, code=0)
+        self.assertIn("outcome matches (error,", self.run_cli(refused, refused, code=0, text=True))
         for code in ["0x60006000fd", "0xfe", "0x600160006000a100", "0x6001600201"]:
             data = trace(code)
             self.run_cli(data, data, code=0)

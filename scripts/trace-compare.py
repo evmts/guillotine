@@ -51,9 +51,9 @@ def word(value, digits=64):
 
 
 def trace(obj):
+    require(isinstance(obj, dict) and obj.get("tracer") == "struct",
+            "capture a complete trace with guillotine trace --tracer struct --stack-items 1024 --json")
     shape(obj, TRACE, OPTIONAL)
-    require(obj["tracer"] == "struct", "expected --tracer struct")
-    require(obj["truncated"] is False, "incomplete trace, check capture and --max-steps limits")
     for field in ("chain", "hardfork"):
         require(isinstance(obj[field], str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", obj[field]),
                 f"invalid {field}")
@@ -80,7 +80,17 @@ def trace(obj):
         log["topics"] = [data(topic, 32) for topic in log["topics"]]
 
     steps = obj["struct_logs"]
-    require(isinstance(steps, list) and len(steps) == obj["total_steps"], "inconsistent step count")
+    require(isinstance(steps, list), "expected a struct_logs array")
+    total = obj["total_steps"]
+    require(len(steps) <= total, "struct_logs contains more rows than total_steps")
+    if obj["truncated"] is True:
+        if len(steps) < total:
+            raise ValueError(f"only {len(steps)} of {total} recorded steps shown. "
+                             f"Capture again with --max-steps {total} and check truncated is false")
+        raise ValueError("trace reached the capture limit. Use a shorter run or increase the tracer's "
+                         "capture limit. --max-steps only changes the display limit")
+    require(obj["truncated"] is False, "expected a boolean truncated flag")
+    require(len(steps) == total, f"total_steps is {total} but struct_logs has {len(steps)} rows")
     for index, step in enumerate(steps):
         try:
             shape(step, STEP)
@@ -93,7 +103,7 @@ def trace(obj):
             require(isinstance(step["stack"], list) and len(step["stack"]) <= 1024, "invalid stack")
             step["stack"] = [word(value) for value in step["stack"]]
         except ValueError as exc:
-            raise ValueError(f"step {index}: {exc}") from exc
+            raise ValueError(f"struct_logs[{index}]: {exc}") from exc
     return obj
 
 
@@ -125,8 +135,13 @@ def read(path, validate, limit):
     try:
         with path.open("rb") as stream:
             raw = stream.read(limit + 1)
-        require(len(raw) <= limit, f"file exceeds --max-bytes {limit}")
+        if len(raw) > limit:
+            hint = f"raise --max-bytes up to {MAX_LIMIT}" if limit < MAX_LIMIT else "use a smaller capture"
+            raise ValueError(f"file exceeds {limit} bytes. Please {hint}")
         return validate(json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+    except json.JSONDecodeError as exc:
+        hint = "Save the trace with --tracer struct --json" if validate is trace else "Supply a JSON account map"
+        raise ValueError(f"{path}: {exc}. {hint}") from exc
     except (ValueError, OSError, RecursionError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
 
@@ -160,12 +175,14 @@ def changes(left, right, keys):
     return {key: [left.get(key), right.get(key)] for key in keys if left.get(key) != right.get(key)}
 
 
-def compare(args):
-    left, right = (read(path, trace, args.max_bytes) for path in args.traces)
+def compare(args, left, right):
     state_diff = None
     if args.state:
         a, b = (read(path, state, args.max_bytes) for path in args.state)
-        require(a.keys() == b.keys(), f"{args.state[0]} and {args.state[1]} cover different state fields")
+        if a.keys() != b.keys():
+            missing = min(a.keys() ^ b.keys())
+            path = args.state[0] if missing not in a else args.state[1]
+            raise ValueError(f"{path}: missing {missing}. Supply the same fields and slots on both sides")
         for path in sorted(a):
             if a[path] != b[path]:
                 state_diff = dict(path=path, left=a[path], right=b[path])
@@ -179,14 +196,50 @@ def compare(args):
                 state_compared=bool(args.state), state=state_diff)
 
 
-def display(result):
+def first_index(left, right):
+    return next((i for i, (x, y) in enumerate(zip(left, right)) if x != y), min(len(left), len(right)))
+
+
+def byte_difference(path, left, right):
+    # Inputs are normalized hex strings with a two-character 0x prefix.
+    offset = (first_index(left, right) - 2) // 2
+    start = 2 + 2 * offset
+
+    def at(value):
+        return "0x" + value[start:start + 2] if start < len(value) else "absent"
+
+    return f"{path} differs at byte {offset} (left={at(left)} right={at(right)})"
+
+
+def log_difference(left, right):
+    index = first_index(left, right)
+    path = f"logs[{index}]"
+    if index == min(len(left), len(right)):
+        return f"{path} missing on the {'left' if index == len(left) else 'right'}"
+    a, b = left[index], right[index]
+    if a["address"] != b["address"]:
+        return f"{path}.address left={a['address']} right={b['address']}"
+    if a["topics"] != b["topics"]:
+        x, y = a["topics"], b["topics"]
+        i = first_index(x, y)
+        return (f"{path}.topics[{i}] left={x[i] if i < len(x) else 'absent'} "
+                f"right={y[i] if i < len(y) else 'absent'}")
+    return byte_difference(path + ".data", a["data"], b["data"])
+
+
+def display(result, traces, left_trace):
     print(result["status"])
-    if 0 in result["steps"]:
-        print("recorded steps: left={} right={}".format(*result["steps"]))
+    for side, path in zip(("left", "right"), traces):
+        print(f"  {side}: {json.dumps(str(path))}")
+    print("recorded steps: left={} right={}".format(*result["steps"]))
     for key, (left, right) in result["context"].items():
         print(f"{key}: left={left} right={right}")
     if step := result["instruction"]:
-        print(f"first difference at step {step['index']} ({step['field']})")
+        i = step["index"]
+        field = "" if step["field"] == "end" else "." + step["field"]
+        print(f"first trace difference at step {i} (struct_logs[{i}]{field})")
+        if i:
+            print("  previous: {op} pc={pc} depth={depth}".format(**left_trace["struct_logs"][i - 1]))
         for index, side in enumerate(("left", "right")):
             frame = step[side]
             line = "end of trace" if frame is None else (
@@ -194,18 +247,27 @@ def display(result):
             if "values" in step:
                 line += f" {step['field']}={step['values'][index] or 'absent'}"
             print(f"  {side}: {line}")
+    elif result["steps"][0]:
+        print("recorded instructions match")
+    else:
+        print("no recorded instructions")
+    if not result["outcome"]:
+        status = "success" if left_trace["success"] else "revert"
+        if "halt_reason" in left_trace:
+            status = "error" if "error" in left_trace else "halt"
+        print(f"outcome matches ({status}, {left_trace['gas_used']} gas used)")
     for key, (left, right) in result["outcome"].items():
-        if key in ("logs", "output"):
-            index = next((i for i, pair in enumerate(zip(left, right)) if pair[0] != pair[1]),
-                         min(len(left), len(right)))
-            if key == "logs":
-                print(f"logs differ at index {index} (left count={len(left)} right count={len(right)})")
-            else:
-                print(f"output differs at byte {(index - 2) // 2}")
+        if key == "logs":
+            print(log_difference(left, right))
+        elif key == "output":
+            print(byte_difference(key, left, right))
         else:
             print(f"{key}: left={json.dumps(left)} right={json.dumps(right)}")
     if diff := result["state"]:
-        print("first state difference: {path} left={left} right={right}".format(**diff))
+        if diff["path"].endswith(".code"):
+            print("first state difference:", byte_difference(**diff))
+        else:
+            print("first state difference: {path} left={left} right={right}".format(**diff))
     elif result["state_compared"]:
         print("observed state matches")
     else:
@@ -213,8 +275,11 @@ def display(result):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("traces", nargs=2, type=Path, metavar="TRACE")
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="Capture both runs with guillotine trace --tracer struct --stack-items 1024 --json. "
+               "Exit codes are 0 for a match, 1 for a difference and 2 for invalid input.")
+    parser.add_argument("traces", nargs=2, type=Path, metavar="TRACE", help="left and right trace files, in order")
     parser.add_argument("--state", nargs=2, type=Path, metavar=("LEFT", "RIGHT"),
                         help="compare the same account and storage observations on each side")
     parser.add_argument("--json", action="store_true", help="print a machine-readable report")
@@ -224,14 +289,15 @@ def main():
     if not 1 <= args.max_bytes <= MAX_LIMIT:
         parser.error(f"--max-bytes must be between 1 and {MAX_LIMIT}")
     try:
-        result = compare(args)
+        left, right = (read(path, trace, args.max_bytes) for path in args.traces)
+        result = compare(args, left, right)
     except ValueError as exc:
         print(f"invalid input: {exc}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, sort_keys=True))
     else:
-        display(result)
+        display(result, args.traces, left)
     return int(result["status"] == "different")
 
 
