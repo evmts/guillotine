@@ -28,11 +28,13 @@ def sample():
 
 
 class TraceCompareTests(unittest.TestCase):
-    def run_cli(self, *documents, code=1, text=False):
+    def run_cli(self, *documents, code=1, text=False, limit=None):
         with tempfile.TemporaryDirectory() as directory:
             args = [sys.executable, str(SCRIPT)]
             if not text:
                 args.append("--json")
+            if limit is not None:
+                args.extend(["--max-bytes", str(limit)])
             for index, document in enumerate(documents):
                 path = Path(directory) / f"{index}.json"
                 path.write_text(document if isinstance(document, str) else json.dumps(document))
@@ -91,18 +93,53 @@ class TraceCompareTests(unittest.TestCase):
             "{}", "[", '{"success":false,' + json.dumps(sample())[1:], "NaN", "[]" * 2,
             "[" * 2000 + "]" * 2000, " " * (8 * 1024 * 1024 + 1),
             dict(sample(), tracer="call"), dict(sample(), truncated=True),
-            dict(sample(), total_steps=3), dict(sample(), total_steps=0, struct_logs=[]),
+            dict(sample(), total_steps=3), dict(sample(), total_steps=1, struct_logs=[]),
+            dict(sample(), error="host failure"), dict(sample(), halt_reason="none"),
+            dict(sample(), success=False, reverted=True, error="host failure"),
+            dict(sample(), success=False, error="missing halt reason"),
             dict(sample(), gas_used=True), dict(sample(), gas_left=-1), dict(sample(), gas_used=1.5),
             dict(sample(), reverted=True), dict(sample(), output="0x1"), dict(sample(), logs=[{}]),
             dict(sample(), success=False), dict(sample(), unexpected=0),
             *[dict(sample(), struct_logs=[step, bad]) for bad in [
                 {}, dict(step, pc=-1), dict(step, depth=True), dict(step, stack=None),
+                dict(step, depth=0), dict(step, depth=1026),
                 dict(step, gas_cost=2**64), dict(step, stack=["0x1" + "0" * 64]),
                 dict(step, stack=["0x0"] * 1025), dict(step, op="STOP\n"),
             ]],
         ]:
             with self.subTest(invalid=str(invalid)[:60]):
                 self.run_cli(sample(), invalid, code=2)
+
+    def test_zero_steps_require_the_complete_envelope(self):
+        empty = dict(sample(), total_steps=0, struct_logs=[])
+        self.assertEqual(self.run_cli(empty, empty, code=0)["steps"], [0, 0])
+        self.assertIn("left=0 right=0", self.run_cli(empty, empty, code=0, text=True))
+        self.run_cli(empty, dict(empty, truncated=True), code=2)
+        self.run_cli(empty, {k: v for k, v in empty.items() if k != "struct_logs"}, code=2)
+        diff = self.run_cli(empty, sample())["instruction"]
+        self.assertEqual((diff["index"], diff["left"], diff["field"]), (0, None, "end"))
+        self.assertIsNone(self.run_cli(sample(), empty)["instruction"]["right"])
+        other = dict(empty, success=False, halt_reason="none", error="invalid transaction")
+        self.assertIn("error", self.run_cli(empty, other)["outcome"])
+
+    def test_max_depth_is_number_of_active_frames(self):
+        deepest = sample()
+        deepest["struct_logs"][1]["depth"] = 1025
+        diff = self.run_cli(sample(), deepest)["instruction"]
+        self.assertEqual(diff["field"], "depth")
+
+    def test_max_bytes_bounds_each_file(self):
+        large = json.dumps(sample()) + " " * (8 * 1024 * 1024)
+        self.run_cli(large, sample(), code=2)
+        self.run_cli(large, sample(), code=0, limit=len(large))
+        self.run_cli(large, sample(), code=2, limit=len(large) - 1)
+        state = {ADDRESS: {"code": "0x" + "00" * 500}}
+        self.run_cli(sample(), sample(), state, state, code=2, limit=1000)
+        for limit in (0, -1, 256 * 1024 * 1024 + 1):
+            result = subprocess.run([sys.executable, str(SCRIPT), "--max-bytes", str(limit), "a", "b"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--max-bytes", result.stderr)
 
     def test_execution_context_and_account_fields(self):
         other = dict(sample(), hardfork="PRAGUE", gas_used=21004, gas_left=978996)
@@ -161,6 +198,18 @@ class TraceCompareTests(unittest.TestCase):
         self.assertIn("output", diff["outcome"])
         self.assertIn("byte 31", self.run_cli(*reads, text=True))
         self.run_cli(a, trace("0x602a60005500", 1), code=2)
+        empty = trace("0x01")
+        self.assertEqual(empty["total_steps"], 0)
+        self.assertEqual(empty["halt_reason"], "stack_underflow")
+        self.run_cli(empty, empty, code=0)
+        self.assertEqual(self.run_cli(empty, a)["instruction"]["index"], 0)
+        refused = json.loads(subprocess.check_output([
+            os.environ["GUILLOTINE_BIN"], "trace", "--tracer", "struct", "--json",
+            "--code", "0x00", "--gas", "1",
+        ]))
+        self.assertIn("error", refused)
+        self.assertIn("halt_reason", refused)
+        self.run_cli(refused, refused, code=0)
         for code in ["0x60006000fd", "0xfe", "0x600160006000a100", "0x6001600201"]:
             data = trace(code)
             self.run_cli(data, data, code=0)

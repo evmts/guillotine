@@ -7,7 +7,8 @@ import re
 import sys
 from pathlib import Path
 
-LIMIT = 8 * 1024 * 1024
+DEFAULT_LIMIT = 8 * 1024 * 1024
+MAX_LIMIT = 256 * 1024 * 1024
 STEP = ("depth", "pc", "op", "gas", "gas_cost", "stack")
 RESULT = ("success", "reverted", "gas_used", "gas_left", "output", "logs")
 OPTIONAL = ("created_address", "halt_reason", "error")
@@ -52,7 +53,7 @@ def word(value, digits=64):
 def trace(obj):
     shape(obj, TRACE, OPTIONAL)
     require(obj["tracer"] == "struct", "expected --tracer struct")
-    require(obj["truncated"] is False, "incomplete trace, increase --max-steps")
+    require(obj["truncated"] is False, "incomplete trace, check capture and --max-steps limits")
     for field in ("chain", "hardfork"):
         require(isinstance(obj[field], str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", obj[field]),
                 f"invalid {field}")
@@ -61,7 +62,9 @@ def trace(obj):
     require(type(obj["success"]) is bool and type(obj["reverted"]) is bool
             and not (obj["success"] and obj["reverted"]), "invalid execution status")
     halted = not obj["success"] and not obj["reverted"]
+    # exec.resultValue always includes halt_reason on a non-revert failure.
     require(("halt_reason" in obj) == halted, "inconsistent halt status")
+    require(halted or "error" not in obj, "unexpected error on a success or revert")
     for key in ("halt_reason", "error"):
         if key in obj:
             require(isinstance(obj[key], str) and obj[key], f"invalid {key}")
@@ -78,11 +81,11 @@ def trace(obj):
 
     steps = obj["struct_logs"]
     require(isinstance(steps, list) and len(steps) == obj["total_steps"], "inconsistent step count")
-    require(steps, "no instructions captured")
     for index, step in enumerate(steps):
         try:
             shape(step, STEP)
-            number(step["depth"], "depth", 1, 1024)
+            # The top frame is active in addition to up to 1024 nested calls.
+            number(step["depth"], "depth", 1, 1025)
             for field in ("pc", "gas", "gas_cost"):
                 number(step[field], field)
             require(isinstance(step["op"], str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", step["op"]),
@@ -118,11 +121,11 @@ def state(accounts):
     return observations
 
 
-def read(path, validate):
+def read(path, validate, limit):
     try:
         with path.open("rb") as stream:
-            raw = stream.read(LIMIT + 1)
-        require(len(raw) <= LIMIT, "file exceeds 8 MiB")
+            raw = stream.read(limit + 1)
+        require(len(raw) <= limit, f"file exceeds --max-bytes {limit}")
         return validate(json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
     except (ValueError, OSError, RecursionError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
@@ -158,10 +161,10 @@ def changes(left, right, keys):
 
 
 def compare(args):
-    left, right = (read(path, trace) for path in args.traces)
+    left, right = (read(path, trace, args.max_bytes) for path in args.traces)
     state_diff = None
     if args.state:
-        a, b = (read(path, state) for path in args.state)
+        a, b = (read(path, state, args.max_bytes) for path in args.state)
         require(a.keys() == b.keys(), f"{args.state[0]} and {args.state[1]} cover different state fields")
         for path in sorted(a):
             if a[path] != b[path]:
@@ -172,11 +175,14 @@ def compare(args):
     outcome = changes(left, right, RESULT + OPTIONAL)
     status = "different" if step or state_diff or context or outcome else "match"
     return dict(status=status, context=context, instruction=step, outcome=outcome,
+                steps=[left["total_steps"], right["total_steps"]],
                 state_compared=bool(args.state), state=state_diff)
 
 
 def display(result):
     print(result["status"])
+    if 0 in result["steps"]:
+        print("recorded steps: left={} right={}".format(*result["steps"]))
     for key, (left, right) in result["context"].items():
         print(f"{key}: left={left} right={right}")
     if step := result["instruction"]:
@@ -212,7 +218,11 @@ def main():
     parser.add_argument("--state", nargs=2, type=Path, metavar=("LEFT", "RIGHT"),
                         help="compare the same account and storage observations on each side")
     parser.add_argument("--json", action="store_true", help="print a machine-readable report")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_LIMIT,
+                        help="per-file byte limit (default 8 MiB, maximum 256 MiB)")
     args = parser.parse_args()
+    if not 1 <= args.max_bytes <= MAX_LIMIT:
+        parser.error(f"--max-bytes must be between 1 and {MAX_LIMIT}")
     try:
         result = compare(args)
     except ValueError as exc:

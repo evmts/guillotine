@@ -118,10 +118,23 @@ if the steps, gas, output and logs all match.
 - **1** means a difference. The report separates chain and hardfork changes,
   the first differing instruction or trace end, execution results and observed
   state. Add `--json` for the compared values.
-- **2** means invalid input. Use complete, unfiltered struct traces with at
-  least one step. Increase `--max-steps` if truncated. Each UTF-8 JSON file
-  must fit in 8 MiB. The script validates the file structure and declared
-  counts. It does not re-execute bytecode.
+- **2** means invalid input. Use complete, unfiltered struct traces. Each
+  UTF-8 JSON file is limited to 8 MiB by default. Use `--max-bytes 33554432`
+  for 32 MiB per file, up to 256 MiB. Both traces and any state files are
+  parsed in memory. Allow additional space for the decoded objects.
+
+`total_steps` counts captured steps before the display limit. `truncated`
+is true if the tracer dropped steps or `--max-steps` hid any. Increasing
+`--max-steps` can only recover steps omitted for display. The script checks
+the declared counts and flags without re-executing the code. A complete
+zero-step trace still needs the full result, `struct_logs: []`,
+`total_steps: 0` and `truncated: false`.
+
+The CLI counts the top frame as depth 1 and allows 1,024 nested calls
+(depth 1,025). A failed execution that did not revert always includes
+`halt_reason`. For example, gas below the intrinsic cost can produce
+`halt_reason: "none"` plus an `error` before any instruction runs.
+Successful and reverted results cannot include an `error` or `halt_reason`.
 
 Run the tests with `python3 -m unittest scripts/test_trace_compare.py`.
 Set `GUILLOTINE_BIN=./zig-out/bin/guillotine` to include live execution,

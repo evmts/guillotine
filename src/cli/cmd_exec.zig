@@ -43,21 +43,26 @@ pub fn trace(ctx: *Context) anyerror!Value {
 }
 
 fn traceWith(comptime E: type, ctx: *Context, req: exec.Request) !Value {
+    const machine = try exec.Machine(E).create(ctx.env.gpa, req);
+    defer machine.destroy(ctx.env.gpa);
+    return traceOnMachine(ctx, req, &machine.vm);
+}
+
+fn traceOnMachine(ctx: *Context, req: exec.Request, vm: anytype) !Value {
     const gpa = ctx.env.gpa;
     const arena = ctx.arena;
     const want_calls = std.mem.eql(u8, ctx.str("tracer") orelse "call", "call");
     const max_steps = (try ctx.int("max-steps")) orelse 256;
     const stack_items = (try ctx.int("stack-items")) orelse 8;
 
-    const machine = try exec.Machine(E).create(gpa, req);
-    defer machine.destroy(gpa);
     // The lockstep sidecar is `diff`'s concern; here a divergence must not add log noise.
-    machine.vm.tracer.failure_log_level = .warn;
+    vm.tracer.failure_log_level = .warn;
     var calls = evm.CallTracer.init(gpa);
     defer calls.deinit();
-    if (want_calls) machine.vm.setInspector(&calls);
+    if (want_calls) vm.setInspector(&calls);
+    defer if (want_calls) vm.setInspector(null);
 
-    var result = machine.vm.call(exec.callParams(req));
+    var result = vm.call(exec.callParams(req));
     defer result.deinit(gpa);
     var out = try exec.resultValue(arena, req, result);
     if (want_calls) {
@@ -71,7 +76,7 @@ fn traceWith(comptime E: type, ctx: *Context, req: exec.Request) !Value {
     const shown = steps[0..@intCast(@min(steps.len, max_steps))];
     try value.put(arena, &out, "tracer", value.str("struct"));
     try value.put(arena, &out, "total_steps", try value.int(arena, steps.len));
-    try value.put(arena, &out, "truncated", value.boolean(shown.len < steps.len));
+    try value.put(arena, &out, "truncated", value.boolean(vm.tracer.isTruncated() or shown.len < steps.len));
     try value.put(arena, &out, "struct_logs", try stepsValue(arena, shown, @intCast(@min(stack_items, 1024))));
     return out;
 }
@@ -245,6 +250,23 @@ test "trace --max-steps truncates the struct log" {
     try testing.expect(out.object.get("truncated").?.bool);
     try testing.expectEqual(@as(usize, 2), out.object.get("struct_logs").?.array.items.len);
     try testing.expectEqual(@as(i64, 6), out.object.get("total_steps").?.integer);
+}
+
+test "trace reports capture truncation even when every retained step fits the display limit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var ctx = try exec.testContext(arena_state.allocator(), &empty_cli, &.{
+        .{ "code", return_42 }, .{ "tracer", "struct" }, .{ "max-steps", "10" },
+    });
+    const req = try exec.request(&ctx);
+    const machine = try exec.Machine(exec.Traced(.OSAKA)).create(testing.allocator, req);
+    defer machine.destroy(testing.allocator);
+    machine.vm.tracer.config.max_steps = 2;
+    const out = try traceOnMachine(&ctx, req, &machine.vm);
+    try testing.expect(out.object.get("truncated").?.bool);
+    try testing.expectEqual(@as(i64, 2), out.object.get("total_steps").?.integer);
+    try testing.expectEqual(@as(usize, 2), out.object.get("struct_logs").?.array.items.len);
+    try testing.expectEqualStrings(word_42, out.object.get("output").?.string);
 }
 
 test "trace --tracer call records the nested call tree" {
