@@ -1,0 +1,23 @@
+# Proofs about the GPU EVM schedule. No dependencies beyond the Lean standard library,
+# so the build works without a network. Run through ../run.sh.
+name = "GpuEvmVerify"
+defaultTargets = ["GpuEvm"]
+
+# The linter set of verify/lean/lakefile.toml, core part.
+[leanOptions]
+linter.unusedVariables = true
+linter.unusedSimpArgs = true
+linter.deprecated = true
+linter.unnecessarySimpa = true
+linter.unnecessaryRwa = true
+linter.unusedRCasesPattern = true
+linter.tactic.unusedName = true
+linter.extra.unreachableTactic = true
+linter.extra.dupNamespace = true
+linter.extra.unusedDecidableInType = true
+linter.loopingSimpArgs = true
+
+[[lean_lib]]
+name = "GpuEvm"
+globs = ["GpuEvm", "GpuEvm.+"]
+moreLeanArgs = ["-DwarningAsError=true"]

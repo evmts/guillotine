@@ -1,0 +1,113 @@
+# Verification status
+
+This branch is a work in progress. The results below came from successive development builds on the same
+Apple M4 Pro Mac mini. They establish component behavior. No single revision has passed the full suite.
+
+## Compiled dispatch and arbitrage search
+
+- At `ca7a67c50` all 47 acceptance cases passed with Metal validation.
+  The six engine differential tests checked 958 batches and 25,941 transactions,
+  including 301 on the compiled tier. The compiled fuzzer replayed seeds 6000–6002
+  with 93 transactions and zero failures. JIT seeds 1–4 exercised 761 compiled
+  and 755 interpreted transactions with no mismatches.
+- The compiler originally emitted some resume blocks before assigning their stack
+  offsets. Engine seed 6002 exhausted gas and JIT seeds 2 and 3 returned incorrect
+  data. The fix lays out live values first. Regression tests exercise sequential
+  calls, loops, rollback, selectors and fallback.
+- The 8 KiB automatic compilation heuristic on `22d1a5490` passed 47 acceptance
+  and 36 host tests. Another 20 ReleaseFast checks covered repeated senders,
+  hot recipients, depth 1–3, compiled ERC-20, WETH, swaps and 65,536 transfers.
+- [Paired transfer results](BENCHMARK.md) and [MEV search](MEV.md) cover the
+  final implementation. Both transfer cases missed 10×. All measurements
+  were taken on a busy machine and exclude initial compilation during warmup.
+
+## Metal throughput changes
+
+The native transfer kernels and fused settlement passed all 36 acceptance cases on
+`71f613d40`. The expanded tests on `34447f700` passed all 39. The latter commit changes
+tests only. The engine counts transactions committed by its native transfer kernels in
+`Stats.native_transfers`. This is a subset of the interpreter tier. The public example
+matched serial Guillotine for 4,096 receipts and the final state.
+
+| Check | Outcome on the M4 Pro |
+| --- | --- |
+| GPU opcode tests | 55 passed, including aligned and unaligned memory, jumps and exact step counts across suspensions |
+| Transfer eligibility and host workers | 3 encoding, 4 scheduling and 3 worker-pool tests passed |
+| Commit and receipts | 4 settlement tests and all 8 tests in the receipt decoder module passed. A malformed chunk cannot write into the next worker's allocation. |
+| State and replay | 5 state, 2 regroup, 5 engine differential and 5 end-to-end differential tests passed |
+| Additional checks | 9 CLI, 5 device and 1 transaction-state test passed. Both the 311-transaction smoke test and the 5 official Cancun ADD cases passed. |
+| Benchmark | 6 Python tests passed. See the [paired results](BENCHMARK.md) for the independent transfer runs. |
+
+The experimental interpreter caches remain outside the branch. Both the register-caching
+variant and the threadgroup-memory variant passed opcode tests but slowed down ERC-20
+execution when measured with the GPU initially idle. The open issues below still apply.
+
+## Combined review build
+
+The combined Metal changes at `bc99fdbf1` passed 34 acceptance tests on an M4 Pro Mac mini. In particular,
+32 withdrawals from a sufficiently funded contract completed in one round. At `7e9efae75` all 35 passed,
+including a new test for a failed fee credit and recovery by reloading a trusted snapshot.
+
+| Check | Result |
+| --- | --- |
+| CLI | 9 passed, including partial thread startup, empty fuzz runs and missing JIT coverage |
+| Device | 5 passed. The jump bitmap test compared 256 inputs of lengths 0–127 against the host scanner. The old shader overwrote the first canary at length 29. |
+| Host paths | Worker pool 2, receipt decoder 6, encoding 2 and scheduling 3 passed |
+| Execution | Transaction model 1, settlement 3, state 5 and regrouping 2 passed |
+| Differential | 5 engine tests and 5 end-to-end tests passed, including a deliberate mismatch |
+| [Paired measurements](RESULTS.md) | All 48 rows verified. The busy host limits performance conclusions. |
+
+All 50 GPU opcode tests passed during integration. On `7e9efae75` the Debug benchmark completed one
+warm-up and ten measured batches at each of 128, 512 and 65,536 ETH transfers, matching serial Guillotine.
+The two-worker interpreter smoke test passed seeds 1–4 (311 transactions), and all five Cancun ADD cases
+in the official state fixtures passed. This covers a small subset of those fixtures.
+
+## Known failures
+
+- At `788d4023a`, 26 of 34 CPU reference tests passed. The eight disagreements with revm involved
+  nonce limits, creation over existing storage, delegation and gas refunds. The device precompile suite
+  passed 18 of 21. Three MODEXP comparisons failed. These remain open.
+- The synthetic Osaka cases `--seed 2350 --count 1` and `--seed 40232 --count 1 --limits tight`
+  can overflow the fee recipient's balance after the GPU commits. This is a fatal execution error.
+  The engine blocks state exports and new submissions until a successful reload. It does not automatically
+  restore the prior state on this error. An ordinary refused batch still leaves the state unchanged.
+- The GPU Lean modules `Carry`, `Cells`, `Counterexample` and `Rounds` failed to build on the original
+  and reviewed code. The new rounding proof passed in isolation. The full axiom audit remains blocked.
+
+## Checks observed on December 24–25, 2026
+
+| Check | Observation |
+| --- | --- |
+| Mixed batch example | The GPU and the serial reference agreed on 4,096 receipts and 4,099 accounts. The GPU returned 3,968 successes, 64 reverts and 64 invalid transactions. A second batch with an unsupported transaction left the state unchanged. |
+| Device tests | 4 passed, covering dispatch order, compiler diagnostics, data layout and hashing. |
+| Arithmetic | 9 device tests passed on the initial implementation, including random and boundary cases for multiword operations. |
+| Engine differential tests | 5 passed on a development build, covering restricted resources, retries, suspension, Cancun and Prague. |
+| Transaction ordering | All 24 original acceptance tests passed after the retry fix. This includes changes to a slot or account that another transaction observes before the value returns to its initial state. |
+| Expanded acceptance suite | 27 of 28 passed on the first expanded run: concurrent withdrawals from a sufficiently funded contract used two rounds where the test expects one, because no kernel emitted the PAY records of rule 13. |
+
+## Payer records on the isolated correctness branch before integration
+
+Debug host code on the M4 Pro, except where the table says otherwise.
+
+| Check | Result |
+| --- | --- |
+| `acceptance` | 34 of 34, with the unchanged case above and 6 new ones |
+| `txstate` | 1 of 1. The model computes shares in wei and checks each record. The test requires rounded shares. |
+| `opcodes` | 50 of 50 |
+| `engine_settle`, `engine_state`, `engine_batch`, `engine_regroup`, `engine_schedule` | 3, 5, 2, 2 and 3, all passed |
+| `engine_differential` | 5 of 5 |
+| `differential` | 5 of 5. The suite did not compile before this revision. |
+| Mutants of `acct_covers` | Three of three found: a need that wraps, a share rounded down, no limit at 2^96 |
+| Rounding proof | `GpuEvm.Shares` builds with the allowed axioms |
+| Fuzzer, ReleaseSafe, interpreter | Osaka 3,052 cases, Prague 500, Cancun 500, Osaka with tight lanes 532. Two failures, both `error.BalanceOverflow` below, both also on `788d4023a`. |
+| Compiled tier | Not checked. WETH9 still compiles as a unit. `--engine compiled` ran 60 cases and reported 0 compiled transactions. |
+
+## Outstanding checks
+
+- Resolve the CPU reference and device precompile disagreements and rerun the complete GPU suite on one clean revision.
+- Expand compiled differential fuzzing, official state fixture coverage and proof checks.
+  Count refusals separately from passes. The mutant kernel mentioned in `state_records.h` is missing.
+- Repeat the verified end-to-end measurements on an idle host.
+
+The example and benchmark accept decoded transactions with a supplied sender. They do not validate an
+entire block or calculate a state root.
