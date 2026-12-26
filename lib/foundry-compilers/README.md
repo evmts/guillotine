@@ -1,311 +1,97 @@
-# Foundry-Zig Compiler Integration
+# Foundry Solidity compiler bindings
 
-This package provides a Zig wrapper around the Foundry Solidity compiler infrastructure, enabling seamless Solidity compilation from Zig projects.
+Use this package to compile a Solidity file or an in-memory source. The
+[Rust wrapper](src/lib.rs) calls Foundry, the [C header](foundry_wrapper.h)
+defines the native boundary, and the [Zig adapter](compiler.zig) copies
+the results into caller-owned memory.
 
-## Features
+## Check the native wrapper
 
-- **Full Solidity compilation support** via Foundry's compiler infrastructure
-- **In-memory and file-based compilation** for flexible integration
-- **Strongly typed error handling** with detailed error messages
-- **Typed ABI parsing** using zabi for compile-time safety
-- **Caching support** for improved performance
-- **Remappings and optimizer configuration**
-- **Automatic Solc version management**
-- **Production-ready API** designed for libraries used by millions
+Start at the repository root. You need a Rust toolchain with Cargo, a C
+toolchain and access to the Solidity compiler version required by the source.
+The first run can download dependencies and a compiler. The
+[Cargo workspace](../../Cargo.toml) names this package `foundry_wrapper`.
+Its [build script](build.rs) generates `foundry_wrapper.h` using the
+`cbindgen` build dependency.
 
-## Prerequisites
+Follow the [repository build rules](../../AGENTS.md) and run the host
+admission check first. Continue with Cargo only on an admitted host.
 
-- Zig 0.14.0 or later
-- Rust toolchain (for building the Foundry wrapper)
-- cbindgen (`cargo install cbindgen`)
-- zabi (automatically fetched via `zig fetch`)
-
-## Building
-
-```bash
-cd src/Compilers
-zig build
+```sh
+bash scripts/factory-host-guard.sh admit --kind build --json
 ```
 
-This will:
-
-1. Build the Rust Foundry wrapper static library
-2. Generate C bindings using cbindgen
-3. Build the Zig wrapper and tests
-
-## Usage
-
-### Basic File Compilation
-
-```zig
-const std = @import("std");
-const tevm = @import("tevm");
-const Compiler = tevm.Compiler;
-const CompilerSettings = tevm.CompilerSettings;
-
-// Create allocator
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-defer _ = gpa.deinit();
-const allocator = gpa.allocator();
-
-// Configure compiler settings
-const settings = CompilerSettings{
-    .optimizer_enabled = true,
-    .optimizer_runs = 200,
-    .evm_version = "paris",
-};
-
-// Compile a Solidity file
-var result = try Compiler.compileFile(
-    allocator,
-    "contracts/MyContract.sol",
-    settings,
-);
-defer result.deinit();
-
-// Access compiled contracts
-for (result.contracts) |contract| {
-    std.debug.print("Contract: {s}\n", .{contract.name});
-    std.debug.print("Bytecode: {s}\n", .{contract.bytecode});
-    std.debug.print("ABI Items: {}\n", .{contract.abi.len});
-}
-
-// Access ABI
-const balanceOfAbi = contract.abi[1].abiFunction
+```sh
+cargo test --locked -p foundry_wrapper
 ```
 
-### In-Memory Source Compilation
+Look for `test_compile_simple_contract`. It passes Solidity source through
+the C interface, checks the result and frees it. The suite also checks
+settings, invalid inputs and diagnostic cleanup. Compare the generated
+header with the checked-in one if you change the Rust interface.
 
-```zig
-const source =
-    \\// SPDX-License-Identifier: MIT
-    \\pragma solidity ^0.8.0;
-    \\
-    \\contract SimpleStorage {
-    \\    uint256 public value;
-    \\
-    \\    function setValue(uint256 _value) public {
-    \\        value = _value;
-    \\    }
-    \\}
-;
+## Read the Zig adapter
 
-var result = try Compiler.compileSource(
-    allocator,
-    "SimpleStorage.sol",
-    source,
-    settings,
-);
-defer result.deinit();
-```
+**Zig 0.17.1 compatibility.** The [repository manifest](../../build.zig.zon)
+requires at least Zig 0.17.1. The native adapter still calls
+`allocator.dupeZ`. A direct build of the compiler settings test stops there
+because that method is unavailable in 0.17.1. Passing the Rust tests does
+not establish that the Zig adapter builds. The following is an API reference
+for the current source.
 
-### Working with Typed ABI
+[Module setup](../../src/modules.build.zig) translates the header as
+`foundry_wrapper_c` and adds the Zig package as `compilers`.
+[package.zig](package.zig) exposes `Compilers.Compiler` and `CompilerSettings`.
+The separate [WebAssembly adapter](compiler_wasm.zig) has its own interface.
 
-The compiler now returns strongly-typed ABI structures using the [zabi](https://github.com/Raiden1411/zabi) library instead of raw JSON strings:
+| Native operation | Arguments in order | Result |
+| --- | --- | --- |
+| `Compiler.compile_file` | Allocator, Solidity file path, settings | Compilation result |
+| `Compiler.compile_source` | Allocator, source name such as `Counter.sol`, Solidity source text, settings | Compilation result |
+| `Compiler.install_solc_version` | Allocator, version string | Installs a missing compiler or finds the existing one |
+| `Compiler.clear_cache` | Optional directory path | Removes the cache directory recursively |
 
-```zig
-const std = @import("std");
-const zabi = @import("zabi");
-const Compiler = @import("compiler.zig").Compiler;
-const CompilerSettings = @import("compiler.zig").CompilerSettings;
+For cache cleanup, pass a directory reserved for disposable compiler data.
+A null path selects `.cache` relative to the process working directory.
+Check the path before using this operation.
 
-// Compile a simple storage contract
-const source =
-    \\// SPDX-License-Identifier: MIT
-    \\pragma solidity ^0.8.0;
-    \\
-    \\contract SimpleStorage {
-    \\    uint256 public value;
-    \\
-    \\    function setValue(uint256 _value) public {
-    \\        value = _value;
-    \\    }
-    \\}
-;
+### Configure the compiler
 
-const settings = CompilerSettings{};
-var result = try Compiler.compileSource(
-    allocator,
-    "SimpleStorage.sol",
-    source,
-    settings,
-);
-defer result.deinit();
+`CompilerSettings{}` enables the optimizer with 200 runs, enables caching,
+and requests the ABI, creation bytecode and deployed bytecode. It leaves the
+EVM version and cache path unset and supplies no import remappings.
 
-// Access the compiled contract
-const contract = result.contracts[0];
-std.debug.print("Contract name: {s}\n", .{contract.name});
+| Fields | Use |
+| --- | --- |
+| `optimizer_enabled`, `optimizer_runs` | Control optimization and the expected run count. |
+| `evm_version` | Select a target such as `paris`. |
+| `remappings` | Map Solidity import prefixes to source paths. |
+| `cache_enabled`, `cache_path` | Configure the compilation cache. |
+| `output_abi`, `output_bytecode`, `output_deployed_bytecode` | Select the corresponding contract outputs. |
+| `output_ast` | Request AST output from the compiler. The Zig result has no AST field. |
 
-// Work with the typed ABI
-std.debug.print("ABI has {} items\n", .{contract.abi.len});
+### Handle results and diagnostics
 
-// Iterate through ABI items
-for (contract.abi) |item| {
-    switch (item) {
-        .abiFunction => |func| {
-            std.debug.print("Function: {s}\n", .{func.name});
-            std.debug.print("  State Mutability: {s}\n", .{@tagName(func.stateMutability)});
-            std.debug.print("  Inputs: {}\n", .{func.inputs.len});
+The two compile calls return error unions. Handle a failed call before
+reading a result. After a successful call, bind the result to a mutable
+variable and use `defer result.deinit()`. The result owns its contract and
+diagnostic slices. Copy any bytes you need to keep beyond that lifetime.
 
-            // Check function parameters
-            for (func.inputs) |input| {
-                std.debug.print("    - {s}: ", .{input.name});
-                switch (input.type) {
-                    .uint => |bits| std.debug.print("uint{}\n", .{bits}),
-                    .int => |bits| std.debug.print("int{}\n", .{bits}),
-                    .address => std.debug.print("address\n", .{}),
-                    .bool => std.debug.print("bool\n", .{}),
-                    .string => std.debug.print("string\n", .{}),
-                    .bytes => std.debug.print("bytes\n", .{}),
-                    else => std.debug.print("{s}\n", .{@tagName(input.type)}),
-                }
-            }
-        },
-        .abiEvent => |event| {
-            std.debug.print("Event: {s}\n", .{event.name});
-        },
-        .abiError => |err| {
-            std.debug.print("Error: {s}\n", .{err.name});
-        },
-        .abiConstructor => |ctor| {
-            std.debug.print("Constructor with {} params\n", .{ctor.inputs.len});
-        },
-        else => {},
-    }
-}
+1. Check `result.errors` and `result.warnings`. A diagnostic carries severity,
+   an error code, a message and an optional source location.
+2. Find the contract by `name` in `result.contracts`. A source may define more
+   than one contract.
+3. Read `contract.abi` as JSON text in a `[]const u8`. Handle an empty slice
+   before parsing. Its length counts bytes. To count entries, decode the JSON
+   array first.
+4. Read `bytecode` for creation or `deployed_bytecode` for runtime code.
+   Available bytecode is returned as `0x`-prefixed text. Unlinked library
+   references may still be present. Missing output is an empty slice.
 
-// Example: Find a specific function
-for (contract.abi) |item| {
-    if (item == .abiFunction and std.mem.eql(u8, item.abiFunction.name, "setValue")) {
-        const setValue = item.abiFunction;
-        // Use the function metadata...
-        break;
-    }
-}
-```
-
-### Advanced Configuration
-
-```zig
-const settings = CompilerSettings{
-    .optimizer_enabled = true,
-    .optimizer_runs = 1000,
-    .evm_version = "shanghai",
-    .remappings = &[_][]const u8{
-        "@openzeppelin/=lib/openzeppelin-contracts/",
-        "@solmate/=lib/solmate/src/",
-    },
-    .cache_enabled = true,
-    .cache_path = ".cache/solc",
-    .output_abi = true,
-    .output_bytecode = true,
-    .output_deployed_bytecode = true,
-    .output_ast = false,
-};
-```
-
-### Error Handling
-
-```zig
-var result = Compiler.compileFile(allocator, "contract.sol", settings) catch |err| {
-    switch (err) {
-        error.CompilationFailed => {
-            // Check detailed errors in result
-        },
-        error.VersionInstallFailed => {
-            // Solc version installation failed
-        },
-        error.OutOfMemory => {
-            // Memory allocation failed
-        },
-        else => return err,
-    }
-};
-
-// Check compilation errors
-if (result.errors.len > 0) {
-    for (result.errors) |compile_error| {
-        std.debug.print("Error: {s}\n", .{compile_error.message});
-    }
-}
-```
-
-### Installing Solc Versions
-
-```zig
-// Install a specific Solidity compiler version
-try Compiler.installSolcVersion(allocator, "0.8.19");
-```
-
-### Cache Management
-
-```zig
-// Clear the compilation cache
-try Compiler.clearCache(".cache/solc");
-
-// Or clear the default cache
-try Compiler.clearCache(null);
-```
-
-## API Reference
-
-### CompilerSettings
-
-Configuration for the Solidity compiler:
-
-- `optimizer_enabled: bool` - Enable/disable the optimizer
-- `optimizer_runs: u32` - Number of optimizer runs
-- `evm_version: ?[]const u8` - Target EVM version (e.g., "paris", "shanghai")
-- `remappings: []const []const u8` - Import remappings
-- `cache_enabled: bool` - Enable compilation caching
-- `cache_path: ?[]const u8` - Custom cache directory
-- `output_abi: bool` - Include ABI in output
-- `output_bytecode: bool` - Include creation bytecode
-- `output_deployed_bytecode: bool` - Include runtime bytecode
-- `output_ast: bool` - Include AST in output
-
-### CompilationResult
-
-Result of compilation containing:
-
-- `contracts: []CompiledContract` - Successfully compiled contracts
-- `errors: []CompilerError` - Compilation errors
-- `warnings: []CompilerError` - Compilation warnings
-
-### CompiledContract
-
-Information about a compiled contract:
-
-- `name: []const u8` - Contract name
-- `abi: zabi.abi.abitypes.Abi` - Contract ABI as parsed zabi types
-- `bytecode: []const u8` - Creation bytecode (hex string)
-- `deployed_bytecode: []const u8` - Runtime bytecode (hex string)
-
-## Testing
-
-Run the test suite:
-
-```bash
-zig build test-foundry
-```
-
-Run the SnailShellBenchmark compilation and execution test:
-
-```bash
-zig build test-benchmark
-```
-
-
-## Architecture
-
-This integration consists of three layers:
-
-1. **Rust Layer** (`lib.rs`): Wraps foundry-compilers and exposes a C-compatible API
-2. **C Bindings** (generated by cbindgen): Provides the FFI interface
-3. **Zig Layer** (`compiler.zig`): Provides an idiomatic Zig API with proper memory management
-
-The Rust layer handles all the heavy lifting of Solidity compilation, while the Zig layer provides a clean, memory-safe interface that feels natural to Zig developers.
+See the `compile simple contract` and `convert_c_result handles empty ABI and
+structured diagnostics` tests in [compiler.zig](compiler.zig) for examples of
+the expected data and ownership.
 
 ## License
 
-This project inherits the license from the parent TEVM project.
+See the [repository license](../../LICENSE).
