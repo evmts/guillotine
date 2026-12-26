@@ -149,13 +149,13 @@ GE_SLOW void j_open(thread Lane& L, thread JFrame& f) {
         return;
     }
     int gas = f.gas - (cold ? 2600 : 100) - (pays ? 9000 : 0);
-    if (pays && code == 0u && acct_empty(L, ai)) gas -= 25000;
+    if (gas >= 0 && pays && code == 0u && acct_empty(L, ai)) gas -= 25000;
     if (gas < f.floor) {
         j_stop(L, f, gas, 0u);
         return;
     }
     int give = int(min(f.call.want, uint(gas - gas / 64)));
-    int left = gas - f.floor;  // what the transaction may still use here
+    int left = gas - f.floor + (pays ? 2300 : 0);  // what the transaction may still use here
     f.gas = gas - give;
     give += pays ? 2300 : 0;
     f.ret_len = 0u;

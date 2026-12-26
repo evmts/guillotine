@@ -40,3 +40,21 @@ prove("tier counters partition the committed range",
       [compiled >= 0, compiled <= seen, size > 0, seen + size <= total, total < 2**32],
       Or(next_compiled < 0, next_compiled > seen + size,
          next_compiled + (total - next_compiled) != total))
+
+
+# Printer.layoutSaved assigns each live value a disjoint word range in
+# descending width order. j_keep rounds the total up to eight-word entries.
+offset, width, end, next_offset = Ints("offset width end next_offset")
+prove("saved value fits the reserved stack entries",
+      [offset >= 0, Or(width == 1, width == 2, width == 8),
+       next_offset == offset + width, next_offset <= end, end <= 1024 * 8],
+      Or(offset + width > 8 * ((end + 7) / 8), offset + width > next_offset))
+
+# j_open forwards the stipend alongside the capped gas. The child budget
+# must permit spending the stipend even when the parent retains little gas.
+available, floor, give, stipend = Ints("available floor give stipend")
+left = available - floor + stipend
+child_floor = If(give + stipend > left, give + stipend - left, 0)
+prove("stipend does not raise the child floor",
+      [available >= floor, floor >= 0, give >= 0, give <= available, Or(stipend == 0, stipend == 2300)],
+      child_floor != If(give > available - floor, give - available + floor, 0))

@@ -61,11 +61,16 @@ calls in total. The compiled tier attempts it on the first eligible batch. Only 
 idle queue permits changes to code records. The compiler caches Metal pipelines by
 code and selectors. Standalone contracts can specialize on observed selectors. A
 selector miss can replay through the interpreter and trigger a full compile at the
-next idle boundary. Contracts containing CALL,
-CALLCODE, STATICCALL or DELEGATECALL stay on the GPU interpreter. The scan skips
-PUSH immediates. This guard covers gas and return-data differences found with
-engine seed 6002 and JIT seeds 2 and 3. Both differential suites require actual
-compiled execution on eligible contracts.
+next idle boundary. Units with external calls omit
+selector filtering. When a call returns, a resumed block can appear before its
+caller in the generated source. `Printer.layoutSaved` therefore assigns the offsets
+of all live reloads before either side emits a stack access. Each resumed block
+packs eight-word values first, followed by two-word and one-word values.
+
+The regression tests check that the emitted save and reload agree, then run a
+loop and sequential calls with different return statuses on Metal. The engine
+differential suite includes seed 6002. JIT seeds 2 and 3 check return data and
+logs for nested calls.
 
 `engine_rounds.countTiers` counts the final execution of each group. Replay work does
 not add another committed transaction. Compilation is synchronous and may dominate

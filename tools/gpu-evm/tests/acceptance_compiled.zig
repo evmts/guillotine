@@ -211,7 +211,7 @@ test "compiled tier upgrades selector-filtered standalone contract when a new se
     try testing.expectEqual(@as(u256, 23), findSlot(post, dual_addr, 0));
 }
 
-test "compiled tier routes external CALL chains to the interpreter and rolls back inner reverts" {
+test "compiled tier runs multi-contract CALL chains in one unit and rolls back inner reverts" {
     var engine = try newCompiledEngine(null);
     defer engine.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -232,8 +232,8 @@ test "compiled tier routes external CALL chains to the interpreter and rolls bac
         call(alice, 0, door_a, 0, &w7), // writes 7
     }), h.block);
     try testing.expect(out == .committed);
-    try testing.expectEqual(@as(u32, 0), out.committed.compiled);
-    try testing.expectEqual(@as(u32, 2), out.committed.interpreted);
+    try testing.expectEqual(@as(u32, 2), out.committed.compiled);
+    try testing.expectEqual(@as(u32, 0), out.committed.interpreted);
     const receipts = try engine.receipts(arena.allocator(), out);
     try testing.expectEqual(types.Status.revert, receipts[0].status);
     try testing.expectEqual(types.Status.success, receipts[1].status);
@@ -359,4 +359,72 @@ test "adaptive interpreter tier stays cold on tiny batches and compiles hot cont
     try testing.expectEqual(@as(u32, 0), interp.committed.compiled);
     try testing.expectEqual(@as(u32, 128), interp.committed.interpreted);
     try testing.expectEqual(@as(u256, 128), findSlot(try strict.dump(arena.allocator()), dual_addr, 0));
+}
+
+const asm_code = @import("acceptance_asm.zig").code;
+
+/// Calls `first` then `second`, carrying the first call's status across the second call,
+/// and returns `second_ok (32B) || first_ok (32B)`.
+fn twoCallsCode(comptime first: types.Address, comptime second: types.Address) []const u8 {
+    return comptime asm_code(
+        "0 0 0 0 0" ++ h.lit(first) ++ "gas call " ++
+            "0 0 0 0 0" ++ h.lit(second) ++ "gas call " ++
+            "0 mstore 32 mstore 64 0 return",
+    );
+}
+
+/// Calls `target` `calldataload(0)` times in a loop, carrying the loop counter across each
+/// external CALL, and returns the count of successful calls.
+fn loopCallCode(comptime target: types.Address) []const u8 {
+    return comptime asm_code(
+        "0 loop: dup1 0 calldataload eq @done jumpi " ++
+            "0 0 0 0 0" ++ h.lit(target) ++ "gas call " ++
+            "0 sload add 0 sstore " ++
+            "1 add @loop jump " ++
+            "done: pop 0 sload 0 mstore 32 0 return",
+    );
+}
+
+test "compiled tier preserves live values across sequential calls and calls inside loops" {
+    var engine = try newCompiledEngine(null);
+    defer engine.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    const seq_addr = address(0x52);
+    const loop_addr = address(0x53);
+    const ok_target = comptime address(0x54);
+    const rev_target = comptime address(0x55);
+    const pre = [_]types.Account{
+        person(alice),
+        person(bob),
+        contract(ok_target, comptime asm_code("stop")),
+        contract(rev_target, comptime asm_code("0 0 revert")),
+        contract(seq_addr, comptime twoCallsCode(ok_target, rev_target)),
+        contract(loop_addr, comptime loopCallCode(ok_target)),
+    };
+    try engine.load(&pre);
+
+    const w4 = word(4);
+    const out = try engine.execute(try engine.encode(&.{
+        call(alice, 0, seq_addr, 0, &w4),
+        call(bob, 0, loop_addr, 0, &w4),
+    }), h.block);
+    try testing.expect(out == .committed);
+    try testing.expectEqual(@as(u32, 2), out.committed.compiled);
+    try testing.expectEqual(@as(u32, 0), out.committed.interpreted);
+
+    const receipts = try engine.receipts(arena.allocator(), out);
+    // Sequential calls: word 0 = second_ok (0), word 1 = first_ok (1).
+    try testing.expectEqual(types.Status.success, receipts[0].status);
+    try testing.expectEqual(@as(usize, 64), receipts[0].output.len);
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, receipts[0].output[0..32], .big));
+    try testing.expectEqual(@as(u256, 1), std.mem.readInt(u256, receipts[0].output[32..64], .big));
+
+    // Loop with CALL inside: executes exactly 4 iterations without OOG and returns 4.
+    try testing.expectEqual(types.Status.success, receipts[1].status);
+    try testing.expectEqual(@as(usize, 32), receipts[1].output.len);
+    try testing.expectEqual(@as(u256, 4), std.mem.readInt(u256, receipts[1].output[0..32], .big));
+    const post = try engine.dump(arena.allocator());
+    try testing.expectEqual(@as(u256, 4), findSlot(post, loop_addr, 0));
 }

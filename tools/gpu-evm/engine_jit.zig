@@ -4,8 +4,10 @@
 //! - `.interpreter`: keeps small/cold workloads on the interpreter with zero compile latency, and
 //!   adaptively compiles active contracts once call volume crosses a hotness threshold.
 //!
-//! Only call-free contracts can enter a unit. A previously unseen selector may replay
-//! through the interpreter, then upgrade to full compilation at an idle boundary.
+//! When no contract in a unit contains external call opcodes (`CALL`, `CALLCODE`, `DELEGATECALL`,
+//! `STATICCALL`) and a contract is called with a small set of 4-byte selectors, it is specialized
+//! to those selectors for smaller shaders and lower register pressure. If a later batch introduces
+//! an unseen selector, the contract upgrades to full compilation (`selectors = &.{}`).
 const std = @import("std");
 const abi = @import("abi.zig");
 const types = @import("types.zig");
@@ -196,6 +198,22 @@ pub const Manager = struct {
     }
 
     fn compileAll(self: *Manager, world: *state.State, known: *programs.Programs, codes_used: u32) !void {
+        var any_calls = false;
+        for (1..codes_used) |i| {
+            const cid: u32 = @intCast(i);
+            const rec = &self.records.items[cid];
+            if (rec.state == .failed) continue;
+            const code_rec = world.code.record(cid);
+            if (code_rec.len == 0 or (code_rec.flags & abi.code_delegation) != 0) {
+                rec.state = .failed;
+                continue;
+            }
+            if (hasExternalCall(world.code.read(cid))) {
+                any_calls = true;
+                break;
+            }
+        }
+
         var cids: [jit.max_contracts]u32 = undefined;
         var count: usize = 0;
         var any_uncompiled = false;
@@ -208,14 +226,7 @@ pub const Manager = struct {
                 rec.state = .failed;
                 continue;
             }
-            // External call results and gas are not yet reliable in generated kernels.
-            // Keep the entire caller on the GPU interpreter, even for selectors
-            // that do not reach the call. Never publish a JIT entry for it.
-            if (hasExternalCall(world.code.read(cid))) {
-                rec.state = .failed;
-                continue;
-            }
-            if (rec.state == .none and rec.calls == 0) {
+            if (!any_calls and rec.state == .none and rec.calls == 0) {
                 any_uncompiled = true;
                 continue;
             }
@@ -236,7 +247,7 @@ pub const Manager = struct {
         var sources: [jit.max_contracts]jit.Source = undefined;
         for (cids[0..count], sources[0..count]) |cid, *src| {
             const rec = &self.records.items[cid];
-            const filter =
+            const filter = !any_calls and
                 rec.state != .full and
                 rec.calls > 0 and
                 !rec.short_call and

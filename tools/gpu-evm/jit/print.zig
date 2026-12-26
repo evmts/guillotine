@@ -24,6 +24,8 @@ pub const Printer = struct {
     hoisted: std.DynamicBitSetUnmanaged,
     /// Word offset of every reloaded value among the values that were saved before the call.
     saved: []u32,
+    /// Lane stack entries (8-word chunks) reserved for each resumed block's saved values.
+    save_entries: []u32,
 
     /// Prints the function `name`.
     pub fn function(arena: Allocator, out: *std.Io.Writer, p: *const Program, name: []const u8) Error!void {
@@ -34,9 +36,13 @@ pub const Printer = struct {
             .t = .{ .out = out, .p = p, .kinds = try text.kinds(arena, p.values) },
             .hoisted = try .initEmpty(arena, p.values.nodes.items.len),
             .saved = try arena.alloc(u32, p.values.nodes.items.len),
+            .save_entries = try arena.alloc(u32, p.blocks.len),
         };
+        @memset(self.saved, std.math.maxInt(u32));
+        @memset(self.save_entries, 0);
         self.t.saved = self.saved;
         try self.scopes();
+        self.layoutSaved();
         try self.t.print("static void {s}(thread Lane& L, thread JFrame& f) {{\n", .{name});
         try self.t.print("const Space m = mem_space(L);\nconst uint chunk = f.mem >> 5;\n", .{});
         try self.t.print("const uint base = chunk << 5;\nint gas = f.gas;\nuint n = 0;\nuint pc = f.entry;\n", .{});
@@ -168,25 +174,34 @@ pub const Printer = struct {
         }
     }
 
-    /// Saves what block `to` loads again: 256-bit values first, so that each one is a chunk.
-    fn save(self: *Printer, to: u32) Error!void {
-        var size: u32 = 0;
-        for ([_]u32{ 8, 2, 1 }) |width| {
-            for (self.p.blocks[to].body.items) |id| {
-                const n = self.p.values.node(id);
-                if (n.tag != .reload or !n.live) continue;
-                const words: u32 = switch (self.t.kinds[id]) {
-                    .wide => 8,
-                    .long => 2,
-                    .word, .bit => 1,
-                };
-                if (words != width) continue;
-                self.saved[id] = size;
-                size += words;
+    /// Assigns lane-stack word offsets for every resumed block's live `.reload` nodes before any
+    /// block is printed, because a resumed block can precede its caller in reverse postorder.
+    fn layoutSaved(self: *Printer) void {
+        for (self.p.blocks, 0..) |*block, i| {
+            if (!block.reached or !self.p.graph.blocks[i].resumed) continue;
+            var size: u32 = 0;
+            for ([_]u32{ 8, 2, 1 }) |width| {
+                for (block.body.items) |id| {
+                    const n = self.p.values.node(id);
+                    if (n.tag != .reload or !n.live) continue;
+                    const words: u32 = switch (self.t.kinds[id]) {
+                        .wide => 8,
+                        .long => 2,
+                        .word, .bit => 1,
+                    };
+                    if (words != width) continue;
+                    self.saved[id] = size;
+                    size += words;
+                }
             }
+            self.save_entries[i] = (size + 7) / 8;
         }
+    }
+
+    /// Saves what block `to` loads again using offsets precomputed by `layoutSaved`.
+    fn save(self: *Printer, to: u32) Error!void {
         try self.t.print("f.entry = {d}u;\n", .{to});
-        try self.t.print("if (!j_keep(L, f, {d}u)) return j_stop(L, f, gas, n);\n", .{(size + 7) / 8});
+        try self.t.print("if (!j_keep(L, f, {d}u)) return j_stop(L, f, gas, n);\n", .{self.save_entries[to]});
         for (self.p.blocks[to].body.items) |id| {
             const n = self.p.values.node(id);
             if (n.tag == .reload and n.live) try self.t.save(id, n.imm);
@@ -285,3 +300,36 @@ pub const Printer = struct {
         try self.t.print("}}\n", .{});
     }
 };
+
+test "saved reload offsets are initialized even when resumed blocks precede their callers" {
+    const unit = @import("unit.zig");
+    const gpa = std.testing.allocator;
+    // Two sequential CALLs carrying the first call's result across the second call.
+    const two_calls = [_]u8{
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x33, 0x5a, 0xf1, // CALL(gas, caller, 0, 0, 0, 0, 0) -> ok1
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x33, 0x5a, 0xf1, // CALL(gas, caller, 0, 0, 0, 0, 0) -> ok2
+        0x5f, 0x52, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5f, 0xf3, // MSTORE(0, ok2); MSTORE(32, ok1); RETURN(0, 64)
+    };
+    var out1: std.Io.Writer.Allocating = .init(gpa);
+    defer out1.deinit();
+    const shape1 = try unit.contract(gpa, &out1.writer, &two_calls, "jc0", .{});
+    try std.testing.expectEqual(@as(u32, 2), shape1.calls);
+    try std.testing.expect(std.mem.indexOf(u8, out1.written(), "j_save_word(st, sp + 0u, ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out1.written(), "j_saved_word(st, sp + 0u)") != null);
+
+    // Loop with a CALL inside carrying the loop counter across the call.
+    const loop_call = [_]u8{
+        0x5f, // 0x00: PUSH0 (i = 0)
+        0x5b, // 0x01: JUMPDEST
+        0x80, 0x5f, 0x35, 0x14, 0x60, 0x18, 0x57, // 0x02..0x08: if i == calldataload(0) goto 0x18
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x33, 0x5a, 0xf1, // 0x09..0x10: CALL
+        0x50, 0x60, 0x01, 0x01, 0x60, 0x01, 0x56, // 0x11..0x17: POP; i += 1; JUMP 0x01
+        0x5b, 0x50, 0x00, // 0x18..0x1a: JUMPDEST; POP; STOP
+    };
+    var out2: std.Io.Writer.Allocating = .init(gpa);
+    defer out2.deinit();
+    const shape2 = try unit.contract(gpa, &out2.writer, &loop_call, "jc0", .{});
+    try std.testing.expectEqual(@as(u32, 1), shape2.calls);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "space_store(st, sp + 0u, ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "space_load(st, sp + 0u)") != null);
+}

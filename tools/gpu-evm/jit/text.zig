@@ -303,6 +303,7 @@ pub const Text = struct {
 
     fn reload(self: *const Text, id: Id) Error!void {
         const at = self.saved[id];
+        std.debug.assert(at != std.math.maxInt(u32));
         switch (self.kinds[id]) {
             .bit => try self.print("(j_saved_word(st, sp + {d}u) != 0u)", .{at}),
             .word => try self.print("j_saved_word(st, sp + {d}u)", .{at}),
@@ -313,6 +314,8 @@ pub const Text = struct {
 
     /// Saves a value for the block behind a call.
     pub fn save(self: *const Text, id: Id, source: Id) Error!void {
+        const at = self.saved[id];
+        std.debug.assert(at != std.math.maxInt(u32));
         const kind = self.kinds[id];
         const want: Kind = if (kind == .bit) .word else kind;
         const name = switch (want) {
@@ -320,7 +323,7 @@ pub const Text = struct {
             .long => "j_save_long",
             .wide => "space_store",
         };
-        try self.print("{s}(st, sp + {d}u, ", .{ name, self.saved[id] });
+        try self.print("{s}(st, sp + {d}u, ", .{ name, at });
         try self.use(source, want);
         try self.print(");\n", .{});
     }

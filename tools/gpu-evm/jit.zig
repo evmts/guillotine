@@ -209,4 +209,5 @@ test {
     _ = @import("jit/range.zig");
     _ = @import("jit/ir.zig");
     _ = @import("jit/fold.zig");
+    _ = @import("jit/print.zig");
 }
