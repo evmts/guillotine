@@ -84,8 +84,8 @@ const trace = Command{
             .kind = .array,
             .description = "Steps: pc, op, gas, gas_cost, depth, stack (top first)",
         },
-        .{ .name = "total_steps", .kind = .integer, .description = "Instructions executed (struct tracer)" },
-        .{ .name = "truncated", .kind = .boolean, .description = "True when struct_logs was cut at --max-steps" },
+        .{ .name = "total_steps", .kind = .integer, .description = "Steps captured before the --max-steps display limit" },
+        .{ .name = "truncated", .kind = .boolean, .description = "True when capture or --max-steps omitted instructions" },
     }),
     .examples = &.{
         .{

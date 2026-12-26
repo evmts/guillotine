@@ -65,6 +65,81 @@ and stack words. Gas bounds execution; the output limit does not stop execution.
 Benchmark state carries between iterations. Build with `zig build --release=fast`
 before interpreting timings; Debug smoke-test timings are not performance claims.
 
+## Compare saved executions
+
+Use `guillotine diff` for a live check against MinimalEvm. To compare two
+saved runs, for example before and after a change, run the Python 3.9+
+script from the repository root. This example writes 42 and 43 to slot zero.
+Both calls spend the same gas and return empty output.
+
+```sh
+guillotine trace --code 0x602a60005500 --tracer struct --stack-items 1024 --json > left.json
+guillotine trace --code 0x602b60005500 --tracer struct --stack-items 1024 --json > right.json
+python3 scripts/trace-compare.py left.json right.json
+```
+
+```text
+different
+first difference at step 1 (stack[0])
+  left: PUSH1 pc=2 depth=1 gas=978997 cost=3 stack[0]=0x2a
+  right: PUSH1 pc=2 depth=1 gas=978997 cost=3 stack[0]=0x2b
+state not compared
+```
+
+Steps and stack indices start at zero. A row shows the stack **before**
+its instruction, top word first. Here the first PUSH1 pushed different
+values. The next row is the first place the difference is visible.
+
+### Include observed state
+
+The trace has no post-state. To check it, read the same accounts and
+slots after each execution using your host or SDK, for example with
+`getStorage`. These example files show the expected observations for
+the two runs above.
+
+```sh
+echo '{"0xc0de000000000000000000000000000000000000":{"storage":{"0x0":"0x2a"}}}' > left-state.json
+echo '{"0xc0de000000000000000000000000000000000000":{"storage":{"0x0":"0x2b"}}}' > right-state.json
+python3 scripts/trace-compare.py left.json right.json --state left-state.json right-state.json
+```
+
+Each address needs at least one of `balance`, `nonce`, `code` or `storage`.
+Use 0x-prefixed hex, 20-byte addresses and whole bytes for code. Give zero
+slots explicitly as `"0x0"`. The tool rejects unequal key coverage and
+reports the first differing field in sorted address and field order, even
+if the steps, gas, output and logs all match.
+
+### Scope and exit codes
+
+- **0** means all supplied observations match. Use the same program inputs,
+  transaction settings and starting state when comparing engines. The script
+  cannot verify those inputs, recover hidden stack words or check unobserved
+  state. Use `--stack-items 1024` to capture the full stack.
+- **1** means a difference. The report separates chain and hardfork changes,
+  the first differing instruction or trace end, execution results and observed
+  state. Add `--json` for the compared values.
+- **2** means invalid input. Use complete, unfiltered struct traces. Each
+  UTF-8 JSON file is limited to 8 MiB by default. Use `--max-bytes 33554432`
+  for 32 MiB per file, up to 256 MiB. Both traces and any state files are
+  parsed in memory. Allow additional space for the decoded objects.
+
+`total_steps` counts captured steps before the display limit. `truncated`
+is true if the tracer dropped steps or `--max-steps` hid any. Increasing
+`--max-steps` can only recover steps omitted for display. The script checks
+the declared counts and flags without re-executing the code. A complete
+zero-step trace still needs the full result, `struct_logs: []`,
+`total_steps: 0` and `truncated: false`.
+
+The CLI counts the top frame as depth 1 and allows 1,024 nested calls
+(depth 1,025). A failed execution that did not revert always includes
+`halt_reason`. For example, gas below the intrinsic cost can produce
+`halt_reason: "none"` plus an `error` before any instruction runs.
+Successful and reverted results cannot include an `error` or `halt_reason`.
+
+Run the tests with `python3 -m unittest scripts/test_trace_compare.py`.
+Set `GUILLOTINE_BIN=./zig-out/bin/guillotine` to include live execution,
+revert, halt, storage readback and truncation checks.
+
 ## Output for people and agents
 
 TOON (Token-Oriented Object Notation) is the default. Objects use `key: value`
