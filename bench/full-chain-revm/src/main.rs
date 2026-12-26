@@ -470,6 +470,16 @@ mod tests {
     }
 
     #[test]
+    fn amsterdam_requires_a_configured_activation_timestamp() {
+        let activation = 1_800_000_000;
+        let fork = |time, config| mainnet_spec_for_block(25_000_000, time, config);
+
+        assert_eq!(spec_name(fork(activation - 1, Some(activation))), "OSAKA");
+        assert_eq!(spec_name(fork(activation, Some(activation))), "AMSTERDAM");
+        assert_eq!(spec_name(fork(activation, None)), "OSAKA");
+    }
+
+    #[test]
     fn executes_synthetic_block_in_revm_with_zero_mismatch() {
         let mut db = InMemoryDB::default();
         let blk = StreamBlock {
