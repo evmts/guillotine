@@ -26,6 +26,12 @@ const programs = [_]Program{
         .about = "Benchmark transaction batches on the Metal GPU against the CPU (-- --help)",
     },
     .{
+        .step = "gpu-evm-mev",
+        .file = "mev.zig",
+        .exe = "guillotine-gpu-mev",
+        .about = "Benchmark a two-venue arbitrage search against serial Guillotine (-- --help)",
+    },
+    .{
         .step = "gpu-evm-fuzz",
         .file = "fuzz.zig",
         .exe = "guillotine-gpu-fuzz",
@@ -121,6 +127,8 @@ const reference_dir = ".zig-cache/gpu-evm-ref";
 /// The CPU reference: a library of its own, always in ReleaseFast. The script keeps its results.
 fn addReference(b: *std.Build) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{ "bash", dir ++ "ref/build.sh" });
+    // Keep reference build progress out of the programs' machine-readable output.
+    _ = run.captureStdOut(.{});
     run.setCwd(b.path("."));
     run.setEnvironmentVariable("GE_REF_OUT", reference_dir);
     run.setEnvironmentVariable("GE_CACHE", ".zig-cache");
@@ -129,10 +137,9 @@ fn addReference(b: *std.Build) *std.Build.Step.Run {
     return run;
 }
 
-/// Adds `gpu-evm`, `gpu-evm-example`, `gpu-evm-fuzz` and `gpu-evm-eest` (run a program), `gpu-evm-build` (install the
-/// programs) and `test-gpu-evm`.
+/// Register each program, the shared install step and the GPU and host tests.
 pub fn addSteps(b: *std.Build, options: Options) void {
-    const install = b.step("gpu-evm-build", "Build zig-out/bin/guillotine-gpu-{example,bench,fuzz,eest}");
+    const install = b.step("gpu-evm-build", "Build zig-out/bin/guillotine-gpu-{example,bench,mev,fuzz,eest}");
     const tests = b.step("test-gpu-evm", "Run the GPU EVM tests on the Metal GPU");
     // Argument and outcome checks do not need Metal or the CPU reference.
     const cli = b.createModule(.{
@@ -171,6 +178,13 @@ pub fn addSteps(b: *std.Build, options: Options) void {
         run.has_side_effects = true;
         run.addPassthruArgs();
         b.step(program.step, program.about).dependOn(&run.step);
+        if (std.mem.eql(u8, program.file, "mev.zig")) {
+            const smoke = b.addRunArtifact(exe);
+            smoke.addArgs(&.{ "--markets", "2", "--sizes", "8", "--rounds", "2", "--warmup", "0", "--gas-gwei", "0" });
+            smoke.has_side_effects = true;
+            _ = smoke.captureStdOut(.{});
+            tests.dependOn(&smoke.step);
+        }
     }
     for (suites) |suite| {
         const kernels = Builder.metallib(b, suite.shaders, b.fmt("{s}.metallib", .{suite.name}));

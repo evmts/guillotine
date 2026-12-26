@@ -16,6 +16,7 @@ encode -> schedule ──────────────────> execu
 | --- | --- |
 | [DESIGN.md](DESIGN.md) | execution model, correctness rules, binary interfaces |
 | [RESULTS.md](RESULTS.md) | measurements and how to repeat them |
+| [MEV.md](MEV.md) | two-venue arbitrage search with gas costs and a no-profit control |
 | [BENCHMARK.md](BENCHMARK.md) | paired throughput benchmark and the 10× target |
 | [STATUS.md](STATUS.md) | which checks ran on which revision, known gaps |
 | [ZEVM.md](ZEVM.md) | proposed offline replay experiment, state requirements and workload sizes for zEVM |
@@ -71,7 +72,8 @@ Run them at the repository root.
 | `zig build gpu-evm-fuzz -Doptimize=ReleaseSafe -- --count 10000 --threads 4` | generated batches, GPU against CPU | exit 0 and a summary without failures |
 | `zig build gpu-evm-eest -Doptimize=ReleaseSafe` | official state tests, after `scripts/fetch-eest-fixtures.sh` | counts of passed and refused cases, no failed case |
 | `zig build gpu-evm -Doptimize=ReleaseFast -- --workload all` | benchmark, every batch checked against the CPU | a table per workload |
-| `zig build gpu-evm-build -Doptimize=ReleaseFast` | installs `zig-out/bin/guillotine-gpu-{example,bench,fuzz,eest}` | four programs |
+| `zig build gpu-evm-mev -Doptimize=ReleaseFast` | search 4,096 simulated round trips per snapshot | two JSON lines |
+| `zig build gpu-evm-build -Doptimize=ReleaseFast` | installs `zig-out/bin/guillotine-gpu-{example,bench,mev,fuzz,eest}` | five programs |
 
 Each program lists its options with `-- --help`. The example requires a committed first batch and a second batch
 that refuses transaction 1 with `unsupported_tx`. The fuzzer requires positive values for `--count`,
