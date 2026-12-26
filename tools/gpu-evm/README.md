@@ -84,7 +84,7 @@ Keep `.zig-cache/gpu-evm-ref` in place when using the installed programs. Their 
 from absolute paths in that directory. After moving the checkout or clearing the cache, rebuild the programs.
 
 The default GPU path starts in the interpreter and can compile hot contracts when
-the device queue is idle. Set `Options.promote_hot_contracts = false` with the
+the device queue is idle. Automatic promotion skips compilation units above 8 KiB of EVM bytecode. Set `Options.promote_hot_contracts = false` with the
 interpreter tier to stay there. The fuzzer and state tests use this setting when
 checking the interpreter. The compiled tier attempts compilation eagerly and can
 fall back for unsupported code. Multi-contract units can execute nested calls. A fuzz or state-test run with `--engine compiled` exits with

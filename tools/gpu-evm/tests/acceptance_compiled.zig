@@ -359,6 +359,18 @@ test "adaptive interpreter tier stays cold on tiny batches and compiles hot cont
     try testing.expectEqual(@as(u32, 0), interp.committed.compiled);
     try testing.expectEqual(@as(u32, 128), interp.committed.interpreted);
     try testing.expectEqual(@as(u256, 128), findSlot(try strict.dump(arena.allocator()), dual_addr, 0));
+
+    // The same hot calls must execute immediately through the interpreter
+    // when the candidate unit exceeds the automatic compilation limit.
+    var large: [8193]u8 = @splat(0);
+    @memcpy(large[0..dual_selector_code.len], &dual_selector_code);
+    pre[128] = contract(dual_addr, &large);
+    try engine.load(&pre);
+    const skipped = try engine.execute(try engine.encode(&hot_txs), h.block);
+    try testing.expect(skipped == .committed);
+    try testing.expectEqual(@as(u32, 0), skipped.committed.compiled);
+    try testing.expectEqual(@as(u32, 128), skipped.committed.interpreted);
+    try testing.expectEqual(@as(u256, 128), findSlot(try engine.dump(arena.allocator()), dual_addr, 0));
 }
 
 const asm_code = @import("acceptance_asm.zig").code;

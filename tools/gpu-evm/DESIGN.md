@@ -57,7 +57,12 @@ retains only the last part's totals.
 
 `engine_jit.Manager` tracks calls with calldata per code ID. With promotion enabled,
 the interpreter tier considers compilation after 128 calls to one code ID or 256
-calls in total. The compiled tier attempts it on the first eligible batch. Only an
+calls in total. If the proposed unit exceeds 8 KiB of unique EVM bytecode, automatic
+promotion stops and existing compiled units remain valid. This heuristic limits
+exposure to synchronous compilation. In a mixed swap workload the uncapped Metal
+compile took over eleven minutes before the run was stopped. Small programs can
+also compile slowly. Explicit compiled mode bypasses the size heuristic and
+attempts compilation on the first eligible batch. Only an
 idle queue permits changes to code records. The compiler caches Metal pipelines by
 code and selectors. Standalone contracts can specialize on observed selectors. A
 selector miss can replay through the interpreter and trigger a full compile at the

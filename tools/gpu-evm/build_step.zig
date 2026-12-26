@@ -149,8 +149,20 @@ pub fn addSteps(b: *std.Build, options: Options) void {
     });
     cli.addImport("gpu", b.createModule(.{ .root_source_file = b.path(dir ++ "gpu.zig") }));
     const check = b.addTest(.{ .name = "gpu-evm-cli", .root_module = cli, .filters = options.test_filters });
-    const cli_tests = b.step("test-gpu-evm-cli", "Check GPU EVM command-line behavior without Metal");
+    const cli_tests = b.step("test-gpu-evm-cli", "Check the GPU EVM CLI, pricing model and code generator without Metal");
     cli_tests.dependOn(&b.addRunArtifact(check).step);
+    for ([_][]const u8{ "engine_jit", "jit" }) |name| {
+        const host_test = b.addTest(.{
+            .name = b.fmt("gpu-evm-{s}", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt(dir ++ "{s}.zig", .{name})),
+                .target = b.graph.host,
+                .optimize = options.optimize,
+            }),
+            .filters = options.test_filters,
+        });
+        cli_tests.dependOn(&b.addRunArtifact(host_test).step);
+    }
     const target = options.target.result;
     const host = b.graph.host.result;
     if (target.os.tag != .macos or target.cpu.arch != .aarch64 or host.os.tag != .macos or host.cpu.arch != .aarch64) {

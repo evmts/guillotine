@@ -21,6 +21,12 @@ pub const Mode = enum { interpreter, compiled };
 /// Adaptive hotness thresholds for `.interpreter` mode.
 pub const hot_contract_calls: u32 = 128;
 pub const hot_total_calls: u64 = 256;
+
+/// Compiling large multi-contract units can block the first batch for minutes.
+/// This heuristic bounds input size for automatic promotion, not compilation time.
+fn allowsUnit(mode: Mode, bytes: u64) bool {
+    return mode == .compiled or bytes <= 8 * 1024;
+}
 const max_filtered_selectors: usize = 16;
 
 const CompileState = enum(u8) { none, filtered, full, failed };
@@ -217,6 +223,7 @@ pub const Manager = struct {
         var cids: [jit.max_contracts]u32 = undefined;
         var count: usize = 0;
         var any_uncompiled = false;
+        var code_bytes: u64 = 0;
         for (1..codes_used) |i| {
             const cid: u32 = @intCast(i);
             const rec = &self.records.items[cid];
@@ -233,6 +240,13 @@ pub const Manager = struct {
             if (count == jit.max_contracts) {
                 if (rec.state == .none) any_uncompiled = true;
                 break;
+            }
+            code_bytes += code_rec.len;
+            if (!allowsUnit(self.mode, code_bytes)) {
+                // Keep any old units intact. New programs use the interpreter.
+                self.settled = true;
+                self.any_uncompiled = true;
+                return;
             }
             cids[count] = cid;
             count += 1;
@@ -338,13 +352,19 @@ test "hasExternalCall ignores call opcodes inside push data and catches real cal
 
 test "selectorOf decodes big-endian 4-byte selectors from calldata and reserved fallback" {
     const data = [_]u8{ 0xa9, 0x05, 0x9c, 0xbb, 0x00, 0x01 };
-    const tx: abi.Tx = .{ .data_off = 0, .data_len = 6, .reserved = .{ @bitCast(data[0..4].*), 0 } };
+    const tx: abi.Tx = .{ .from = .{}, .gas_limit = 100000, .data_off = 0, .data_len = 6, .reserved = .{ @bitCast(data[0..4].*), 0 } };
     try std.testing.expectEqual(@as(?u32, 0xa9059cbb), selectorOf(&tx, &data));
     // Fallback when data slice is empty still matches big-endian selector.
     try std.testing.expectEqual(@as(?u32, 0xa9059cbb), selectorOf(&tx, &.{}));
     // Short calldata and contract creations have no 4-byte selector.
-    const short: abi.Tx = .{ .data_off = 0, .data_len = 3 };
+    const short: abi.Tx = .{ .from = .{}, .gas_limit = 100000, .data_off = 0, .data_len = 3 };
     try std.testing.expectEqual(@as(?u32, null), selectorOf(&short, &data));
-    const create: abi.Tx = .{ .flags = abi.tx_create, .data_off = 0, .data_len = 6 };
+    const create: abi.Tx = .{ .from = .{}, .gas_limit = 100000, .flags = abi.tx_create, .data_off = 0, .data_len = 6 };
     try std.testing.expectEqual(@as(?u32, null), selectorOf(&create, &data));
+}
+
+test "the adaptive compilation limit is inclusive and does not cap eager compilation" {
+    try std.testing.expect(allowsUnit(.interpreter, 8192));
+    try std.testing.expect(!allowsUnit(.interpreter, 8193));
+    try std.testing.expect(allowsUnit(.compiled, 8193));
 }
