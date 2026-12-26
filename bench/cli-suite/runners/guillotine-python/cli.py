@@ -165,25 +165,34 @@ def main():
 
     def run_once():
         h = lib.guillotine_evm_create_with_fork(ctypes.byref(block), fork_id)
-        assert h, "create_with_fork failed"
-        for addr, bal, nonce, code_arr, code_len, slots in accs:
-            assert lib.guillotine_set_balance(h, addr, bal)
-            assert lib.guillotine_set_nonce(h, addr, nonce)
-            if code_len > 0:
-                assert lib.guillotine_set_code(h, addr, code_arr, code_len)
-            for k, v in slots:
-                assert lib.guillotine_set_storage(h, addr, k, v)
-        t0 = time.perf_counter_ns()
-        res_p = lib.guillotine_execute_tx(h, ctypes.byref(tx))
-        dt = time.perf_counter_ns() - t0
-        assert res_p, "execute_tx failed"
-        r = res_p.contents
-        out_b = bytes(ctypes.string_at(r.output, r.output_len)) if r.output_len > 0 and r.output else b""
-        sha = hashlib.sha256(out_b).hexdigest()
-        ok = bool(r.success)
-        gas_used = gas_limit - int(r.gas_left)
-        lib.guillotine_free_result(res_p)
-        lib.guillotine_evm_destroy(h)
+        if not h:
+            raise RuntimeError("create_with_fork failed")
+        try:
+            for addr, bal, nonce, code_arr, code_len, slots in accs:
+                if not lib.guillotine_set_balance(h, addr, bal):
+                    raise RuntimeError("set_balance failed")
+                if not lib.guillotine_set_nonce(h, addr, nonce):
+                    raise RuntimeError("set_nonce failed")
+                if code_len > 0 and not lib.guillotine_set_code(h, addr, code_arr, code_len):
+                    raise RuntimeError("set_code failed")
+                for k, v in slots:
+                    if not lib.guillotine_set_storage(h, addr, k, v):
+                        raise RuntimeError("set_storage failed")
+            t0 = time.perf_counter_ns()
+            res_p = lib.guillotine_execute_tx(h, ctypes.byref(tx))
+            dt = time.perf_counter_ns() - t0
+            if not res_p:
+                raise RuntimeError("execute_tx failed")
+            try:
+                r = res_p.contents
+                out_b = bytes(ctypes.string_at(r.output, r.output_len)) if r.output_len > 0 and r.output else b""
+                sha = hashlib.sha256(out_b).hexdigest()
+                ok = bool(r.success)
+                gas_used = gas_limit - int(r.gas_left)
+            finally:
+                lib.guillotine_free_result(res_p)
+        finally:
+            lib.guillotine_evm_destroy(h)
         return dt, ok, gas_used, sha
 
     if internal_runs > 1:
@@ -196,8 +205,8 @@ def main():
         total_ns += dt
         if idx == 0:
             ref_ok, ref_gas, ref_sha = ok, gas_used, sha
-        else:
-            assert (ok, gas_used, sha) == (ref_ok, ref_gas, ref_sha)
+        elif (ok, gas_used, sha) != (ref_ok, ref_gas, ref_sha):
+            raise RuntimeError("inconsistent transaction results across internal runs")
 
     print(json.dumps({
         "engine": "guillotine-python",

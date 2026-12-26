@@ -16,9 +16,15 @@ python3 bench/cli-suite/runners/guillotine-python/cli.py --measure-startup
 
 The second command prints `{"engine": "guillotine-python", "startup_only": true}`.
 The Python and Rust FFI runners return here before loading the shared library.
-For transaction runs, set `GUILLOTINE_FFI_LIB` to its full path. Keep Python
-assertions enabled. The Python runner seeds account state inside assertions,
-which `python3 -O` or `PYTHONOPTIMIZE` would remove.
+For transaction runs, set `GUILLOTINE_FFI_LIB` to its full path.
+The Python runner applies balances, nonces, code and storage before timing the
+transaction. A failed setup or an inconsistent result across measured runs
+stops the runner. Check these paths with a stub library in both Python modes.
+
+```sh
+python3 bench/cli-suite/runners/guillotine-python/test_cli.py
+python3 -O bench/cli-suite/runners/guillotine-python/test_cli.py
+```
 
 ## Compare Zig and revm on Linux
 
