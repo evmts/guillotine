@@ -67,7 +67,7 @@ static void fail_with(GEDevice *d, NSString *what, NSError *error) {
     fail(d, [NSString stringWithFormat:@"%@: %@", what, error != nil ? error.localizedDescription : @"unknown error"]);
 }
 
-void *ge_open(void) {
+void *ge_open(uint32_t blocking_wait) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (device == nil || ![device supportsFamily:MTLGPUFamilyMetal3]) return NULL;
@@ -83,7 +83,7 @@ void *ge_open(void) {
         mach_timebase_info_data_t info;
         mach_timebase_info(&info);
         d->spin_limit = (2000000ULL * info.denom) / info.numer;
-        if (d->spin_limit == 0) d->spin_limit = 1;
+        if (blocking_wait) d->spin_limit = 0;
         atomic_init(&d->in_flight, 0u);
         [d->queue addResidencySet:d->residency];
         return (__bridge_retained void *)d;
@@ -295,18 +295,22 @@ void ge_commands_dispatch_indirect(void *commands, void *pipeline, void *table, 
 void ge_commands_commit(void *commands) {
     @autoreleasepool {
         GECommands *c = (__bridge GECommands *)commands;
-        GESignal *sig = [GESignal new];
-        atomic_init(&sig->done, 0u);
-        c->signal = sig;
         [c->encoder updateFence:c->owner->fence];
         [c->encoder endEncoding];
-        [c->buffer addCompletedHandler:^(id<MTLCommandBuffer> buf) {
-            sig->gpu_start = (uint64_t)(buf.GPUStartTime * 1e9);
-            sig->gpu_end = (uint64_t)(buf.GPUEndTime * 1e9);
-            sig->status = buf.status;
-            if (buf.status != MTLCommandBufferStatusCompleted) sig->error = buf.error;
-            atomic_store_explicit(&sig->done, 1u, memory_order_release);
-        }];
+        // With no signal, ge_commands_wait uses the command buffer directly
+        // for both completion status and timestamps.
+        if (c->owner->spin_limit != 0) {
+            GESignal *sig = [GESignal new];
+            atomic_init(&sig->done, 0u);
+            c->signal = sig;
+            [c->buffer addCompletedHandler:^(id<MTLCommandBuffer> buf) {
+                sig->gpu_start = (uint64_t)(buf.GPUStartTime * 1e9);
+                sig->gpu_end = (uint64_t)(buf.GPUEndTime * 1e9);
+                sig->status = buf.status;
+                if (buf.status != MTLCommandBufferStatusCompleted) sig->error = buf.error;
+                atomic_store_explicit(&sig->done, 1u, memory_order_release);
+            }];
+        }
         [c->buffer commit];
     }
 }

@@ -19,7 +19,7 @@ typedef struct {
     uint32_t apple_family;  // highest supported MTLGPUFamilyApple number
 } ge_info;
 
-void *ge_open(void);                  // NULL when the machine has no usable GPU
+void *ge_open(uint32_t blocking_wait);                  // NULL when the machine has no usable GPU
 void ge_close(void *device);
 void ge_describe(void *device, ge_info *out);
 const char *ge_error(void *device);   // text of the last failure, valid until the next call

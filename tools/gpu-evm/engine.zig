@@ -50,6 +50,9 @@ pub const Options = struct {
     classes: [lanes.count]lanes.Class = lanes.default,
     /// Time the execution kernels separately (`Stats.exec_ns`). Costs a little time itself.
     profile: bool = false,
+    /// Wait in Metal immediately instead of polling for up to 2 ms.
+    /// Saves calling-thread CPU time, but wake latency can dominate small batches.
+    blocking_wait: bool = false,
     /// Settle epoch before the first batch.
     epoch: u32 = 0,
     /// Kernels as a compiled Metal library.
@@ -58,8 +61,8 @@ pub const Options = struct {
 
 pub const Stats = flights.Stats;
 
-/// Encoded transactions. A batch is valid until it was executed and one more batch was encoded.
-pub const Batch = struct { flight: u32, number: u64, count: u32 };
+/// A single-use handle to transactions resident in one live engine.
+pub const Batch = struct { owner: *const Core, flight: u32, number: u64, count: u32 };
 
 pub const Outcome = union(enum) {
     committed: Stats,
@@ -114,7 +117,7 @@ const Core = struct {
             .compiler = undefined,
             .rounds = undefined,
         };
-        core.dev = try .init(allocator);
+        core.dev = try .initWithWait(allocator, options.blocking_wait);
         errdefer core.dev.deinit();
         core.library = try core.dev.library(options.metallib);
         errdefer core.library.deinit();
@@ -203,7 +206,7 @@ const Core = struct {
         const id = flight.stats.flight;
         flight.stats = .{ .flight = id, .serial_number = core.number };
         flight.stats.bytes_in = @as(u64, input.count) * @sizeOf(abi.Tx) + input.data + input.aux * 4;
-        return .{ .flight = id, .number = core.number, .count = input.count };
+        return .{ .owner = core, .flight = id, .number = core.number, .count = input.count };
     }
 
     fn find(core: *const Core, id: u32, number: u64) !*Flight {
@@ -236,6 +239,7 @@ const Core = struct {
                 flight.txs.slice(abi.Tx)[0..flight.input.count],
                 flight.data.ptr[0..flight.data.len],
                 flight.input.all_plain_xfer,
+                flight.input.uniform_min4,
             );
         }
         try core.rounds.prepare(flight, .{ .range = .{ .first = 0, .count = flight.input.count } });
@@ -395,6 +399,21 @@ pub const Engine = struct {
         return core.seal(flight, input);
     }
 
+    /// Issue a fresh handle to the unchanged transaction inputs of a finished
+    /// batch. Consumes the old handle and invalidates its receipt views. A load
+    /// can replace all state between uses. Submission still prepares the JIT,
+    /// schedules, executes and settles against the current world and block.
+    pub fn reuse(self: *Engine, previous: Batch) !Batch {
+        const core = self.core;
+        if (core.failed) return error.EngineFailed;
+        if (previous.owner != core) return error.StaleBatch;
+        const flight = try core.find(previous.flight, previous.number);
+        if (flight.phase != .finished or previous.count != flight.input.count) return error.StaleBatch;
+        const next = core.seal(flight, flight.input);
+        flight.stats.bytes_in = 0; // The transaction, calldata and access list buffers stay resident.
+        return next;
+    }
+
     /// Copies ready ABI arrays (shaders/abi.h). Offsets in `txs` count from the start of `data` and
     /// `aux`. The first 64 bytes of `data` are zero and empty calldata points there.
     pub fn encodeAbi(self: *Engine, txs: []const abi.Tx, data: []const u8, aux: []const u32) !Batch {
@@ -407,6 +426,7 @@ pub const Engine = struct {
     }
 
     /// Memory for a batch that the caller writes itself, without a copy. Finish it with `seal`.
+    /// The caller must stop accessing the mapped slices at seal or reuse of the buffers.
     pub fn map(self: *Engine, txs: usize, data: usize, aux: usize) !Mapped {
         const core = self.core;
         if (txs > core.options.max_txs) return error.BatchTooLarge;
@@ -446,6 +466,7 @@ pub const Engine = struct {
     pub fn submit(self: *Engine, encoded: Batch, block: types.Block) !void {
         const core = self.core;
         if (core.failed) return error.EngineFailed;
+        if (encoded.owner != core) return error.StaleBatch;
         const flight = try core.find(encoded.flight, encoded.number);
         if (flight.phase != .encoded) return error.StaleBatch;
         core.enter(flight, block) catch |err| {

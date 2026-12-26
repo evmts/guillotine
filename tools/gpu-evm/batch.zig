@@ -63,6 +63,8 @@ pub const Encoded = struct {
     /// True when every transaction is a non-creation call with non-empty calldata targeting the same
     /// contract address and 4-byte calldata selector.
     uniform_call: bool = false,
+    /// All calls in this uniform batch carry a complete four-byte selector.
+    uniform_min4: bool = false,
     uniform_to: abi.Addr = .{},
     uniform_sel: u32 = 0,
 };
@@ -304,6 +306,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe
         }
     }
     var uniform_call = start == 0 and txs.len != 0 and txs[0].to != null and txs[0].data.len != 0;
+    var uniform_min4 = uniform_call;
     var uniform_to: abi.Addr = .{};
     var uniform_sel: u32 = 0;
     const out_txs = out.txs;
@@ -350,6 +353,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe
             }
             if (tx.access_list.len != 0) _ = writeList(out.aux[aux..], tx.access_list);
             if (uniform_call) {
+                if (tx.data.len < 4) uniform_min4 = false;
                 if (index == 0) {
                     uniform_to = to_addr;
                     uniform_sel = sel;
@@ -394,6 +398,7 @@ fn encodeSerial(txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe
         .all_plain_xfer = all_plain_xfer,
         .unique_senders = ok and check_unique,
         .uniform_call = ok and uniform_call,
+        .uniform_min4 = ok and uniform_call and uniform_min4,
         .uniform_to = uniform_to,
         .uniform_sel = uniform_sel,
     };

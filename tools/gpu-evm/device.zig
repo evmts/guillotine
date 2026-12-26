@@ -30,7 +30,7 @@ pub const Info = extern struct {
     }
 };
 
-extern fn ge_open() ?*anyopaque;
+extern fn ge_open(blocking_wait: u32) ?*anyopaque;
 extern fn ge_close(device: *anyopaque) void;
 extern fn ge_describe(device: *anyopaque, out: *Info) void;
 extern fn ge_error(device: *anyopaque) [*:0]const u8;
@@ -81,9 +81,13 @@ pub const Device = struct {
 
     /// Opens the default GPU. Fails with `error.NoDevice` when Metal 3 is not available.
     pub fn init(allocator: std.mem.Allocator) !Device {
+        return initWithWait(allocator, false);
+    }
+
+    pub fn initWithWait(allocator: std.mem.Allocator, blocking_wait: bool) !Device {
         const state = try allocator.create(State);
         errdefer allocator.destroy(state);
-        state.* = .{ .handle = ge_open() orelse return error.NoDevice };
+        state.* = .{ .handle = ge_open(@intFromBool(blocking_wait)) orelse return error.NoDevice };
         return .{ .allocator = allocator, .state = state };
     }
 

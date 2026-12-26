@@ -440,3 +440,110 @@ test "compiled tier preserves live values across sequential calls and calls insi
     const post = try engine.dump(arena.allocator());
     try testing.expectEqual(@as(u256, 4), findSlot(post, loop_addr, 0));
 }
+
+test "reuse runs resident calldata against new state and consumes only finished handles" {
+    var engine = try h.newEngine();
+    defer engine.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var input = word(number(bob));
+    var pre = [_]types.Account{ person(alice), person(bob), contract(h.reader, h.reader_code) };
+    try engine.load(&pre);
+    var batch = try engine.encode(&.{call(alice, 0, h.reader, 0, &input)});
+    try testing.expectError(error.StaleBatch, engine.reuse(batch));
+    input = word(number(carol));
+    var random = std.Random.DefaultPrng.init(55831);
+    for (0..12) |_| {
+        pre[1].balance = random.random().int(u128);
+        try engine.load(&pre);
+        const old = batch;
+        try engine.submit(old, h.block);
+        try testing.expectError(error.StaleBatch, engine.reuse(old));
+        const result = try engine.finish();
+        const receipts = try engine.receipts(arena.allocator(), result);
+        try testing.expectEqualSlices(u8, &word(pre[1].balance), receipts[0].output);
+        batch = try engine.reuse(old);
+        try testing.expectError(error.StaleBatch, engine.reuse(old));
+        try testing.expectError(error.StaleBatch, engine.view(result));
+    }
+    try engine.load(&pre);
+    _ = try engine.execute(batch, h.block);
+    _ = try engine.map(1, 64, 0);
+    try testing.expectError(error.StaleBatch, engine.reuse(batch));
+}
+
+test "uniform calls promote at the exact threshold and reload with the correct selector" {
+    var engine = try gpu.engine.Engine.init(testing.allocator, .{
+        .accounts = 512,
+        .slots = 128,
+        .max_txs = 256,
+        .data_bytes = 1 << 16,
+        .tier = .interpreter,
+        .profile = true,
+    });
+    defer engine.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    var pre: [129]types.Account = undefined;
+    var txs_sel1: [128]types.Transaction = undefined;
+    var txs_sel2: [128]types.Transaction = undefined;
+    const sel1 = [_]u8{ 0x11, 0x11, 0x11, 0x11 };
+    const sel2 = [_]u8{ 0x22, 0x22, 0x22, 0x22 };
+    for (0..128) |i| {
+        const sender = address(@intCast(0x70 + i));
+        pre[i] = person(sender);
+        txs_sel1[i] = call(sender, 0, dual_addr, 0, &sel1);
+        txs_sel2[i] = call(sender, 0, dual_addr, 0, &sel2);
+    }
+    pre[128] = contract(dual_addr, &dual_selector_code);
+
+    // Both loads must count 128 calls even though the selector is read once.
+    for (0..2) |_| {
+        try engine.load(&pre);
+        const out = try engine.execute(try engine.encode(&txs_sel1), h.block);
+        try testing.expect(out == .committed);
+        try testing.expectEqual(@as(u32, 128), out.committed.compiled);
+        try testing.expectEqual(@as(u32, 0), out.committed.interpreted);
+        try testing.expect(out.committed.exec_ns > 0 and out.committed.gpu_ns >= out.committed.exec_ns);
+        try testing.expectEqual(@as(u256, 128), findSlot(try engine.dump(arena.allocator()), dual_addr, 0));
+    }
+
+    // Changing the selector on reload must still select the second branch.
+    try engine.load(&pre);
+    const out2 = try engine.execute(try engine.encode(&txs_sel2), h.block);
+    try testing.expect(out2 == .committed);
+    try testing.expectEqual(@as(u32, 128), out2.committed.compiled);
+    try testing.expectEqual(@as(u32, 0), out2.committed.interpreted);
+    try testing.expectEqual(@as(u256, 1280), findSlot(try engine.dump(arena.allocator()), dual_addr, 0));
+}
+
+test "resident inputs reject a foreign engine and recheck the current block after refusal" {
+    const options: gpu.engine.Options = .{ .fork = .cancun, .blocking_wait = true, .accounts = 8, .slots = 8, .max_txs = 1, .data_bytes = 0 };
+    var a = try gpu.engine.Engine.init(testing.allocator, options);
+    defer a.deinit();
+    var b = try gpu.engine.Engine.init(testing.allocator, options);
+    defer b.deinit();
+    const pre = [_]types.Account{person(alice)};
+    try a.load(&pre);
+    try b.load(&pre);
+    var tx = call(alice, 0, bob, 1, &.{});
+    tx.gas_limit = 1 << 32;
+    const batch = try a.encode(&.{tx});
+    const other = try b.encode(&.{tx});
+    try testing.expectError(error.StaleBatch, b.submit(batch, h.block));
+    const high: types.Block = .{ .gas_limit = 1 << 33 };
+    const refused = try a.execute(batch, high);
+    try testing.expect(refused == .refused);
+    try testing.expectEqual(@as(u32, @backingInt(gpu.batch.Reason.gas_limit)), refused.refused.detail);
+    _ = try b.execute(other, high);
+    try testing.expectError(error.StaleBatch, b.reuse(batch));
+    const replay = try a.execute(try a.reuse(batch), h.block);
+    const fresh = try b.execute(try b.encode(&.{tx}), h.block);
+    try testing.expect(replay == .committed and fresh == .committed);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try testing.expectEqualDeep(try b.receipts(alloc, fresh), try a.receipts(alloc, replay));
+    try testing.expectEqualDeep(try b.dump(alloc), try a.dump(alloc));
+}

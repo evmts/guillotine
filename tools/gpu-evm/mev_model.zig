@@ -9,6 +9,8 @@ pub const Config = struct {
     warmup: usize = 3,
     gas_gwei: usize = 20,
     seed: u64 = 901,
+    reuse_input: bool = false,
+    blocking_wait: bool = false,
 
     pub fn count(self: Config) usize {
         return self.markets * self.sizes * 2;
@@ -38,6 +40,12 @@ pub fn parse(args: anytype) error{BadArguments}!Config {
             cfg.gas_gwei = n;
         } else if (std.mem.eql(u8, key, "--seed")) {
             cfg.seed = n;
+        } else if (std.mem.eql(u8, key, "--reuse-input")) {
+            if (n > 1) return error.BadArguments;
+            cfg.reuse_input = n == 1;
+        } else if (std.mem.eql(u8, key, "--blocking-wait")) {
+            if (n > 1) return error.BadArguments;
+            cfg.blocking_wait = n == 1;
         } else return error.BadArguments;
     }
     if (cfg.markets == 0 or cfg.markets > 1024 or cfg.sizes == 0 or cfg.sizes > 512 or
@@ -148,9 +156,9 @@ test "route index covers both directions and every size exactly once" {
 
 test "invalid search options cannot silently change the workload" {
     for ([_][]const []const u8{
-        &.{ "--markets", "0" },                     &.{ "--sizes", "99999" }, &.{ "--gas-gwei", "-1" },
-        &.{ "--rounds", "0" },                      &.{ "--oops", "4" },      &.{"--seed"},
-        &.{ "--markets", "512", "--sizes", "512" },
+        &.{ "--markets", "0" },                     &.{ "--sizes", "99999" },   &.{ "--gas-gwei", "-1" },
+        &.{ "--rounds", "0" },                      &.{ "--oops", "4" },        &.{"--seed"},
+        &.{ "--markets", "512", "--sizes", "512" }, &.{ "--reuse-input", "2" },
     }) |argv| try std.testing.expectError(error.BadArguments, parse(argv));
 }
 
@@ -164,4 +172,12 @@ test "a 5 percent gap yields a positive round trip in one direction only" {
     var equal: [4]u256 = undefined;
     fill(&equal, .balanced, 901);
     for ([_]Candidate{ forward, reverse }) |c| try std.testing.expect(c.output(&equal) < c.input());
+}
+
+test "resident inputs and blocking waits are opt-in" {
+    try std.testing.expect(!(try parse(&[_][]const u8{})).blocking_wait);
+    try std.testing.expect((try parse(&[_][]const u8{ "--blocking-wait", "1" })).blocking_wait);
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--blocking-wait", "2" }));
+    try std.testing.expect(!(try parse(&[_][]const u8{})).reuse_input);
+    try std.testing.expect((try parse(&[_][]const u8{ "--reuse-input", "1" })).reuse_input);
 }

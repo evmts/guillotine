@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 const types = gpu.types;
 
 const usage =
-    \\guillotine-gpu-mev [--markets 64] [--sizes 32] [--seed 901] [--gas-gwei 20] [--warmup 3] [--rounds 12]
+    \\guillotine-gpu-mev [--markets 64] [--sizes 32] [--seed 901] [--gas-gwei 20] [--warmup 3] [--rounds 12] [--reuse-input 0] [--blocking-wait 0]
+    \\  Set --reuse-input 1 to encode the fixed grid once per measured series and reuse its GPU buffers.
     \\  Search both directions and size increments of 0.25 native units. Emits two verified JSON lines.
     \\  Limit 65,536 candidates, 1–1,024 markets, 1–512 sizes, 0–10,000 gwei, 0–20 warmups, 1–100 rounds.
     \\
@@ -94,6 +95,15 @@ fn rank(cfg: model.Config, receipts: []const types.Receipt) !model.Ranking {
 
 const Sample = struct {
     seed: u64,
+    reused_input: bool = false,
+    encode_ns: u64 = 0,
+    execute_ns: u64 = 0,
+    execute_thread_ns: u64 = 0,
+    submit_ns: u64 = 0,
+    submit_thread_ns: u64 = 0,
+    wait_ns: u64 = 0,
+    decode_ns: u64 = 0,
+    rank_ns: u64 = 0,
     gpu_ns: u64,
     device_ns: u64,
     serial_ns: u64,
@@ -120,6 +130,7 @@ fn measure(
     scenario: model.Scenario,
     seed: u64,
     gpu_first: bool,
+    resident: *?gpu.engine.Batch,
 ) !Sample {
     book.reset(scenario, seed);
     try cpu.load(book.accounts);
@@ -132,11 +143,33 @@ fn measure(
     for ([_]bool{ gpu_first, !gpu_first }) |metal| {
         const start = now(io);
         if (metal) {
-            const outcome = try device.execute(try device.encode(book.txs), book.block);
+            const batch = if (resident.*) |old| try device.reuse(old) else try device.encode(book.txs);
+            const encoded = now(io);
+            const before_cpu = host.threadTime();
+            try device.submit(batch, book.block);
+            const submitted_cpu = host.threadTime();
+            const submitted = now(io);
+            const outcome = try device.finish();
+            const after_cpu = host.threadTime();
+            const executed = now(io);
             if (outcome != .committed) return error.Refused;
             actual = try device.receipts(arena, outcome);
+            const decoded = now(io);
             gpu_rank = try rank(cfg, actual);
-            sample.gpu_ns = now(io) - start;
+            const end = now(io);
+            sample.gpu_ns = end - start;
+            sample.encode_ns = encoded - start;
+            sample.execute_ns = executed - encoded;
+            sample.submit_ns = submitted - encoded;
+            if (before_cpu != 0) {
+                sample.submit_thread_ns = submitted_cpu -| before_cpu;
+                sample.execute_thread_ns = after_cpu -| before_cpu;
+            }
+            sample.wait_ns = outcome.committed.wait_ns;
+            sample.decode_ns = decoded - executed;
+            sample.rank_ns = end - decoded;
+            sample.reused_input = resident.* != null;
+            if (cfg.reuse_input) resident.* = batch;
             sample.device_ns = outcome.committed.gpu_ns;
             sample.compiled = outcome.committed.compiled;
             sample.interpreted = outcome.committed.interpreted;
@@ -201,6 +234,7 @@ pub fn main(init: std.process.Init) !u8 {
         .slots = @intCast(book.slots.len + 16),
         .max_txs = @intCast(cfg.count()),
         .data_bytes = @intCast(96 * cfg.count()),
+        .blocking_wait = cfg.blocking_wait,
     });
     defer device.deinit();
     var cpu = try gpu.ref.Reference.init(std.heap.c_allocator, .osaka);
@@ -214,10 +248,13 @@ pub fn main(init: std.process.Init) !u8 {
     const samples = try arena.alloc(Sample, cfg.rounds);
     for ([_]model.Scenario{ .dislocated, .balanced }) |scenario| {
         const load = try host.load(arena, init.io);
+        var resident: ?gpu.engine.Batch = null;
         for (0..cfg.warmup + cfg.rounds) |i| {
             defer _ = scratch.reset(.retain_capacity);
             const seed = cfg.seed +% i -% cfg.warmup;
-            const s = try measure(init.io, scratch.allocator(), cfg, book, &device, &cpu, scenario, seed, i % 2 == 0);
+            // Charge the initial encode to the measured series even after warmup.
+            if (i == cfg.warmup) resident = null;
+            const s = try measure(init.io, scratch.allocator(), cfg, book, &device, &cpu, scenario, seed, i % 2 == 0, &resident);
             if (i >= cfg.warmup) samples[i - cfg.warmup] = s;
         }
         const metal = summary(samples, "gpu_ns");

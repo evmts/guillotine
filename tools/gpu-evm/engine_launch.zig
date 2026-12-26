@@ -107,7 +107,7 @@ pub const Launcher = struct {
                 flight.bind(world, run.how.class, try self.lanes.get(run.how.class));
             }
         }
-        flight.bind(world, plain, null);
+        if (order.xfer or order.runs.len == 0) flight.bind(world, plain, null);
         // Zero the 8 KiB Payee table on first use of the flight or whenever a previous launch touched Payee.
         if (!flight.payees_dirty and flight.ctl().payees_used != 0) flight.payees_dirty = true;
         if (!order.xfer and flight.payees_dirty) {
@@ -218,8 +218,10 @@ pub const Launcher = struct {
         pipelines: []const device.Pipeline,
         settle: *kernels.Settle,
     ) void {
-        const table = flight.tables[plain];
-        if (order.after != null) commands.dispatch(self.settlers.chain, table, asBytes(settle), 1);
+        if (order.after != null) {
+            const first = if (order.runs.len == 0) plain else order.runs[0].how.class;
+            commands.dispatch(self.settlers.chain, flight.tables[first], asBytes(settle), 1);
+        }
         var params = flight.params;
         world.limits(&params);
         params.epoch = self.epoch;
@@ -242,7 +244,7 @@ pub const Launcher = struct {
             settle.group_count = run.count;
             if (i + 1 == order.runs.len) break;
             settle.next_groups = self.threadsOf(order.runs[i + 1]) / 32;
-            commands.dispatch(self.settlers.turn, table, asBytes(settle), 1);
+            commands.dispatch(self.settlers.turn, scratch, asBytes(settle), 1);
         }
     }
 
@@ -253,7 +255,10 @@ pub const Launcher = struct {
         order: Order,
         settle: *const kernels.Settle,
     ) void {
-        const table = flight.tables[plain];
+        // Only lane scratch differs across tables. Settle never reads it,
+        // so leave the last execution table bound through all four kernels.
+        const last = if (order.runs.len == 0) plain else order.runs[order.runs.len - 1].how.class;
+        const table = flight.tables[last];
         const params = asBytes(settle);
         const s = &self.settlers;
         const records = @offsetOf(kernels.Control, "records");

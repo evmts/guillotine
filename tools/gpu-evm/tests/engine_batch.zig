@@ -224,15 +224,29 @@ test "encodeWithProbe detects unique senders, uniform calls, and mixed plain-to-
             .data = &payload,
         };
     }
-    const buffers = try Buffers.init(alloc, n, batch.data_start + n * 128, 256);
+    const buffers = try Buffers.init(alloc, n, batch.data_start + n * 136, 256);
 
-    // Distinct senders + identical (to, selector) -> unique_senders && uniform_call.
+    // Distinct senders + identical (to, selector) -> unique_senders && uniform_call && uniform_min4.
     const uniform = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
     try std.testing.expect(uniform.fits and !uniform.all_plain_xfer);
-    try std.testing.expect(uniform.unique_senders and uniform.uniform_call);
+    try std.testing.expect(uniform.unique_senders and uniform.uniform_call and uniform.uniform_min4);
     try std.testing.expectEqual(abi.Addr.from(target), uniform.uniform_to);
     try std.testing.expectEqual(@as(u32, @bitCast(payload[0..4].*)), uniform.uniform_sel);
     for (txs, buffers.txs) |tx, got| try expectSame(tx, got, buffers);
+
+    // Zero-prefix 96-byte calldata (selector == 0) keeps uniform_min4 = true; mixing a 2-byte payload clears it.
+    var zero_word: [96]u8 = @splat(0);
+    zero_word[31] = 1;
+    for (txs) |*tx| tx.data = &zero_word;
+    const zero_uniform = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(zero_uniform.unique_senders and zero_uniform.uniform_call and zero_uniform.uniform_min4);
+    try std.testing.expectEqual(@as(u32, 0), zero_uniform.uniform_sel);
+
+    const short_zero = [_]u8{ 0, 0 };
+    txs[n - 1].data = &short_zero;
+    const with_short = batch.encodeWithProbe(&pool, txs, buffers.arrays(), sched.senderProbe());
+    try std.testing.expect(with_short.unique_senders and with_short.uniform_call and !with_short.uniform_min4);
+    for (txs) |*tx| tx.data = &payload;
 
     // Different selector clears uniform_call while preserving unique_senders.
     var other_payload = payload;

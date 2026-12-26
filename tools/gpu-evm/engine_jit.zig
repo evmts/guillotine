@@ -111,6 +111,7 @@ pub const Manager = struct {
         txs: []const abi.Tx,
         data: []const u8,
         all_plain_xfer: bool,
+        uniform_min4: bool,
     ) !void {
         if (all_plain_xfer or world.code.used.codes <= 1) return;
         const codes_used = world.code.used.codes;
@@ -160,7 +161,11 @@ pub const Manager = struct {
         var last_code: u32 = 0;
         var max_calls: u32 = 0;
         var batch_calls: u32 = 0;
-        for (txs) |*tx| {
+        // When the encoder verified a common destination and a complete
+        // selector, all calls update the same record and selector set.
+        const uniform = uniform_min4 and txs.len != 0;
+        const calls: u32 = if (uniform) @intCast(txs.len) else 1;
+        for (if (uniform) txs[0..1] else txs) |*tx| {
             if (tx.flags & abi.tx_create != 0 or tx.data_len == 0) continue;
             const cid = if (has_last and addrEq(&tx.to, &last_to)) last_code else blk: {
                 const acct = world.findAccount(tx.to);
@@ -172,9 +177,9 @@ pub const Manager = struct {
             };
             if (cid == 0 or cid >= self.records.items.len) continue;
             const rec = &self.records.items[cid];
-            rec.calls +|= 1;
-            self.total_calls +|= 1;
-            batch_calls += 1;
+            rec.calls +|= calls;
+            self.total_calls +|= calls;
+            batch_calls += calls;
             if (rec.calls > max_calls) max_calls = rec.calls;
             if (selectorOf(tx, data)) |sel| {
                 rec.addSelector(sel);

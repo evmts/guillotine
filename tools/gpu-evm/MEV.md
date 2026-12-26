@@ -45,7 +45,7 @@ competing orders and changing block state. The reported profit is a model output
 
 ## Timing and checks
 
-The GPU timer includes batch encoding, dispatch, waiting, receipt decoding and
+The GPU timer includes batch encoding or reissue, dispatch, waiting, receipt decoding and
 ranking. Device time is reported separately. Serial Guillotine executes and ranks
 the same transactions. The first engine alternates each round. Both timers start
 after candidate construction and state loading. Snapshot loading, verification
@@ -70,8 +70,45 @@ per second, separate from the [transfer throughput target](BENCHMARK.md).
 | `--seed` | 901 | First measured snapshot seed, incremented modulo 2⁶⁴ |
 | `--warmup` | 3 | 0–20 preceding snapshots per scenario |
 | `--rounds` | 12 | 1–100 measured snapshots per scenario |
+| `--reuse-input` | 0 | 1 keeps the same transaction grid in GPU memory across snapshots |
+| `--blocking-wait` | 0 | 1 waits for Metal without the engine's 2 ms spin loop |
 
 The product of markets, two directions and sizes must fit in 65,536 candidates.
+
+## Repeated searches and dispatch cost
+
+For a fixed grid, use the same encoded candidates with a new reserve snapshot each round.
+For a larger grid of 16,384 candidates, the following command also frees the
+calling thread while Metal runs.
+
+```sh
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 256 --reuse-input 1 --blocking-wait 1
+```
+
+The first measured round of **each** scenario always pays for encoding. Warmups
+cannot supply a free initial batch. Subsequent rounds report `reused_input: true`
+only when they consume a finished batch via [Engine.reuse](engine.zig). That API
+issues a fresh handle, invalidates the previous receipt views and runs the
+normal submission and completion paths. It retains no prices, quotes, contract
+bindings or transaction outcomes. Use `encode` again if any transaction changes.
+A mapped input must be left untouched after sealing. Blocking waits can increase
+wake latency, particularly on small batches.
+
+Each sample's `gpu_ns` is the sum of `encode_ns` (including reissue), `execute_ns`,
+`decode_ns` and `rank_ns`. The execution interval includes `submit_ns` (JIT
+preparation, grouping, command encoding and submission) and `wait_ns` (wall
+time in device waits). Device time overlaps these intervals. Never add it to
+the wall time. `submit_thread_ns` and `execute_thread_ns` measure CPU time on
+the calling thread only, excluding other workers and driver threads. Zero
+can indicate an unavailable clock. The rate in each JSON line uses the
+median snapshot. To include the first encode in an amortized rate, divide
+the total measured candidates by the sum of all `gpu_ns` values in seconds.
+
+`python3 -B tools/gpu-evm/verify/smt/reuse.py` checks local models of the
+generation guard, resealing after a gas-limit refusal and saturating call
+counters. It assumes a live engine, immutable inputs and a generation counter
+that has not overflowed. The GPU acceptance tests exercise these transitions,
+including changing balances with seed 55831 and rejecting foreign handles.
 
 ## Checking the model
 
