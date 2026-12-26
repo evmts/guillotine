@@ -44,7 +44,57 @@ Keep `manifest.json` with the executable and reference digests, per-run JSONL fi
 `summary.json` with every paired ratio and `summary.txt` with the table. Include the host load and
 both primary workloads when reporting a result.
 
-## December 25, 2026 results
+## Follow-up with compiled contracts and two-pass native transfers
+
+At `ca7a67c50` the primary 4,096-transaction cases improved **2.44× for ETH** and
+**1.75× for ERC-20** against the original baseline. Both fell short of 10×. The
+Apple M4 Pro Mac mini ran macOS 26.6.2 with Zig 0.17.1 and Metal 3.2. The host
+reported busy for all 96 rows across six pairs. All matched serial Guillotine.
+Treat the results as diagnostics. In particular, the large spread at 16,384
+transfers makes a single fast pair unreliable.
+
+| Workload | Batch | Baseline tx/s | Candidate tx/s | Paired gain (range) | Wall ms before → after | GPU ms before → after | Candidate p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ETH | 256 | 231,729 | 520,255 | 2.22× (1.32–3.20) | 1.119 → 0.492 | 0.236 → 0.076 | 0.634 |
+| ETH | 512 | 470,193 | 1,032,737 | 2.25× (1.67–3.03) | 1.089 → 0.496 | 0.265 → 0.075 | 0.722 |
+| ETH | 4,096 | 2,505,947 | 6,033,299 | 2.44× (1.57–3.01) | 1.636 → 0.679 | 0.341 → 0.077 | 1.649 |
+| ETH | 16,384 | 1,624,641 | 12,481,752 | 6.85× (5.04–16.54) | 10.093 → 1.313 | 0.686 → 0.140 | 4.706 |
+| ERC-20 | 256 | 145,297 | 213,560 | 1.70× (1.30–4.10) | 1.762 → 1.199 | 1.103 → 0.439 | 2.049 |
+| ERC-20 | 512 | 231,625 | 504,392 | 2.25× (1.92–2.77) | 2.210 → 1.016 | 1.129 → 0.431 | 2.533 |
+| ERC-20 | 4,096 | 1,159,869 | 2,016,047 | 1.75× (1.60–2.30) | 3.545 → 2.032 | 1.383 → 0.619 | 4.447 |
+| ERC-20 | 16,384 | 623,261 | 2,508,589 | 3.84× (1.92–4.77) | 26.330 → 6.533 | 3.320 → 1.649 | 10.608 |
+
+At 4,096 transactions the 10× budgets based on these baseline medians are
+0.164 ms (ETH) and 0.355 ms (ERC-20). ETH already spends only 0.077 ms on
+the GPU. Most of the 0.679 ms wall time remains outside that interval.
+ERC-20 spends 0.619 ms on the device alone. These figures measure repeated
+batches after warmup. The first use of a code and selector set can require
+a synchronous Metal compile. Cold compilation can take much longer than
+a batch and is outside these steady-state rates.
+
+Four alternating pairs against the prior PR head `dc78e84a4` gave 2.10×
+for ETH and 1.69× for ERC-20 at 4,096 transactions. Those 64 rows also
+matched serial Guillotine and reported a busy host. Each comparison uses
+its own baseline timings. For a different workload see [two-venue
+opportunity search](MEV.md).
+
+```sh
+python3 -B tools/gpu-evm/compare.py --pairs 6 --require-target \
+  --base 4f5ac5543f34cd2e38f3f1ddca632cd25c09fbfc \
+  --candidate ca7a67c50d147567d8e6c8d3aac522f2a98c89c6 \
+  --output .scratch/metal-compiled-six
+python3 -B tools/gpu-evm/compare.py --pairs 4 --require-target \
+  --base dc78e84a426f63ce50d392f53c68a28cc8c175b7 \
+  --candidate ca7a67c50d147567d8e6c8d3aac522f2a98c89c6 \
+  --output .scratch/metal-compiled-four
+```
+
+Both comparisons returned exit code 2 for the unmet target. The six-pair
+artifact SHA-256 values were `af95ec17977d67832f3e9a712e9feb4ef909b9fa35bb6bb55db9008405dd16ee`
+for the baseline and `93f10a2438997097e531fa3370d7bf9d2e2566a2323cbe917a6d4c8a8fce4bec`
+for the candidate. The serial reference digest matched the earlier run below.
+
+## Earlier December 25, 2026 results
 
 **The 10× target was missed.** On the Apple M4 Pro Mac mini, the median paired throughput
 gain at 4,096 transactions was 1.41× for ETH and 1.11× for ERC-20. All 96 rows matched
