@@ -44,6 +44,43 @@ Keep `manifest.json` with the executable and reference digests, per-run JSONL fi
 `summary.json` with every paired ratio and `summary.txt` with the table. Include the host load and
 both primary workloads when reporting a result.
 
+## Latest run with automatic compilation limited to 8 KiB
+
+At `1d172e26f`, 4,096-transfer batches reached **6.09 million ETH transfers/s**
+and **2.06 million ERC-20 transfers/s**. The six-pair speedups against the
+original baseline were 1.81× and 1.67×. Both missed 10×. All 96 rows from
+the six pairs and all 64 from four pairs against the previous PR head
+matched serial Guillotine. Every row reported a busy host. The table uses
+median rates and the median of the paired ratios. The two measures can
+differ when the baseline varies.
+
+| Baseline | Workload | Baseline tx/s | New tx/s | Paired gain (range) | New median / p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Original | ETH | 3,307,772 | 6,093,544 | 1.81× (1.75–2.03) | 0.672 / 0.818 |
+| Original | ERC-20 | 1,250,232 | 2,057,209 | 1.67× (1.37–1.76) | 1.993 / 2.404 |
+| Prior PR | ETH | 4,309,965 | 6,165,913 | 1.42× (1.24–1.59) | 0.666 / 1.266 |
+| Prior PR | ERC-20 | 1,389,411 | 2,127,713 | 1.58× (1.41–2.90) | 1.925 / 2.516 |
+
+In the six-pair run the median device time was 0.077 ms for ETH and 0.639 ms
+for ERC-20. The 10× wall-time budgets were 0.124 ms and 0.328 ms. ETH needs
+less host work and waiting. ERC-20 also needs faster device execution.
+All 40 candidate ERC-20 rows across these two comparisons used compiled code.
+
+A separate test of a swap through a large router spent over eleven minutes
+in synchronous compilation before cancellation. With the 8 KiB limit, swaps
+ran on the GPU interpreter at depths one and two and matched the reference.
+The smaller ERC-20 and WETH programs still compiled. This is an input-size
+heuristic. It cannot guarantee a cold-start time.
+
+```sh
+python3 -B tools/gpu-evm/compare.py --pairs 6 --require-target \
+  --base 4f5ac5543f34cd2e38f3f1ddca632cd25c09fbfc \
+  --candidate 1d172e26f23c470dcec5a760caa5fbcd2a7df2bf --output .scratch/metal-capped-six
+python3 -B tools/gpu-evm/compare.py --pairs 4 --require-target \
+  --base dc78e84a426f63ce50d392f53c68a28cc8c175b7 \
+  --candidate 1d172e26f23c470dcec5a760caa5fbcd2a7df2bf --output .scratch/metal-capped-four
+```
+
 ## Follow-up with compiled contracts and two-pass native transfers
 
 At `ca7a67c50` the primary 4,096-transaction cases improved **2.44× for ETH** and

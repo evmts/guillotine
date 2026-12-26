@@ -92,7 +92,7 @@ with seed 901.
 
 ## Measured run
 
-At `ca7a67c50` the default command evaluated 4,096 candidates per snapshot on
+At `1d172e26f` the default command evaluated 4,096 candidates per snapshot on
 the M4 Pro Mac mini in ReleaseFast. All 98,304 measured candidates used the
 compiled GPU tier and agreed with the serial engine and quote model. The
 host was busy, so the rates are diagnostic. The ratio here compares GPU
@@ -100,9 +100,12 @@ search to serial CPU search on the same revision.
 
 | Scenario | GPU candidates/s | Serial candidates/s | Ratio | GPU wall median / p95 | Device median | Profitable per snapshot |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Dislocated | 1,465,878 | 281,535 | 5.21× | 2.794 / 6.344 ms | 0.509 ms | 1,602–1,824 |
-| Balanced | 1,408,538 | 273,772 | 5.14× | 2.908 / 5.021 ms | 0.516 ms | 0 |
+| Dislocated | 1,427,820 | 265,697 | 5.37× | 2.869 / 6.087 ms | 0.510 ms | 1,602–1,824 |
+| Balanced | 1,423,768 | 279,357 | 5.10× | 2.877 / 8.834 ms | 0.511 ms | 0 |
 
 For seed 901 the winning trade used 8 native units in market 49, B to A.
 It returned 8.247218546509440692 units. Gas cost 0.00083724 units and the
 modeled net gain was 0.246381306509440692 units.
+
+All 24 winners (including null results) and profitable counts also matched the
+interpreter build `54f4b2b55` and the earlier compiled build `ca7a67c50`.

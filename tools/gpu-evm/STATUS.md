@@ -3,6 +3,24 @@
 This branch is a work in progress. The results below came from successive development builds on the same
 Apple M4 Pro Mac mini. They establish component behavior. No single revision has passed the full suite.
 
+## Compiled dispatch and arbitrage search
+
+- At `ca7a67c50` all 47 acceptance cases passed with Metal validation.
+  The six engine differential tests checked 958 batches and 25,941 transactions,
+  including 301 on the compiled tier. The compiled fuzzer replayed seeds 6000–6002
+  with 93 transactions and zero failures. JIT seeds 1–4 exercised 761 compiled
+  and 755 interpreted transactions with no mismatches.
+- The compiler originally emitted some resume blocks before assigning their stack
+  offsets. Engine seed 6002 exhausted gas and JIT seeds 2 and 3 returned incorrect
+  data. The fix lays out live values first. Regression tests exercise sequential
+  calls, loops, rollback, selectors and fallback.
+- The 8 KiB automatic compilation heuristic on `22d1a5490` passed 47 acceptance
+  and 36 host tests. Another 20 ReleaseFast checks covered repeated senders,
+  hot recipients, depth 1–3, compiled ERC-20, WETH, swaps and 65,536 transfers.
+- [Paired transfer results](BENCHMARK.md) and [MEV search](MEV.md) cover the
+  final implementation. Both transfer cases missed 10×. All measurements
+  were taken on a busy machine and exclude initial compilation during warmup.
+
 ## Metal throughput changes
 
 The native transfer kernels and fused settlement passed all 36 acceptance cases on
@@ -49,9 +67,6 @@ in the official state fixtures passed. This covers a small subset of those fixtu
 - At `788d4023a`, 26 of 34 CPU reference tests passed. The eight disagreements with revm involved
   nonce limits, creation over existing storage, delegation and gas refunds. The device precompile suite
   passed 18 of 21. Three MODEXP comparisons failed. These remain open.
-- The engine still runs the interpreter when asked for the compiled tier. Seeds 1–4 in `tests/jit_fuzz.zig`
-  gave 1,516 interpreted and zero compiled transactions. The test now fails with
-  `NoCompiledTransactions`. The fuzz, EEST and benchmark commands also reject missing compiled coverage.
 - The synthetic Osaka cases `--seed 2350 --count 1` and `--seed 40232 --count 1 --limits tight`
   can overflow the fee recipient's balance after the GPU commits. This is a fatal execution error.
   The engine blocks state exports and new submissions until a successful reload. It does not automatically
@@ -90,7 +105,7 @@ Debug host code on the M4 Pro, except where the table says otherwise.
 ## Outstanding checks
 
 - Resolve the CPU reference and device precompile disagreements and rerun the complete GPU suite on one clean revision.
-- Exercise real compiled transactions and complete differential fuzzing, official state fixtures and proof checks.
+- Expand compiled differential fuzzing, official state fixture coverage and proof checks.
   Count refusals separately from passes. The mutant kernel mentioned in `state_records.h` is missing.
 - Repeat the verified end-to-end measurements on an idle host.
 
