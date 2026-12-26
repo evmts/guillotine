@@ -19,7 +19,7 @@ encode -> schedule ──────────────────> execu
 | [MEV.md](MEV.md) | two-venue arbitrage search with gas costs and a no-profit control |
 | [BENCHMARK.md](BENCHMARK.md) | paired throughput benchmark and the 10× target |
 | [STATUS.md](STATUS.md) | which checks ran on which revision, known gaps |
-| [ZEVM.md](ZEVM.md) | proposed offline replay experiment, state requirements and workload sizes for zEVM |
+| [ZEVM.md](ZEVM.md) | configure local zEVM mining checks and plan offline replay experiments |
 | [verify/](verify/) | proofs of the conflict rules |
 
 ## Requirements
@@ -91,6 +91,38 @@ fall back for unsupported code. Multi-contract units can execute nested calls. A
 a failure if no transaction ran on the compiled tier, even if every interpreted result matched the CPU.
 The benchmark also withholds `gpu-jit` rows when the measured batches contain no compiled transactions.
 It exits nonzero if any requested measurement fails. Other successful rows are still available.
+
+## Choose an execution path
+
+For a single call use the ordinary CPU EVM. For batches, use the separate
+`gpu.engine.Engine` API below. The [GPU build step](build_step.zig) registers
+the `gpu` import, embeds the kernels and links Metal. Start from
+[example.zig](example.zig). There is no GPU switch on the standard CPU
+`EvmConfig`. For a zEVM development node, see [GPU shadow execution](ZEVM.md).
+
+| Setting | Default | When to change it |
+| --- | --- | --- |
+| `fork` | `.osaka` | Match the block, including `.cancun` or `.prague` |
+| `tier` | `.interpreter` | Use `.compiled` to attempt eager compilation with interpreter fallback |
+| `promote_hot_contracts` | `true` | Disable with `.interpreter` to isolate interpreter behavior |
+| `threads` | `0` | Zero selects one host thread per core, capped at eight |
+| `blocking_wait` | `false` | Set true to avoid polling for up to 2 ms. Measure wake latency on small batches |
+
+Set `accounts` and `slots` to initial table sizes, `data_bytes` to the
+starting calldata capacity and `max_txs` to the largest batch you will submit.
+For repeated searches with identical transactions, call `engine.reuse(previous)`
+after completion to get a fresh handle. Read the old receipts before reuse.
+If any transaction changes, encode again. This optimization only retains the
+input grid. Load each new snapshot explicitly.
+
+To run the [16,384-candidate synthetic MEV workload](MEV.md) from the repository root, use the following command.
+
+```sh
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 256 --sizes 32 --reuse-input 1 --blocking-wait 1
+```
+
+The result measures simulated quotes per second. Timings exclude loading the
+snapshot and checking the results. The two JSON lines cover dislocated and balanced markets.
 
 ## Use from Zig
 

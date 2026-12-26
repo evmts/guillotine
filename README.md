@@ -6,6 +6,8 @@
 
 An Ethereum Virtual Machine written in Zig, built around a register-passing tailcall dispatch engine.
 
+**Apple silicon** · [Run transaction batches with Metal](tools/gpu-evm/README.md) · [Configure zEVM GPU comparisons](tools/gpu-evm/ZEVM.md) · [Benchmark synthetic MEV search](tools/gpu-evm/MEV.md). The experimental GPU engine is opt-in. The standard EVM runs on the CPU.
+
 **Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `219` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (`55` in [`GuillotineZean`](verify/lean/GuillotineZean.lean) + `164` in [`GuillotineEthLib`](verify/lean/GuillotineEthLib/MainTheorem.lean) against canonical `ethereum/EthLib`), `315` public (`365` total) hand-authored Lean 4 theorems across `20` [`GuillotineVerify`](verify/lean/GuillotineVerify/) modules (0 `sorry`, 0 `bv_decide`, 0 warnings across 23 linters via [`GuillotineLint`](verify/lean/GuillotineLint/AxiomCheck.lean)), `176 / 176` SMT proofs (`286` source pins), `44 / 44` LLVM 20 IR proofs, and `724 / 724` CI-enforced memory safety scopes ([`MEMORY.md`](MEMORY.md)).
 
 ## How does it work?

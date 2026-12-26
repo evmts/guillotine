@@ -1,10 +1,29 @@
 # Using the Metal engine from zEVM
 
-Design proposal against [zEVM at c65784d](https://github.com/evmts/zevm/tree/c65784dd31e945667f70eb0ef04affbb48b57782).
-Start with offline replay of complete blocks. Keep the CPU responsible for validation, receipts and state.
-This PR does not connect the engine to a running node.
+## Local development nodes
 
-## First experiment
+zEVM can run Guillotine Metal alongside the CPU for locally mined batches.
+Follow the [zEVM build and test guide](https://github.com/evmts/zevm/blob/main/tools/metal/README.md)
+to build its Metal archive with Zig 0.17.1. Keep Zig 0.15.2 for zEVM. From
+the zEVM root, link the archive with `zig build -Dgpu-metal=true` and run
+`./zig-out/bin/zevm --config gpu.json` with the following file.
+
+```json
+{"mode":{"trusted":{"inMemory":true,"gpuShadow":true}}}
+```
+
+Both switches default to off. The node copies the pre-transaction state
+after system calls, submits the batch to Metal and runs CPU validation and
+execution. It compares receipt success, gas used and log count. The CPU owns
+all receipts and committed state, including on refusals and mismatches.
+This diagnostic mode requires a complete local state. It does not accelerate
+block import or settle transactions from GPU output. Read [known issues](STATUS.md)
+before experimenting.
+
+## Further experiment with imported blocks
+
+The following design uses [zEVM at c65784d](https://github.com/evmts/zevm/tree/c65784dd31e945667f70eb0ef04affbb48b57782)
+as a reference for a separate offline parity test.
 
 1. Export a closed Cancun fixture from [the chain benchmark](https://github.com/evmts/zevm/blob/c65784dd31e945667f70eb0ef04affbb48b57782/bench/cross-client/chain_1000_bench.mjs#L122-L312).
    Include the entire pre-state after pre-block system calls. Preserve transaction order, recovered senders,
