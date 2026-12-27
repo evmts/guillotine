@@ -39,7 +39,7 @@ const CALLER = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xaa} };
 const CONTRACT = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc7} };
 
 /// Number of gadget kinds `appendGadget` knows.
-const gadget_count = 37;
+const gadget_count = 44;
 
 /// Emit `PUSH2 target`.
 fn appendPush2(out: *std.ArrayList(u8), allocator: std.mem.Allocator, target: usize) !void {
@@ -201,7 +201,23 @@ fn appendGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, 
         },
         34 => try out.appendSlice(allocator, &.{ 0x60, 0x01, 0x60, 0x01, 0x60, 0xa0, 0x1b, 0x03, 0x16 }), // CONST_FOLD5_AND_MASK160
         35 => try out.appendSlice(allocator, &.{ 0x60, imm | 1, 0x80 + (imm % 2), 0x16, 0x18 }), // DUP_AND
-        else => try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0x5a, 0x91, 0x90, 0x18, 0x01 }), // SWAP2_SWAP1
+        36 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0x5a, 0x91, 0x90, 0x18, 0x01 }), // SWAP2_SWAP1
+        37, 38, 39, 40, 41, 42 => { // DUP_{ADD,MUL,SUB,AND,OR,XOR}_REPEAT (depths 1..3, counts 2..19)
+            const rep_ops = [_]u8{ 0x01, 0x02, 0x03, 0x16, 0x17, 0x18 };
+            const rep_op = rep_ops[(sel % gadget_count) - 37];
+            const dup_op: u8 = 0x80 + (imm % 3);
+            const count: usize = 2 + ((imm >> 2) % 18);
+            try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0xa5, 0x91 }); // [acc, imm, b2]
+            for (0..count) |_| try out.appendSlice(allocator, &.{ dup_op, rep_op });
+            try out.appendSlice(allocator, &.{ 0x90, 0x50, 0x90, 0x50 }); // [acc']
+        },
+        else => { // DUP_SWAP1_SUB_REPEAT (depths 1..3, counts 2..11)
+            const dup_op: u8 = 0x80 + (imm % 3);
+            const count: usize = 2 + ((imm >> 2) % 10);
+            try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0xa5, 0x91 }); // [acc, imm, b2]
+            for (0..count) |_| try out.appendSlice(allocator, &.{ dup_op, 0x90, 0x03 });
+            try out.appendSlice(allocator, &.{ 0x90, 0x50, 0x90, 0x50 }); // [acc']
+        },
     }
 }
 
@@ -341,6 +357,9 @@ const superinstruction_corpus: []const []const u8 = &.{
     seed(5, 2, 0x10, &.{ 9, 0 }), // London: PUSH0 MSTORE halts
     seed(5, 3, 0x10, &.{ 0, 0, 7, 2, 4, 90, 1, 4 }), // Byzantium: SHL halts
     seed(5, 3, 0x10, &.{ 2, 0xe0 }), // Byzantium: SHR halts
+    seed(5, 0, 0x37, &.{ 37, 0x11, 38, 0x22, 39, 0x33, 40, 0x44, 41, 0x55, 42, 0x66, 43, 0x25 }), // all 7 DUP_*_REPEAT
+    seed(5, 0, 0xfe, &.{ 37, 0x3c, 38, 0x3f, 43, 0x24 }), // DUP1/DUP2/DUP3 repeat crossing 16-byte SIMD chunk
+    seed(1, 0, 0x55, &.{ 37, 0x45, 38, 0x46, 43, 0x29 }), // tight OOG inside DUP_*_REPEAT
 };
 
 test "fuzz superinstructions and wide inline operands: fusion ON vs OFF vs MinimalEvm" {
@@ -741,8 +760,67 @@ fn prefixedSeed(comptime prefix: u8, comptime gas_bucket: u8, comptime fork: u8,
 
 test "fuzz all synthetic fusions combined" {
     const combined_corpus: []const []const u8 = &.{
-        prefixedSeed(0, 5, 0, 0xff, &.{ 0, 0, 1, 4, 7, 1 }),
+        prefixedSeed(0, 5, 0, 0xff, &.{ 0, 0, 1, 4, 7, 1, 37, 0x21, 38, 0x22, 43, 0x15 }),
         prefixedSeed(1, 5, 0, 0xaa, &.{ 0, 3, 0, 3, 0, 0, 4, 1, 0, 5, 1, 2, 7, 0, 0, 8, 0x04, 0x05 }),
     };
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzAllSyntheticFusions), .{ .corpus = combined_corpus });
+}
+
+test "superinstruction_fuzz: deterministic seeded differential fuzz of all 7 DUP_*_REPEAT ops across depths 1..16" {
+    const allocator = std.testing.allocator;
+    const seed_value: u64 = 0xD0B2_ADD5_1215_2026;
+    var prng = std.Random.DefaultPrng.init(seed_value);
+    const rng = prng.random();
+    const ops = [_]u8{ 0x01, 0x02, 0x03, 0x16, 0x17, 0x18, 0x90 };
+
+    for (0..250) |_| {
+        var code = std.ArrayList(u8).empty;
+        defer code.deinit(allocator);
+        // Push 16 distinct 256-bit stack items derived from calldata + pseudo-random constants.
+        var calldata: [64]u8 = undefined;
+        rng.bytes(&calldata);
+        try code.appendSlice(allocator, &.{ 0x60, 0x20, 0x35 }); // item 16 = calldata[32..64]
+        for (0..14) |_| {
+            try code.append(allocator, 0x67); // PUSH8 random
+            var imm8: [8]u8 = undefined;
+            rng.bytes(&imm8);
+            try code.appendSlice(allocator, &imm8);
+        }
+        try code.appendSlice(allocator, &.{ 0x5F, 0x35 }); // item 1 (tos) = calldata[0..32]
+
+        const segments = rng.intRangeAtMost(usize, 1, 4);
+        for (0..segments) |seg| {
+            if (seg > 0 and rng.boolean()) try code.append(allocator, 0x5B); // real JUMPDEST boundary
+            const op = ops[rng.uintLessThan(usize, ops.len)];
+            const dup_n = rng.intRangeAtMost(u8, 1, 16);
+            const dup_op: u8 = 0x7F + dup_n;
+            const count: usize = switch (rng.uintLessThan(u8, 5)) {
+                0 => 1,
+                1 => rng.intRangeAtMost(usize, 2, 10),
+                2 => rng.intRangeAtMost(usize, 15, 25),
+                3 => rng.intRangeAtMost(usize, 60, 140),
+                else => rng.intRangeAtMost(usize, 250, 270),
+            };
+            for (0..count) |_| {
+                if (op == 0x90) {
+                    try code.appendSlice(allocator, &.{ dup_op, 0x90, 0x03 });
+                } else {
+                    try code.appendSlice(allocator, &.{ dup_op, op });
+                }
+            }
+        }
+        try code.appendSlice(allocator, &.{ 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 });
+
+        const gas: u64 = switch (rng.uintLessThan(u8, 4)) {
+            0 => 22_000 + rng.uintLessThan(u64, 4_000), // tight OOG
+            else => 1_000_000,
+        };
+        const plain = try runOn(CancunPlain, allocator, code.items, &calldata, gas);
+        const Scheduled = evm.Evm(.{ .enable_cold_tier0 = false, .fusion_profile = .all, .eips = .{ .hardfork = .CANCUN } });
+        const fused = try runOn(Scheduled, allocator, code.items, &calldata, gas);
+        const traced = try runOn(CancunTraced, allocator, code.items, &calldata, gas);
+        try expectSameOutcome(plain, fused);
+        try expectSameOutcome(plain, traced);
+        try std.testing.expectEqual(@as(u64, 0), traced.failed_checks);
+    }
 }

@@ -547,6 +547,32 @@ pub fn Preprocessor(FrameType: type) type {
                     const dup_n: usize = @intCast(self.cursor[1].push_inline.value);
                     tracerAssert(frame, frame.stack.size() >= dup_n, "DUP_OP: stack underflow");
                 },
+                .DUP_ADD_REPEAT,
+                .DUP_MUL_REPEAT,
+                .DUP_SUB_REPEAT,
+                .DUP_AND_REPEAT,
+                .DUP_OR_REPEAT,
+                .DUP_XOR_REPEAT,
+                .DUP_SWAP1_SUB_REPEAT,
+                => {
+                    const repeat = @import("../instructions/handlers_repeat_synthetic.zig");
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "DUP_OP_REPEAT: expected .push_inline metadata",
+                    );
+                    const meta = self.cursor[1].push_inline.value;
+                    const dup_n: usize = repeat.unpackDupN(meta);
+                    const count = repeat.unpackCount(meta);
+                    tracerAssert(frame, dup_n >= 1 and dup_n <= 16, "DUP_OP_REPEAT: dup_n out of 1..16");
+                    tracerAssert(frame, count >= 2, "DUP_OP_REPEAT: repeat count below 2");
+                    tracerAssert(frame, frame.stack.size() >= dup_n, "DUP_OP_REPEAT: stack underflow");
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "DUP_OP_REPEAT: stack overflow",
+                    );
+                },
                 .PUSH_PUSH_INLINE => {
                     tracerAssert(
                         frame,
@@ -1204,6 +1230,13 @@ pub fn Preprocessor(FrameType: type) type {
                     try Self.appendSynthetic(schedule_items, allocator, .DUP_AND);
                     try schedule_items.append(allocator, .{ .push_inline = .{ .value = da.dup_n } });
                 },
+                .dup_add_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_ADD_REPEAT, r.dup_n, r.count),
+                .dup_mul_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_MUL_REPEAT, r.dup_n, r.count),
+                .dup_sub_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_SUB_REPEAT, r.dup_n, r.count),
+                .dup_and_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_AND_REPEAT, r.dup_n, r.count),
+                .dup_or_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_OR_REPEAT, r.dup_n, r.count),
+                .dup_xor_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_XOR_REPEAT, r.dup_n, r.count),
+                .dup_swap1_sub_repeat => |r| try Self.appendDupRepeat(schedule_items, allocator, .DUP_SWAP1_SUB_REPEAT, r.dup_n, r.count),
                 .dup2_mstore => try Self.appendSynthetic(schedule_items, allocator, .DUP2_MSTORE),
                 .add_mstore => try Self.appendSynthetic(schedule_items, allocator, .ADD_MSTORE),
                 .iszero_iszero => try Self.appendSynthetic(schedule_items, allocator, .ISZERO_ISZERO),
@@ -1222,7 +1255,7 @@ pub fn Preprocessor(FrameType: type) type {
             /// Per-opcode quick-reject mask:
             /// - `0x00`: unconditionally plain (never fuses, never special/block-ending).
             /// - `0xFF`: always needs slow path (`PUSH`, `JUMPDEST`, `PC`, `JUMP`, `JUMPI`, block-ending/invalid).
-            /// - `0x01..0x1F`: non-special fusion starter; takes the plain fast path whenever
+            /// - `0x01..0xFE`: non-special fusion starter; takes the plain fast path whenever
             ///   `pc + 1 >= code.len` or `(first_need[op] & second_mask[code[pc + 1]]) == 0`.
             first_need: [256]u8,
             second_mask: [256]u8,
@@ -1245,18 +1278,30 @@ pub fn Preprocessor(FrameType: type) type {
             const bit_push: u8 = 0x10;
             const bit_and: u8 = 0x20;
             const bit_swap1: u8 = 0x40;
+            const bit_rep_arith: u8 = 0x80;
 
             second_mask[0x52] |= bit_mstore;
             second_mask[0x50] |= bit_pop;
             second_mask[0x01] |= bit_add;
+            second_mask[0x02] |= bit_rep_arith;
+            second_mask[0x03] |= bit_rep_arith;
             second_mask[0x15] |= bit_iszero;
             second_mask[0x16] |= bit_and;
+            second_mask[0x17] |= bit_rep_arith;
+            second_mask[0x18] |= bit_rep_arith;
             second_mask[0x90] |= bit_swap1;
             for (0..256) |b| {
                 if (BytecodeType.fusablePushSize(@intCast(b)) != null) {
                     second_mask[b] |= bit_push;
                 }
             }
+
+            const dup_common: u8 =
+                (if (prof.has(.DUP_ADD) or prof.has(.DUP_ADD_REPEAT)) bit_add else 0) |
+                (if (prof.has(.DUP_AND) or prof.has(.DUP_AND_REPEAT)) bit_and else 0) |
+                (if (prof.has(.DUP_MUL_REPEAT) or prof.has(.DUP_SUB_REPEAT) or
+                    prof.has(.DUP_OR_REPEAT) or prof.has(.DUP_XOR_REPEAT)) bit_rep_arith else 0) |
+                (if (prof.has(.DUP_SWAP1_SUB_REPEAT)) bit_swap1 else 0);
 
             for (0..256) |byte| {
                 const op: u8 = @intCast(byte);
@@ -1279,17 +1324,14 @@ pub fn Preprocessor(FrameType: type) type {
                     0x50, 0x90 => bit_pop,
                     0x91 => (if (prof.has(.SWAP2_POP)) bit_pop else 0) |
                         (if (prof.has(.SWAP2_SWAP1)) bit_swap1 else 0),
-                    0x80 => (if (prof.has(.DUP1_ISZERO_JUMPI)) bit_iszero else 0) |
-                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
-                        (if (prof.has(.DUP_AND)) bit_and else 0) |
+                    0x80 => dup_common |
+                        (if (prof.has(.DUP1_ISZERO_JUMPI)) bit_iszero else 0) |
                         (if (prof.has(.DUP1_PUSH_EQ_JUMPI)) bit_push else 0),
-                    0x81 => (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0) |
-                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
-                        (if (prof.has(.DUP_AND)) bit_and else 0) |
+                    0x81 => dup_common |
+                        (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0) |
                         (if (prof.has(.DUP2_MSTORE)) bit_mstore else 0),
-                    0x82...0x8F => (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0) |
-                        (if (prof.has(.DUP_ADD)) bit_add else 0) |
-                        (if (prof.has(.DUP_AND)) bit_and else 0),
+                    0x82...0x8F => dup_common |
+                        (if (prof.has(.DUPN_ISZERO_JUMPI)) bit_iszero else 0),
                     0x10, 0x11, 0x14 => (if (BytecodeType.compareInvertEnabled(op)) bit_iszero else 0) |
                         (if (BytecodeType.branchEnabled(op)) bit_push else 0),
                     0x15 => (if (prof.has(.ISZERO_ISZERO)) bit_iszero else 0) |
@@ -1324,6 +1366,14 @@ pub fn Preprocessor(FrameType: type) type {
                 .const_fold5 => |data| data.original_length,
                 .const_fold5_and_mask160 => |data| data.original_length,
                 .swap1_pop, .swap2_pop, .swap2_swap1, .pop2, .dup_add, .dup_and, .dup2_mstore, .add_mstore, .iszero_iszero => 2,
+                .dup_add_repeat,
+                .dup_mul_repeat,
+                .dup_sub_repeat,
+                .dup_and_repeat,
+                .dup_or_repeat,
+                .dup_xor_repeat,
+                => |r| @as(usize, r.count) * 2,
+                .dup_swap1_sub_repeat => |r| @as(usize, r.count) * 3,
                 .pop3 => 3,
                 // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
                 else => @as(usize, opcode - 0x5F) + 2,
@@ -1411,10 +1461,7 @@ pub fn Preprocessor(FrameType: type) type {
                     block_end = blockEndOf(Iterator, fused);
                     // A fusion holds neither a JUMPDEST nor an undefined opcode, and
                     // only its last instruction can end the block.
-                    var part = instr_pc;
-                    while (part < pc) : (part += Iterator.instructionLen(code[part])) {
-                        block.step(schedule_items.items, code[part]);
-                    }
+                    if (block.open) accumulateFusedBlock(Iterator, &block, schedule_items.items, code, instr_pc, pc, fused);
                 } else {
                     switch (opcode) {
                         0x60...0x7F => { // PUSH1-PUSH32
@@ -1594,7 +1641,8 @@ pub fn Preprocessor(FrameType: type) type {
                     try Self.emitFused(items, jumps, allocator, fused, pc, null);
                     const end = pc + fusedOriginalLength(fused, opcode);
                     // A fusion holds neither a JUMPDEST nor an undefined opcode.
-                    while (pc < end) : (pc += Iterator.instructionLen(code[pc])) Iterator.accumulate(&acc, code[pc]);
+                    accumulateFusedAcc(Iterator, &acc, code, pc, end, fused);
+                    pc = end;
                     switch (fused) {
                         .push_jump_fusion => break :exit .{ .closed = pc },
                         .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi, .dup1_push_eq_jumpi => {
@@ -1762,6 +1810,90 @@ pub fn Preprocessor(FrameType: type) type {
 
         /// The operand of `PUSH20 0xff..ff; AND`, the mask Solidity applies to addresses.
         pub const address_mask: u256 = (1 << 160) - 1;
+
+        /// Append a repeated DUPn+OP handler and its packed `(dup_n, count)` inline word.
+        fn appendDupRepeat(
+            schedule_items: anytype,
+            schedule_allocator: std.mem.Allocator,
+            synthetic: OpcodeSynthetic,
+            dup_n: u8,
+            count: u32,
+        ) !void {
+            const repeat = @import("../instructions/handlers_repeat_synthetic.zig");
+            try appendSynthetic(schedule_items, schedule_allocator, synthetic);
+            try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = repeat.packMeta(dup_n, count) } });
+        }
+
+        /// Accumulate static gas and stack bounds for a fused instruction into `acc`.
+        /// Repeated net-0 DUP+OP runs accumulate in O(1), identical to stepping all `count` copies.
+        inline fn accumulateFusedAcc(
+            comptime Iterator: type,
+            acc: *verified_ops.BlockAccumulator,
+            code: []const u8,
+            start_pc: usize,
+            end_pc: usize,
+            fused: anytype,
+        ) void {
+            switch (fused) {
+                .dup_add_repeat,
+                .dup_mul_repeat,
+                .dup_sub_repeat,
+                .dup_and_repeat,
+                .dup_or_repeat,
+                .dup_xor_repeat,
+                => |r| {
+                    const dup_op = code[start_pc];
+                    const bin_op = code[start_pc + 1];
+                    Iterator.accumulate(acc, dup_op);
+                    Iterator.accumulate(acc, bin_op);
+                    const pair_gas: u64 = @as(u64, Iterator.static_gas[dup_op]) + @as(u64, Iterator.static_gas[bin_op]);
+                    acc.addGas(@as(u64, r.count - 1) *| pair_gas);
+                },
+                .dup_swap1_sub_repeat => |r| {
+                    const dup_op = code[start_pc];
+                    Iterator.accumulate(acc, dup_op);
+                    Iterator.accumulate(acc, 0x90);
+                    Iterator.accumulate(acc, 0x03);
+                    const triple_gas: u64 = @as(u64, Iterator.static_gas[dup_op]) +
+                        @as(u64, Iterator.static_gas[0x90]) + @as(u64, Iterator.static_gas[0x03]);
+                    acc.addGas(@as(u64, r.count - 1) *| triple_gas);
+                },
+                else => {
+                    var part = start_pc;
+                    while (part < end_pc) : (part += Iterator.instructionLen(code[part])) {
+                        Iterator.accumulate(acc, code[part]);
+                    }
+                },
+            }
+        }
+
+        /// Same as `accumulateFusedAcc`, updating an open `BlockBuilder` in `initFromCode`.
+        inline fn accumulateFusedBlock(
+            comptime Iterator: type,
+            block: *BlockBuilder(Iterator),
+            items: []Item,
+            code: []const u8,
+            start_pc: usize,
+            end_pc: usize,
+            fused: anytype,
+        ) void {
+            switch (fused) {
+                .dup_add_repeat,
+                .dup_mul_repeat,
+                .dup_sub_repeat,
+                .dup_and_repeat,
+                .dup_or_repeat,
+                .dup_xor_repeat,
+                .dup_swap1_sub_repeat,
+                => accumulateFusedAcc(Iterator, &block.acc, code, start_pc, end_pc, fused),
+                else => {
+                    var part = start_pc;
+                    while (part < end_pc) : (part += Iterator.instructionLen(code[part])) {
+                        block.step(items, code[part]);
+                    }
+                },
+            }
+        }
 
         /// Append the handler of a synthetic opcode that carries no metadata.
         fn appendSynthetic(
@@ -2178,6 +2310,16 @@ test "initFromCode: same schedule as the two-pass builder on block and fusion ed
         &.{ 0x8F, 0x9F, 0x80, 0x90, 0xF3, 0x01, 0xFD, 0x01, 0xFF, 0x01, 0x5B, 0x01 },
         &.{ 0x60, 0x01, 0x01 },
         &.{ 0x60, 0x01 },
+        // Repeated DUPn + arithmetic/bitwise runs: k=1, k=2, k=3, k=10 (past 16-byte SIMD chunk),
+        // DUP1/DUP2/DUP16, JUMPDEST boundaries, trailing lone DUPn, and PUSH data mimicry.
+        &.{ 0x81, 0x01, 0x00 },
+        &.{ 0x81, 0x01, 0x81, 0x01, 0x00 },
+        &.{ 0x80, 0x02, 0x80, 0x02, 0x80, 0x02, 0x00 },
+        &.{ 0x8F, 0x03, 0x8F, 0x03, 0x5B, 0x8F, 0x03, 0x8F, 0x03, 0x8F },
+        &.{ 0x81, 0x16, 0x81, 0x16, 0x81, 0x17, 0x81, 0x17, 0x81, 0x18, 0x81, 0x18, 0x00 },
+        &.{ 0x82, 0x90, 0x03, 0x82, 0x90, 0x03, 0x82, 0x90, 0x03, 0x00 },
+        &.{ 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x00 },
+        &.{ 0x63, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x81, 0x01, 0x5A, 0x81, 0x01, 0x81, 0x01, 0x00 },
     };
     for (cases) |code| try expectSameScheduleEverywhere(code);
 }
