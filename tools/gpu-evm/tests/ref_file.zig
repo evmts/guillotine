@@ -36,11 +36,12 @@ test "the revm program agrees with the judge" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const program = if (std.c.getenv("GE_REF_REVM")) |path| std.mem.span(path) else ".scratch/ref/gpu-evm-revm";
-    const path = ".scratch/ref/test-batch.txt";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
     for (0..10) |seed| {
         const input = try sample(arena.allocator(), 1000 + seed);
-        const cwd = std.Io.Dir.cwd();
-        try cwd.writeFile(testing.io, .{ .sub_path = path, .data = try text(arena.allocator(), input) });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "batch.txt", .data = try text(arena.allocator(), input) });
+        const path = try tmp.dir.realPathFileAlloc(testing.io, "batch.txt", arena.allocator());
         const done = try std.process.run(arena.allocator(), testing.io, .{ .argv = &.{ program, path } });
         if (done.term != .exited or done.term.exited != 0) {
             std.debug.print("{s}\n", .{done.stderr});

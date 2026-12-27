@@ -5,3 +5,4 @@ pub mod abi;
 pub mod executor;
 pub mod ffi;
 pub mod format;
+mod oracle;

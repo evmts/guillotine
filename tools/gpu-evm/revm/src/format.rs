@@ -242,7 +242,8 @@ mod tests {
         assert_eq!(lines[0], "receipt 1 21000 0 - -");
         assert_eq!(lines[1], "receipt 32 0 0 - -");
         assert!(lines[2].starts_with("ran 2 21000 "));
-        assert_eq!(lines[3], format!("account {sender} 1 de0b6b3a760cbeb -"));
+        let balance = 10u64.pow(18) - 21_000 * 10 - 5;
+        assert_eq!(lines[3], format!("account {sender} 1 {balance:x} -"));
         assert_eq!(lines[4], format!("account {recipient} 0 5 -"));
         assert_eq!(lines[5], format!("account {coinbase} 0 f618 -"));
         assert_eq!(lines.len(), 6);

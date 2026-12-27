@@ -224,6 +224,10 @@ pub fn addSteps(b: *std.Build, options: Options) void {
             .filters = options.test_filters,
         });
         exe.step.dependOn(&builder.reference.step);
-        tests.dependOn(&b.addRunArtifact(exe).step);
+        const run = b.addRunArtifact(exe);
+        if (std.mem.eql(u8, suite.name, "ref")) {
+            run.setEnvironmentVariable("GE_REF_REVM", rooted(b, reference_dir ++ "/gpu-evm-revm"));
+        }
+        tests.dependOn(&run.step);
     }
 }

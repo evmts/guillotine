@@ -1,14 +1,16 @@
 //! Sequential execution of transaction batches on revm.
 
+use crate::oracle::Oracle;
 use revm::{
     context::{BlockEnv, CfgEnv, Context, TxEnv},
     context_interface::{
         block::BlobExcessGasAndPrice,
         result::{EVMError, ExecutionResult, HaltReason, InvalidTransaction, Output},
         transaction::{AccessList, AccessListItem},
-        ContextTr,
+        ContextTr, ContextSetters,
     },
     database::{AccountState, CacheDB, EmptyDB},
+    handler::Handler,
     primitives::{hardfork::SpecId, Address, Bytes, Log, TxKind, B256, KECCAK_EMPTY, U256},
     state::{AccountInfo, Bytecode},
     DatabaseCommit, ExecuteEvm, MainBuilder, MainContext,
@@ -135,7 +137,16 @@ impl Executor {
                 code: None,
             };
             if !account.code.is_empty() {
-                let code = Bytecode::new_raw_checked(account.code.into()).map_err(|e| e.to_string())?;
+                // Decoding a designator enables delegation even before Prague in revm 30.
+                // Incomplete markers remain executable legacy bytes on every fork.
+                let code = if self.spec >= SpecId::PRAGUE
+                    && account.code.len() == 23
+                    && account.code.starts_with(&[0xef, 1, 0])
+                {
+                    Bytecode::new_eip7702(Address::from_slice(&account.code[3..]))
+                } else {
+                    Bytecode::new_legacy(account.code.into())
+                };
                 info.code_hash = code.hash_slow();
                 info.code = Some(code);
             }
@@ -161,6 +172,7 @@ impl Executor {
         cfg.chain_id = block.chain_id;
         let env = block_env(block)?;
         let mut evm = Context::mainnet().with_db(&mut self.db).with_block(env).with_cfg(cfg).build_mainnet();
+        crate::oracle::install(&mut evm);
         let started = Instant::now();
         for item in prepared {
             let tx = match item {
@@ -170,21 +182,25 @@ impl Executor {
                     continue;
                 }
             };
-            match evm.transact(tx) {
+            // Like ExecuteEvm::transact, finalize the journal even on rejection.
+            evm.ctx.set_tx(tx);
+            let mut oracle = Oracle::default();
+            let result = oracle.run(&mut evm);
+            let state = evm.finalize();
+            match result {
                 Ok(done) => {
                     // EIP-161: a touched account that ends empty is deleted. CacheDB would keep it.
-                    let empty: Vec<Address> = done
-                        .state
+                    let empty: Vec<Address> = state
                         .iter()
                         .filter(|(_, account)| account.is_touched() && account.info.is_empty())
                         .map(|(address, _)| *address)
                         .collect();
                     let db = evm.ctx.db_mut();
-                    db.commit(done.state);
+                    db.commit(state);
                     for address in empty {
                         db.cache.accounts.remove(&address);
                     }
-                    receipts.push(receipt(done.result));
+                    receipts.push(receipt(done, oracle.refund.get()));
                 }
                 Err(EVMError::Transaction(reason)) => {
                     receipts.push(Receipt { status: rejection(&reason), ..Default::default() });
@@ -262,6 +278,10 @@ fn prepare(tx: Tx, chain_id: u64) -> Prepared {
     if tx.kind == 0 && !tx.access_list.is_empty() {
         return Prepared::Refuse(status::BAD_TYPE);
     }
+    // EIP-2681. The pinned handler saturates rather than rejects on CALL.
+    if tx.nonce == u64::MAX {
+        return Prepared::Refuse(status::BAD_NONCE_MAX);
+    }
     // revm stores fees in 128 bits.
     let (Ok(max_fee), Ok(priority)) = (u128::try_from(tx.max_fee), u128::try_from(tx.priority_fee)) else {
         return Prepared::Refuse(status::UNSUPPORTED_TX);
@@ -288,9 +308,9 @@ fn prepare(tx: Tx, chain_id: u64) -> Prepared {
     }))
 }
 
-fn receipt(result: ExecutionResult) -> Receipt {
+fn receipt(result: ExecutionResult, gas_refund: u64) -> Receipt {
     match result {
-        ExecutionResult::Success { gas_used, gas_refunded, logs, output, .. } => {
+        ExecutionResult::Success { gas_used, logs, output, .. } => {
             let created = match &output {
                 Output::Create(_, address) => *address,
                 Output::Call(_) => None,
@@ -298,7 +318,7 @@ fn receipt(result: ExecutionResult) -> Receipt {
             Receipt {
                 status: status::SUCCESS,
                 gas_used,
-                gas_refund: gas_refunded,
+                gas_refund,
                 output: output.into_data(),
                 logs,
                 created,
