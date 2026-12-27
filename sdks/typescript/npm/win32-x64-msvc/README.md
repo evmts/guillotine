@@ -1,5 +1,9 @@
 # @tevm/guillotine-win32-x64-msvc
 
-Native Node-API and C FFI binaries for `win32-x64-msvc`, installed automatically by `@tevm/guillotine`. No Zig or Rust toolchain is required. Versions must match the parent package.
+**Windows MSVC binaries are unpublished.** The parent package lists this
+target as an optional dependency, but the vendored Windows build currently
+requires the GNU Rust ABI.
 
-Windows MSVC releases are not published yet: the vendored crypto build currently forces the GNU Rust ABI. Use Linux via WSL2.
+On Windows, install `@tevm/guillotine` inside a WSL2 Linux distribution with
+glibc 2.28 or later and the system libunwind runtime. Keep optional dependencies
+enabled so the package manager can install the matching Linux binaries.
