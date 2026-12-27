@@ -204,10 +204,9 @@ theorem blind_credits_no_overflow {base : Nat} {sums : List Nat} (hb : base < 2 
   refine Nat.mod_eq_of_lt ?_
   omega
 
-/-- 256-bit balances accept credits, also when they wrap around. -/
-instance wordCredit : Credit (BitVec 256) where
-  add v a := v + BitVec.ofNat 256 a
-  add_zero v := by simp
-  add_add v a b := by rw [BitVec.ofNat_add, BitVec.add_assoc]
+/-- A concrete balance can combine blind credits even at wraparound. -/
+theorem wordCredit (v : BitVec 256) (a b : Nat) :
+    v + BitVec.ofNat 256 a + BitVec.ofNat 256 b = v + BitVec.ofNat 256 (a + b) := by
+  rw [BitVec.ofNat_add, BitVec.add_assoc]
 
 end GpuEvm

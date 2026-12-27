@@ -41,8 +41,8 @@ inductive Loc where
 deriving DecidableEq
 
 /-- What a location holds. The word is the nonce, the identity of the code (0 for no code) or the
-value of the slot. Only accounts have a balance. It is an integer here; `Funds.lean` shows that
-the bounds of rules 10 to 13 keep it between 0 and 2^256. -/
+value of the slot. Only accounts have a balance. Balances here are mathematical integers.
+The word-level checks in `Carry.lean` require separate bounds on credits. -/
 @[ext]
 structure Cell where
   /-- Nonce, code or slot value. -/

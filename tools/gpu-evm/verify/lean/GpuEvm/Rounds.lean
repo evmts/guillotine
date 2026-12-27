@@ -17,7 +17,7 @@ records of the other groups are kept.
 
 namespace GpuEvm
 
-variable {Loc Val Rcpt : Type}
+variable {Rcpt : Type}
 
 /-- Id `k` has the same members among the first `n` transactions under both assignments. -/
 def SameMembers (g g' : Nat → Nat) (k n : Nat) : Prop :=
@@ -28,70 +28,86 @@ theorem SameMembers.symm {g g' : Nat → Nat} {k n : Nat} (h : SameMembers g g' 
   fun j hj => (h j hj).symm
 
 /-- A lane at a position up to `n` is the same under both assignments. -/
-theorem SameMembers.laneState {b : Batch Loc Val Rcpt} {g g' : Nat → Nat} {k n i : Nat}
+theorem SameMembers.laneState {b : Batch Rcpt} {g g' : Nat → Nat} {k n i : Nat}
     (h : SameMembers g g' k n) (hi : i ≤ n) : laneState b g k i = GpuEvm.laneState b g' k i :=
   laneState_congr fun j hj => h j (Nat.lt_of_lt_of_le hj hi)
 
-private theorem laneObs_of_same {b : Batch Loc Val Rcpt} {g g' : Nat → Nat} {k n : Nat} {l : Loc}
-    (h : SameMembers g g' k n) (ho : laneObs b g k n l) : laneObs b g' k n l := by
-  obtain ⟨j, hj, hg, ho⟩ := ho
-  exact ⟨j, hj, (h j hj).mp hg, h.laneState (Nat.le_of_lt hj) ▸ ho⟩
 
-private theorem laneWr_of_same {b : Batch Loc Val Rcpt} {g g' : Nat → Nat} {k n : Nat} {l : Loc}
-    (h : SameMembers g g' k n) (hw : laneWr b g k n l) : laneWr b g' k n l := by
-  obtain ⟨j, hj, hg, hw⟩ := hw
-  exact ⟨j, hj, (h j hj).mp hg, h.laneState (Nat.le_of_lt hj) ▸ hw⟩
-
-private theorem laneCr_of_same {b : Batch Loc Val Rcpt} {g g' : Nat → Nat} {k n : Nat} {l : Loc}
-    (h : SameMembers g g' k n) (hc : laneCr b g k n l) : laneCr b g' k n l := by
-  obtain ⟨j, hj, hg, hc⟩ := hc
-  exact ⟨j, hj, (h j hj).mp hg, h.laneState (Nat.le_of_lt hj) ▸ hc⟩
+theorem SameMembers.recorded {b : Batch Rcpt} {g g' : Nat → Nat} {k n : Nat}
+    (h : SameMembers g g' k n) (r : Tx Rcpt → State → Prop) :
+    Recorded b g k n r = Recorded b g' k n r := by
+  apply propext
+  constructor
+  · rintro ⟨j, hj, hg, hr⟩
+    exact ⟨j, hj, (h j hj).mp hg, h.laneState (Nat.le_of_lt hj) ▸ hr⟩
+  · rintro ⟨j, hj, hg, hr⟩
+    exact ⟨j, hj, (h j hj).mpr hg, h.symm.laneState (Nat.le_of_lt hj) ▸ hr⟩
 
 /-- The record of a group depends only on its members. -/
-theorem SameMembers.laneRec {b : Batch Loc Val Rcpt} {g g' : Nat → Nat} {k n : Nat}
+theorem SameMembers.laneRec {b : Batch Rcpt} {g g' : Nat → Nat} {k n : Nat}
     (h : SameMembers g g' k n) (l : Loc) : laneRec b g k n l = GpuEvm.laneRec b g' k n l := by
-  have ho : laneObs b g k n l = laneObs b g' k n l :=
-    propext ⟨laneObs_of_same h, laneObs_of_same h.symm⟩
-  have hw : laneWr b g k n l = laneWr b g' k n l :=
-    propext ⟨laneWr_of_same h, laneWr_of_same h.symm⟩
-  have hc : laneCr b g k n l = laneCr b g' k n l :=
-    propext ⟨laneCr_of_same h, laneCr_of_same h.symm⟩
-  simp only [GpuEvm.laneRec, ho, hw, hc]
+  simp only [GpuEvm.laneRec, laneObs, laneWr, laneMv, laneOwn, lanePay, h.recorded]
 
-/-- Id `k` has a member. Ids of replaced groups are dead: no transaction carries them. -/
+/-- The stored payer need is valid for the new assignment too. -/
+theorem SameMembers.need {b : Batch Rcpt} {g g' : Nat → Nat} {k n : Nat}
+    (h : SameMembers g g' k n) (l : Loc) : laneNeed b g k n l = laneNeed b g' k n l := by
+  induction n with
+  | zero => rfl
+  | succ i ih =>
+    have hp : SameMembers g g' k i := fun j hj => h j (Nat.lt_succ_of_lt hj)
+    simp only [laneNeed, ih hp, h.laneState (b := b) (Nat.le_succ i), h i (Nat.lt_succ_self i)]
+
+/-- Ids without members, including those of replaced groups, contribute no flags or budget. -/
 def Live (g : Nat → Nat) (n k : Nat) : Prop := ∃ i, i < n ∧ g i = k
 
-theorem Conflict.live {b : Batch Loc Val Rcpt} {g c : Nat → Nat} {k k' : Nat} {l : Loc} {n : Nat}
-    (hc : ∀ k, c k ≤ n) (h : Conflict b g c k k' l) : Live g n k ∧ Live g n k' := by
-  have live : ∀ {k : Nat}, (laneRec b g k (c k) l).obs ∨ (laneRec b g k (c k) l).add ∨
-      (laneRec b g k (c k) l).write → Live g n k := by
-    rintro k ((⟨j, hj, hg, _⟩ | ⟨j, hj, hg, _⟩) | ⟨⟨j, hj, hg, _⟩, _⟩ |
-      (⟨j, hj, hg, _⟩ | ⟨⟨j, hj, hg, _⟩, _⟩)) <;>
-    exact ⟨j, Nat.lt_of_lt_of_le hj (hc k), hg⟩
-  rcases h with ⟨hw, ho | ha⟩ | ⟨hw, ho | ha⟩ | ⟨ha, ho⟩ | ⟨ha, ho⟩
-  · exact ⟨live (Or.inr (Or.inr hw)), live (Or.inl ho)⟩
-  · exact ⟨live (Or.inr (Or.inr hw)), live (Or.inr (Or.inl ha))⟩
-  · exact ⟨live (Or.inl ho), live (Or.inr (Or.inr hw))⟩
-  · exact ⟨live (Or.inr (Or.inl ha)), live (Or.inr (Or.inr hw))⟩
-  · exact ⟨live (Or.inr (Or.inl ha)), live (Or.inl ho)⟩
-  · exact ⟨live (Or.inl ho), live (Or.inr (Or.inl ha))⟩
+private theorem inactive {b : Batch Rcpt} {g : Nat → Nat} {n k : Nat}
+    (h : ¬ Live g n k) (l : Loc) :
+    laneRec b g k n l = ⟨False, False, False, False, False⟩ ∧ laneNeed b g k n l = 0 := by
+  have hz : ∀ r, ¬ Recorded b g k n r := by
+    rintro _ ⟨j, hj, hg, _⟩
+    exact h ⟨j, hj, hg⟩
+  constructor
+  · simp [laneRec, laneObs, laneWr, laneMv, laneOwn, lanePay, hz]
+  · apply laneNeed_eq_zero
+    exact hz _
 
-/-- **Kept records.** `h k` is the assignment under which group `k` ran last. If its members did
-not change since then and the check over the stored records of the live groups finds nothing,
-the current assignment `g` is clean, and `grouped_eq_sequential` applies. -/
-theorem kept_records_clean {b : Batch Loc Val Rcpt} {g : Nat → Nat} {h : Nat → Nat → Nat} {n : Nat}
+/-- **Kept records.** Validate both pairwise flags and the sum of live payer needs using
+each group's last assignment. Stale groups do not contribute to either check. -/
+theorem kept_records_clean {b : Batch Rcpt} {g : Nat → Nat} {h : Nat → Nat → Nat} {n m : Nat}
     (hkeep : ∀ k, Live g n k → SameMembers (h k) g k n)
     (hcheck : ∀ k k' l, k ≠ k' → Live g n k → Live g n k' →
-      ¬ (laneRec b (h k) k n l).Conflict (laneRec b (h k') k' n l)) :
-    Clean b g fun _ => n := by
-  intro k k' l hk hc
-  obtain ⟨hl, hl'⟩ := hc.live fun _ => Nat.le_refl n
-  have hx := hcheck k k' l hk hl hl'
-  rw [(hkeep k hl).laneRec, (hkeep k' hl').laneRec] at hx
-  exact hx hc
+      ¬ (laneRec b (h k) k n l).Conflict (laneRec b (h k') k' n l))
+    (hbudget : ∀ k k' l, k ≠ k' → Live g n k → Live g n k' →
+      (laneRec b (h k) k n l).pay → (laneRec b (h k') k' n l).pay →
+      total (fun j => if ∃ i, i < n ∧ g i = j then laneNeed b (h j) j n l else 0) m ≤
+        (b.base l).bal) :
+    Clean b g (fun _ => n) m := by
+  constructor
+  · intro k k' l hk
+    by_cases hl : Live g n k
+    · by_cases hl' : Live g n k'
+      · have hx := hcheck k k' l hk hl hl'
+        rw [(hkeep k hl).laneRec, (hkeep k' hl').laneRec] at hx
+        exact hx
+      · simp [(inactive (b := b) hl' l).1, Flags.Conflict, Flags.Hits]
+    · simp [(inactive (b := b) hl l).1, Flags.Conflict, Flags.Hits]
+  · intro k k' l hk hp hp'
+    have hl : Live g n k := by
+      obtain ⟨⟨j, hj, hg, _⟩, _⟩ := hp
+      exact ⟨j, hj, hg⟩
+    have hl' : Live g n k' := by
+      obtain ⟨⟨j, hj, hg, _⟩, _⟩ := hp'
+      exact ⟨j, hj, hg⟩
+    have bound := hbudget k k' l hk hl hl'
+    rw [(hkeep k hl).laneRec, (hkeep k' hl').laneRec] at bound
+    refine Int.le_trans (Int.le_of_eq (total_congr ?_)) (bound hp hp')
+    intro j _
+    split
+    · exact ((hkeep j (by assumption)).need l).symm
+    · exact (inactive (by assumption) l).2
 
 /-- The stored receipt of a kept group is the receipt of the current assignment. -/
-theorem kept_receipts {b : Batch Loc Val Rcpt} {g : Nat → Nat} {h : Nat → Nat → Nat} {n i : Nat}
+theorem kept_receipts {b : Batch Rcpt} {g : Nat → Nat} {h : Nat → Nat → Nat} {n i : Nat}
     (hkeep : ∀ k, Live g n k → SameMembers (h k) g k n) (hi : i < n) :
     (b.tx i).rcpt (laneState b (h (g i)) (g i) i) = laneRcpt b g i := by
   rw [(hkeep (g i) ⟨i, hi, rfl⟩).laneState (Nat.le_of_lt hi)]
@@ -207,9 +223,14 @@ theorem failing_rounds_le {g : Nat → Nat → Nat} {n m : Nat} (hn : 0 < n)
 records of every group. That is the case when `i` is the smallest position where a group
 stopped. If no records conflict, transaction `i` behaves as in sequential execution, so an
 unsupported transaction in the lane is unsupported in block order. -/
-theorem refusal_true [Credit Val] {b : Batch Loc Val Rcpt} (hb : b.Frame) {g c : Nat → Nat} {i : Nat}
-    (hc : Clean b g c) (hi : i < b.size) (hcover : ∀ k, i < c k) :
-    laneRcpt b g i = seqRcpt b i :=
-  laneRcpt_eq_seqRcpt hb hi (hc.separate.anti (c' := fun _ => i + 1) hcover) (Nat.lt_succ_self i)
+theorem refusal_true {b : Batch Rcpt} (hb : b.Frame) {g c : Nat → Nat} {i m : Nat}
+    (hc : Clean b g c m) (hi : i < b.size) (hcover : ∀ k, i < c k)
+    (hn : ∀ k, c k ≤ b.size) (hm : ∀ j, j ≤ i → g j < m) :
+    laneRcpt b g i = seqRcpt b i := by
+  have hs := (hc.separate hb hn).anti (c' := fun _ => i + 1) hcover
+  have hu : Unseen b g (fun _ _ => 0) (i + 1) := fun _ _ _ _ _ => rfl
+  rw [laneRcpt_eq_paidRcpt hb hi (fun j hj => hm j (Nat.le_of_lt_succ hj)) hs hu
+    (Nat.lt_succ_self i), paidState_zero]
+  rfl
 
 end GpuEvm

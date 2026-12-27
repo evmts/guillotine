@@ -106,6 +106,12 @@ def report(title, results, started):
     return not bad
 
 
+def random_jobs(seed, count):
+    """Keep the twelve reproducible streams and distribute any remainder."""
+    per_stream, extra = divmod(count, 12)
+    return [(seed + k, per_stream + int(k < extra)) for k in range(12)]
+
+
 def check(pool, seed, count):
     good = True
     plan = (("three transactions", NAMES, 3, BASES), ("four transactions", FOUR, 4, BASES[:1]),
@@ -115,8 +121,12 @@ def check(pool, seed, count):
         jobs = [(first, names, length, base, frozenset(), False) for base in bases for first in names]
         good &= report(f"{title}, {len(names)} programs", list(pool.map(sweep, jobs)), started)
     started = time.monotonic()
-    jobs = [(seed + k, count // 12) for k in range(12)]
-    return report(f"random batches of 6 to 10, seed {seed}", list(pool.map(random_batches, jobs)), started) and good
+    results = list(pool.map(random_batches, random_jobs(seed, count)))
+    good &= report(f"random batches of 6 to 10, seed {seed}", results, started)
+    if sum(runs for runs, _, _ in results) != count:
+        print(f"incomplete random campaign: expected {count} runs")
+        return False
+    return good
 
 
 def mutants(pool):
@@ -145,6 +155,8 @@ def main():
     parser.add_argument("--random", type=int, default=60_000, help="number of random batches")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
+    if args.random < 0:
+        parser.error("--random must be nonnegative")
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
         good = mutants(pool) if args.mutants else check(pool, args.seed, args.random)
     print("model: OK" if good else "model: FAILED")

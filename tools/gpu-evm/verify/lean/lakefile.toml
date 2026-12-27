@@ -1,5 +1,5 @@
 # Proofs about the GPU EVM schedule. No dependencies beyond the Lean standard library,
-# so the build works without a network. Run through ../run.sh.
+# so the build works without a network. Run lake build here.
 name = "GpuEvmVerify"
 defaultTargets = ["GpuEvm"]
 

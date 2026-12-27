@@ -9,6 +9,9 @@ import GpuEvm.Coinbase
 import GpuEvm.Cells
 import GpuEvm.Carry
 import GpuEvm.Shares
+import GpuEvm.Reuse
+import GpuEvm.FeeBounds
+import GpuEvm.Payers
 
 /-!
 # Axiom audit
@@ -28,10 +31,12 @@ def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 /-- Modules that must be loaded. An audit of an empty library proves nothing. -/
 def modules : List Name :=
-  [`GpuEvm.Model, `GpuEvm.Sum, `GpuEvm.Schedule, `GpuEvm.Program, `GpuEvm.Counterexample,
-    `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry, `GpuEvm.Shares]
+  [`GpuEvm.Model, `GpuEvm.Sum, `GpuEvm.Overlay, `GpuEvm.Records,
+    `GpuEvm.Schedule, `GpuEvm.Program, `GpuEvm.Counterexample,
+    `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry, `GpuEvm.Shares,
+    `GpuEvm.Reuse, `GpuEvm.FeeBounds, `GpuEvm.Payers]
 
-/-- The theorems that `../README.md` lists. -/
+/-- Required anchors in the imported library. -/
 def theorems : List Name :=
   [``GpuEvm.grouped_eq_sequential, ``GpuEvm.grouped_eq_sequential_of_disjoint,
     ``GpuEvm.single_group_eq_sequential, ``GpuEvm.Prog.tx_frame,
@@ -40,6 +45,11 @@ def theorems : List Name :=
     ``GpuEvm.kept_records_clean, ``GpuEvm.kept_receipts, ``GpuEvm.failing_rounds_le,
     ``GpuEvm.refusal_true, ``GpuEvm.deferred_fees_eq_sequential, ``GpuEvm.Marks.conflict_joined,
     ``GpuEvm.Reported.conflict, ``GpuEvm.clean_of_silent, ``GpuEvm.adders_exact,
+    ``GpuEvm.SameMembers.need, ``GpuEvm.Flags.promote_conflict, ``GpuEvm.wordCredit,
+    ``GpuEvm.groupCount_full_iff, ``GpuEvm.singleton_of_full, ``GpuEvm.singleton_starts_at_base,
+    ``GpuEvm.Fees.flight_bound, ``GpuEvm.Fees.reserved_bound, ``GpuEvm.Fees.debt_bound,
+    ``GpuEvm.Fees.low_credit_exact, ``GpuEvm.Payers.share_word, ``GpuEvm.Payers.Clear.safe,
+    ``GpuEvm.Payers.clean_of_checks, ``GpuEvm.Payers.rounding_edge,
     ``GpuEvm.blind_credits_no_overflow, ``GpuEvm.needs_le_base, ``GpuEvm.share_mono]
 
 /-- Fails unless every declaration of the library uses only the allowed axioms. -/
@@ -48,10 +58,16 @@ elab "#gpu_axiom_audit" : command => do
   for m in modules do
     unless env.header.moduleNames.contains m do
       throwError "module {m} is not loaded"
+  for t in theorems do
+    unless env.find? t matches some (.thmInfo _) do
+      throwError "{t} is not a theorem"
   let mut count := 0
   let mut bad : Array MessageData := #[]
   for (name, info) in env.constants.map₁.toList do
-    unless name.getRoot == `GpuEvm do continue
+    -- Check by defining module so private helpers and declarations outside the
+    -- usual namespace cannot silently disappear from the audit.
+    let some idx := env.getModuleIdxFor? name | continue
+    unless env.header.moduleNames[idx]!.getRoot == `GpuEvm do continue
     if info matches .defnInfo _ | .thmInfo _ | .axiomInfo _ | .opaqueInfo _ then
       count := count + 1
       let axioms ← liftCoreM <| collectAxioms name
@@ -62,6 +78,7 @@ elab "#gpu_axiom_audit" : command => do
     throwError "{bad.size} forbidden axiom uses:{indentD (MessageData.joinSep bad.toList "\n")}"
   if count < 300 then
     throwError "only {count} declarations were audited"
+  logInfo m!"GPU audit checked {count} declarations and {theorems.length} theorem anchors"
 
 #gpu_axiom_audit
 

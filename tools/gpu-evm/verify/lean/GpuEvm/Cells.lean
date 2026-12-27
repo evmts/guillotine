@@ -4,35 +4,46 @@ import GpuEvm.Schedule
 # The mark and check passes
 
 `settle.metal` decides with one word per cell which groups conflict. This file models the two
-passes at one location, for every order in which the device executes the atomic operations.
+passes at one location, for every order of the atomic operations.
 
-* mark: a writer exchanges the writer cell (`GE_CELL_BAL`, `GE_CELL_CODE`, or the cell of a slot)
-  and learns the previous writer. Observers, writers included, store their group in
-  `GE_CELL_SEEN`, blind creditors store theirs in `GE_CELL_ADD`.
-* check, after a barrier: an observer that did not write compares the writer cell with its own
-  group. Every observer, writers included, compares `GE_CELL_ADD`, and a creditor compares
-  `GE_CELL_SEEN`. Every mismatch is a reported pair.
+* A writer or spender exchanges the writer cell. Observers touch SEEN and
+  creditors (including payers) touch ADD. A payer without a budget entry
+  is promoted to SPEND for these passes.
+* After a barrier, non-writing observers and payers check the last writer.
+  Observers check ADD and creditors check SEEN. Any mismatch reports a pair.
 
-A slot and the code of an account have only a writer cell. They are the case without creditors.
-The encoding of the cells (epoch and group in one word) is checked in `../smt`.
+This models the pairwise checks. The aggregate payer budget is an independent
+premise of `clean_of_silent`. A promotion can cause a conservative extra merge.
 -/
 
 namespace GpuEvm
+
+def Flags.writer (a : Flags) : Prop := a.write ∨ a.spend
+def Flags.creditor (a : Flags) : Prop := a.add ∨ a.pay
+
+/-- A payer without a budget entry marks the writer cell instead of ADD. -/
+def Flags.promote (a : Flags) (fallback : Prop) : Flags :=
+  { a with spend := a.spend ∨ (a.pay ∧ fallback), pay := a.pay ∧ ¬ fallback }
+
+theorem Flags.promote_conflict {a b : Flags} {x y : Prop} (h : a.Conflict b) :
+    (a.promote x).Conflict (b.promote y) := by
+  simp only [Conflict, Hits, promote] at *
+  grind
 
 /-- What the mark pass leaves at one location. `f k` is the record of group `k`. `none` means that
 the cell holds no word of the current epoch. -/
 structure Marks (f : Nat → Flags) where
   /-- The writers in the order in which their exchanges took effect. -/
   chain : List Nat
-  chain_iff : ∀ k, k ∈ chain ↔ (f k).write
+  chain_iff : ∀ k, k ∈ chain ↔ (f k).writer
   /-- Content of `GE_CELL_SEEN`: one of the observers, whichever store came last. -/
   seen : Option Nat
   seen_obs : ∀ k, seen = some k → (f k).obs
   seen_some : ∀ k, (f k).obs → ∃ o, seen = some o
   /-- Content of `GE_CELL_ADD`: one of the blind creditors. -/
   credit : Option Nat
-  credit_add : ∀ k, credit = some k → (f k).add
-  credit_some : ∀ k, (f k).add → ∃ a, credit = some a
+  credit_add : ∀ k, credit = some k → (f k).creditor
+  credit_some : ∀ k, (f k).creditor → ∃ a, credit = some a
 
 /-- `b` exchanged the writer cell directly after `a`. -/
 inductive Adjacent : List Nat → Nat → Nat → Prop where
@@ -44,13 +55,16 @@ inductive Reported {f : Nat → Flags} (m : Marks f) : Nat → Nat → Prop wher
   /-- mark: the exchange returned another writer of this epoch. -/
   | exchange {a b : Nat} (h : Adjacent m.chain a b) (hne : b ≠ a) : Reported m b a
   /-- check: an observer that is no writer finds another group in the writer cell. -/
-  | writer {o w : Nat} (ho : (f o).obs) (hn : ¬ (f o).write) (hw : m.chain.getLast? = some w)
+  | writer {o w : Nat} (ho : (f o).obs) (hn : ¬ (f o).writer) (hw : m.chain.getLast? = some w)
       (hne : o ≠ w) : Reported m o w
+  /-- check_payer compares the writer with a payer that has a budget entry. -/
+  | payer {p w : Nat} (hp : (f p).pay) (hw : m.chain.getLast? = some w) (hne : p ≠ w) :
+      Reported m p w
   /-- check: an observer finds another group in `GE_CELL_ADD`. -/
   | creditor {o a : Nat} (ho : (f o).obs) (ha : m.credit = some a) (hne : o ≠ a) :
       Reported m o a
   /-- check: a creditor finds another group in `GE_CELL_SEEN`. -/
-  | observer {a o : Nat} (ha : (f a).add) (ho : m.seen = some o) (hne : a ≠ o) :
+  | observer {a o : Nat} (ha : (f a).creditor) (ho : m.seen = some o) (hne : a ≠ o) :
       Reported m a o
 
 /-- The groups that the union-find of the host puts together: the equivalence closure of the
@@ -105,14 +119,14 @@ theorem joined_last {r : Nat → Nat → Prop} :
 section Location
 variable {f : Nat → Flags} (m : Marks f)
 
-theorem Marks.last_write {w : Nat} (h : m.chain.getLast? = some w) : (f w).write :=
+theorem Marks.last_write {w : Nat} (h : m.chain.getLast? = some w) : (f w).writer :=
   (m.chain_iff w).mp (List.mem_of_getLast? h)
 
-theorem Marks.writer_joined {w z : Nat} (hw : (f w).write) (hz : m.chain.getLast? = some z) :
+theorem Marks.writer_joined {w z : Nat} (hw : (f w).writer) (hz : m.chain.getLast? = some z) :
     Joined (Reported m) w z :=
   joined_last (fun _ _ h hne => .exchange h hne) ((m.chain_iff w).mpr hw) hz
 
-theorem Marks.last_of_write {w : Nat} (hw : (f w).write) : ∃ z, m.chain.getLast? = some z := by
+theorem Marks.last_of_write {w : Nat} (hw : (f w).writer) : ∃ z, m.chain.getLast? = some z := by
   have hm := (m.chain_iff w).mpr hw
   cases hc : m.chain.getLast? with
   | some z => exact ⟨z, rfl⟩
@@ -123,7 +137,7 @@ theorem Marks.last_of_write {w : Nat} (hw : (f w).write) : ∃ z, m.chain.getLas
 /-- An observer is joined with the last writer. -/
 theorem Marks.observer_writer {o z : Nat} (ho : (f o).obs) (hz : m.chain.getLast? = some z) :
     Joined (Reported m) o z := by
-  by_cases hw : (f o).write
+  by_cases hw : (f o).writer
   · exact m.writer_joined hw hz
   · by_cases h : o = z
     · exact h ▸ .refl o
@@ -137,14 +151,14 @@ theorem Marks.observer_creditor {o a : Nat} (ho : (f o).obs) (ha : m.credit = so
   · exact .pair (.creditor ho ha h)
 
 /-- A creditor is joined with the observer that `GE_CELL_SEEN` holds. -/
-theorem Marks.creditor_observer {a o : Nat} (ha : (f a).add) (ho : m.seen = some o) :
+theorem Marks.creditor_observer {a o : Nat} (ha : (f a).creditor) (ho : m.seen = some o) :
     Joined (Reported m) a o := by
   by_cases h : a = o
   · exact h ▸ .refl a
   · exact .pair (.observer ha ho h)
 
 /-- A creditor and an observer meet through the two groups that the cells hold. -/
-theorem Marks.credit_obs {a o : Nat} (ha : (f a).add) (ho : (f o).obs) :
+theorem Marks.credit_obs {a o : Nat} (ha : (f a).creditor) (ho : (f o).obs) :
     Joined (Reported m) a o := by
   obtain ⟨o', ho'⟩ := m.seen_some o ho
   obtain ⟨a', ha'⟩ := m.credit_some a ha
@@ -153,55 +167,88 @@ theorem Marks.credit_obs {a o : Nat} (ha : (f a).add) (ho : (f o).obs) :
   have h3 := m.observer_creditor ho ha'
   exact .trans (.trans h1 h2) (.symm h3)
 
-/-- **The pairs are complete.** Any two groups that conflict at the location end in the same set
-of the union-find. In particular every group that touches a written location is merged with all
-of its writers. -/
+
+theorem Marks.writer_obs {x y : Nat} (hx : (f x).writer) (hy : (f y).obs) :
+    Joined (Reported m) x y := by
+  obtain ⟨z, hz⟩ := m.last_of_write hx
+  exact .trans (m.writer_joined hx hz) (.symm (m.observer_writer hy hz))
+
+theorem Marks.writers {x y : Nat} (hx : (f x).writer) (hy : (f y).writer) :
+    Joined (Reported m) x y := by
+  obtain ⟨z, hz⟩ := m.last_of_write hx
+  exact .trans (m.writer_joined hx hz) (.symm (m.writer_joined hy hz))
+
+theorem Marks.writer_pay {x y : Nat} (hx : (f x).writer) (hy : (f y).pay) :
+    Joined (Reported m) x y := by
+  obtain ⟨z, hz⟩ := m.last_of_write hx
+  refine .trans (m.writer_joined hx hz) ?_
+  by_cases he : y = z
+  · exact he ▸ .refl y
+  · exact .symm (.pair (.payer hy hz he))
+
+theorem Marks.hits_joined (hwo : ∀ k, (f k).write → (f k).obs) {x y : Nat}
+    (h : (f x).Hits (f y)) : Joined (Reported m) x y := by
+  rcases h with ⟨hw, ho | hs | hp | ha⟩ | ⟨hs, ho | hs' | hp⟩ | ⟨hp | ha, ho⟩
+  · exact m.writer_obs (Or.inl hw) ho
+  · exact m.writers (Or.inl hw) (Or.inr hs)
+  · exact m.writer_pay (Or.inl hw) hp
+  · exact .symm (m.credit_obs (Or.inl ha) (hwo x hw))
+  · exact m.writer_obs (Or.inr hs) ho
+  · exact m.writers (Or.inr hs) (Or.inr hs')
+  · exact m.writer_pay (Or.inr hs) hp
+  · exact m.credit_obs (Or.inr hp) ho
+  · exact m.credit_obs (Or.inl ha) ho
+
+/-- Every pairwise conflict lies in one connected component of the reported edges. -/
 theorem Marks.conflict_joined (hwo : ∀ k, (f k).write → (f k).obs) {x y : Nat}
     (h : (f x).Conflict (f y)) : Joined (Reported m) x y := by
-  have write_obs : ∀ {a b : Nat}, (f a).write → (f b).obs → Joined (Reported m) a b := by
-    intro a b ha hb
-    obtain ⟨z, hz⟩ := m.last_of_write ha
-    exact .trans (m.writer_joined ha hz) (.symm (m.observer_writer hb hz))
-  rcases h with ⟨hw, ho | ha⟩ | ⟨hw, ho | ha⟩ | ⟨ha, ho⟩ | ⟨ha, ho⟩
-  · exact write_obs hw ho
-  · exact .symm (m.credit_obs ha (hwo x hw))
-  · exact .symm (write_obs hw ho)
-  · exact m.credit_obs ha (hwo y hw)
-  · exact m.credit_obs ha ho
-  · exact .symm (m.credit_obs ha ho)
+  rcases h with h | h
+  · exact m.hits_joined hwo h
+  · exact .symm (m.hits_joined hwo h)
 
-/-- **The pairs are real.** Every reported pair names two different groups that conflict, so the
-host never merges groups without need and every failing round makes progress. -/
+/-- Every edge names distinct groups that conflict under the effective flags. -/
 theorem Reported.conflict (hwo : ∀ k, (f k).write → (f k).obs) {x y : Nat} (h : Reported m x y) :
     x ≠ y ∧ (f x).Conflict (f y) := by
+  have hx := hwo x
+  have hy := hwo y
   cases h with
   | exchange h hne =>
     obtain ⟨ha, hb⟩ := h.mem
-    exact ⟨hne, Or.inl ⟨(m.chain_iff x).mp hb, Or.inl (hwo y ((m.chain_iff y).mp ha))⟩⟩
-  | writer ho _ hw hne => exact ⟨hne, Or.inr (Or.inl ⟨m.last_write hw, Or.inl ho⟩)⟩
-  | creditor ho ha hne => exact ⟨hne, Or.inr (Or.inr (Or.inr ⟨m.credit_add y ha, ho⟩))⟩
-  | observer ha ho hne => exact ⟨hne, Or.inr (Or.inr (Or.inl ⟨ha, m.seen_obs y ho⟩))⟩
+    have hw := (m.chain_iff x).mp hb
+    have hw' := (m.chain_iff y).mp ha
+    simp only [Flags.Conflict, Flags.Hits, Flags.writer] at *
+    grind
+  | writer ho _ hw hne =>
+    have hw' := m.last_write hw
+    simp only [Flags.Conflict, Flags.Hits, Flags.writer] at *
+    grind
+  | payer hp hw hne =>
+    have hw' := m.last_write hw
+    simp only [Flags.Conflict, Flags.Hits, Flags.writer] at *
+    grind
+  | creditor ho ha hne =>
+    have ha' := m.credit_add y ha
+    simp only [Flags.Conflict, Flags.Hits, Flags.creditor] at *
+    grind
+  | observer ha ho hne =>
+    have ho' := m.seen_obs y ho
+    simp only [Flags.Conflict, Flags.Hits, Flags.creditor] at *
+    grind
 
-/-- A location without a reported pair has no conflict. -/
 theorem Marks.silent (hwo : ∀ k, (f k).write → (f k).obs) (hs : ∀ x y, ¬ Reported m x y)
     {x y : Nat} (hne : x ≠ y) : ¬ (f x).Conflict (f y) :=
   fun h => hne ((m.conflict_joined hwo h).eq_of_silent hs)
 
 end Location
 
-variable {Loc Val Rcpt : Type}
-
-theorem laneRec_obs_of_write {b : Batch Loc Val Rcpt} {g : Nat → Nat} {k n : Nat} {l : Loc}
-    (h : (laneRec b g k n l).write) : (laneRec b g k n l).obs := by
-  rcases h with hw | ⟨ho, _⟩
-  · exact Or.inr hw
-  · exact Or.inl ho
-
-/-- **A silent check is a clean round.** When the two passes report no pair at any location, the
-schedule theorem applies. -/
-theorem clean_of_silent {b : Batch Loc Val Rcpt} {g c : Nat → Nat}
-    (m : ∀ l, Marks fun k => laneRec b g k (c k) l) (hs : ∀ l x y, ¬ Reported (m l) x y) :
-    Clean b g c :=
-  fun _ _ l hne => (m l).silent (fun _ => laneRec_obs_of_write) (hs l) hne
+/-- Silence plus a successful aggregate budget check gives both fields of Clean. -/
+theorem clean_of_silent {Rcpt : Type} {b : Batch Rcpt} {g c : Nat → Nat} {n : Nat}
+    (fallback : Nat → Loc → Prop)
+    (m : ∀ l, Marks fun k => (laneRec b g k (c k) l).promote (fallback k l))
+    (hs : ∀ l x y, ¬ Reported (m l) x y)
+    (budget : ∀ k k' l, k ≠ k' → (laneRec b g k (c k) l).pay → (laneRec b g k' (c k') l).pay →
+      needs b g c n l ≤ (b.base l).bal) : Clean b g c n :=
+  ⟨fun _ _ l hne h => (m l).silent (fun _ hw => hw.1) (hs l) hne (Flags.promote_conflict h),
+    budget⟩
 
 end GpuEvm

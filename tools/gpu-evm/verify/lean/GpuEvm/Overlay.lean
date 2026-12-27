@@ -17,7 +17,7 @@ namespace GpuEvm
 /-- One call of the state interface. The answer is a cell. -/
 inductive Op where
   /-- `slot_warm`, `acct_balance`, `acct_code`: the exact content of a location. A credit outside the
-  bounds of `Funds.lean` is a `read` of the balance as well. -/
+  blind-credit bounds in `Carry.lean` is a `read` of the balance as well. -/
   | read (l : Loc)
   /-- `slot_write`. -/
   | store (a key v : Nat)

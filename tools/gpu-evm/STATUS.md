@@ -71,8 +71,25 @@ in the official state fixtures passed. This covers a small subset of those fixtu
   can overflow the fee recipient's balance after the GPU commits. This is a fatal execution error.
   The engine blocks state exports and new submissions until a successful reload. It does not automatically
   restore the prior state on this error. An ordinary refused batch still leaves the state unchanged.
-- The GPU Lean modules `Carry`, `Cells`, `Counterexample` and `Rounds` failed to build on the original
-  and reviewed code. The new rounding proof passed in isolation. The full axiom audit remains blocked.
+
+## Scheduler proofs and differential model
+
+The [GPU Lean library](verify/lean/README.md) builds with Lean 4.35.0. The audit
+checked 1,036 declarations and 34 required theorems. Its negative test rejected
+a private assumption outside the usual namespace. This covers the mathematical
+model under the stated hypotheses. Device execution still needs independent
+differential tests.
+
+On the M4 Pro, the scheduler model matched sequential execution for 1,373,632
+exhaustive cases and 1,000,000 random batches (seed 2026122701). The runner
+distributes the requested count across twelve streams, including remainders,
+and fails if the completed count differs. Run from `tools/gpu-evm/verify/model`:
+
+```sh
+python3 -B -m unittest test_check
+python3 -B check.py --mutants
+python3 -B check.py --random 1000000 --seed 2026122701
+```
 
 ## Checks observed on December 24–25, 2026
 

@@ -8,4 +8,7 @@ import GpuEvm.Coinbase
 import GpuEvm.Cells
 import GpuEvm.Carry
 import GpuEvm.Shares
+import GpuEvm.Reuse
+import GpuEvm.FeeBounds
+import GpuEvm.Payers
 import GpuEvm.Audit
