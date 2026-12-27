@@ -119,3 +119,31 @@ bits and writing a stale self-transfer balance must yield counterexamples.
 These are algebraic models with selected source checks. They assume correct
 account selection, no overflow, valid snapshots and the stated byte order.
 Commit, rollback and nonce handling are checked by execution only.
+
+## Nested calls
+
+| Behavior | Historical changes |
+| --- | --- |
+| Argument order, stack depth, gas forwarding and cold access | e2334bff, 92ad65d0, 038b48c8, 670bdce6, 066298e1, 4ea33b53, eca7233b |
+| Changing return data, clipped output and EIP-211 bounds | e6fb6ff1, d024f7a4, 1e8c5b89, 8daf2638, 0cad9192 |
+| Storage owner, static protection and nested rollback | 4321a727, c4674582, 817fdfde, 9faccc7c |
+
+The native tests install a separate child account. They exercise CALL,
+CALLCODE, DELEGATECALL and STATICCALL in 256 generated pairs of cold and
+warm calls, 128 gas and value cases and 128 storage cases. The seeds are
+0xE6FB6FF1, 0xECA7233B and 0x4321A727. Checks include both copies of return
+data, the untouched output suffix, all five child context fields, committed
+balances and storage at both addresses. The CLI repeats eight return-data
+workloads five times and checks eight more for ownership and forwarding.
+The tests target observable behavior. No particular JIT tier is forced.
+
+Run `python3 -B scripts/opcodes/prove_calls.py`. The script follows Zig
+parameter names from buildCallParams into three execute_frame sites and
+checks owner and caller selection for arbitrary addresses. The remaining
+models cover two-level snapshot selection, the EIP-150 cap, stipend bounds,
+cold precharge, clipped output and checked return ranges. They assume
+valid call parameters reach those sites, working snapshots, 2300 stipend,
+9000 value charge and a 64-bit host. They exclude compiled fast paths,
+tracing and database internals. Incorrect DELEGATECALL ownership, retrying
+a cold failure at warm cost and skipping the empty copy offset check must
+all produce counterexamples.
