@@ -528,3 +528,27 @@ and nonzero slot serialization, assuming valid widths, funded execution,
 correct big-endian conversion and unique keys in an existing account.
 Logger checks are structural. The model excludes I/O, allocation lifetime
 and whole-tracer semantics. The original #541 reproducer is unknown.
+
+## Conditional branch fusion
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| ISZERO and comparison branches, optional inversion and DUP depth | 0cdb1164, eb8335f8, 9d8a1369 |
+| Static JUMPI targets, wide immediates and disabled fusion | 8f921e28, 5364b3b9, e291997f |
+
+Run discovery with `-p test_branch_fusion.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_branch_fusion.py`. The decoder
+test checks 33 PUSH widths including zero, all DUP depths, every proper
+prefix and disabled patterns. The native fixtures compare 294 pairs of
+programs, inserting a one-gas JUMPDEST between predicate and target to
+break the pattern. They expose the selected branch and all retained
+stack words. The CLI compares up to 512 alternating branches with and
+without that extra instruction.
+
+The model derives six comparison routes from the current handler and
+checks four-limb equality and borrow propagation against 256-bit branch
+conditions. It also checks the complete immediate bound and DUP1 zero
+test. The proof assumes correct operand supply, widths, and destination
+metadata. The SDK tests exercise bytecode semantics without requiring a
+specific execution tier. The Zig test directly invokes the current
+fusion recognizer, which replaces the implementation discussed in #712.
