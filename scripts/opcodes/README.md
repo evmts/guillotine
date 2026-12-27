@@ -276,3 +276,25 @@ the signed GAS clamp and ordinary account classification. It treats hashes
 as opaque values and assumes the big-endian helpers honor their interface.
 Truncating a wide offset or confusing absent and empty-code accounts must
 yield a counterexample.
+
+## Bytecode ownership and destinations
+
+| Behavior | Historical changes |
+| --- | --- |
+| Bytecode and dispatch diagnostics, jump locations and wide PCs | 7cec9954, 40683f91, 9b6749a9, 7c1987b7 |
+| Cached views, static and dynamic destinations, bounds and offsets | 7fe23c15, ce4b9d84, 1bf0556f, 2ede1227, 43719b95, 27bb583a, d873e5ca, 8ef3a3ee, 5691a55f, 23f918c5 |
+
+The tests overwrite 192 source buffers after bytecode creation and read
+back bounded copies. They compare disassembly positions with dispatch
+output, check truncation and terminators, and disassemble a PC above
+65535. The interpreter executes 1088 generated branches on reused handles
+and 64 static branches spanning every PUSH width. The CLI dispatches into
+a 24576-byte contract at known instruction boundaries and rejects jumps
+to embedded 0x5b bytes. Executing these paths exercises cleanup without
+measuring leaks or requiring a particular dispatch implementation.
+
+Run `python3 -B scripts/opcodes/prove_bytecode.py`. The model checks bounded
+copy and terminator arithmetic, wide PCs, narrowing after a guard and PUSH
+boundary progress. It assumes correct lookup of recorded entries, owned
+source storage and a representable output length plus terminator. A missing
+terminator reserve or a 16-bit printable PC must give counterexamples.
