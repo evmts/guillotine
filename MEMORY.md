@@ -10,6 +10,14 @@ The [GPU compilation manager](tools/gpu-evm/engine_jit.zig) owns a growable reco
 
 [Resident transaction inputs](tools/gpu-evm/engine.zig) stay in the existing flight's Metal buffers. A batch handle borrows its engine and owns no memory. Reissuing it requires a matching finished generation and invalidates the old receipt views. Mapped slices must no longer be used after sealing. The [Metal bridge](tools/gpu-evm/metal/bridge.m) omits the per-command signal object and completion block in blocking mode. Both modes retain the command buffer until the completion check in `ge_commands_wait`. The acceptance tests release both engines and their receipt arenas with `defer`.
 
+The [checked receipt view](tools/gpu-evm/engine_receipts.zig) borrows the finished
+flight's buffers and reads the receipt and chunk bounds without allocating. The
+[projection benchmark](tools/gpu-evm/receipt_bench.zig) owns a fixture arena per
+case for at most 65,536 records, two result arrays, chunk totals and payloads.
+Each owned decode uses a nested arena. Both arenas and the worker pool are
+released on success and error. Tests compare owned and borrowed results and
+check stale handles, malformed framing and chunk totals.
+
 The [MEV benchmark](tools/gpu-evm/mev.zig) bounds its process arena allocations to 65,536 candidate transactions, their funded senders, 96-byte calldata records, one exchange with up to 4,096 reserve slots and 100 timing samples per scenario. Transactions borrow the calldata. The exchange borrows its bytecode and storage. The process arena outlives both deferred engine cleanups. A separate scratch arena holds receipts and state dumps until the comparisons finish, resets after each round and deinitializes on exit. Samples retain only values and static direction strings. The [model tests](tools/gpu-evm/mev_model.zig) check workload limits. Like the fuzzer, this tool is outside the scanner.
 
 The GPU [fuzzer](tools/gpu-evm/fuzz.zig) and [state tests](tools/gpu-evm/eest.zig) own their worker and thread arrays in the process arena. Each `Worker.start` spawns one thread that borrows the stack-owned run and a single worker. [`runWorkers`](tools/gpu-evm/cli.zig) advances its active count only after storing a valid thread handle. On success or a spawn failure it joins that exact prefix before closing any engine or returning to the arena owner. The example borrows its argument slice from the process arena. These tools are outside the scanner. `zig build test-gpu-evm-cli` checks partial startup at every position in a three-worker run.

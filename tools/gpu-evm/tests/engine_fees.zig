@@ -193,7 +193,7 @@ test "partial fee chunks with duplicate senders agree with CPU after resident re
                 try testing.expectEqual(@as(u64, 259), account.nonce);
             }
         }
-        const view = try engine.view(outcome);
+        const view = try engine.checkedView(outcome);
         try testing.expectEqual(receipts.len, view.receipts.len);
         try testing.expectEqualSlices(
             u8,

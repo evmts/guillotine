@@ -547,3 +547,96 @@ test "resident inputs reject a foreign engine and recheck the current block afte
     try testing.expectEqualDeep(try b.receipts(alloc, fresh), try a.receipts(alloc, replay));
     try testing.expectEqualDeep(try b.dump(alloc), try a.dump(alloc));
 }
+
+test "checkedView preserves borrowed receipts, split fallback and batch lifetimes" {
+    var engine = try h.newEngine();
+    defer engine.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // Increment slot 0, emit LOG1(7, value), and return the value; calldata selects REVERT.
+    const code = [_]u8{
+        0x5f, 0x54, 0x60, 0x01, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52,
+        0x60, 0x07, 0x60, 0x20, 0x5f, 0xa1, 0x36, 0x60, 0x18, 0x57,
+        0x60, 0x20, 0x5f, 0xf3, 0x5b, 0x60, 0x20, 0x5f, 0xfd,
+    };
+    const pre = [_]types.Account{
+        person(alice), person(bob), person(carol), contract(cell, &code), contract(h.reader, h.reader_code),
+    };
+    for ([_]bool{ false, true }) |split| {
+        _ = arena.reset(.retain_capacity);
+        try engine.load(&pre);
+        const input = word(number(if (split) h.miner else bob));
+        const batch = try engine.encode(&.{
+            call(alice, 0, cell, 0, &.{}),
+            call(bob, 0, h.reader, 0, &input),
+            call(carol, 0, cell, 0, &.{1}),
+        });
+        const outcome = try engine.execute(batch, h.block);
+        try testing.expect(outcome == .committed);
+        try testing.expectEqual(split, outcome.committed.parts > 1);
+        const before = try engine.dump(arena.allocator());
+        const raw = try engine.view(outcome);
+        const borrowed = try engine.checkedView(outcome);
+        const decoded = try engine.receipts(arena.allocator(), outcome);
+        inline for (.{ "receipts", "logs", "out" }) |field| {
+            try testing.expect(@field(raw, field).ptr == @field(borrowed, field).ptr);
+            try testing.expectEqual(@field(raw, field).len, @field(borrowed, field).len);
+        }
+        for (borrowed.receipts, decoded) |receipt, copied| {
+            try testing.expectEqual(@backingInt(copied.status), receipt.status);
+            try testing.expectEqual(copied.gas_used, receipt.gas_used);
+            try testing.expectEqual(copied.gas_refund, receipt.gas_refund);
+            try testing.expectEqual(copied.logs.len, receipt.log_count);
+            const bytes = std.mem.sliceAsBytes(borrowed.out);
+            try testing.expectEqualSlices(u8, copied.output, bytes[receipt.out_off * 4 ..][0..receipt.out_len]);
+        }
+        try testing.expectEqual(types.Status.success, decoded[0].status);
+        try testing.expectEqual(types.Status.revert, decoded[2].status);
+        try testing.expectEqualSlices(u8, &word(1), decoded[0].output);
+        try testing.expectEqualSlices(u8, &word(2), decoded[2].output);
+        try testing.expectEqual(@as(usize, 1), decoded[0].logs.len);
+        try testing.expectEqualSlices(u256, &.{7}, decoded[0].logs[0].topics);
+        try testing.expectEqualSlices(u8, &word(1), decoded[0].logs[0].data);
+        try testing.expectEqual(@as(usize, 0), decoded[2].logs.len);
+        try testing.expectEqual(@as(u256, 1), findSlot(before, cell, 0));
+        try testing.expectEqualDeep(before, try engine.dump(arena.allocator()));
+
+        const flight = engine.core.flights[outcome.committed.flight].?;
+        const parts = flight.parts.slice(gpu.engine.kernels.FeePart);
+        const saved = parts[0];
+        parts[0].bytes += 1;
+        if (split) {
+            _ = try engine.checkedView(outcome);
+            _ = try engine.receipts(arena.allocator(), outcome);
+        } else {
+            try testing.expectError(error.CorruptReceipt, engine.checkedView(outcome));
+            try testing.expectError(error.CorruptReceipt, engine.receipts(arena.allocator(), outcome));
+        }
+        parts[0].corrupt = 1;
+        _ = try engine.checkedView(outcome);
+        _ = try engine.receipts(arena.allocator(), outcome);
+        parts[0] = saved;
+        const receipts = flight.receipts.slice(gpu.abi.Receipt);
+        const status = receipts[1].status;
+        receipts[1].status = 0;
+        _ = try engine.view(outcome);
+        try testing.expectError(error.CorruptReceipt, engine.checkedView(outcome));
+        try testing.expectError(error.CorruptReceipt, engine.receipts(arena.allocator(), outcome));
+        receipts[1].status = status;
+        _ = try engine.reuse(batch);
+        try testing.expectError(error.StaleBatch, engine.checkedView(outcome));
+        try testing.expectError(error.StaleBatch, engine.view(outcome));
+        try testing.expectError(error.StaleBatch, engine.receipts(arena.allocator(), outcome));
+    }
+    const before = try engine.dump(arena.allocator());
+    var invalid = call(alice, 1, cell, 0, &.{});
+    invalid.kind = .blob;
+    const refused = try engine.execute(try engine.encode(&.{invalid}), h.block);
+    try testing.expect(refused == .refused);
+    try testing.expectError(error.BatchRefused, engine.checkedView(refused));
+    try testing.expectError(error.BatchRefused, engine.view(refused));
+    try testing.expectError(error.BatchRefused, engine.receipts(arena.allocator(), refused));
+    try testing.expectEqualDeep(before, try engine.dump(arena.allocator()));
+    const empty = try engine.execute(try engine.encode(&.{}), h.block);
+    try testing.expectEqual(@as(usize, 0), (try engine.checkedView(empty)).receipts.len);
+}

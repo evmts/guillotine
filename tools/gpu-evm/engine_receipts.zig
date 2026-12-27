@@ -52,6 +52,46 @@ fn measureReceipt(from: Source, receipt: *const abi.Receipt, need: *Need) bool {
     return true;
 }
 
+/// Checks the borrowed ABI data without allocating or copying payloads. Chunk totals are optional;
+/// mismatched or flagged parts use the same whole-batch fallback as `decodeKnown`.
+pub fn validate(from: Source, parts: ?[]const kernels.FeePart) !void {
+    const count = from.receipts.len;
+    if (count == 0) return;
+    const chunk_step: usize = kernels.fee_chunk;
+    const chunks = count / chunk_step + @intFromBool(count % chunk_step != 0);
+    var known = parts;
+    var plain = true;
+    if (known) |totals| {
+        if (totals.len != chunks) {
+            known = null;
+        } else {
+            for (totals) |part| {
+                if (part.corrupt != 0) {
+                    known = null;
+                    break;
+                }
+                if (part.logs != 0 or part.bytes != 0) plain = false;
+            }
+        }
+    }
+    var first: usize = 0;
+    var idx: usize = 0;
+    while (first < count) : (idx += 1) {
+        const last = first + @min(chunk_step, count - first);
+        var need: Need = .{};
+        for (from.receipts[first..last]) |*receipt| {
+            if (!measureReceipt(from, receipt, &need)) return error.CorruptReceipt;
+        }
+        if (known) |totals| {
+            const part = totals[idx];
+            // decodeKnown's plain path does not consume the topic totals.
+            if (need.logs != part.logs or need.bytes != part.bytes or
+                (!plain and need.topics != part.topics)) return error.CorruptReceipt;
+        }
+        first = last;
+    }
+}
+
 fn keepBytes(bytes: []u8, data: []const u8, at: *Need) []const u8 {
     if (data.len == 0) return &.{};
     const room = bytes[at.bytes..][0..data.len];
@@ -582,4 +622,275 @@ test "decodeKnown plain fast path and 32-byte ERC-20 style receipts match exact 
     try std.testing.expectEqual(@as(u256, 0x12345678), decoded[0].logs[0].topics[2]);
     try std.testing.expectEqual(@as(usize, 32), decoded[0].logs[0].data.len);
     try std.testing.expectEqual(@as(u8, 0x04), decoded[0].logs[0].data[0]);
+}
+
+test "validate checks every receipt and log without changing decoder acceptance" {
+    var pool = try threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const out = [_]u32{ 0, 0x44434241, 0x45 };
+    const base: abi.Receipt = .{
+        .status = 1,
+        .out_off = 1,
+        .out_len = 5,
+        .log_off = 1,
+        .log_count = 2,
+        .log_words = 57,
+    };
+    for (0..20) |case| {
+        _ = arena.reset(.retain_capacity);
+        var receipt = base;
+        var logs: [59]u32 = @splat(0);
+        logs[6] = 1;
+        logs[7] = 5;
+        logs[23] = 4;
+        logs[24] = 1;
+        logs[58] = std.math.maxInt(u32);
+        switch (case) {
+            0 => {},
+            1 => receipt.status = std.math.maxInt(u32),
+            2 => receipt.log_words += 1,
+            3 => receipt.status = 0,
+            4 => receipt.out_off = std.math.maxInt(u32),
+            5 => receipt.out_len = std.math.maxInt(u32),
+            6 => receipt.log_off = std.math.maxInt(u32),
+            7 => receipt.log_words = std.math.maxInt(u32),
+            8 => receipt.log_count = std.math.maxInt(u32),
+            9 => receipt.log_words = abi.log_header - 1,
+            10 => receipt.log_words = abi.log_header + 7,
+            11 => receipt.log_words = 56,
+            12 => logs[6] = 5,
+            13 => logs[23] = 5,
+            14 => logs[7] = std.math.maxInt(u32),
+            15 => logs[24] = std.math.maxInt(u32),
+            16 => {
+                receipt.out_off = out.len;
+                receipt.out_len = 0;
+            },
+            17 => {
+                receipt.out_off = out.len + 1;
+                receipt.out_len = 0;
+            },
+            18 => {
+                receipt.log_off = logs.len;
+                receipt.log_words = 0;
+                receipt.log_count = 0;
+            },
+            19 => {
+                receipt.log_off = logs.len + 1;
+                receipt.log_words = 0;
+                receipt.log_count = 0;
+            },
+            else => return error.BadTestCase,
+        }
+        const source: Source = .{ .receipts = &.{receipt}, .logs = &logs, .out = &out };
+        const valid = case <= 2 or case == 16 or case == 18;
+        const parts = [_]kernels.FeePart{.{
+            .logs = if (case == 18) 0 else 2,
+            .topics = if (case == 18) 0 else 5,
+            .bytes = if (case == 16) 6 else if (case == 18) 5 else 11,
+        }};
+        if (valid) {
+            try validate(source, null);
+            try validate(source, &parts);
+            _ = try decode(&pool, arena.allocator(), source);
+            _ = try decodeKnown(&pool, arena.allocator(), source, &parts);
+        } else {
+            try std.testing.expectError(error.CorruptReceipt, validate(source, null));
+            try std.testing.expectError(error.CorruptReceipt, validate(source, &parts));
+            try std.testing.expectError(error.CorruptReceipt, decode(&pool, arena.allocator(), source));
+            try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+        }
+    }
+}
+
+test "validate preserves plain totals and whole batch fallback across chunk boundaries" {
+    var pool = try threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var receipts: [513]abi.Receipt = @splat(.{ .status = 1 });
+    const out = [_]u32{0x44434241};
+    const source: Source = .{ .receipts = &receipts, .logs = &.{}, .out = &out };
+    var parts: [4]kernels.FeePart = @splat(.{});
+    // The existing plain path ignores topic-only totals.
+    parts[2].topics = 7;
+    try validate(source, parts[0..3]);
+    _ = try decodeKnown(&pool, arena.allocator(), source, parts[0..3]);
+    parts[2].topics = 0;
+    receipts[255].out_len = 2;
+    receipts[256].out_len = 1;
+    receipts[511].out_len = 3;
+    receipts[512].out_len = 4;
+    parts[0].bytes = 2;
+    parts[1].bytes = 4;
+    parts[2].bytes = 4;
+    try validate(source, parts[0..3]);
+    _ = try decodeKnown(&pool, arena.allocator(), source, parts[0..3]);
+    parts[0].bytes -= 1;
+    parts[2].bytes += 1;
+    try std.testing.expectError(error.CorruptReceipt, validate(source, parts[0..3]));
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, parts[0..3]));
+    // A late flag must discard even earlier, inconsistent totals.
+    parts[2].corrupt = 1;
+    try validate(source, parts[0..3]);
+    _ = try decodeKnown(&pool, arena.allocator(), source, parts[0..3]);
+    parts[2].corrupt = 0;
+    for ([_]usize{ 0, 1, 2, 4 }) |count| {
+        try validate(source, parts[0..count]);
+        _ = try decodeKnown(&pool, arena.allocator(), source, parts[0..count]);
+    }
+    receipts[512].status = 0;
+    parts[2].corrupt = 1;
+    try std.testing.expectError(error.CorruptReceipt, validate(source, parts[0..3]));
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, parts[0..3]));
+    const empty: Source = .{ .receipts = &.{}, .logs = &.{}, .out = &.{} };
+    try validate(empty, &parts);
+    _ = try decodeKnown(&pool, arena.allocator(), empty, &parts);
+}
+
+test "validate differential generated receipts and mutated chunk totals" {
+    var pool = try threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const counts = [_]usize{ 1, 255, 256, 257, 511, 512, 513 };
+    for (0..28) |seed| {
+        var prng = std.Random.DefaultPrng.init(0xc4ec_0000 + seed);
+        const random = prng.random();
+        var receipts: [513]abi.Receipt = undefined;
+        var logs: [513 * 100]u32 = @splat(0);
+        var out: [513 * 16]u32 = undefined;
+        for (&out) |*value| value.* = random.int(u32);
+        var parts: [3]kernels.FeePart = @splat(.{});
+        const count = counts[seed % counts.len];
+        const chunks = (count + kernels.fee_chunk - 1) / kernels.fee_chunk;
+        var used: usize = 0;
+        // Totals come from the generated layout, independently of measureReceipt.
+        for (receipts[0..count], 0..) |*receipt, i| {
+            const part = &parts[i / kernels.fee_chunk];
+            receipt.* = .{
+                .status = random.int(u32) | 1,
+                .gas_used = random.int(u32),
+                .gas_refund = random.int(u32),
+                .out_off = @intCast(i * 16),
+                .out_len = random.uintLessThan(u32, 65),
+                .log_off = @intCast(used),
+                .log_count = random.uintLessThan(u32, 3),
+            };
+            part.bytes += receipt.out_len;
+            part.logs += receipt.log_count;
+            for (0..receipt.log_count) |_| {
+                const topics = random.uintLessThan(u32, 5);
+                const len = random.uintLessThan(u32, 34);
+                const size = abi.log_header + topics * 8 + (len + 3) / 4;
+                for (logs[used..][0..size]) |*value| value.* = random.int(u32);
+                logs[used + 5] = topics;
+                logs[used + 6] = len;
+                used += size;
+                part.topics += topics;
+                part.bytes += len;
+            }
+            used += random.uintLessThan(usize, 3);
+            receipt.log_words = @intCast(used - receipt.log_off);
+        }
+        const source: Source = .{ .receipts = receipts[0..count], .logs = logs[0..used], .out = &out };
+        try validate(source, parts[0..chunks]);
+        const index = random.uintLessThan(usize, count);
+        const original = receipts[index];
+        const totals = parts;
+        for (0..19) |mutation| {
+            _ = arena.reset(.retain_capacity);
+            receipts[index] = original;
+            parts = totals;
+            const part = &parts[index / kernels.fee_chunk];
+            switch (mutation) {
+                0 => {},
+                1 => receipts[index].status = 0,
+                2 => receipts[index].out_off = std.math.maxInt(u32),
+                3 => receipts[index].out_len = std.math.maxInt(u32),
+                4 => receipts[index].log_off = std.math.maxInt(u32),
+                5 => receipts[index].log_words = std.math.maxInt(u32),
+                6 => receipts[index].log_count += 1,
+                7 => part.logs += 1,
+                8 => part.topics += 1,
+                9 => part.bytes += 1,
+                10 => part.bytes -|= 1,
+                11 => {
+                    parts[0].bytes += 1;
+                    parts[chunks - 1].corrupt = 1;
+                },
+                12 => {
+                    parts[0].bytes += 1;
+                    receipts[index].status = 0;
+                    parts[chunks - 1].corrupt = 1;
+                },
+                13, 14, 15 => {},
+                16, 17, 18 => {
+                    inline for (.{ "logs", "topics", "bytes" }, 16..) |field, tag| {
+                        if (mutation == tag and chunks > 1 and @field(parts[chunks - 1], field) != 0) {
+                            @field(parts[0], field) += 1;
+                            @field(parts[chunks - 1], field) -= 1;
+                        }
+                    }
+                },
+                else => return error.BadTestCase,
+            }
+            const known: ?[]const kernels.FeePart = switch (mutation) {
+                13 => parts[0 .. chunks - 1],
+                14 => null,
+                else => parts[0..chunks],
+            };
+            // Change headers independently of the receipt fields and GPU totals.
+            const topic = if (original.log_count != 0) &logs[original.log_off + 5] else null;
+            const before = if (topic) |value| value.* else 0;
+            if (mutation == 15) {
+                if (topic) |value| value.* = 5;
+            }
+            const verdict = validate(source, known);
+            const decoded = if (known) |sums|
+                decodeKnown(&pool, arena.allocator(), source, sums)
+            else
+                decode(&pool, arena.allocator(), source);
+            if (topic) |value| value.* = before;
+            if (decoded) |_| {
+                try verdict;
+            } else |err| {
+                if (err != error.CorruptReceipt) return err;
+                try std.testing.expectError(error.CorruptReceipt, verdict);
+            }
+        }
+    }
+}
+
+test "validate matches parallel decoding for plain, payload and corrupt batches" {
+    var pool = try threads.Pool.init(std.testing.allocator, 3);
+    defer pool.deinit();
+    const count = parallel_min + 1;
+    const receipts = try std.testing.allocator.alloc(abi.Receipt, count);
+    defer std.testing.allocator.free(receipts);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var parts: [(count + kernels.fee_chunk - 1) / kernels.fee_chunk]kernels.FeePart = @splat(.{});
+    const source: Source = .{ .receipts = receipts, .logs = &.{}, .out = &.{0} };
+    @memset(receipts, .{ .status = 1 });
+    try validate(source, &parts);
+    _ = try decodeKnown(&pool, arena.allocator(), source, &parts);
+    for (receipts, 0..) |*receipt, i| {
+        receipt.out_len = 1;
+        parts[i / kernels.fee_chunk].bytes += 1;
+    }
+    try validate(source, &parts);
+    _ = try decodeKnown(&pool, arena.allocator(), source, &parts);
+    parts[0].bytes -= 1;
+    parts[parts.len - 1].bytes += 1;
+    try std.testing.expectError(error.CorruptReceipt, validate(source, &parts));
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+    parts[parts.len - 1].corrupt = 1;
+    try validate(source, &parts);
+    _ = try decodeKnown(&pool, arena.allocator(), source, &parts);
+    receipts[count - 1].status = 0;
+    try std.testing.expectError(error.CorruptReceipt, validate(source, &parts));
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
 }

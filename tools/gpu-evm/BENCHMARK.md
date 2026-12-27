@@ -177,3 +177,24 @@ python3 -B tools/gpu-evm/compare.py --pairs 6 --require-target \
 | Baseline | `3c5c46311b74ee7096ef8ce13f7943c095f250d7daa7f064741c84f0e9f73063` |
 | Candidate | `ee88a5f5055afcb7166ec6a6e973358ce4cb142f47983f5e47ce5044b04769a0` |
 | CPU reference | `b487765d354907c8864adba71e7370122f961a965b0ee61c2e71495f6dec11ae` |
+
+## Receipt projection
+
+The zEVM shadow bridge needs a success flag, gas used and a log count per
+transaction. This host-only comparison measures two ways to fill the same
+array from completed GPU buffers. The first decodes all owned receipts and
+then selects the three fields. The second validates the borrowed view and
+reads them directly. Both must match the fixture for every index.
+
+```sh
+zig run tools/gpu-evm/receipt_bench.zig -lc -O ReleaseFast > receipts.csv
+```
+
+[Raw timings](perf/receipt-projection-m4pro.csv) use nanoseconds for the
+specified repeat count. Each case has two warmup pairs then twelve pairs
+in alternating order. On a busy M4 Pro with Zig 0.17.1, the median paired
+speedup with eight workers at 4,096 receipts was 1.64× for transfers,
+2.49× for reverts with output and 2.94× for logs. At 65,536 receipts,
+using one worker to avoid scheduling noise gave 1.53×, 2.25× and 2.44×.
+This measures only receipt projection. Snapshot preparation, transaction
+execution, dispatch, CPU replay and the rest of zEVM are outside this timer.

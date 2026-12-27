@@ -282,7 +282,7 @@ test "four flights preserve deferred fees through refusal and a beneficiary chan
     try testing.expectEqual(types.Status.unsupported_tx, refused.refused.status);
     try testing.expectEqual(@as(u32, 0x100), refused.refused.detail);
     try testing.expectEqual(@as(u64, 42_000), engine.core.flights[second.flight].?.stats.gas);
-    try testing.expectError(error.BatchRefused, engine.view(refused));
+    try testing.expectError(error.BatchRefused, engine.checkedView(refused));
     const three = try engine.finish();
     const four = try engine.finish();
     try testing.expect(three == .committed and four == .committed);
@@ -290,7 +290,7 @@ test "four flights preserve deferred fees through refusal and a beneficiary chan
     try testing.expectEqual(@as(u256, 0), engine.core.owed);
     try testing.expect(!engine.core.failed);
     for ([_]gpu.engine.Outcome{ one, three, four }) |outcome| {
-        const view = try engine.view(outcome);
+        const view = try engine.checkedView(outcome);
         try testing.expectEqual(@as(usize, 1), view.receipts.len);
         try testing.expectEqual(@backingInt(types.Status.success), view.receipts[0].status);
         try testing.expectEqual(@as(u32, 21_000), view.receipts[0].gas_used);
@@ -307,8 +307,8 @@ test "four flights preserve deferred fees through refusal and a beneficiary chan
         try testing.expectEqual(nonce, account.nonce);
     }
     _ = try engine.reuse(first);
-    try testing.expectError(error.StaleBatch, engine.view(one));
+    try testing.expectError(error.StaleBatch, engine.checkedView(one));
     try testing.expectError(error.StaleBatch, engine.reuse(first));
-    _ = try engine.view(three);
-    _ = try engine.view(four);
+    _ = try engine.checkedView(three);
+    _ = try engine.checkedView(four);
 }

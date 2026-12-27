@@ -520,6 +520,20 @@ pub const Engine = struct {
         return results.decode(&self.core.pool, allocator, source);
     }
 
+    /// Validates the same borrowed ABI slices as `view`, without allocation or payload copies.
+    /// Valid until the engine reuses the batch's buffers, just like `view`.
+    pub fn checkedView(self: *const Engine, outcome: Outcome) !View {
+        const source = try self.view(outcome);
+        const stats = outcome.committed;
+        const flight = try self.core.find(stats.flight, stats.serial_number);
+        const parts: ?[]const kernels.FeePart = if (flight.stats.parts == 1 and flight.input.count > 0)
+            flight.parts.slice(kernels.FeePart)[0..Flight.feeChunks(flight.input.count)]
+        else
+            null;
+        try results.validate(source, parts);
+        return source;
+    }
+
     /// The same results without a copy and without conversion.
     pub fn view(self: *const Engine, outcome: Outcome) !View {
         const stats = switch (outcome) {

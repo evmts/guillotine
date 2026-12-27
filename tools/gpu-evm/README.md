@@ -158,6 +158,19 @@ Fatal execution errors can still occur after a device write. After such an error
 `dump` and `submit` return `error.EngineFailed`. Reload the last trusted snapshot
 with `load` before continuing.
 
+## Reading receipts without allocating
+
+Use `try engine.checkedView(outcome)` immediately after finishing a batch when
+you need a few fields such as gas and log counts. It returns the same borrowed
+ABI slices as `view` after checking receipt status, output bounds, log framing
+and applicable chunk totals. A refused batch returns `error.BatchRefused`, a
+recycled handle returns `error.StaleBatch` and malformed data returns
+`error.CorruptReceipt`. Structural validation does not establish EVM correctness.
+
+Copy the values you need before recycling the flight or destroying the engine.
+For owned results, call `receipts` with an arena. See the
+[projection benchmark](BENCHMARK.md#receipt-projection).
+
 ## Intended coverage
 
 - Forks Cancun, Prague and Osaka (the default), chosen when the engine starts.
