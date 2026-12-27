@@ -252,3 +252,27 @@ step, the LOG topic window, fast range checks and disjoint rollback tails.
 They assume serialized handle issuance, valid memory and correct snapshot
 markers. Removing the exhaustion or empty-range checks produces a witness.
 Trace formatting and allocation lifetime are tested by execution only.
+
+## Memory, program and account inspection
+
+| Behavior | Historical changes |
+| --- | --- |
+| Wide PUSH with MSTORE, MSTORE8 and MLOAD, bounds and growth | 59d02c53, 519f0570, 436e3a51, 6dcbe536, 52c23a8d, 214937e6 |
+| PC metadata, gas, calldata and opcode results | 23f918c5, 5620c39f, 8040034e |
+| Missing account, empty code, external views and warm hash cost | 980272c0, 7542d2e5, abe56654 |
+
+The memory tests return the entire working region and seven observations
+including live gas and PC. They vary write width, address, overlap, folding
+opportunities and calldata tails for 256 inputs with seed 0x59D02C53.
+Another 192 tests vary account state and EXTCODECOPY arguments with seed
+0x980272C0. The CLI repeats 256-write batches, and times 128 hash lookups
+per batch for six states including a missing account and 24 KiB of code.
+The hash expectations are fixed outputs of Foundry's `cast keccak`. These
+cases do not require a particular optimizer, JIT tier or delegated account.
+
+Run `python3 -B scripts/opcodes/prove_inspection.py`. Z3 checks memory
+bounds, big-endian MSTORE8 positions, word alignment, calldata partition,
+the signed GAS clamp and ordinary account classification. It treats hashes
+as opaque values and assumes the big-endian helpers honor their interface.
+Truncating a wide offset or confusing absent and empty-code accounts must
+yield a counterexample.
