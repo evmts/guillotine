@@ -276,3 +276,48 @@ test "Step capture records each bytecode instruction once, fused or not" {
     }
     try std.testing.expectEqual(@as(u64, 3), steps[2].gas_cost);
 }
+
+test "SLOAD between clear and restore observes the fork's dirty-slot schedule" {
+    // Read, clear, read again, restore. Optionally clear again to distinguish
+    // Berlin and London. The two reads each cost an extra PUSH1, each write two.
+    const Tariff = struct {
+        fork: evm.Hardfork,
+        reads: u64,
+        clear: u64,
+        restore: u64,
+        refund: u64,
+        credit: u64 = 15000,
+    };
+    inline for ([_]Tariff{
+        .{ .fork = .FRONTIER, .reads = 100, .clear = 5000, .restore = 20000, .refund = 15000 },
+        .{ .fork = .BYZANTIUM, .reads = 400, .clear = 5000, .restore = 20000, .refund = 15000 },
+        .{ .fork = .CONSTANTINOPLE, .reads = 400, .clear = 5000, .restore = 200, .refund = 4800 },
+        .{ .fork = .PETERSBURG, .reads = 400, .clear = 5000, .restore = 20000, .refund = 15000 },
+        .{ .fork = .ISTANBUL, .reads = 1600, .clear = 5000, .restore = 800, .refund = 4200 },
+        .{ .fork = .BERLIN, .reads = 2200, .clear = 2900, .restore = 100, .refund = 2800 },
+        .{ .fork = .LONDON, .reads = 2200, .clear = 2900, .restore = 100, .refund = 2800, .credit = 4800 },
+    }) |t| {
+        for ([_]bool{ false, true }) |clear_again| {
+            var db = evm.Database.init(std.testing.allocator);
+            defer db.deinit();
+            var vm = try evm.Evm(.{ .eips = .{ .hardfork = t.fork } }).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, regression_sender);
+            defer vm.deinit();
+
+            const read = [_]u8{ 0x60, 0, 0x54 };
+            const clear = [_]u8{ 0x60, 0, 0x60, 0, 0x55 };
+            const restore = [_]u8{ 0x60, 0xff, 0x60, 0, 0x55 };
+            const code = read ++ clear ++ read ++ restore ++ clear;
+            const size: usize = if (clear_again) code.len else code.len - clear.len;
+            const hash = try db.set_code(code[0..size]);
+            try db.set_account(regression_contract.bytes, evm.Account{ .balance = 0, .nonce = 1, .code_hash = hash, .storage_root = @as([32]u8, @splat(0)) });
+            try db.set_storage(regression_contract.bytes, 0, 0xff);
+
+            const result = vm.inner_call(.{ .call = .{ .caller = regression_sender, .to = regression_contract, .value = 0, .input = &.{}, .gas = 100000 } });
+            try std.testing.expect(result.success);
+            const cost = 18 + t.reads + t.clear + t.restore + (if (clear_again) t.clear + 6 else 0);
+            try std.testing.expectEqual(cost, 100000 - result.gas_left);
+            try std.testing.expectEqual(t.refund + (if (clear_again) t.credit else 0), vm.gas_refund_counter);
+            try std.testing.expectEqual(@as(u256, if (clear_again) 0 else 0xff), try db.get_storage(regression_contract.bytes, 0));
+        }
+    }
+}

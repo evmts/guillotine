@@ -345,3 +345,37 @@ a valid ordered checkpoint, unchanged prefixes on pop and shrink, and
 a 64-bit host. It excludes allocator, hash-table and cache correctness.
 Its deliberate stale checkpoint and premature range check variants
 have counterexamples. Separate tests check the returned data.
+
+## Frontier through Osaka storage pricing
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Fork-specific read and dirty-write prices, refund reversals and caps | 1d026b7e, 3a2712f4, c81ae52b, 22c29e7f, 5355ee17, 758bbb93 |
+| EVMC storage status and warm fast path | 26535097, 765c83fd |
+| Shift activation and pre-Berlin schedule | c08b17f5, 0daafcc6 |
+
+`check_legacy.zig` imports the production gas module and Voltaire's fork
+identifiers directly. It compares general, in-place and EVMC prices to an
+independent per-slot credit calculation on all 64 triples of four words,
+both cold and warm. Two words have identical low 64 bits. Each fork also
+runs 512 seeded sequences of 16 writes with refund and settlement checks.
+
+```sh
+zig build-exe -OReleaseSafe -fstrip -femit-bin="${TMPDIR:-/tmp}/check-legacy" \
+  --dep gas --dep voltaire -Mroot=scripts/opcodes/check_legacy.zig \
+  --dep voltaire -Mgas=src/frame/fork_gas.zig \
+  -Mvoltaire=lib/voltaire/src/primitives/hardfork.zig
+"${TMPDIR:-/tmp}/check-legacy"
+zig build test-opcodes -Dopcode-suite=forks
+python3 -B scripts/opcodes/prove_legacy.py
+```
+
+The interpreter suite runs read, clear, read and restore transactions
+on seven forks with an optional second clear. It checks gas, refund
+counter and persisted storage. The solver extracts the client mapping
+of all nine EVMC status codes. On the model for each schedule it proves
+that the representative words give the same price and signed refund as
+any original, current and new words of that status. It also checks an
+inductive lower bound on refund credit. It assumes the host reports the
+correct status, slot identity and access warmth. This check stops before
+Amsterdam's separate state gas reservoir.

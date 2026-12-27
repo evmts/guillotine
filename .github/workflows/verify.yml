@@ -7,6 +7,7 @@ on:
     paths:
       - 'src/**'
       - 'verify/**'
+      - 'scripts/opcodes/**'
       - 'scripts/check-lean-hygiene.py'
       - 'scripts/test_check_lean_hygiene.py'
       - 'scripts/verify-lean.sh'
@@ -93,6 +94,14 @@ jobs:
           python3 -B scripts/opcodes/prove_bytecode.py
           python3 -B scripts/opcodes/prove_admission.py
           python3 -B scripts/opcodes/prove_access.py
+          python3 -B scripts/opcodes/prove_legacy.py
+      - name: Differential storage pricing across Frontier through Osaka
+        run: |
+          zig build-exe -OReleaseSafe -fstrip -femit-bin="$RUNNER_TEMP/check-legacy" \
+            --dep gas --dep voltaire -Mroot=scripts/opcodes/check_legacy.zig \
+            --dep voltaire -Mgas=src/frame/fork_gas.zig \
+            -Mvoltaire=lib/voltaire/src/primitives/hardfork.zig
+          "$RUNNER_TEMP/check-legacy"
       - name: IR translator unit tests
         run: python3 -m unittest discover -s verify/llvm -p 'test_*.py' -v
       - name: Verify compiled Zig ReleaseFast LLVM 20 IR equivalence & UB-freedom
