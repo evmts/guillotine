@@ -400,3 +400,25 @@ The model proves account presence, field selection and last-write
 precedence assuming a valid map, cache and snapshot layer. It checks
 source patterns for disposal order. It does not prove allocator safety,
 iterator validity, or termination of execution.
+
+## Historical block hashes and transaction blobs
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Ancestor window, setter ownership and block replacement | c1afcfa0, 758bbb93, 8b887960 |
+| Transaction-local blob hashes, admission limits and fees | 6c913fdd, 5e9a1a9b, 8b887960 |
+
+Run discovery with `-p test_history.py` against a fresh build. The CLI
+checks empty history and blob context. The SDK exercises sparse history
+growth, rejecting invalid updates without clearing prior hashes, the
+256-block window, block replacement, hash ownership and indices wider
+than 64 bits. Type 3 and type 2 transactions share a handle to catch
+leaked blob hashes. Negative cases assert the sender, nonce and fees
+remain unchanged. Version 0.1.1 lacks the new context setters.
+
+Run `python3 -B scripts/opcodes/prove_history.py`. The solver checks
+lookup and update bounds, index conversions, gas reservation and the
+initial Cancun, Prague and Osaka count limits. It assumes the standard
+fork gates and valid allocations. The reservation claim covers zero
+value transfers and relies on a separately computed execution reserve.
+It does not model the blob contents, execution or memory ownership.
