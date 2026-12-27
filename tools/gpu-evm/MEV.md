@@ -412,7 +412,7 @@ checked every round. A separate full decode and host ranking remained enabled.
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4,096 | 3.58 / 4.16 | 1.04× / 1.12× | 0.99× / 1.07× | 3.29× / 3.84× | 4.09× / 4.12× | 1.04× / 1.09× |
 | 16,384 | 11.46 / 11.80 | 1.23× / 1.30× | 1.08× / 1.15× | 11.25× / 11.76× | 4.84× / 4.65× | 1.22× / 1.23× |
-| 65,536 | 22.11 / 21.34 | 2.27× / 2.18× | 1.88× / 1.84× | 22.31× / 21.66× | 4.81× / 4.73× | 1.44× / 1.42× |
+| 65,536 | 22.11 / 21.34 | 2.26× / 2.18× | 1.88× / 1.84× | 22.31× / 21.66× | 4.81× / 4.73× | 1.44× / 1.42× |
 
 Values are dislocated / balanced. Each ratio is the median of the six paired
 ratios of run medians. Rates use the new time to a ranked answer. Loading
@@ -421,6 +421,13 @@ time dropped from 2,015 / 2,092 µs to 67 / 65 µs. At 4,096, the dislocated
 full time slightly regressed. Busy flags were set in 13 / 11 of the 18
 large-grid observations. No observations were discarded. The results are
 diagnostic and apply to these simulated quotes only.
+
+At 65,536 candidates, all six pairs per scenario reached a ranked answer
+faster. The paired speedups ranged from 1.73× to 2.40× for dislocated
+markets and 1.77× to 2.57× for balanced markets. At 4,096 candidates,
+two of six dislocated pairs were slower. To reproduce the search column,
+group the CSV by `n` and `scenario`, divide `base_search_ns` by
+`new_search_ns` within each row, take the median and round only once.
 
 Build identities use SHA-256 prefixes because the recorded revision in
 each prebuilt run identifies the launch directory. The `base` columns
