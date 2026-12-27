@@ -174,3 +174,27 @@ snapshot ordering and address width. They assume standard Cancun prices,
 correct address derivation and working account and snapshot primitives.
 The script checks the order of snapshot and nonce calls in both Zig paths.
 The two negative models use floor rounding and an early nonce snapshot.
+
+## Fork transitions
+
+| Behavior | Historical changes |
+| --- | --- |
+| Opcode activation, CLZ and calldata floor | af9a4f63, c08b17f5, 63c359f3, c61e7c17, 2d6d233b |
+| SELFDESTRUCT retention, transfers and beneficiary costs | 3b08736c, 34817436, 063c24fe, 2d6d233b |
+| Transient reset, simulation, nested ownership and static protection | 98bfc196, c4674582 |
+
+The C ABI tests compare Shanghai, Cancun, Prague and Osaka for seven
+opcode gates, 128 calldata and execution-cost combinations, 96 destruction
+scenarios and four constructor destructions. They exercise every possible
+CLZ result with generated low bits, reuse handles for 96 transient-storage
+transactions interleaved with simulations and test 128 nested transient
+writes. The CLI runs Cancun and Osaka, including repeated CLZ and TSTORE
+workloads. Specific JIT tiers and direct base-database transient seeding
+are outside this suite.
+
+Run `python3 -B scripts/opcodes/prove_forks.py`. It checks default activation
+thresholds extracted from the ABI and both Zig tables, a 256-bit CLZ scan,
+the Prague floor after refund, SELFDESTRUCT retention and transient visibility.
+The models assume standard prices, the stated meaning of CLZ, snapshot
+isolation and default configuration. Applying the floor before Prague or
+retaining a newly created contract on self-destruction must yield a witness.

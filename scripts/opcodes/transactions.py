@@ -1,4 +1,4 @@
-"""Execute real, deterministic Cancun transactions through the Python benchmark CLI."""
+"""Execute real, deterministic Cancun and Osaka transactions through the Python benchmark CLI."""
 
 import hashlib
 import json
@@ -27,7 +27,7 @@ def memory_cost(size):
     return 3 * words + words * words // 512
 
 
-def run(code, data=b"", repeats=1, storage=(), value=0, contracts=()):
+def run(code, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN"):
     if not os.environ.get("GUILLOTINE_FFI_LIB"):
         raise RuntimeError("Set GUILLOTINE_FFI_LIB to the guillotine_ffi shared library")
     if len(code) > 24_576:
@@ -39,7 +39,9 @@ def run(code, data=b"", repeats=1, storage=(), value=0, contracts=()):
         workload["accounts"].append({"address": "0x" + bytes(address).hex(), "code": "0x" + child.hex(),
                                      "nonce": 1, "balance": "0x0", "storage": []})
     workload["tx"]["value"] = hex(value)
-    workload["hardfork"] = "CANCUN"
+    if fork not in ("CANCUN", "OSAKA"):
+        raise ValueError(fork)
+    workload["hardfork"] = fork
     workload["tx"]["input"] = "0x" + data.hex()
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "workload.json"
@@ -53,8 +55,8 @@ def run(code, data=b"", repeats=1, storage=(), value=0, contracts=()):
     return json.loads(result.stdout)
 
 
-def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1, storage=(), value=0, contracts=()):
-    receipt = run(code, data, repeats, storage, value, contracts)
+def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN"):
+    receipt = run(code, data, repeats, storage, value, contracts, fork)
     test.assertEqual(receipt["internal_runs"], repeats)
     test.assertIs(receipt["success"], success)
     intrinsic = 21_000 + sum(16 if byte else 4 for byte in data)
