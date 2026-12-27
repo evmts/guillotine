@@ -7,6 +7,7 @@ import itertools
 import json
 import marshal
 import os
+import random
 from pathlib import Path
 import sys
 import tempfile
@@ -43,6 +44,24 @@ class RunnerTest(unittest.TestCase):
              patch.object(ctypes, "CDLL", return_value=self.lib), redirect_stdout(output):
             runner.main()
         return json.loads(output.getvalue())
+
+    def test_transaction_layout_and_balance_check(self):
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(runner.TxParamsFFI), 232)
+            self.assertEqual(runner.TxParamsFFI.disable_balance_check.offset, 224)
+        rng = random.Random(0xBE8067F3)
+        workload = json.loads(self.path.read_text())
+        for size in [0, 1, 31, 32, 33, 224] + [rng.randrange(512) for _ in range(32)]:
+            data = rng.randbytes(size)
+            workload["tx"]["input"] = "0x" + data.hex()
+            self.path.write_text(json.dumps(workload))
+            with self.subTest(size=size):
+                self.run_workload()
+                _, ptr = self.lib.guillotine_execute_tx.call_args.args
+                tx = ctypes.cast(ptr, ctypes.POINTER(runner.TxParamsFFI)).contents
+                self.assertIs(tx.disable_balance_check, False)
+                self.assertEqual(tx.input_len, size)
+                self.assertEqual(ctypes.string_at(tx.input, size), data)
 
     def test_optimization_preserves_the_entire_program(self):
         # Check structural equality of the compiled module, including nested functions,

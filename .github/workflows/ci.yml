@@ -434,7 +434,11 @@ jobs:
       - name: Native opcode regressions and CLI workloads
         env:
           GUILLOTINE_FFI_LIB: ${{ github.workspace }}/zig-out/lib/libguillotine_ffi.so
-        run: python3 -B -m unittest discover -s scripts/opcodes -v
+        run: |
+          python3 -B -m unittest discover -s scripts/opcodes -v
+          python3 -B bench/cli-suite/runners/guillotine-python/test_cli.py -v
+          cargo build --locked --manifest-path bench/cli-suite/runners/guillotine-rs/Cargo.toml --target-dir "$RUNNER_TEMP/guillotine-cli"
+          python3 -B scripts/opcodes/check_runners.py "$RUNNER_TEMP/guillotine-cli/debug/guillotine-rs-cli"
       - name: C SDK tests
         run: make -f sdks/c/Makefile -o build-core test
       - name: Setup Node.js

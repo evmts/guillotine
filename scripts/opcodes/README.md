@@ -198,3 +198,33 @@ the Prague floor after refund, SELFDESTRUCT retention and transient visibility.
 The models assume standard prices, the stated meaning of CLZ, snapshot
 isolation and default configuration. Applying the floor before Prague or
 retaining a newly created contract on self-destruction must yield a witness.
+
+## Benchmark ABI
+
+| Behavior | Historical changes |
+| --- | --- |
+| Transaction admission flag, aligned block info and result layout | be8067f3, d3e01dd0, 8b887960, ce582742 |
+| Python runner account setup and native execution | ea728c03 |
+
+The Python and Rust CLI bindings previously stopped at input_len. Main's
+LP64 TxParamsFFI also reads disable_balance_check at offset 224. Both
+runners now pass a 232-byte structure with the flag explicitly false.
+Python's mock test varies 38 input buffers. Rust checks the trailing offset
+and size at compile time. The integration check submits eight seeded
+transactions to both executables, alternating RETURN and REVERT. It checks
+bytes by digest, exact gas, status and repeated measurements. Compare timing
+only on equivalent machines and profiles.
+
+```sh
+python3 -B bench/cli-suite/runners/guillotine-python/test_cli.py -v
+cargo build --locked --manifest-path bench/cli-suite/runners/guillotine-rs/Cargo.toml --target-dir target
+python3 -B scripts/opcodes/check_runners.py target/debug/guillotine-rs-cli
+python3 -B scripts/opcodes/prove_abi.py
+```
+
+The proof compares each field's width and byte positions in the Python
+ctypes layouts and parsed Rust repr(C) declarations to Zig extern structs.
+The model assumes LP64 natural alignment, byte-sized bools and 8-byte
+pointers, usize and u64. The old 224-byte transaction must produce a
+counterexample. These are field-layout claims, excluding pointer contents,
+marshalling semantics and compiler behavior.

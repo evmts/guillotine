@@ -36,6 +36,7 @@ class TxParamsFFI(ctypes.Structure):
         ("max_priority_fee_per_gas", ctypes.c_uint8 * 32),
         ("input", ctypes.POINTER(ctypes.c_uint8)),
         ("input_len", ctypes.c_size_t),
+        ("disable_balance_check", ctypes.c_bool),
     ]
 
 
@@ -161,6 +162,7 @@ def main():
         max_priority_fee_per_gas=(ctypes.c_uint8 * 32)(),
         input=ctypes.cast(inp_arr, ctypes.POINTER(ctypes.c_uint8)) if inp_arr else None,
         input_len=len(inp_b),
+        disable_balance_check=False,
     )
 
     def run_once():

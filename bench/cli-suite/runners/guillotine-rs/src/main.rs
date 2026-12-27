@@ -46,7 +46,16 @@ struct TxParamsFFI {
     max_priority_fee_per_gas: [u8; 32],
     input: *const u8,
     input_len: usize,
+    disable_balance_check: bool,
 }
+
+// Keep the same LP64 pins as src/evm_c_api.zig. The final field is read
+// on every submitted transaction even when all fee fields are zero.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TxParamsFFI>() == 232);
+    assert!(std::mem::offset_of!(TxParamsFFI, disable_balance_check) == 224);
+};
 
 #[repr(C)]
 struct EvmResult {
@@ -169,6 +178,7 @@ fn main() {
         max_priority_fee_per_gas: [0u8; 32],
         input: if input_bytes.is_empty() { std::ptr::null() } else { input_bytes.as_ptr() },
         input_len: input_bytes.len(),
+        disable_balance_check: false,
     };
 
     let run_once = || -> (u64, bool, u64, String) {
