@@ -573,3 +573,25 @@ enum. It compares the ten frame errors with the EVMC v12 codes and checks
 the gas and refund rules for the ordinary path without a status override.
 The nested gas relation assumes the requested gas was forwarded in full.
 The proof starts at classification and excludes interpreter execution.
+
+## Block-start updates and ring expiry
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Beacon roots, parent history and atomic block updates | 8b887960, 12af4074, c6e6f4f6 |
+
+Run discovery with `-p test_block_prologue.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_block_prologue.py`. The Zig case
+calls `beginBlock` with a working beacon contract and a noncanonical
+history contract. It checks the error, both contracts' preexisting slots,
+the enclosing snapshot, a successful retry and 64 ring replacements.
+The 480 generated SDK reads and ten timed CLI queries run deployment
+bytecode on prepared storage. They check stale timestamps, malformed
+input, future blocks, window endpoints and the Osaka calldata floor.
+
+The model checks disjoint root slots, unique live history slots and
+expiry, and that unwinding to a pre-update mark covers both updates.
+It assumes a correct undo entry per write and LIFO restoration. It does
+not prove the storage backend or contract execution. The current
+`beginBlock` path replaces the initialization behavior in #711.
+Validator deposits and withdrawals are handled separately.
