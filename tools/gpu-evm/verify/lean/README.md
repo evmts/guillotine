@@ -46,6 +46,12 @@ diagnostic naming that assumption. Compiler and import errors fail the test.
   bounds outstanding fees for any finite sequence of launches, reports and
   payments obeying its queue limits. Its no-overflow result assumes a low
   starting balance and a bound on blind credits.
+- [Quotes](GpuEvm/Quotes.lean) proves that an arbitrary padded reduction tree
+  covering every indexed quote once selects the same maximum net and earliest
+  index as a sequential scan. The count includes exactly valid, profitable
+  quotes. Invalid data from any leaf reaches the result. Saturating the maximum
+  at the largest narrow value preserves comparisons with all narrow successors.
+  Inputs, costs and validation flags are assumed accurate.
 
 These are proofs about definitions in Lean. They assume correct record emission,
 atomic exchanges and phase barriers, the modeled budget and queue checks,

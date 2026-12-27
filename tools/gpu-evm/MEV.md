@@ -231,3 +231,24 @@ The checker compares winners, profitable counts, execution tiers, hardware and
 configuration across the full series. It requires verified searches and checks
 timing and sample counts. The CSV includes per-run phase medians and total
 search time in nanoseconds. Phase medians can come from different snapshots.
+
+## Exact ranking
+
+Both timed searches use [the same ranker](mev_model.zig). It advances the
+input by one size increment per quote, restarting at each direction. Gas cost
+and input fit in 128 bits for the CLI range. A quote with any high output
+bits uses full 256-bit arithmetic. The cached maximum saturates at the
+largest 128-bit value so a later narrow quote cannot displace a larger winner.
+Strict comparisons keep the earlier candidate on ties. The untimed verifier
+also ranks the CPU receipts using the original full-width arithmetic and
+index-based inputs to catch mistakes shared by both timed paths.
+
+On the busy M4 Pro, six alternating pairs per grid against the original
+ranker gave a median paired speedup of 1.87× for the ranking phase at
+16,384 candidates in both scenarios. At 65,536 candidates the corresponding
+ratios were 1.92× and 1.83×. All pairs improved this phase. These figures
+exclude transaction execution and receipt decoding. Use the same command and
+pair order as in the dispatch comparison and compare the two rank columns.
+
+See the [bounded differential model](verify/model/mev_rank.py),
+[arithmetic checks](verify/smt/mev_rank.py) and [selection proofs](verify/lean/GpuEvm/Quotes.lean).

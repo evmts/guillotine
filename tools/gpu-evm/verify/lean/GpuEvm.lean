@@ -11,4 +11,5 @@ import GpuEvm.Shares
 import GpuEvm.Reuse
 import GpuEvm.FeeBounds
 import GpuEvm.Payers
+import GpuEvm.Quotes
 import GpuEvm.Audit

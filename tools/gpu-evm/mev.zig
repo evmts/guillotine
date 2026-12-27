@@ -82,17 +82,6 @@ fn now(io: std.Io) u64 {
     return @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds());
 }
 
-fn rank(cfg: model.Config, receipts: []const types.Receipt) !model.Ranking {
-    if (receipts.len != cfg.count()) return error.MissingQuote;
-    var result: model.Ranking = .{};
-    for (receipts, 0..) |r, i| {
-        if (r.status != .revert or r.output.len != 32 or r.logs.len != 0) return error.InvalidQuote;
-        const output = std.mem.readInt(u256, r.output[0..32], .big);
-        result.offer(i, cfg.candidate(i).input(), output, @as(u256, r.gas_used) * cfg.gas_gwei * 1_000_000_000);
-    }
-    return result;
-}
-
 const Sample = struct {
     seed: u64,
     reused_input: bool = false,
@@ -155,7 +144,7 @@ fn measure(
             if (outcome != .committed) return error.Refused;
             actual = try device.receipts(arena, outcome);
             const decoded = now(io);
-            gpu_rank = try rank(cfg, actual);
+            gpu_rank = try model.rank(cfg, actual);
             const end = now(io);
             sample.gpu_ns = end - start;
             sample.encode_ns = encoded - start;
@@ -176,7 +165,7 @@ fn measure(
             if (sample.compiled + sample.interpreted != cfg.count()) return error.MissingExecution;
         } else {
             expected = try cpu.execute(arena, book.txs, book.block);
-            cpu_rank = try rank(cfg, expected);
+            cpu_rank = try model.rank(cfg, expected);
             sample.serial_ns = now(io) - start;
         }
     }
@@ -187,6 +176,10 @@ fn measure(
         .{ .receipts = actual, .state = state },
     );
     if (!report.equal() or !std.meta.eql(gpu_rank, cpu_rank)) return error.ResultsDiffer;
+    // Both timers use the fast ranker. Independently check the complete ranking
+    // with the original full-width arithmetic and indexed candidate calculation.
+    const oracle = try model.rankWide(cfg, expected);
+    if (!std.meta.eql(cpu_rank, oracle)) return error.RankingDiffers;
     try book.checkRollback(state);
     for (actual, 0..) |r, i| {
         const output = std.mem.readInt(u256, r.output[0..32], .big);

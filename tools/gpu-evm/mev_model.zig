@@ -1,5 +1,6 @@
 //! Two constant-product venues per market. Inputs and outputs use native-token wei.
 const std = @import("std");
+const types = @import("gpu").types;
 pub const ether = 1_000_000_000_000_000_000;
 
 pub const Config = struct {
@@ -112,6 +113,56 @@ pub const Ranking = struct {
     }
 };
 
+/// Shared timed ranking for serial and GPU receipts. No allocation or cached batch data.
+/// For <=64-bit usize and u32 gwei: input < 2^122, gas < 2^126, cost < 2^127.
+/// See verify/smt/mev_rank.py for bounds, cyclic input and saturated-maximum invariants.
+pub fn rank(cfg: Config, receipts: []const types.Receipt) !Ranking {
+    if (receipts.len != cfg.count()) return error.MissingQuote;
+    if (cfg.gas_gwei > std.math.maxInt(u32)) return rankWide(cfg, receipts);
+    const price = @as(u64, cfg.gas_gwei) * 1_000_000_000;
+    var result: Ranking = .{};
+    var peak: u128 = 0;
+    var input: u128 = 0;
+    var remaining: usize = 0;
+    for (receipts, 0..) |r, i| {
+        if (r.status != .revert or r.output.len != 32 or r.logs.len != 0) return error.InvalidQuote;
+        if (remaining == 0) {
+            remaining = cfg.sizes;
+            input = 0;
+        }
+        remaining -= 1;
+        input += ether / 4;
+        const gas = @as(u128, r.gas_used) * price;
+        const high = std.mem.readInt(u128, r.output[0..16], .big);
+        const low = std.mem.readInt(u128, r.output[16..32], .big);
+        if (high != 0) {
+            result.offer(i, input, (@as(u256, high) << 128) | low, gas);
+            if (result.best) |best| peak = @intCast(@min(best.net, std.math.maxInt(u128)));
+            continue;
+        }
+        const cost = input + gas;
+        if (low <= cost) continue;
+        result.profitable += 1;
+        const net = low - cost;
+        if (net <= peak) continue;
+        peak = net;
+        result.best = .{ .index = i, .net = net, .output = low, .gas_cost = gas };
+    }
+    return result;
+}
+
+// Original ranking loop: independent wide oracle and fallback for prices beyond u32 gwei.
+pub fn rankWide(cfg: Config, receipts: []const types.Receipt) !Ranking {
+    if (receipts.len != cfg.count()) return error.MissingQuote;
+    var result: Ranking = .{};
+    for (receipts, 0..) |r, i| {
+        if (r.status != .revert or r.output.len != 32 or r.logs.len != 0) return error.InvalidQuote;
+        const output = std.mem.readInt(u256, r.output[0..32], .big);
+        result.offer(i, cfg.candidate(i).input(), output, @as(u256, r.gas_used) * cfg.gas_gwei * 1_000_000_000);
+    }
+    return result;
+}
+
 test "constant product rounding and balanced markets, seed 901" {
     const expect = std.testing.expect;
     var random = std.Random.DefaultPrng.init(901);
@@ -130,16 +181,16 @@ test "constant product rounding and balanced markets, seed 901" {
 
 test "gas can erase a winning trade and ties keep the first candidate" {
     const expect = std.testing.expect;
-    var rank: Ranking = .{};
-    rank.offer(0, 100, 110, 10);
-    try expect(rank.best == null);
-    rank.offer(1, 100, 122, 10);
-    rank.offer(2, 100, 130, 18);
-    rank.offer(3, 100, 150, 49);
-    try expect(rank.profitable == 3);
-    try expect(rank.best.?.index == 1 and rank.best.?.net == 12);
-    rank.offer(4, 100, 124, 10);
-    try expect(rank.best.?.index == 4 and rank.best.?.net == 14);
+    var result: Ranking = .{};
+    result.offer(0, 100, 110, 10);
+    try expect(result.best == null);
+    result.offer(1, 100, 122, 10);
+    result.offer(2, 100, 130, 18);
+    result.offer(3, 100, 150, 49);
+    try expect(result.profitable == 3);
+    try expect(result.best.?.index == 1 and result.best.?.net == 12);
+    result.offer(4, 100, 124, 10);
+    try expect(result.best.?.index == 4 and result.best.?.net == 14);
 }
 
 test "route index covers both directions and every size exactly once" {
@@ -180,4 +231,131 @@ test "resident inputs and blocking waits are opt-in" {
     try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--blocking-wait", "2" }));
     try std.testing.expect(!(try parse(&[_][]const u8{})).reuse_input);
     try std.testing.expect((try parse(&[_][]const u8{ "--reuse-input", "1" })).reuse_input);
+}
+
+test "ranking keeps exact gas, wide outputs, narrow successors and first ties" {
+    const cfg: Config = .{ .markets = 1, .sizes = 3, .gas_gwei = 10000 };
+    const step = ether / 4;
+    const wide = @as(u256, 1) << 128;
+    const maximum: u256 = std.math.maxInt(u256);
+    var words: [6][32]u8 = @splat(@splat(0));
+    var receipts: [6]types.Receipt = undefined;
+    for (&receipts, &words) |*receipt, *word| receipt.* = .{ .status = .revert, .output = word };
+    receipts[0].gas_used = std.math.maxInt(u64);
+    std.mem.writeInt(u256, &words[0], wide, .big);
+    std.mem.writeInt(u256, &words[1], wide - 1, .big);
+    var result = try rank(cfg, &receipts);
+    try std.testing.expect(std.meta.eql(try rankWide(cfg, &receipts), result));
+    try std.testing.expectEqual(@as(usize, 2), result.profitable);
+    try std.testing.expectEqual(@as(usize, 1), result.best.?.index);
+    try std.testing.expectEqual(wide - 1 - 2 * step, result.best.?.net);
+    std.mem.writeInt(u256, &words[2], wide + 3 * step, .big);
+    std.mem.writeInt(u256, &words[3], wide - 1, .big);
+    result = try rank(cfg, &receipts);
+    try std.testing.expect(std.meta.eql(try rankWide(cfg, &receipts), result));
+    try std.testing.expectEqual(@as(usize, 4), result.profitable);
+    try std.testing.expectEqual(@as(usize, 2), result.best.?.index);
+    try std.testing.expectEqual(wide, result.best.?.net);
+    std.mem.writeInt(u256, &words[4], maximum - step, .big);
+    std.mem.writeInt(u256, &words[5], maximum, .big);
+    result = try rank(cfg, &receipts);
+    try std.testing.expect(std.meta.eql(try rankWide(cfg, &receipts), result));
+    try std.testing.expectEqual(@as(usize, 6), result.profitable);
+    try std.testing.expectEqual(@as(usize, 4), result.best.?.index);
+    try std.testing.expectEqual(maximum - 3 * step, result.best.?.net);
+    try std.testing.expectEqual(maximum - step, result.best.?.output);
+    try std.testing.expectEqual(@as(u256, 0), result.best.?.gas_cost);
+    // Every receipt breaks even, then every receipt ties one wei above its exact cost.
+    for (&receipts, &words, 0..) |*receipt, *word, i| {
+        receipt.gas_used = std.math.maxInt(u64) - i;
+        const cost = cfg.candidate(i).input() + @as(u256, receipt.gas_used) * cfg.gas_gwei * 1_000_000_000;
+        std.mem.writeInt(u256, word, cost, .big);
+    }
+    try std.testing.expect(std.meta.eql(Ranking{}, try rank(cfg, &receipts)));
+    for (&words) |*word| std.mem.writeInt(u256, word, std.mem.readInt(u256, word, .big) + 1, .big);
+    result = try rank(cfg, &receipts);
+    try std.testing.expect(std.meta.eql(try rankWide(cfg, &receipts), result));
+    try std.testing.expectEqual(@as(usize, 6), result.profitable);
+    try std.testing.expectEqual(@as(usize, 0), result.best.?.index);
+    try std.testing.expectEqual(@as(u256, 1), result.best.?.net);
+    try std.testing.expectEqual(@as(u256, std.math.maxInt(u64)) * 10_000_000_000_000, result.best.?.gas_cost);
+}
+
+test "ranking validates every receipt even after a full-width winner" {
+    const cfg: Config = .{ .markets = 1, .sizes = 2 };
+    const word: [33]u8 = @splat(0xff);
+    const valid: types.Receipt = .{ .status = .revert, .output = word[0..32] };
+    var receipts: [5]types.Receipt = @splat(valid);
+    for ([_]usize{ 0, 3, 5 }) |len| {
+        try std.testing.expectError(error.MissingQuote, rank(cfg, receipts[0..len]));
+        try std.testing.expectError(error.MissingQuote, rankWide(cfg, receipts[0..len]));
+    }
+    const logs = [_]types.Log{.{ .address = @splat(0), .topics = &.{}, .data = &.{} }};
+    for (0..4) |i| {
+        for ([_]usize{ 0, 31, 33 }) |len| {
+            receipts[i].output = word[0..len];
+            try std.testing.expectError(error.InvalidQuote, rank(cfg, receipts[0..4]));
+            try std.testing.expectError(error.InvalidQuote, rankWide(cfg, receipts[0..4]));
+        }
+        receipts[i] = valid;
+        for ([_]types.Status{ .success, .out_of_gas, .invalid, @fromBackingInt(101) }) |status| {
+            receipts[i].status = status;
+            try std.testing.expectError(error.InvalidQuote, rank(cfg, receipts[0..4]));
+            try std.testing.expectError(error.InvalidQuote, rankWide(cfg, receipts[0..4]));
+        }
+        receipts[i] = valid;
+        receipts[i].logs = &logs;
+        try std.testing.expectError(error.InvalidQuote, rank(cfg, receipts[0..4]));
+        try std.testing.expectError(error.InvalidQuote, rankWide(cfg, receipts[0..4]));
+        receipts[i] = valid;
+    }
+    try std.testing.expect(std.meta.eql(try rankWide(cfg, receipts[0..4]), try rank(cfg, receipts[0..4])));
+    try std.testing.expect(std.meta.eql(Ranking{}, try rank(.{ .markets = 0, .sizes = 0 }, &.{})));
+}
+
+test "ranking differential arbitrary words, sizes and gas, seeds 901 and 0x72616e6b" {
+    var words: [2048][32]u8 = undefined;
+    var receipts: [2048]types.Receipt = undefined;
+    for ([_]u64{ 901, 0x72616e6b }) |seed| {
+        var rng = std.Random.DefaultPrng.init(seed);
+        const random = rng.random();
+        for (0..96) |round| {
+            const cfg: Config = .{
+                .markets = 1 + random.uintLessThan(usize, 2),
+                .sizes = switch (round % 8) {
+                    0 => 1,
+                    1 => 512,
+                    else => 1 + random.uintLessThan(usize, 512),
+                },
+                .gas_gwei = switch (round % 6) {
+                    0 => 0,
+                    1 => 10000,
+                    2 => std.math.maxInt(u32),
+                    3 => @as(usize, std.math.maxInt(u32)) + 1,
+                    4 => std.math.maxInt(usize),
+                    else => random.uintLessThan(usize, 10001),
+                },
+            };
+            for (receipts[0..cfg.count()], words[0..cfg.count()], 0..) |*receipt, *word, i| {
+                const gas = random.int(u64);
+                const cost = cfg.candidate(i).input() + @as(u256, gas) * cfg.gas_gwei * 1_000_000_000;
+                const output: u256 = switch (random.uintLessThan(u8, 9)) {
+                    0 => random.int(u256),
+                    1 => random.int(u128),
+                    2 => std.math.maxInt(u256),
+                    3 => cost,
+                    4 => cost - 1,
+                    5 => cost + 1,
+                    6 => @as(u256, 1) << 128,
+                    7 => random.int(u64),
+                    else => cost + random.uintLessThan(u32, 4),
+                };
+                std.mem.writeInt(u256, word, output, .big);
+                receipt.* = .{ .status = .revert, .output = word, .gas_used = gas };
+            }
+            const expected = try rankWide(cfg, receipts[0..cfg.count()]);
+            const actual = try rank(cfg, receipts[0..cfg.count()]);
+            try std.testing.expect(std.meta.eql(expected, actual));
+        }
+    }
 }
