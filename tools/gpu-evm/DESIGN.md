@@ -126,6 +126,23 @@ reference separately.
    (the argument of rule 7). A refusal in a later part undoes the parts already committed, so a
    refused batch leaves the state untouched. A blind credit to the coinbase (rule 10) commutes
    with the fees and is not an observation.
+
+   A nonzero transaction fee also marks the coinbase when its base balance is at least
+   `2^255`, even when no opcode accesses that account. Deferred fees otherwise have no
+   record and could overflow only after commit. The native transfer eligibility pass checks
+   this beneficiary on the device and falls back to the interpreter for a high balance.
+   Serial replay checks each fee after the transaction's debits/refunds, refusing an overflow
+   with `unsupported_tx`, detail `0x100`; earlier parts are undone. It neither rejects all
+   high balances nor relies on a sum-of-balances limit. Below the threshold, bounded blind
+   credits and fees cannot overflow; the bounds and assumptions are in
+   [the local fee model](verify/smt/fees.md). No fee is paid both by serial execution and by
+   the host. The new fee-only mark does not change warm account state.
+
+   A continuously replenished queue can defer fees across arbitrarily many batches.
+   Once deferred fees reach `2^192`, the engine allows outstanding command buffers to
+   finish before launching additional batches. At most four outstanding flights can
+   add less than `2^179` each. This keeps the total below `2^193`. Callers keep
+   submitting and finishing batches in the same order.
 6. An invalid transaction (GE_ST_INVALID_FIRST..) changes nothing, pays nothing and the batch
    continues, as in a sequential executor that skips it.
 7. An unsupported transaction (GE_ST_UNSUPPORTED_FIRST..) makes the engine refuse the batch.

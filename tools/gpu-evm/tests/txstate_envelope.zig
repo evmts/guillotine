@@ -166,8 +166,17 @@ pub fn refusePaid(g: *Group, sender: Address) !Receipt {
 }
 
 fn payCoinbase(g: *Group, used: u32, price: u256) !bool {
-    if (!g.env.serial) return true;
-    return g.credit(g.env.coinbase, used * (price - g.env.base_fee));
+    const fee = used * (price - g.env.base_fee);
+    if (!g.env.serial) {
+        // Deferred fees against a high base balance require a serial replay, even if the
+        // transaction never otherwise touches the beneficiary. No overlay account is observed.
+        if (fee != 0 and g.world.base.account(g.env.coinbase).balance >= 1 << 255) {
+            g.coinbase = true;
+            g.coinbase_ever = true;
+        }
+        return true;
+    }
+    return g.credit(g.env.coinbase, fee);
 }
 
 pub fn end(g: *Group) !Receipt {

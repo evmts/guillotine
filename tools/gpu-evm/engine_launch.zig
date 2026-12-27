@@ -205,6 +205,7 @@ pub const Launcher = struct {
             .tx_count = order.range.count,
             .base_fee = flight.params.base_fee,
             .fork = @backingInt(self.executors.fork),
+            .coinbase = flight.params.coinbase,
         };
     }
 

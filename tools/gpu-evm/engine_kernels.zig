@@ -31,6 +31,7 @@ pub const Settle = extern struct {
     width: u32 = settle_width,
     base_fee: [4]u32 = @splat(0),
     fork: u32 = 2,
+    coinbase: abi.Addr = .{},
 };
 /// Some groups are dead: the kernels look at the live words.
 pub const stale: u32 = 1;
@@ -98,7 +99,7 @@ pub const fault_record: u32 = 4;
 pub const settle_width: u32 = 256;
 
 comptime {
-    std.debug.assert(@sizeOf(Settle) == 96);
+    if (@sizeOf(Settle) != 116 or @offsetOf(Settle, "coinbase") != 96) @compileError("Settle ABI mismatch");
     std.debug.assert(@sizeOf(Control) == 128);
     std.debug.assert(@sizeOf(FeePart) == 80);
 }

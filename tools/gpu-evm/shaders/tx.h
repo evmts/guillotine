@@ -237,11 +237,21 @@ GE_FN void acct_fund(thread Lane& L, uint ai, U256 amount) {
     ov_store(L, ov_acct(ai) + GE_OA_BAL, value);
 }
 // With GE_PF_SERIAL the coinbase is an ordinary account that earns the fee after every transaction.
-// Otherwise the host adds the sum of the fees after the commit.
+// Otherwise the host adds the sum of the fees after the commit. A high base balance cannot defer a
+// nonzero fee: even a transaction that never loads the coinbase must be replayed in serial order,
+// where acct_fund checks overflow before commit. Mark the receipt, without warming/loading an overlay
+// account or paying the fee here. Explicit credits that reach 2^255 already mark in acct_raise.
 GE_FN void tx_pay_coinbase(thread Lane& L, uint used, U256 price) {
-    if ((L.p->flags & GE_PF_SERIAL) == 0 || L.fault != 0) return;
-    U256 fee = fee_mul(used, u256_sub(price, fee_base(L.p)));
-    if (!u256_is_zero(fee)) acct_fund(L, acct_get(L, L.p->coinbase), fee);
+    if (L.fault != 0 || used == 0u) return;
+    U256 tip = u256_sub(price, fee_base(L.p));
+    if (u256_is_zero(tip)) return;
+    if ((L.p->flags & GE_PF_SERIAL) == 0) {
+        Addr addr = L.p->coinbase;
+        uint id = table_acct(L.g, L.p, ge_hash_addr(L.p->hash_seed, addr), addr);
+        if (id != GE_NONE && (L.g->accts[id].balance.l[7] >> 31) != 0u) L.coinbase |= 1u;
+        return;
+    }
+    acct_fund(L, acct_get(L, L.p->coinbase), fee_mul(used, tip));
 }
 
 // A call without code and without a precompile. It cannot fail except by overflow of the

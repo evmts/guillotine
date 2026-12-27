@@ -410,7 +410,7 @@ test "a refusal after a split takes back withdrawals from a shared contract" {
     try refused(&pre, &txs, 3, .unsupported_tx);
 }
 
-test "fee overflow cannot expose a partial state dump before reload" {
+test "fee overflow refuses without changing state and needs no reload" {
     var engine = try h.newEngine();
     defer engine.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -426,8 +426,21 @@ test "fee overflow cannot expose a partial state dump before reload" {
     for ([_]u256{ 0, 1, 10_500, 20_999 }) |room| {
         pre[1].balance = max - room;
         try engine.load(&pre);
-        try testing.expectError(error.BalanceOverflow, engine.execute(try engine.encode(&.{tx}), h.block));
-        try testing.expectError(error.EngineFailed, engine.dump(alloc));
+        const before = try engine.dump(alloc);
+        const failed = try engine.execute(try engine.encode(&.{tx}), h.block);
+        try testing.expect(failed == .refused);
+        try testing.expectEqual(@as(u32, 0), failed.refused.tx);
+        try testing.expectEqual(types.Status.unsupported_tx, failed.refused.status);
+        try testing.expectEqual(@as(u32, 0x100), failed.refused.detail);
+        try testing.expectEqualDeep(before, try engine.dump(alloc));
+
+        // Refusal is recoverable: a zero-tip transfer runs on exactly the same state.
+        var free = tx;
+        free.max_fee = 0;
+        const recovered = try engine.execute(try engine.encode(&.{free}), h.block);
+        try testing.expect(recovered == .committed);
+        const receipts = try engine.receipts(alloc, recovered);
+        try testing.expectEqual(types.Status.success, receipts[0].status);
     }
     pre[1].balance = max - 21_000;
     try engine.load(&pre);

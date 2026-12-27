@@ -79,6 +79,15 @@ pub const Mapped = struct { arrays: batch.Arrays, flight: u32 };
 /// Batches between `encode` and the end of `receipts`.
 const max_flights = 4;
 
+// A continuously replenished queue need not become idle. Bound its deferred fee debt before
+// chaining more GPU work. Each of the at most four outstanding flights adds less than 2^179 wei
+// (2^19 transactions, u32 gas, u128 tip), so owed remains below 2^193 while they drain.
+const fee_debt_limit: u256 = 1 << 192;
+
+comptime {
+    if (max_flights > 4 or schedule.max_txs / 2 > 1 << 19) @compileError("Recheck deferred fee bounds");
+}
+
 const Core = struct {
     allocator: std.mem.Allocator,
     options: Options,
@@ -259,6 +268,9 @@ const Core = struct {
             if (idle(flight)) continue;
             if (flight.commands == null) {
                 if (before) |other| {
+                    // Drain already-launched work before extending a very long fee chain.
+                    // The queued handle stays valid. The next idle launch pays the debt.
+                    if (core.owed >= fee_debt_limit) return;
                     const same = std.mem.eql(u8, &other.coinbase, &flight.coinbase);
                     if (!same or other.stats.launches != 1 or core.launcher.wraps()) return;
                 } else try core.pay();

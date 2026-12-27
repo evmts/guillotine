@@ -67,10 +67,36 @@ in the official state fixtures passed. This covers a small subset of those fixtu
 - At `788d4023a`, 26 of 34 CPU reference tests passed. The eight disagreements with revm involved
   nonce limits, creation over existing storage, delegation and gas refunds. The device precompile suite
   passed 18 of 21. Three MODEXP comparisons failed. These remain open.
-- The synthetic Osaka cases `--seed 2350 --count 1` and `--seed 40232 --count 1 --limits tight`
-  can overflow the fee recipient's balance after the GPU commits. This is a fatal execution error.
-  The engine blocks state exports and new submissions until a successful reload. It does not automatically
-  restore the prior state on this error. An ordinary refused batch still leaves the state unchanged.
+
+## Fee settlement and refusal
+
+On the M4 Pro, the synthetic Osaka seeds `2350` (normal) and `40232` (tight)
+reproduced a fatal post-commit fee overflow on the earlier build. Both pass
+after the [settlement change](verify/smt/fees.md). The engine can refuse
+the overflowing transaction before a partial state becomes visible. Tests
+cover a high beneficiary spending first, a zero tip, a later refusal undoing
+earlier parts, four queued batches, a beneficiary change and a partial fee
+chunk across reused inputs.
+
+The isolated fee change passed a ReleaseFast interpreter comparison against
+serial Guillotine for seeds 28100000–28103599. That covered 249,228 transactions
+with zero differences and 1,182 device batch refusals. Refusals are checked for
+unchanged state and replay behavior and are separate from completed transactions.
+To repeat, use 120 cases per command. Increase the seed by 120 after each command.
+
+```sh
+zig build gpu-evm-build -Doptimize=ReleaseFast || exit 1
+seed=28100000
+for profile in mixed program conflict transfer create; do
+  for fork in cancun prague osaka; do
+    for limits in normal tight; do
+      ./zig-out/bin/guillotine-gpu-fuzz --seed "$seed" --count 120 --fork "$fork" \
+        --profile "$profile" --limits "$limits" --engine interpreter --tries 0 || exit 1
+      seed=$((seed + 120))
+    done
+  done
+done
+```
 
 ## Scheduler proofs and differential model
 

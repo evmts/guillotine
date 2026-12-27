@@ -148,9 +148,15 @@ switch (outcome) {
 The state stays in memory that CPU and GPU share, and the next batch continues on it. `engine.dump` returns it as a sorted list of
 accounts. `submit` and `finish` are the halves of `execute`: the host can prepare the next batch while the GPU runs one.
 
-A refusal leaves the engine usable. A fatal execution error can occur after a device write, including
-when the beneficiary balance overflows during fee settlement. After such an error, `dump` and `submit`
-return `error.EngineFailed`. Reload the last trusted snapshot with `load` before continuing.
+A refusal leaves the engine usable. If a fee would overflow the beneficiary balance,
+the engine replays in transaction order and refuses the offending transaction with
+`unsupported_tx` and detail `0x100`. It rolls back the batch, including earlier fee
+credits, and the caller can continue on the original state. A high balance alone
+does not trigger a refusal. See the [fee settlement model](verify/smt/fees.md).
+
+Fatal execution errors can still occur after a device write. After such an error,
+`dump` and `submit` return `error.EngineFailed`. Reload the last trusted snapshot
+with `load` before continuing.
 
 ## Intended coverage
 

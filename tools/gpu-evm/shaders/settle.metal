@@ -18,7 +18,7 @@
 #include "u256.h"
 
 // Host mirror of Settle, Control and FeePart: engine_kernels.zig.
-struct Settle {              // buffer(1) of every settle kernel, 24 words
+struct Settle {              // buffer(1) of every settle kernel, 29 words
     uint seed;               // 0  hash seed of both indexes
     uint acct_mask;          // 1
     uint slot_mask;          // 2
@@ -40,6 +40,7 @@ struct Settle {              // buffer(1) of every settle kernel, 24 words
     uint width;              // 18 threads per threadgroup of the kernels that visit the records
     uint base_fee[4];        // 19
     uint fork;               // 23 GE_FORK_*
+    Addr coinbase;           // 24 native transfers must check the fee recipient too
 };
 #define GE_SF_STALE 1u       // some groups are dead: look at the live words
 #define GE_SF_HOLD 2u        // detect conflicts but never commit
@@ -90,7 +91,7 @@ struct FeePart {             // spare[3], 20 words, one per 256-tx chunk
     uint executed;
     uint reserved;
 };
-static_assert(sizeof(Settle) == 96 && sizeof(Control) == 128 && sizeof(FeePart) == 80,
+static_assert(sizeof(Settle) == 116 && sizeof(Control) == 128 && sizeof(FeePart) == 80,
               "engine_kernels.zig has the same layout");
 
 // Bits of counters[GE_CT_FAULT].
@@ -772,6 +773,15 @@ kernel void xfer_prepare(constant Gpu& g [[buffer(0)]], constant Settle& s [[buf
                          uint i [[thread_position_in_grid]]) {
     device Control& c = control_of(g);
     if (c.broken != 0u) return;
+    // The recipient of deferred fees need not be a transfer endpoint. Read it on the device,
+    // after any preceding flight, and let the interpreter mark/replay fees against high balances.
+    // xfer_commit gates on xfer_fallback before publishing transfers.
+    if (i == 0u && s.tx_count != 0u) {
+        uint id = xfer_find_acct(g, s, ge_hash_addr(s.seed, s.coinbase), s.coinbase);
+        if (id != GE_NONE && (g.accts[id].balance.l[7] >> 31) != 0u) {
+            atomic_store_explicit((device atomic_uint*)&c.xfer_fallback, 1u, memory_order_relaxed);
+        }
+    }
     bool active = i < s.tx_count;
     bool bail = false;
     bool is_fresh = false;

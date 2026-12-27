@@ -376,6 +376,44 @@ test "new keys that do not fit or do not find a place are found again after a re
     }
 }
 
+test "fee chunks preserve wide products and exclude invalid receipts" {
+    var world: World = undefined;
+    try world.init(.{ .accounts = 16, .slots = 16 });
+    defer world.deinit();
+    const tx_count: u32 = 257;
+    const gas = std.math.maxInt(u32);
+    const tip = std.math.maxInt(u128);
+    var executed: u64 = 0;
+    for (world.flight.txs.slice(abi.Tx)[0..tx_count], world.flight.receipts.slice(abi.Receipt)[0..tx_count], 0..) |*tx, *rc, i| {
+        tx.* = .{ .from = .{}, .gas_limit = gas, .max_fee = @splat(0xffff_ffff), .tip = @splat(0xffff_ffff) };
+        // Success, revert and exceptional halt all pay fees. An invalid receipt pays nothing,
+        // even if a stale gas field is nonzero. Cross a full 256-receipt chunk boundary.
+        const status: gpu.types.Status = switch (i % 4) {
+            0 => .success,
+            1 => .revert,
+            2 => .out_of_gas,
+            else => .bad_nonce,
+        };
+        rc.* = .{ .status = @backingInt(status), .gas_used = gas };
+        executed += @intFromBool(status != .bad_nonce);
+    }
+    world.flight.count().* = .{};
+    world.flight.syncTables(&world.state);
+    world.flight.syncCode(&world.state);
+    world.flight.progress.part.range.count = tx_count;
+    var launched = try world.launcher.launch(&world.state, &world.flight, .{
+        .runs = &.{},
+        .range = .{ .first = 0, .count = tx_count },
+        .flags = 0,
+    });
+    _ = try launched.main.wait();
+    try testing.expectEqual(@as(u32, 0), world.flight.count().fault);
+    try testing.expectEqual(@as(u32, 1), world.flight.count().committed);
+    const sum = try world.flight.sum();
+    try testing.expectEqual(@as(u256, executed) * gas * tip, sum.fee);
+    try testing.expectEqual(executed * gas, sum.gas);
+}
+
 test "fused commit handles uncontended SPEND vs credited SPEND and chunked FeePart counts" {
     var world: World = undefined;
     try world.init(.{ .accounts = 64, .slots = 16, .seed = 9 });

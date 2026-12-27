@@ -8,6 +8,10 @@ const check = gpu.fuzz.check;
 
 const Allocator = std.mem.Allocator;
 
+test {
+    _ = @import("engine_fees.zig");
+}
+
 /// Small first classes, so that ordinary transactions have to climb.
 fn narrow(lanes: u32, budget: u32) [engine.lanes.count]engine.lanes.Class {
     var classes = engine.lanes.default;
