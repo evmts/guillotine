@@ -2,17 +2,17 @@
 
 ## Architecture
 
-`src/native/library.ts` loads `libguillotine_ffi` (built by `zig build shared` from `src/evm_c_api.zig`) with `bun:ffi` and calls `guillotine_init` once. `src/evm/evm.ts` wraps the handle API in `GuillotineEvm`. The ABI contract is `sdks/c/include/guillotine.h`; ownership, threading, and handle rules are in `docs/building-custom-sdks.md`. Read that before changing the binding.
+`src/native/library.ts` loads either the Node-API addon (`guillotine.node`) or the Bun FFI library (`libguillotine_ffi`). `src/evm/evm.ts` wraps the handle API in `GuillotineEvm`. The ABI contract is `sdks/c/include/guillotine.h`; ownership, threading, and handle rules are in `docs/building-custom-sdks.md`. Read that before changing the binding.
 
 Rules the binding depends on:
 
 - Struct offsets in `evm.ts` are the LP64 layouts checked by `sdks/c/tests/simple_test.c`. Change both together.
 - Copy every native buffer (`copyNative`) before `guillotine_free_result` / `guillotine_free_code`. Never keep a view of native memory.
 - Zero-length inputs pass a 1-byte sentinel; Zig pointer parameters are non-optional.
-- Tracing handles accept only `_tracing` setters, `call_tracing`, and `destroy_tracing`. Never pass them to mainnet functions; throw `UnsupportedOperation`.
-- Validate u64 fields and `chainId` <= 65535 before native calls.
+- Use the backend operations for each handle type. Tracing handles support state reads and writes, calls and simulation.
+- Validate u64 fields before native calls. Accept `chainId` as a u64 bigint or a non-negative safe integer number.
 - Read `guillotine_get_last_error()` only right after a reported failure.
-- Release handles explicitly (`dispose`, `close`, `using`); no finalizers.
+- Release handles explicitly with `dispose`, `close` or `using`. Unregister them from the `FinalizationRegistry` on release so only abandoned handles need finalization.
 
 ## Commands
 

@@ -678,11 +678,18 @@ describe("GuillotineEvm - Call Types", () => {
 		it("should handle CREATE inside CALL", async () => {
 			const caller = testAddress(700);
 			const factory = testAddress(701);
+			const runtime = returnBytecode(42);
 
-			// Factory contract that creates a new contract
-			// This would be complex bytecode in practice
-			// For now, just test regular calls work
-			await evm.setCode(factory, returnBytecode(1));
+			// Copy the appended init code into memory, run CREATE and return its address.
+			const initCode = deployInitCode(runtime);
+			const size = initCode.length();
+			const create = Bytes.fromBytes(new Uint8Array([
+				0x60, size, 0x60, 22, 0x60, 0, 0x39, // CODECOPY(0, 22, size)
+				0x60, size, 0x60, 0, 0x60, 0, 0xf0, // CREATE(0, 0, size)
+				0x60, 0, 0x52, // MSTORE(0, address)
+				0x60, 32, 0x60, 0, 0xf3, // RETURN(0, 32)
+			]));
+			await evm.setCode(factory, Bytes.concat([create, initCode]));
 
 			const result = await evm.call(
 				defaultExecutionParams({
@@ -693,6 +700,12 @@ describe("GuillotineEvm - Call Types", () => {
 			);
 
 			assertSuccess(result);
+			const output = result.output.toBytes();
+			expect(output.length).toBe(32);
+			const created = Address.fromBytes(output.slice(12));
+			expect(output).toEqual(addressWord(created));
+			expect(created.equals(Address.zero())).toBe(false);
+			expect((await evm.getCode(created)).toBytes()).toEqual(runtime.toBytes());
 		});
 
 		it("should reject CREATE in STATICCALL context", async () => {

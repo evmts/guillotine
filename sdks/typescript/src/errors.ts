@@ -33,9 +33,6 @@ export class GuillotineError extends Error {
     this.name = 'GuillotineError';
     this.type = type;
     this.cause = cause;
-
-    // Ensure proper prototype chain
-    Object.setPrototypeOf(this, GuillotineError.prototype);
   }
 
   /**

@@ -457,12 +457,31 @@ describe('input validation', () => {
 		})
 	})
 
-	it('reports a missing native library', async () => {
-		// Only meaningful before the library is loaded in this process; afterwards a different path is rejected.
+	it('reports a missing native library before loading any backend', () => {
+		// Earlier tests load the process-wide backend. Exercise first load in a fresh process.
+		const script = `
+			import { GuillotineEvm } from './index.ts'
+			try {
+				await GuillotineEvm.create({}, { libraryPath: './missing-test-library.node' })
+			} catch (error) {
+				console.log(error.type, error.message)
+			}
+		`
+		const child = Bun.spawnSync([process.execPath, '-e', script], { cwd: import.meta.dir })
+		expect(child.exitCode).toBe(0)
+		expect(child.stdout.toString()).toStartWith(
+			'InitializationFailed Native library not found at ./missing-test-library.node',
+		)
+	})
+
+	it('rejects a second library path after loading the native backend', async () => {
+		using evm = await GuillotineEvm.create()
+		expect(evm.isOpen).toBe(true)
 		await expect(
 			GuillotineEvm.create({}, { libraryPath: '/nonexistent/libguillotine_ffi.dylib' }),
 		).rejects.toMatchObject({
 			type: 'InitializationFailed',
+			message: expect.stringContaining('already loaded'),
 		})
 	})
 })

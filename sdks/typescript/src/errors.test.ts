@@ -16,6 +16,19 @@ describe('GuillotineError', () => {
       expect(error.cause).toBe(cause);
     });
 
+    it('preserves a consumer subclass and its methods', () => {
+      class CustomError extends GuillotineError {
+        describeType(): string {
+          return `custom ${this.type}`;
+        }
+      }
+      const error = new CustomError('StateError', 'Test error');
+      expect(error).toBeInstanceOf(CustomError);
+      expect(error).toBeInstanceOf(GuillotineError);
+      expect(error).toBeInstanceOf(Error);
+      expect(error.describeType()).toBe('custom StateError');
+    });
+
     it('should have proper prototype chain', () => {
       const error = new GuillotineError('ExecutionFailed', 'Test error');
       expect(error instanceof GuillotineError).toBe(true);

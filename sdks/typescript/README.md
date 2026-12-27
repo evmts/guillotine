@@ -21,8 +21,10 @@ node-gyp is needed. Prebuilds cover macOS arm64/x64 and Linux glibc arm64/x64.
 Linux requires glibc >= 2.28 and the system libunwind runtime. Keep optional
 dependencies enabled (npm install --include=optional).
 
-Windows MSVC and Alpine/musl prebuilds are not published. The vendored Windows
-crypto build currently forces GNU Rust ABI; Windows users can use WSL2.
+Windows MSVC and Alpine/musl prebuilds are not published. The optional
+dependencies and resolver include a Windows MSVC target, but the vendored
+Windows crypto build currently forces the GNU Rust ABI.
+Windows users can use WSL2.
 
 The package resolves the native binary in order:
 
@@ -89,6 +91,27 @@ Every state, simulation, and transaction method works across mainnet, `tracing` 
 | `setBalance`, `getBalance`, `setNonce`, `getNonce` | Account balance and nonce access |
 | `setCode`, `getCode`, `setStorage`, `getStorage` | Bytecode and storage slot access |
 
+### Chain selection
+
+Use `listChains()` to see the registered chains and `getChainInfo()` to look one up by
+name or bigint ID. The `chain` option selects the consensus rules. Setting
+`block.chainId` alone only changes the block context. A chain selection cannot be
+combined with `tracing`, `callTracer` or `hardfork`.
+
+```ts
+import { getChainInfo, GuillotineEvm } from '@tevm/guillotine'
+
+const base = await getChainInfo('base')
+using evm = await GuillotineEvm.create({}, { chain: base.chainId })
+console.log(await evm.getChainId()) // 8453n
+```
+
+Pass a `ChainTxMeta` object as the second argument to `evm.executeChainTx(tx, meta)`.
+For a regular Base transaction, set `meta.txEnvelope` to the signed transaction
+bytes (`Uint8Array`) matching `tx`. Omitting the envelope raises `MissingTxEnvelope`.
+To supply L1 fee parameters explicitly, set `hasL1Context: true` as in the
+[Base transaction test](https://github.com/evmts/guillotine/blob/main/sdks/typescript/src/chains.test.ts).
+
 ### Execution tiers
 
 Tiers change how fast code runs, never what it computes. Every combination returns the same results, gas and state.
@@ -135,7 +158,7 @@ cd sdks/typescript
 bun install
 bun run build          # dist/ via tsup
 bun run typecheck
-bun test               # Bun FFI test suite (353 tests)
+bun test               # Bun FFI test suite
 npm run test:node      # Node.js native Node-API E2E test suite
 bun run test:napi      # the Node-API addon under Bun: tiers and parallel blocks
 bun run lint:package   # publint --strict + attw
