@@ -595,3 +595,26 @@ It assumes a correct undo entry per write and LIFO restoration. It does
 not prove the storage backend or contract execution. The current
 `beginBlock` path replaces the initialization behavior in #711.
 Validator deposits and withdrawals are handled separately.
+
+## Workloads from disabled tests
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| EIP-2929 repeated SLOAD and warm dirty SSTORE | 92947756, ff2f50dc, 435772fb |
+| Retrieving a created contract's runtime code | 8229a2e0 |
+
+Run discovery with `-p test_recovered.py` and run
+`python3 -B scripts/opcodes/prove_recovered.py`. These cases recover
+the workload inputs disabled in 92947756 and 8229a2e0. The read case
+uses the same five keys twice followed by a fresh key. The write case
+verifies two final values and exact gas. The original constructor test
+labeled 0x52 as MSTORE8. This version uses 0x53 to write one byte at
+a time. It deploys with CREATE and CREATE2 and reads the complete
+runtime back through EXTCODECOPY. The SDK and CLI run the Cancun
+schedule. No historical interpreter is required.
+
+The model checks the read and write gas totals assuming distinct
+untouched slots and nonzero writes, plus byte offsets across the
+constructor and copy ranges. It assumes valid memory and successful
+deployment. See also the access, state and creation models. These cases
+address selected skipped tests in #696. They do not inventory all skips.
