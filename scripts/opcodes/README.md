@@ -422,3 +422,23 @@ initial Cancun, Prague and Osaka count limits. It assumes the standard
 fork gates and valid allocations. The reservation claim covers zero
 value transfers and relies on a separately computed execution reserve.
 It does not model the blob contents, execution or memory ownership.
+
+## Snapshot exhaustion and journal rollback
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Snapshot exhaustion, monotonic IDs, rollback and index rebuild | 085905fa, 9a7447d1, 765c83fd |
+
+Run `zig build test-integration` and `python3 -B scripts/opcodes/prove_journal.py`.
+The journal regression seeds the last sixteen available IDs in the
+production u64 counter. For 96 generated programs with 128 writes each,
+a linear reference filter checks every threshold, including repeated
+exhaustion, interleaved writes and the eight-slot spill boundary.
+A pre-funded frame must report exhaustion as a host failure, consume
+no snapshot and leave both depth and storage untouched.
+
+The model checks monotonic allocation, prefix-maximum induction, stable
+write cursors and first-entry retention on tail truncation. It checks
+source patterns for snapshot failure propagation. It assumes correct
+map operations, no direct writes to the internal entry list and a reset
+only between transactions. It does not model allocation failure.

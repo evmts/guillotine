@@ -1919,6 +1919,7 @@ pub fn Evm(config: EvmConfig) type {
                 // The database lost or refused data it must have.
                 error.CodeNotFound,
                 error.StorageNotFound,
+                error.SnapshotIdExhausted,
                 error.SnapshotNotFound,
                 error.InvalidSnapshot,
                 error.DatabaseCorrupted,
