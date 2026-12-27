@@ -129,3 +129,49 @@ test "resident sender evidence follows its flight when queued batch order change
         try equal(&a, actual1, &b, expected1);
     }
 }
+
+fn recoverBindings(fail_after: usize, indices: bool) !void {
+    var a = try newEngine(.interpreter);
+    defer a.deinit();
+    const pre = [_]types.Account{ h.person(h.alice), h.person(h.bob) };
+    const txs = [_]types.Transaction{h.call(h.alice, 0, h.bob, 7, &.{})};
+    try a.load(&pre);
+    const batch = try a.encode(&txs);
+    const flight = a.core.flights[batch.flight].?;
+    const world = &a.core.world;
+    const class = gpu.engine.lanes.count;
+    flight.bind(world, class, null);
+    if (indices) {
+        world.strain = 3;
+        world.dev.fail_after = fail_after;
+        defer world.dev.fail_after = null;
+        try testing.expectError(error.OutOfGpuMemory, world.relax());
+    } else {
+        flight.count().* = .{ .access = flight.caps.access + 1 };
+        flight.dev.fail_after = fail_after;
+        defer flight.dev.fail_after = null;
+        try testing.expectError(error.OutOfGpuMemory, flight.reserveOutput());
+    }
+    // Simulate an aborted run. Check the table before any kernel can dereference it.
+    a.core.failed = true;
+    try a.load(&pre);
+    flight.bind(world, class, null);
+    const table = flight.tables[class].slice(gpu.abi.Gpu)[0];
+    try testing.expectEqual(flight.access.address, table.access);
+    try testing.expectEqual(flight.pairs.address, table.spare[1]);
+    try testing.expectEqual(world.accts.index.address, table.acct_index);
+    try testing.expectEqual(world.slots.index.address, table.slot_index);
+
+    var b = try newEngine(.interpreter);
+    defer b.deinit();
+    try b.load(&pre);
+    try equal(&a, try a.execute(batch, h.block), &b, try b.execute(try b.encode(&txs), h.block));
+}
+
+test "binding recovery after partial output growth" {
+    for (0..3) |i| try recoverBindings(i, false);
+}
+
+test "binding recovery after partial index growth" {
+    for (0..2) |i| try recoverBindings(i, true);
+}

@@ -291,10 +291,11 @@ pub const Flight = struct {
         const out = grown(self.caps.out, used.out, 1 << 29) orelse return false;
         if (access != self.caps.access) {
             try mem.resize(&self.dev, &self.access, 0, @as(usize, access) * @sizeOf(abi.Access));
+            // Invalidate bindings now. A later allocation can fail before reload.
+            self.layout_gen += 1;
             try mem.resize(&self.dev, &self.pairs, 0, @as(usize, access) * 8);
             try mem.resize(&self.dev, &self.fresh, 0, @as(usize, access) * 8);
             self.caps.access = access;
-            self.layout_gen += 1;
         }
         if (logs != self.caps.logs) {
             try mem.resize(&self.dev, &self.logs, @as(usize, self.caps.logs) * 4, @as(usize, logs) * 4);

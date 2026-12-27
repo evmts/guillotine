@@ -1,5 +1,5 @@
 """Bit-vector obligations for the host state loader. Run with Python Z3."""
-from z3 import (And, BitVec, BitVecs, Concat, Extract, LShR, Or, SolverFor,
+from z3 import (And, BitVec, BitVecs, Concat, Extract, If, LShR, Or, SolverFor,
                 ULE, ULT, ZeroExt, sat, unsat)
 
 
@@ -52,3 +52,20 @@ check("one more nonzero slot fits the reservation",
        ULT(inserted, used + length)],
       Or(ULT(ZeroExt(32, cap), inserted + 1), ULT(limit, inserted + 1),
          ZeroExt(32, Extract(31, 0, inserted + 1)) != inserted + 1))
+
+# One growth attempt, starting with any cached generation <= the current
+# generation. Each allocation replaces its buffer immediately. An unsuccessful
+# attempt can therefore leave a prefix of new addresses. A skipped widen at
+# the index limit can only reduce this set. Exclude u64 generation exhaustion.
+cached, current = BitVecs("cached current", 64)
+prefix = BitVec("prefix", 8)
+for label, count in (("access/pairs/fresh", 3), ("account/slot index", 2)):
+    domain = [ULE(cached, current), ULT(current, (1 << 64) - 1), ULE(prefix, count)]
+    old, new = (BitVecs(" ".join(f"{kind}{i}" for i in range(count)), 64)
+                for kind in ("old", "new"))
+    after = [If(ULT(i, prefix), new[i], old[i]) for i in range(count)]
+    changed = Or(*(a != b for a, b in zip(old, after)))
+    for when, bump, expected in (("first", prefix != 0, unsat), ("last mutant", prefix == count, sat)):
+        rebound = If(bump, current + 1, current)
+        check(f"{label}: stale binding on {when} replacement", domain,
+              And(changed, rebound == cached), expected)

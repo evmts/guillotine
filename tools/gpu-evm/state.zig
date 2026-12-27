@@ -325,8 +325,9 @@ pub const State = struct {
         self.seed = abi.hashAddr(self.seed, .{ .w = .{ self.strain, 0x67652d65, 0x766d2d73, 0x65656420, self.seed } });
         if (self.strain % 4 != 0) return;
         try self.accts.widen(&self.dev);
-        try self.slots.widen(&self.dev);
+        // Invalidate bindings now. A later allocation can fail before reload.
         self.layout_gen += 1;
+        try self.slots.widen(&self.dev);
     }
 
     /// Drops empty accounts and zero slots. Ids change, so no Access record may be in use.

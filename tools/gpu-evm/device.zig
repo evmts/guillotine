@@ -76,6 +76,8 @@ const State = struct { handle: *anyopaque, buffers: usize = 0, bytes: u64 = 0 };
 
 /// The system GPU. Copies of the value refer to the same device.
 pub const Device = struct {
+    // Local to this device handle so fault injection never affects another test.
+    fail_after: if (@import("builtin").is_test) ?usize else void = if (@import("builtin").is_test) null else {},
     allocator: std.mem.Allocator,
     state: *State,
 
@@ -116,6 +118,12 @@ pub const Device = struct {
 
     /// Allocates zeroed shared memory that every kernel can reach by address.
     pub fn buffer(self: *Device, bytes: usize) !Buffer {
+        if (@import("builtin").is_test) {
+            if (self.fail_after) |left| {
+                if (left == 0) return error.OutOfGpuMemory;
+                self.fail_after = left - 1;
+            }
+        }
         const size = std.mem.alignForward(usize, @max(bytes, 1), page);
         return self.create(null, size, bytes);
     }
