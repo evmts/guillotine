@@ -176,35 +176,87 @@ pub const State = struct {
         self.* = undefined;
     }
 
-    /// Replaces the state.
+    /// Rebuild both indexes. Safe after any failed load or device error.
     pub fn load(self: *State, accounts: []const types.Account) !void {
+        try self.replace(accounts, false);
+    }
+
+    /// Requires a valid idle world. The account index maps addresses to
+    /// positions, so it is reusable exactly when the ordered addresses match.
+    /// All values, storage, code and fee metadata are replaced on either path.
+    pub fn reload(self: *State, accounts: []const types.Account) !void {
+        try self.replace(accounts, self.accts.count == accounts.len and accounts.len != 0);
+    }
+
+    fn replace(self: *State, accounts: []const types.Account, may_retain: bool) !void {
+        if (accounts.len > max_records) return error.TableFull;
         var slots: usize = 0;
-        for (accounts) |account| slots += account.storage.len;
-        self.accts.count = 0;
+        var retain = may_retain;
+        // Validate keys while updating plain payloads in place. No address
+        // changes. A later mismatch discards the entire prefix by resetting
+        // both counts and reindexing before inserting any incoming records.
+        // No device work may observe an intermediate state.
+        var first: usize = accounts.len;
+        var end: usize = 0;
+        for (accounts, 0..) |*account, i| {
+            if (account.storage.len > max_records - slots) return error.TableFull;
+            slots += account.storage.len;
+            if (!retain) continue;
+            const rec = &self.accts.list()[i];
+            const addr = abi.Addr.from(account.address);
+            if (!std.mem.eql(u32, &addr.w, &rec.addr.w)) {
+                retain = false;
+                continue;
+            }
+            if (account.storage.len == 0 and account.code.len == 0) {
+                rec.nonce = @bitCast(account.nonce);
+                rec.balance = .from(account.balance);
+                rec.code = 0;
+            } else {
+                first = @min(first, i);
+                end = i + 1;
+            }
+        }
+        if (!retain) self.accts.count = 0;
         self.slots.count = 0;
         self.credit_id = abi.none;
         self.code.clear();
-        try self.reserve(accounts.len, slots);
-        try self.reindex();
-        for (accounts) |account| try self.put(account);
+        // Slot count includes zeros, so neither loop can outgrow the reservation.
+        // A probe failure may still widen and rebuild the indexes.
+        try self.reserve(if (retain) 0 else accounts.len, slots);
+        if (retain) {
+            try self.slots.reindex(self.seed);
+            // The non-plain records lie in [first, end). Materialize them
+            // in input order so code IDs and storage order match a fresh load.
+            if (first >= end) return;
+            for (accounts[first..end], self.accts.list()[first..end]) |*account, *rec| {
+                if (account.storage.len != 0 or account.code.len != 0)
+                    rec.* = try self.record(account, rec.addr);
+            }
+        } else {
+            try self.reindex();
+            for (accounts) |*account| {
+                const rec = try self.record(account, .from(account.address));
+                _ = try self.place(&self.accts, rec);
+            }
+        }
     }
 
-    fn put(self: *State, account: types.Account) !void {
-        const addr = abi.Addr.from(account.address);
+    fn record(self: *State, account: *const types.Account, addr: abi.Addr) !abi.AccountRec {
         var stored = false;
         for (account.storage) |slot| {
             if (slot.value == 0) continue;
             stored = true;
-            _ = try self.addSlot(.{ .addr = addr, .key = .from(slot.key), .value = .from(slot.value) });
+            _ = try self.place(&self.slots, abi.SlotRec{ .addr = addr, .key = .from(slot.key), .value = .from(slot.value) });
         }
         var code = try self.code.add(account.code);
         if (stored and code == 0 and account.nonce == 0) code = abi.acct_storage;
-        _ = try self.addAccount(.{
+        return .{
             .addr = addr,
             .code = code,
             .nonce = @bitCast(account.nonce),
             .balance = .from(account.balance),
-        });
+        };
     }
 
     pub fn addAccount(self: *State, rec: abi.AccountRec) !u32 {

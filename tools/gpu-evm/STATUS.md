@@ -1,7 +1,7 @@
 # Verification status
 
-This branch is a work in progress. The results below came from successive development builds on the same
-Apple M4 Pro Mac mini. They establish component behavior. No single revision has passed the full suite.
+This branch is a work in progress. The results below came from successive development builds on an
+Apple M4 Pro Mac mini and, where indicated, an M3 Max MacBook Pro. They establish component behavior. No single revision has passed the full suite.
 
 ## Compiled dispatch and arbitrage search
 
@@ -101,7 +101,7 @@ done
 ## Scheduler proofs and differential model
 
 The [GPU Lean library](verify/lean/README.md) builds with Lean 4.35.0. The audit
-checked 1,213 declarations and 45 required theorems. Its negative test rejected
+checked 1,291 declarations and 54 required theorems. Its negative test rejected
 a private assumption outside the usual namespace. This covers the mathematical
 model under the stated hypotheses. Device execution still needs independent
 differential tests.
@@ -183,3 +183,36 @@ All 3,000 cases passed. The counters reported 207,135 executed transactions,
 22,234 retries, 85 splits and 779 refused batches. Refusals do not count as
 successful transactions. This campaign covers the underlying execution
 engine. Use the separate matrix to exercise on-device ranking.
+
+### Account index and machine words
+
+The one-pass [loader](state.zig) passed nine state tests in Debug and
+ReleaseFast, twelve engine differential tests and 63 acceptance tests.
+These cover the transition from code to plain accounts, sparse storage,
+reserved capacity, reordered addresses and recovery from a failed load.
+The [Lean proof](verify/lean/GpuEvm/Reload.lean) starts from a valid
+index. The [loader bit-vector checks](verify/smt/reload.py) include
+counterexamples to omitting any one address word or checking capacity
+only after addition.
+
+Z3 and Bitwuzla agreed on all eight checks of the fixed-width
+[quote model](verify/smt/mev_words.py), covering byte order, strict
+comparison, addition, subtraction, bounds and the dispatch grid.
+Both found counterexamples for each of three deliberate faults (reversing
+the limbs, losing a borrow and allowing a wrapping offset). These are
+proofs about an independent encoding of the operations. The compiled
+shader is checked separately against CPU execution.
+
+A ReleaseFast interpreter run on the M3 Max checked 12,000 cases
+(763,137 transactions) with no differences. It recorded 94,822 retries,
+650 splits and 3,831 refused batches. To repeat, run 24 groups of 500
+cases from seed `272600000 + 500 * group`, starting with group zero.
+Use `--threads 1 --engine interpreter --tries 0`, normal limits on even
+groups and tight limits on odd groups. Leave the fork and profile unset
+so the generator selects them from the seed.
+
+On the M4 Pro the [compiled differential test](tests/jit_fuzz.zig) also
+passed seeds 27281–27288 in pairs, with 12 programs per scene. The counters
+reported 1,446 compiled and 1,626 interpreted transactions, 803 retries and
+zero mismatches. That test compares both the receipts and the full state
+against serial execution.

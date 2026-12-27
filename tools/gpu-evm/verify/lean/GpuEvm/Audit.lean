@@ -14,6 +14,7 @@ import GpuEvm.FeeBounds
 import GpuEvm.Payers
 import GpuEvm.Quotes
 import GpuEvm.Costs
+import GpuEvm.Reload
 
 /-!
 # Axiom audit
@@ -36,7 +37,7 @@ def modules : List Name :=
   [`GpuEvm.Model, `GpuEvm.Sum, `GpuEvm.Overlay, `GpuEvm.Records,
     `GpuEvm.Schedule, `GpuEvm.Program, `GpuEvm.Counterexample,
     `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry, `GpuEvm.Shares,
-    `GpuEvm.Reuse, `GpuEvm.FeeBounds, `GpuEvm.Payers, `GpuEvm.Quotes, `GpuEvm.Costs]
+    `GpuEvm.Reuse, `GpuEvm.FeeBounds, `GpuEvm.Payers, `GpuEvm.Quotes, `GpuEvm.Costs, `GpuEvm.Reload]
 
 /-- Required anchors in the imported library. -/
 def theorems : List Name :=
@@ -56,6 +57,10 @@ def theorems : List Name :=
     ``GpuEvm.Quotes.invalid_visible, ``GpuEvm.Quotes.count_exact, ``GpuEvm.Quotes.reduction_exact,
     ``GpuEvm.Costs.quote_cost, ``GpuEvm.Costs.overflow_flag, ``GpuEvm.Costs.mul_step,
     ``GpuEvm.Costs.add_step, ``GpuEvm.Costs.exact_value,
+    ``GpuEvm.Reload.matches_iff, ``GpuEvm.Reload.unchanged_probe,
+    ``GpuEvm.Reload.preserves_validity, ``GpuEvm.Reload.no_duplicate,
+    ``GpuEvm.Reload.prefix_preserves_keys, ``GpuEvm.Reload.span_covers, ``GpuEvm.Reload.second_pass,
+    ``GpuEvm.Reload.fresh_read, ``GpuEvm.Reload.interior_swap,
     ``GpuEvm.blind_credits_no_overflow, ``GpuEvm.needs_le_base, ``GpuEvm.share_mono]
 
 /-- Fails unless every declaration of the library uses only the allowed axioms. -/

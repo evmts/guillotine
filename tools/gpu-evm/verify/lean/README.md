@@ -35,6 +35,12 @@ diagnostic naming that assumption. Compiler and import errors fail the test.
   refusal is valid at a covered position in a clean round. [Counterexample](GpuEvm/Counterexample.lean)
   constructs two concrete overlay programs showing why final values alone
   and a single conflict-free group are insufficient.
+- [Reload](GpuEvm/Reload.lean) proves that exact ordered address equality
+  preserves each probe result in a valid account index, including collisions.
+  Replacing payloads preserves the keys. The span tracked by the first pass
+  covers every non-plain row and the second pass visits exactly those rows.
+  This assumes exclusive access, a valid starting index and fresh indexing
+  after a hash seed or layout change. Errors require a full reload.
 - [Reuse](GpuEvm/Reuse.lean) proves that counting as many first occurrences as
   transactions certifies distinct senders. This assumes a complete initial
   partition by sender and immutable input. An optimistic transfer plan,

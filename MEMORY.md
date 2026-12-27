@@ -1375,3 +1375,12 @@ coverage: `chain ABI registry mirrors every canonical specification`.
 
 
 The optional [Metal quote reducer](tools/gpu-evm/mev_reduce.zig) borrows the engine device and owns a pipeline, a 32-byte address table and one 112-byte summary per group of 256 candidates (at most 28 KiB of summaries). Initialization releases the shader library on return and each acquired resource on error. The benchmark destroys the reducer before the device. The synchronous call keeps the flight and reduction buffers alive through command completion. A retry discards speculative summaries and can reduce only a committed flight. The first lane class of the optional compact profile uses the existing lazy lane allocator and teardown.
+
+The [state loader](tools/gpu-evm/state.zig) counts every input storage item
+before inserting records. It rejects a prefix that would exceed the record
+limit before addition and reserves both tables once. Retaining an account
+index needs no new buffer. The second pass holds record pointers only after
+capacity is available. A failed probe can move an index, but cannot move a
+record buffer during insertion. A mismatch rebuilds both indexes and a failed
+engine forces a fresh load. The [reload benchmark](tools/gpu-evm/reload_bench.zig)
+frees both state instances, the device and its input arena on every exit.

@@ -159,6 +159,7 @@ python3 -B tools/gpu-evm/verify/model/mev_reduce.py
 python3 -B tools/gpu-evm/verify/model/mev_fused.py
 python3 -B tools/gpu-evm/verify/smt/mev_reduce.py
 python3 -B tools/gpu-evm/verify/smt/mev_fused.py
+python3 -B tools/gpu-evm/verify/smt/mev_words.py  # optional second solver via --bitwuzla PATH
 ```
 
 ## Repeated searches and dispatch cost
@@ -379,3 +380,113 @@ The `m3lane*` rows compare default lanes with the compact prototype using
 16,384 lanes in the same binary. At 65,536 this improved device time by
 1.25× / 1.24×. On the M4 Pro, six separate pairs gave 1.06× / 1.06× at
 65,536 but 0.92× / 0.91× at 16,384. Keep these comparisons separate.
+
+## Snapshot loading and the compact profile
+
+`Engine.load` first checks that the engine is idle. After an error it
+rebuilds both indexes. With a healthy engine, the account index can be
+kept only when the count and every address in order still match. The
+[loader](state.zig) replaces plain account payloads during this check.
+A late mismatch discards those provisional writes and rebuilds from the
+incoming snapshot. A successful match still replaces storage, code, fees
+and program selection. This optimization is independent of transaction
+input reuse and never skips EVM execution.
+
+Each MEV sample reports `state_load_ns` separately from the historical
+search timers. In the comparison CSV, `loaded_search_ns` is the median of
+each snapshot's load plus time to a ranked answer. A blank value means
+the older binary did not measure this phase. It excludes construction of
+the synthetic reserves, the CPU reference and validation.
+
+### Paired M3 Max measurements
+
+These [36 comparisons](mev-reload-m3.csv) used three binaries, six orderings
+(all permutations) per grid and both market scenarios. Each invocation used
+the 12-round command above, with 64, 256 or 1,024 markets, input reuse and
+blocking waits. The starting point used host ranking. Both later builds
+used fused ranking and compact lanes. The same CPU reference and workload
+checked every round. A separate full decode and host ranking remained enabled.
+
+| Candidates | Million quotes/s | Search vs original GPU | Full GPU timer vs original | Search vs serial | Load vs fresh | Load + search vs fresh |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 3.58 / 4.16 | 1.04× / 1.12× | 0.99× / 1.07× | 3.29× / 3.84× | 4.09× / 4.12× | 1.04× / 1.09× |
+| 16,384 | 11.46 / 11.80 | 1.23× / 1.30× | 1.08× / 1.15× | 11.25× / 11.76× | 4.84× / 4.65× | 1.22× / 1.23× |
+| 65,536 | 22.11 / 21.34 | 2.27× / 2.18× | 1.88× / 1.84× | 22.31× / 21.66× | 4.81× / 4.73× | 1.44× / 1.42× |
+
+Values are dislocated / balanced. Each ratio is the median of the six paired
+ratios of run medians. Rates use the new time to a ranked answer. Loading
+improved in all 36 comparisons. At 65,536, median calling-thread submission
+time dropped from 2,015 / 2,092 µs to 67 / 65 µs. At 4,096, the dislocated
+full time slightly regressed. Busy flags were set in 13 / 11 of the 18
+large-grid observations. No observations were discarded. The results are
+diagnostic and apply to these simulated quotes only.
+
+Build identities use SHA-256 prefixes because the recorded revision in
+each prebuilt run identifies the launch directory. The `base` columns
+(`orig`, `19025e6b5e23b265`) use the GPU sources of `98a7cb8e`. The
+`fresh` columns (`prepbase`, `86a472b9578633c9`) use `e66acdf1` with load
+timing added. The `new` columns (`prepfast`, `64d1fb87bcfec73b`) add the
+single-pass loader. All three used the M3 Max setup above. The `total_ns`
+columns here sum the time to an answer over all 12 snapshots. Full GPU
+timers include the additional decode and ranking. The original binary
+had no state-load timer, so the last two columns use the instrumented
+fresh loader as their baseline.
+
+### What would it take to reach 10×?
+
+In the 65,536-candidate runs the median device interval was 2.13 / 2.19 ms
+and the median time to an answer was 2.96 / 3.07 ms. The calling thread
+spent about 67 / 65 µs submitting work. That CPU time is not the entire
+difference between the device and wall timers.
+
+For a single snapshot, suppose the device duration stays fixed and all time
+outside the command buffer disappears. Dividing `base_search_ns` by
+`new_device_ns` in each pair gives a median of 3.14× / 3.15× against the
+original GPU. Reaching 10× would require the device interval itself to
+shrink by at least 3.19× / 3.18× in this model, even with zero host
+overhead. These bounds describe latency for the measured command sequence.
+They do not predict the effect of changing kernels or overlapping snapshots.
+
+### Include the first encode and every measured round
+
+For a sequence of 12 snapshots, divide 12 times the grid size by the
+sum of all 12 durations, then take the median rate across the six runs.
+At 65,536 candidates the M3 Max results in millions of quotes per second
+were as follows. All rows exclude construction of the synthetic reserves,
+the independent CPU execution and correctness checks.
+
+| Phases timed | Dislocated | Balanced | Totals in the paired CSV |
+| --- | ---: | ---: | --- |
+| Encode or reuse through ranked answer | 21.27 | 20.56 | `new_total_ns` |
+| Also load each snapshot | 18.94 | 18.33 | `new_loaded_search_total_ns` |
+| Also decode all receipts and rerank on the host | 15.98 | 15.71 | `new_loaded_full_total_ns` |
+
+The first row was 2.19× / 2.08× faster than the original GPU over the
+whole sequence. The last row was 1.38× / 1.38× faster than the instrumented
+fresh loader. Each loaded timer adds the load duration to the corresponding
+search or full GPU duration for the **same** snapshot before aggregation.
+The [comparison tool](mev_compare.py) uses `search_total_ns` for search
+alone and reserves `total_ns` for the full GPU timer without loading.
+Legacy runs without load instrumentation leave both loaded totals blank.
+
+### Isolate index reuse
+
+Run this [microbenchmark](reload_bench.zig) on Apple silicon to compare the
+two paths in the same build. Both paths reserve their tables in bulk.
+It alternates which path runs first, changes values every time, excludes
+the first two pairs, then checks the resulting records and index lookups.
+
+```sh
+GE_OPT=fast bash tools/gpu-evm/dev.sh run reload_bench.zig > reload.csv
+```
+
+On a busy M4 Pro, [20 pairs per case](reload-m4.csv) at 65,536 accounts
+gave median paired ratios of 4.93× for plain accounts, 4.22× with one
+exchange and 1.53× with storage on every account. Swapping the middle
+two accounts forces a rebuild. That case was 0.90× at 256 and 0.92× at
+4,096. This measures host writes to shared buffers. No GPU commands run
+inside the microbenchmark.
+
+See the [ordered-index proof](verify/lean/GpuEvm/Reload.lean) and run
+`python3 -B tools/gpu-evm/verify/smt/reload.py` with Python Z3 for the
+address layout, index encoding and capacity bounds.

@@ -67,6 +67,8 @@ def validate(records):
     require([r["scenario"] for r in records] == ["dislocated", "balanced"], "missing scenario")
     config = records[0]["config"]
     signature = []
+    timed = any("gpu_state_load_ns" in r or any("state_load_ns" in s for s in r["samples"])
+                for r in records)
     for r in records:
         scenario = r["scenario"]
         n = config["markets"] * config["sizes"] * 2
@@ -74,6 +76,9 @@ def validate(records):
         require(r["config"] == config and r["candidates"] == n > 0, "grid changed")
         require(len(r["samples"]) == config["rounds"] > 0, "missing snapshots")
         host = {k: v for k, v in r["host"].items() if k not in ("revision", "date")}
+        if timed:
+            require(all(type(s.get("state_load_ns")) is int and s["state_load_ns"] >= 0
+                        for s in r["samples"]), "invalid or missing snapshot time")
         validate_reduction(r, n)
         workload = {k: v for k, v in config.items() if k not in STRATEGY}
         signature.append((workload, r["fork"], host, scenario))
@@ -118,7 +123,17 @@ def compare(pairs, allow_strategy_change=False):
                 search = [s.get("reduced_search_ns") or s["gpu_ns"] for s in samples]
                 row[label + "search_ns"] = statistics.median(search)
                 row[label + "search_total_ns"] = sum(search)
-                row[label + "total_ns"] = sum(s["gpu_ns"] for s in samples)
+                loads = [s.get("state_load_ns") for s in samples]
+                full = [s["gpu_ns"] for s in samples]
+                row[label + "total_ns"] = sum(full)
+                timed = loads[0] is not None
+                row[label + "state_load_ns"] = statistics.median(loads) if timed else None
+                for name, times in (("loaded_search", search), ("loaded_full", full)):
+                    # Pair within a snapshot before taking the median. Totals
+                    # include the first encode even when later rounds reuse it.
+                    wall = [a + b for a, b in zip(loads, times)] if timed else []
+                    row[label + name + "_ns"] = statistics.median(wall) if timed else None
+                    row[label + name + "_total_ns"] = sum(wall) if timed else None
                 for k in ("gpu_ns", "submit_thread_ns", "device_ns", "encode_ns", "execute_ns",
                           "decode_ns", "rank_ns", "serial_ns"):
                     row[label + k] = statistics.median(s[k] for s in samples)

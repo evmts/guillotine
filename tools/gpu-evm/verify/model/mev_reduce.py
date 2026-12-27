@@ -3,7 +3,7 @@
 
 The integer oracle sorts positive exact net values. The limb model follows the
 shader arithmetic separately. Algebra and source correspondence are documented
-in MEV-REDUCTION.md. Run with python3 -B from the repository root.
+in tools/gpu-evm/MEV.md. Run with python3 -B from the repository root.
 """
 from itertools import product
 from random import Random

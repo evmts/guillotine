@@ -87,6 +87,7 @@ fn now(io: std.Io) u64 {
 const Sample = struct {
     seed: u64,
     reused_input: bool = false,
+    state_load_ns: u64 = 0,
     encode_ns: u64 = 0,
     execute_ns: u64 = 0,
     execute_thread_ns: u64 = 0,
@@ -135,13 +136,16 @@ fn measure(
 ) !Sample {
     book.reset(scenario, seed);
     try cpu.load(book.accounts);
+    const loading = now(io);
     try device.load(book.accounts);
+    const state_load_ns = now(io) - loading;
     var actual: []const types.Receipt = undefined;
     var expected: []const types.Receipt = undefined;
     var gpu_rank: model.Ranking = undefined;
     var cpu_rank: model.Ranking = undefined;
     var compact: ?model.Ranking = null;
     var sample: Sample = .{ .seed = seed, .gpu_ns = 0, .serial_ns = 0, .device_ns = 0, .profitable = 0 };
+    sample.state_load_ns = state_load_ns;
     for ([_]bool{ gpu_first, !gpu_first }) |metal| {
         const start = now(io);
         if (metal) {
@@ -355,6 +359,7 @@ pub fn main(init: std.process.Init) !u8 {
             .fork = "osaka",
             .gpu_search_ns = metal,
             .gpu_device_ns = summary(samples, "device_ns"),
+            .gpu_state_load_ns = summary(samples, "state_load_ns"),
             .reduction_mode = if (reducer == null)
                 (if (cfg.gpu_reduce) "cpu_unsupported_group" else "cpu")
             else if (!cfg.fuse_reduce) "standalone" else if (fused == samples.len) "fused" else if (fused == 0) "standalone_fallback" else "mixed",

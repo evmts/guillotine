@@ -388,9 +388,10 @@ pub const Engine = struct {
     pub fn load(self: *Engine, accounts: []const types.Account) !void {
         const core = self.core;
         if (core.queue.items.len != 0) return error.BatchesInProgress;
+        const recovering = core.failed;
         core.failed = true;
         core.owed = 0;
-        try core.world.load(accounts);
+        if (recovering) try core.world.load(accounts) else try core.world.reload(accounts);
         core.scheduler.known.clear();
         core.compiler.reset();
         core.failed = false;

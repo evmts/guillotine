@@ -198,3 +198,34 @@ speedup with eight workers at 4,096 receipts was 1.64× for transfers,
 using one worker to avoid scheduling noise gave 1.53×, 2.25× and 2.44×.
 This measures only receipt projection. Snapshot preparation, transaction
 execution, dispatch, CPU replay and the rest of zEVM are outside this timer.
+
+### December 27 dispatch control
+
+The large-grid quote result does not establish a general transfer gain.
+On the M4 Pro, the stock six-pair comparison below gave median paired
+ratios of **0.66× for ETH and 1.35× for ERC-20** at 4,096 transactions.
+All runs reported a busy host. Device medians moved from 77 to 82 µs and
+from 639 to 634 µs respectively. Median host wait time moved from 533
+to 763 µs and from 1,489 to 1,291 µs. The full ratio varied from 0.57 to
+1.18 for ETH and 0.77 to 2.09 for ERC-20. All 96 rows were serial-checked.
+
+```sh
+python3 -B tools/gpu-evm/compare.py --pairs 6 --output .scratch/dispatch-six \
+  --base 98a7cb8e703777e14d9e1c8e902423e94e5822bc \
+  --candidate 0dc3ce338ef2d019f2209b0b054815a23e0498bc
+```
+
+On the M3 Max, [six three-way comparisons](transfers-m3.csv) used the same
+flags and ran all six permutations of the original GPU build, the updated
+engine and a repeat of the original binary. The two engine versions matched
+the benchmark and execution sources of the commits above. Their prebuilt
+binary SHA-256 prefixes are `af11a8e4284165ff` and `0fbc957ce0e9ec7d`.
+All 144 rows were checked. Eleven of 18 invocations flagged concurrent load.
+
+| 4,096 transactions | Original / updated time | Original / identical control time |
+| --- | ---: | ---: |
+| ETH | 1.042× | 1.057× |
+| ERC-20 | 1.002× | 1.002× |
+
+The difference from the same-binary control is too small to claim a stable
+speedup. These transfer workloads do not use the optional quote reducer.

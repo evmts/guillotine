@@ -120,6 +120,53 @@ class Paired(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(r)
 
+    def test_snapshot_time_is_optional_and_adds_per_round(self):
+        candidate = run()
+        for r in candidate:
+            r["samples"][0]["state_load_ns"] = 10
+            r["samples"][1]["state_load_ns"] = 20
+        row = next(compare([(run(), candidate)]))
+        self.assertIsNone(row["base_state_load_ns"])
+        self.assertIsNone(row["base_loaded_search_ns"])
+        self.assertEqual(row["new_state_load_ns"], 15)
+        self.assertEqual(row["new_loaded_search_ns"], 90)
+        self.assertEqual(row["new_loaded_search_total_ns"], 180)
+        self.assertEqual(row["new_loaded_full_total_ns"], 180)
+        self.assertIsNone(row["base_loaded_full_total_ns"])
+        del candidate[0]["samples"][0]["state_load_ns"]
+        with self.assertRaises(ValueError):
+            validate(candidate)
+
+    def test_reject_partial_or_nonnumeric_snapshot_timing(self):
+        for value in (-1, None, True, 3.5, "10"):
+            records = run()
+            for r in records:
+                for s in r["samples"]:
+                    s["state_load_ns"] = 10
+            records[1]["samples"][1]["state_load_ns"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate(records)
+        for sample in records[1]["samples"]:
+            del sample["state_load_ns"]
+        with self.assertRaises(ValueError):
+            validate(records)
+
+    def test_loaded_time_uses_per_snapshot_sums_and_separate_full_decode(self):
+        records = run()
+        for r in records:
+            r["config"].update(rounds=3, gpu_reduce=True)
+            r.update(reduction_mode="standalone")
+            r["samples"].append(dict(r["samples"][1], seed=12))
+            for s, load in zip(r["samples"], (1, 10, 100)):
+                s.update(state_load_ns=load, reduction_groups=1, reduction_ns=5,
+                         reduction_device_ns=1, gpu_ns=s["gpu_ns"] + 5,
+                         reduced_search_ns=s["encode_ns"] + 35)
+        row = next(compare([(records, records)]))
+        self.assertEqual(row["new_loaded_search_ns"], 86)
+        self.assertEqual(row["new_loaded_full_ns"], 106)
+        self.assertEqual(row["new_loaded_search_total_ns"], 266)
+        self.assertEqual(row["new_loaded_full_total_ns"], 326)
+
     def test_drift_between_pairs_is_an_error(self):
         for key, value in (("host", {"cpu": "M1"}), ("config", {"blocking_wait": False})):
             a, b = run(), run()
