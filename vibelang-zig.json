@@ -1,0 +1,14 @@
+{
+  "version":1,
+  "forms":{
+    "handler": {"fields":{"name":"id","op":["LT","GT","SLT","SGT","EQ","ISZERO"]},"key":"name","emit":"        pub fn $name(\n            self: *FrameType,\n            cursor: [*]const Dispatch.Item,\n            sp: [*]WordType,\n            gas: FrameType.GasType,\n            t0: u64,\n            t1: u64,\n            t2: u64,\n            t3: u64,\n        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {\n            var s = N.StackView.init(sp, t0, t1, t2, t3);\n            N.before(self, .$op, cursor, s, gas);\n"}
+  },
+  "regions":[
+    {"form":"handler","source":"vibelang-zig/lt.vzig","file":"src/instructions/handlers_comparison.zig","start":18,"lines":12},
+    {"form":"handler","source":"vibelang-zig/gt.vzig","file":"src/instructions/handlers_comparison.zig","start":40,"lines":12},
+    {"form":"handler","source":"vibelang-zig/slt.vzig","file":"src/instructions/handlers_comparison.zig","start":62,"lines":12},
+    {"form":"handler","source":"vibelang-zig/sgt.vzig","file":"src/instructions/handlers_comparison.zig","start":85,"lines":12},
+    {"form":"handler","source":"vibelang-zig/eq.vzig","file":"src/instructions/handlers_comparison.zig","start":108,"lines":12},
+    {"form":"handler","source":"vibelang-zig/iszero.vzig","file":"src/instructions/handlers_comparison.zig","start":132,"lines":12}
+  ]
+}
