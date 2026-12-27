@@ -43,9 +43,9 @@ fn sweep(fork: types.Fork) !void {
         const case = try gpu.fuzz.batch.generate(arena.allocator(), seed, .{ .fork = fork });
         try run(arena.allocator(), try case.plan(arena.allocator()), kinds, &stats);
     }
-    if (stats.comparisons == 0) return error.NoComparisons;
-    std.debug.print("{t}: {d} cases, {d} transactions, {d} valid, {d} succeeded, {d} logs, {d} batch comparisons, {d} left out: ", .{
-        fork, cases, stats.txs, stats.valid, stats.succeeded, stats.logs, stats.comparisons, stats.skipped,
+    if (stats.comparisons == 0 and stats.refused == 0) return error.NoComparisons;
+    std.debug.print("{t}: {d} cases, {d} transactions, {d} valid, {d} succeeded, {d} logs, {d} batch comparisons, {d} fee refusals, {d} left out: ", .{
+        fork, cases, stats.txs, stats.valid, stats.succeeded, stats.logs, stats.comparisons, stats.refused, stats.skipped,
     });
 }
 
@@ -57,6 +57,7 @@ const Stats = struct {
     logs: u64 = 0,
     skipped: u64 = 0,
     comparisons: u64 = 0,
+    refused: u64 = 0,
 
     fn count(self: *Stats, receipts: []const types.Receipt) void {
         self.txs += receipts.len;
@@ -92,6 +93,9 @@ fn run(arena: std.mem.Allocator, plan: gpu.fuzz.case.Plan, kinds: c.Kinds, stats
                     break;
                 },
                 error.ReferenceFailed => {
+                    if (kind == .serial and kinds.contains(.revm) and std.mem.eql(u8, executor.failure, "HostFailure")) {
+                        return confirmFeeRefusal(arena, plan, n, stats);
+                    }
                     std.debug.print("{t}: {s}\n", .{ kind, executor.failure });
                     return err;
                 },
@@ -120,4 +124,70 @@ test "random batches on Prague" {
 
 test "random batches on Osaka" {
     try sweep(.osaka);
+}
+
+/// Synthetic balances can make the miner tip unrepresentable. Never ignore
+/// a generic HostFailure. Replay from the original state and require revm to
+/// reject the same transaction specifically for an overflowing beneficiary.
+/// A refused case stops there. No later transaction is counted as checked.
+fn confirmFeeRefusal(arena: std.mem.Allocator, plan: gpu.fuzz.case.Plan, failed: usize, stats: *Stats) !void {
+    const serial = try c.executor(.serial, plan.fork);
+    const revm = try c.executor(.revm, plan.fork);
+    try serial.load(plan.accounts);
+    try revm.load(plan.accounts);
+    var before = try revm.dump(arena);
+    for (plan.batches[0 .. failed + 1], 0..) |txs, n| {
+        for (txs, 0..) |_, i| {
+            errdefer std.debug.print("fee replay batch {d}, tx {d}\n", .{ n, i });
+            const receipts = serial.execute(arena, txs[i..][0..1], plan.block) catch |err| {
+                if (n != failed or err != error.ReferenceFailed or !std.mem.eql(u8, serial.failure, "HostFailure")) return err;
+                if (revm.execute(arena, txs[i..][0..1], plan.block)) |_| {
+                    return error.UnconfirmedHostFailure;
+                } else |other| {
+                    if (other != error.ReferenceFailed or !std.mem.eql(u8, revm.failure, "BeneficiaryOverflow")) return other;
+                }
+                try c.agreeState(.revm, before, try revm.dump(arena), arena);
+                stats.refused += 1;
+                return;
+            };
+            const got = try revm.execute(arena, txs[i..][0..1], plan.block);
+            before = try revm.dump(arena);
+            try c.agree(.revm, try c.comparable(arena, .revm, .{
+                .receipts = receipts,
+                .state = try serial.dump(arena),
+            }), try c.comparable(arena, .revm, .{ .receipts = got, .state = before }));
+            if (n == failed) stats.count(receipts);
+            stats.comparisons += 1;
+        }
+    }
+    return error.HostFailureNotReproduced;
+}
+
+test "fee replay distinguishes an overflowing tip from an exact fill" {
+    const kinds: c.Kinds = .initMany(&.{ .serial, .revm });
+    const enabled = try c.selection();
+    if (!enabled.contains(.serial) or !enabled.contains(.revm)) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const txs = [_]types.Transaction{ c.call(0, c.other, 21_000), c.call(1, c.other, 21_000) };
+    for ([_]u256{ 125_999, 126_000, 126_001 }) |room| {
+        const plan: gpu.fuzz.case.Plan = .{
+            .block = c.block,
+            .accounts = &.{
+                .{ .address = c.sender, .balance = c.rich },
+                .{ .address = c.coinbase, .balance = std.math.maxInt(u256) - room },
+            },
+            .batches = &.{&txs},
+        };
+        var stats: Stats = .{};
+        try run(a, plan, kinds, &stats);
+        try std.testing.expectEqual(1, stats.comparisons);
+        const refused = room < 126_000;
+        try std.testing.expectEqual(@as(u64, @intFromBool(refused)), stats.refused);
+        try std.testing.expectEqual(@as(u64, if (refused) 1 else 2), stats.txs);
+        if (!refused) {
+            try std.testing.expectError(error.HostFailureNotReproduced, confirmFeeRefusal(a, plan, 0, &stats));
+        }
+    }
 }

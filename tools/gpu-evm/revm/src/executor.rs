@@ -172,7 +172,7 @@ impl Executor {
         cfg.chain_id = block.chain_id;
         let env = block_env(block)?;
         let mut evm = Context::mainnet().with_db(&mut self.db).with_block(env).with_cfg(cfg).build_mainnet();
-        crate::oracle::install(&mut evm);
+        crate::oracle::install(&mut evm, self.spec);
         let started = Instant::now();
         for item in prepared {
             let tx = match item {
@@ -205,6 +205,7 @@ impl Executor {
                 Err(EVMError::Transaction(reason)) => {
                     receipts.push(Receipt { status: rejection(&reason), ..Default::default() });
                 }
+                Err(EVMError::Custom(message)) => return Err(message),
                 Err(other) => return Err(format!("{other:?}")),
             }
         }

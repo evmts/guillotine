@@ -27,6 +27,8 @@ struct Handle {
 fn guard(body: impl FnOnce() -> Result<(), String>) -> abi::Failure {
     let message = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => return ptr::null(),
+        Ok(Err(message)) if message == "BeneficiaryOverflow" => return c"BeneficiaryOverflow".as_ptr(),
+        Ok(Err(message)) if message == "SenderOverflow" => return c"SenderOverflow".as_ptr(),
         Ok(Err(message)) => message,
         Err(_) => "revm panicked".to_string(),
     };

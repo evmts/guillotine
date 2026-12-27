@@ -364,3 +364,28 @@ test "sender, recipient and coinbase may be the same account" {
     try expectEqual(c.rich - 21_000 * 7, c.balance(done.state, c.sender));
     try expect(done.state.len == 1);
 }
+
+test "gas prepayment and reimbursement can exceed 128 bits" {
+    var arena = arenaInit();
+    defer arena.deinit();
+    const boundary = std.math.maxInt(u128) / 100_000;
+    for ([_]types.Fork{ .cancun, .prague, .osaka }) |fork| {
+        for ([_]u256{ boundary, boundary + 1, 1 << 120, std.math.maxInt(u128) }) |price| {
+            var tx = c.call(0, c.other, 100_000);
+            tx.max_fee = price;
+            const funds = price * tx.gas_limit;
+            var extra = tx;
+            extra.value = 1;
+            const done = try c.run(arena.allocator(), .{
+                .fork = fork,
+                .accounts = &.{.{ .address = c.sender, .balance = funds }},
+                .txs = &.{ extra, tx },
+            });
+            try expectEqual(types.Status.bad_balance, done.receipts[0].status);
+            try expectEqual(types.Status.success, done.receipts[1].status);
+            try expectEqual(1, c.account(done.state, c.sender).?.nonce);
+            try expectEqual(price * 79_000, c.balance(done.state, c.sender));
+            try expectEqual((price - c.block.base_fee) * 21_000, c.balance(done.state, c.coinbase));
+        }
+    }
+}

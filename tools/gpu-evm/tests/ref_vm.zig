@@ -147,6 +147,22 @@ test "CLZ exists from Osaka" {
     var arena: Arena = .init(std.testing.allocator);
     defer arena.deinit();
     const program = code(.{ 1, .clz, 0, .mstore, 32, 0, .@"return" });
+    // Even with no gas after PUSH1, an inactive opcode is invalid.
+    const tight = code(.{ 2, .clz, .stop });
+    for ([_]types.Fork{ .cancun, .prague, .osaka }) |fork| {
+        const result = try runCode(arena.allocator(), fork, tight, &.{ 21_003, 21_007, 21_008 });
+        for (result.receipts, 0..) |item, i| {
+            if (fork != .osaka) {
+                try expectEqual(types.Status.invalid_opcode, item.status);
+            } else if (i == 2) {
+                try expectEqual(types.Status.success, item.status);
+            } else {
+                // Serial Guillotine can report a generic halt for exhausted gas.
+                try std.testing.expect(gpu.diff.sameStatus(.out_of_gas, item.status));
+            }
+            try expectEqual(([_]u64{ 21_003, 21_007, 21_008 })[i], item.gas_used);
+        }
+    }
     const prague = try runCode(arena.allocator(), .prague, program, &.{100_000});
     try expectEqual(types.Status.invalid_opcode, prague.receipts[0].status);
     const osaka = try runCode(arena.allocator(), .osaka, program, &.{100_000});
@@ -283,4 +299,36 @@ test "a chain of calls reaches depth 1024 and not further" {
     });
     try expectEqual(types.Status.success, done.receipts[0].status);
     try expectEqual(1025, c.slot(done.state, c.target, 0));
+}
+
+test "nested CALL failure preserves the parent balance before the next instruction" {
+    // Seed 320007622. Return the CALL success bit and the parent's SELFBALANCE.
+    const recipient = 0x2222222222222222222222222222222222222222;
+    const program = code(.{
+        0, 0, 0, 0, 54, recipient, 10_000, .call, 0, .mstore, .selfbalance, 32, .mstore, 64, 0, .@"return",
+    });
+    var arena: Arena = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]types.Fork{ .cancun, .prague, .osaka }) |fork| {
+        for ([_]u256{ 53, 54, 55 }) |room| {
+            const initial = std.math.maxInt(u256) - room;
+            const sent: u256 = if (room >= 54) 54 else 0;
+            const done = try c.run(arena.allocator(), .{
+                .fork = fork,
+                .accounts = &.{
+                    .{ .address = c.sender, .balance = c.rich },
+                    .{ .address = c.target, .balance = 54, .code = program },
+                    .{ .address = c.other, .balance = initial },
+                },
+                .txs = &.{c.call(0, c.target, 100_000)},
+            });
+            const receipt = done.receipts[0];
+            try expectEqual(types.Status.success, receipt.status);
+            try expectEqual(64, receipt.output.len);
+            try expectEqual(@as(u256, @intFromBool(sent != 0)), word(receipt.output, 0));
+            try expectEqual(54 - sent, word(receipt.output, 1));
+            try expectEqual(54 - sent, c.balance(done.state, c.target));
+            try expectEqual(initial + sent, c.balance(done.state, c.other));
+        }
+    }
 }

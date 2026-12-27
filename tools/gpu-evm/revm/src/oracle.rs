@@ -1,11 +1,11 @@
 //! Adapt revm 30's mainnet handler to the receipt and prestate conventions of ref.zig.
 use revm::{
     context_interface::{
-        result::{EVMError, HaltReason},
-        ContextTr, JournalTr,
+        result::{EVMError, HaltReason, InvalidTransaction},
+        Block, Cfg, ContextTr, JournalTr, Transaction,
     },
     database::{CacheDB, EmptyDB},
-    handler::{post_execution, EvmTr, FrameResult, Handler, MainnetContext, MainnetEvm, MainnetHandler},
+    handler::{post_execution, pre_execution, EvmTr, FrameResult, Handler, ItemOrResult, MainnetContext, MainnetEvm},
     interpreter::{
         instructions::{host, utility::IntoAddress},
         interpreter::EthInterpreter,
@@ -14,15 +14,24 @@ use revm::{
         CallOutcome, CreateOutcome, FrameInput, Gas, InitialAndFloorGas, Instruction, InstructionContext,
         InstructionResult, InterpreterResult,
     },
-    primitives::{Address, Bytes, KECCAK_EMPTY, U256},
+    primitives::{hardfork::SpecId, Address, Bytes, KECCAK_EMPTY, U256},
 };
 use std::{cell::Cell, convert::Infallible};
 
 type Vm<'a> = MainnetEvm<MainnetContext<&'a mut CacheDB<EmptyDB>>>;
 type Error = EVMError<Infallible>;
 
-pub(super) fn install(evm: &mut Vm<'_>) {
+pub(super) fn install(evm: &mut Vm<'_>, spec: SpecId) {
+    // Before Osaka there is no CLZ. Charging five gas first can misreport
+    // an invalid opcode as out-of-gas when fewer than five remain.
+    if spec < SpecId::OSAKA {
+        evm.instruction.insert_instruction(0x1e, Instruction::new(inactive_clz, 0));
+    }
     evm.instruction.insert_instruction(0xff, Instruction::new(selfdestruct, 0));
+}
+
+fn inactive_clz(ctx: InstructionContext<'_, MainnetContext<&mut CacheDB<EmptyDB>>, EthInterpreter>) {
+    ctx.interpreter.halt(InstructionResult::NotActivated);
 }
 
 // Read without warming the beneficiary, so the original opcode still charges
@@ -55,7 +64,7 @@ fn selfdestruct(ctx: InstructionContext<'_, MainnetContext<&mut CacheDB<EmptyDB>
 
 #[derive(Default)]
 pub(super) struct Oracle<'a> {
-    inner: MainnetHandler<Vm<'a>, Error, <Vm<'a> as EvmTr>::Frame>,
+    lifetime: std::marker::PhantomData<&'a ()>,
     pub(super) refund: Cell<u64>,
 }
 
@@ -71,26 +80,65 @@ impl<'a> Handler for Oracle<'a> {
         post_execution::eip7623_check_gas_floor(result.gas_mut(), gas);
     }
 
-    fn run_exec_loop(&mut self, evm: &mut Self::Evm, first: FrameInit) -> Result<FrameResult, Error> {
-        // Synthetic snapshots can exceed mainnet supply. revm 30 debits the
-        // caller before detecting recipient overflow, without journaling that
-        // debit. Fail this top-level transfer before either balance changes.
-        if let FrameInput::Call(input) = &first.frame_input {
-            let value = evm.ctx.tx.value;
-            if !value.is_zero() && input.target_address != input.caller {
-                let recipient = evm.ctx.journal_mut().load_account(input.target_address)?;
-                if recipient.data.info.balance.checked_add(value).is_none() {
-                    return Ok(FrameResult::Call(CallOutcome {
-                        result: InterpreterResult {
-                            result: InstructionResult::OverflowPayment,
-                            gas: Gas::new(input.gas_limit),
-                            output: Bytes::new(),
-                        },
-                        memory_offset: input.return_memory_offset.clone(),
-                    }));
-                }
-            }
+    fn validate_against_state_and_deduct_caller(&self, evm: &mut Self::Evm) -> Result<(), Error> {
+        // revm-context-interface 11 multiplies two fee factors in u128.
+        // Only widen the product when that would reject a funded sender.
+        let tx = evm.ctx.tx();
+        if tx.max_fee_per_gas().checked_mul(tx.gas_limit().into()).is_some() {
+            return pre_execution::validate_against_state_and_deduct_caller(&mut evm.ctx);
         }
+        let (block, tx, cfg, journal, _, _) = evm.ctx.all_mut();
+        let account = journal.load_account_code(tx.caller())?.data;
+        pre_execution::validate_account_nonce_and_code(
+            &mut account.info,
+            tx.nonce(),
+            cfg.is_eip3607_disabled(),
+            cfg.is_nonce_check_disabled(),
+        )?;
+        let gas = U256::from(tx.gas_limit());
+        let max = (gas * U256::from(tx.max_fee_per_gas()))
+            .checked_add(tx.value())
+            .ok_or(InvalidTransaction::OverflowPaymentInTransaction)?;
+        let balance = account.info.balance;
+        if max > balance {
+            return Err(
+                InvalidTransaction::LackOfFundForMaxFee { fee: Box::new(max), balance: Box::new(balance) }.into()
+            );
+        }
+        let price = U256::from(tx.effective_gas_price(block.basefee().into()));
+        let call = tx.kind().is_call();
+        let old = account.caller_initial_modification(balance - gas * price, call);
+        journal.caller_accounting_journal_entry(tx.caller(), old, call);
+        Ok(())
+    }
+
+    fn reimburse_caller(&self, evm: &mut Self::Evm, result: &mut FrameResult) -> Result<(), Error> {
+        let tx = evm.ctx.tx();
+        let caller = tx.caller();
+        let price = tx.effective_gas_price(evm.ctx.block().basefee().into());
+        let refund = U256::from(price) * U256::from(tx.gas_limit() - result.gas().used());
+        if !refund.is_zero() && balance(&evm.ctx, caller).checked_add(refund).is_none() {
+            return Err(EVMError::Custom("SenderOverflow".into()));
+        }
+        evm.ctx.journal_mut().balance_incr(caller, refund)?;
+        Ok(())
+    }
+
+    fn reward_beneficiary(&self, evm: &mut Self::Evm, result: &mut FrameResult) -> Result<(), Error> {
+        // All supported forks burn the base fee. The sender has already been
+        // reimbursed and the beneficiary may itself have spent funds.
+        let beneficiary = evm.ctx.block().beneficiary();
+        let base = u128::from(evm.ctx.block().basefee());
+        let tip = evm.ctx.tx().effective_gas_price(base).saturating_sub(base);
+        let reward = U256::from(tip) * U256::from(result.gas().used());
+        if !reward.is_zero() && balance(&evm.ctx, beneficiary).checked_add(reward).is_none() {
+            return Err(EVMError::Custom("BeneficiaryOverflow".into()));
+        }
+        evm.ctx.journal_mut().balance_incr(beneficiary, reward)?;
+        Ok(())
+    }
+
+    fn run_exec_loop(&mut self, evm: &mut Self::Evm, first: FrameInit) -> Result<FrameResult, Error> {
         // Only the initial frame reaches this hook. For a creation transaction,
         // validation and fee deduction have succeeded but the nonce is still
         // unspent. revm 30 checks nonce and code, not pre-existing storage.
@@ -114,6 +162,51 @@ impl<'a> Handler for Oracle<'a> {
                 }));
             }
         }
-        self.inner.run_exec_loop(evm, first)
+        // As in revm-handler 11, only return through the frame stack when a
+        // parent exists. Check the payment before entering *each* child.
+        if let Some(done) = start_frame(evm, first)? {
+            return Ok(done);
+        }
+        loop {
+            let result = match evm.frame_run()? {
+                ItemOrResult::Item(child) => match start_frame(evm, child)? {
+                    Some(done) => done,
+                    None => continue,
+                },
+                ItemOrResult::Result(done) => done,
+            };
+            if let Some(done) = evm.frame_return_result(result)? {
+                return Ok(done);
+            }
+        }
     }
+}
+
+// revm 30 debits the caller before testing for recipient overflow and
+// does not journal that debit. This can only arise in synthetic states.
+// Preserve revm's precedence for depth and insufficient funds. DELEGATECALL
+// has apparent value only and CALLCODE transfers to the caller itself.
+fn start_frame(evm: &mut Vm<'_>, frame: FrameInit) -> Result<Option<FrameResult>, Error> {
+    if let FrameInput::Call(input) = &frame.frame_input {
+        let value = input.transfer_value().unwrap_or_default();
+        if !value.is_zero()
+            && input.target_address != input.caller
+            && frame.depth <= 1024
+            && balance(&evm.ctx, input.target_address).checked_add(value).is_none()
+            && balance(&evm.ctx, input.caller) >= value
+        {
+            return Ok(Some(FrameResult::Call(CallOutcome {
+                result: InterpreterResult {
+                    result: InstructionResult::OverflowPayment,
+                    gas: Gas::new(input.gas_limit),
+                    output: Bytes::new(),
+                },
+                memory_offset: input.return_memory_offset.clone(),
+            })));
+        }
+    }
+    Ok(match evm.frame_init(frame)? {
+        ItemOrResult::Item(_) => None,
+        ItemOrResult::Result(result) => Some(result),
+    })
 }

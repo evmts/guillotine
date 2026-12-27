@@ -85,30 +85,36 @@ python3 -B tools/gpu-evm/mev_matrix.py ./zig-out/bin/guillotine-gpu-mev --extra 
 
 ## CPU references
 
-The [revm adapter](revm/src/oracle.rs) exposes the capped refund before
-the calldata floor while preserving revm billing. It guards top-level
-creation over nonzero storage, top-level recipient overflow and
-SELFDESTRUCT overflow inside initcode. Synthetic snapshots can exceed
-mainnet supply. Nested CALL and CREATE still need separate coverage.
-[Envelope tests](revm/tests/envelope.rs) also cover nonce exhaustion and
-delegation activation.
-
-The M4 Pro passed 34 tests including 450 generated cases (27,933 transactions)
-before the last SELFDESTRUCT guard. [Comparison rules](tests/ref_case.zig)
-normalize invalid reasons for revm. Dependent batches can exclude shards.
-MinimalEvm omits logs and cannot load some states.
-
-After that guard, all 34 tests passed with serial Guillotine and revm on
-Linux x86-64. Three additional ranges of 500 seeds per fork agreed over
-4,500 cases (285,808 transactions) with no executor skips. Start at 151,
-901260 and 275000000 for each fork. Seed 141 covers a transfer overflow
-and 509 covers a prefunded contract that self-destructs during creation.
+[Serial Guillotine and revm](ref/check.sh) run without Metal. From the root,
+[cache both sets of crates](README.md#requirements) before building offline.
+Set `GE_REF_SEED=320007622 GE_REF_CASES=1` to isolate a seed on all three forks.
 
 ```sh
-cargo test --locked --offline --manifest-path tools/gpu-evm/revm/Cargo.toml
+GE_REF_SEED=320000000 GE_REF_CASES=25000 bash tools/gpu-evm/ref/check.sh
+cargo test --locked --manifest-path tools/gpu-evm/revm/Cargo.toml
 python3 -B tools/gpu-evm/verify/smt/reference.py
-GE_REF_SEED=509 GE_REF_CASES=1 zig build test-gpu-evm -Dtest-filter='random batches on'
 ```
+
+Linux x86-64 passed 39 reference tests and 15 Rust tests. Running the
+range above in groups of 250 gave 75,000 cases, 4,697,216 transactions
+and 1,584,877 logs with zero executor skips. The 22 fee refusals are
+separate. When a synthetic balance overflows the miner tip, the harness
+replays the prefix one transaction at a time. It requires a matching revm
+beneficiary overflow at the same transaction and unchanged revm state.
+The refused transaction and remaining suffix do not count as compared.
+
+The [adapter](revm/src/oracle.rs) preserves capped refunds before the gas
+floor, widens fee products and checks live balances. Regressions include
+nested CALL (320007622), SELFDESTRUCT during creation (509), beneficiary
+overflow (320004974) and pre-Osaka CLZ with low gas (320019148).
+Storage-only creation collisions are checked at the top level.
+
+[Comparisons](tests/ref_case.zig) normalize invalid reasons for revm and
+accept a generic halt for any exceptional halt. Comparing finer reasons
+experimentally exposed a difference on Prague seed 84, batch 1, transaction 8 (zero-based).
+Guillotine reported out of gas and revm reported return data out of bounds.
+The totals above do not establish exact halt reasons. Shards can refuse
+dependent batches. MinimalEvm omits logs and cannot load some states.
 
 ## Scheduler proofs and differential model
 
