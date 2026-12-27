@@ -552,3 +552,24 @@ test. The proof assumes correct operand supply, widths, and destination
 metadata. The SDK tests exercise bytecode semantics without requiring a
 specific execution tier. The Zig test directly invokes the current
 fusion recognizer, which replaces the implementation discussed in #712.
+
+## Exceptional halts and empty reverts
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Jump and call stack requirements, including zero-cost terminal opcodes | c0ca0c65, 846268bb, 6f02b479, 92ad65d0 |
+| Exceptional status, undefined instructions and returned gas | 7906b507, bc24d3ff, d26fa2f5 |
+
+Run discovery with `-p test_exceptional_halts.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_exceptional.py`. The Zig cases
+inspect the halt reason and distinguish a zero-gas REVERT. Native tests
+inspect every insufficient entry height for 19 instructions, then run
+three child calls under each CALL variant with generated gas budgets.
+The caller retains its output window and all child statuses and return
+lengths. The CLI tests time up to 96 consecutive failed calls.
+
+The model reads the frame error switch, EVMC status selector and numeric
+enum. It compares the ten frame errors with the EVMC v12 codes and checks
+the gas and refund rules for the ordinary path without a status override.
+The nested gas relation assumes the requested gas was forwarded in full.
+The proof starts at classification and excludes interpreter execution.

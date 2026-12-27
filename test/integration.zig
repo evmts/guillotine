@@ -57,6 +57,7 @@ test {
     _ = @import("evm/dispatch_slots_test.zig");
     _ = @import("evm/memory_expansion_test.zig");
     _ = @import("evm/branch_fusion_test.zig");
+    _ = @import("evm/exceptional_halts_test.zig");
     _ = @import("evm/access_list_test.zig");
     _ = @import("evm/access_list_model_check_test.zig");
     _ = @import("evm/erc20_deployment_issue.zig");
