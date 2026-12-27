@@ -176,8 +176,9 @@ with `load` before continuing.
 ## Reading receipts without allocating
 
 Use `checkedView` after finishing a batch. It checks receipt status, output
-bounds, log framing and applicable chunk totals. Iterate a transaction's
-events in order without copying payloads.
+bounds, log framing and applicable chunk totals. The declared events must
+consume exactly `log_words`, including each payload’s last padded word.
+Gaps between receipts are allowed. Iterate events without copying payloads.
 
 ```zig
 const view = try engine.checkedView(outcome);

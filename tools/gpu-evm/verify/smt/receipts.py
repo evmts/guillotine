@@ -78,3 +78,22 @@ prove("zero global log and byte totals require zero per-chunk totals", nonnegati
       And(prefix + suffix == 0, Or(prefix != 0, suffix != 0)))
 prove("plain receipt contributions vanish when their sum is zero", nonnegative,
       And(prefix + suffix == 0, Not(And(prefix == 0, suffix == 0))))
+
+# tx_logs writes exactly the prefix reserved by log_begin, including any
+# final byte padding inside each record. The next receipt can start later.
+used, unused, count, topic_sum = Ints("used unused count topic_sum")
+layout = [0 <= count, 0 <= topic_sum, topic_sum <= 4 * count,
+          7 * count + 8 * topic_sum <= used, used <= words, unused == words - used]
+prove("one more event preserves header and topic bounds",
+      layout + header,
+      Or(topic_sum + topics > 4 * (count + 1),
+         7 * (count + 1) + 8 * (topic_sum + topics) > used + size))
+prove("exact exhaustion cannot hide a remaining record",
+      layout + [unused == 0, 0 <= length, 0 <= topics], size <= unused)
+prove("zero logs force zero topics", layout + [count == 0], topic_sum != 0)
+prove("a disjoint log arena bounds logs and topics", layout,
+      Or(count > words / 7, topic_sum > words / 8))
+output_words, output_bytes = Ints("output_words output_bytes")
+prove("disjoint output and log arenas bound the payload allocation",
+      layout + [0 <= output_bytes, output_bytes <= 4 * output_words, 0 <= data, data <= 4 * used],
+      data + output_bytes > 4 * (words + output_words))

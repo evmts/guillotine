@@ -5,7 +5,8 @@ const c = std.c;
 /// Nanoseconds of a monotonic clock. Zero when the system has none.
 pub fn now() u64 {
     var ts: c.timespec = undefined;
-    if (c.clock_gettime(.UPTIME_RAW, &ts) != 0) return 0;
+    const clock: c.clockid_t = if (@import("builtin").os.tag == .macos) .UPTIME_RAW else .MONOTONIC;
+    if (c.clock_gettime(clock, &ts) != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 

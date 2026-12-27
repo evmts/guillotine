@@ -43,7 +43,10 @@ pub const LogIterator = struct {
     remaining: u32,
 
     pub fn next(self: *LogIterator) !?LogView {
-        if (self.remaining == 0) return null;
+        if (self.remaining == 0) {
+            if (self.words.len != 0) return error.CorruptReceipt;
+            return null;
+        }
         const event = readLog(&self.words) orelse return error.CorruptReceipt;
         self.remaining -= 1;
         return event;
@@ -83,7 +86,7 @@ fn measureReceipt(from: Source, receipt: *const abi.Receipt, need: *Need) bool {
     const log_end = @as(u64, receipt.log_off) + receipt.log_words;
     if (receipt.status == 0 or out_end > @as(u64, from.out.len) * 4 or log_end > from.logs.len) return false;
     need.bytes += receipt.out_len;
-    if (receipt.log_count == 0) return true;
+    if (receipt.log_count == 0) return receipt.log_words == 0;
     need.logs += receipt.log_count;
     var words = from.logs[receipt.log_off..][0..receipt.log_words];
     for (0..receipt.log_count) |_| {
@@ -91,7 +94,7 @@ fn measureReceipt(from: Source, receipt: *const abi.Receipt, need: *Need) bool {
         need.topics += event.topics.len;
         need.bytes += event.data.len;
     }
-    return true;
+    return words.len == 0;
 }
 
 /// Checks the borrowed ABI data without allocating or copying payloads. Chunk totals are optional;
@@ -102,7 +105,6 @@ pub fn validate(from: Source, parts: ?[]const kernels.FeePart) !void {
     const chunk_step: usize = kernels.fee_chunk;
     const chunks = count / chunk_step + @intFromBool(count % chunk_step != 0);
     var known = parts;
-    var plain = true;
     if (known) |totals| {
         if (totals.len != chunks) {
             known = null;
@@ -112,7 +114,6 @@ pub fn validate(from: Source, parts: ?[]const kernels.FeePart) !void {
                     known = null;
                     break;
                 }
-                if (part.logs != 0 or part.bytes != 0) plain = false;
             }
         }
     }
@@ -126,9 +127,8 @@ pub fn validate(from: Source, parts: ?[]const kernels.FeePart) !void {
         }
         if (known) |totals| {
             const part = totals[idx];
-            // decodeKnown's plain path does not consume the topic totals.
-            if (need.logs != part.logs or need.bytes != part.bytes or
-                (!plain and need.topics != part.topics)) return error.CorruptReceipt;
+            if (need.logs != part.logs or need.bytes != part.bytes or need.topics != part.topics)
+                return error.CorruptReceipt;
         }
         first = last;
     }
@@ -163,7 +163,7 @@ fn fillPlainKnownRange(from: Source, receipts: []types.Receipt, first: usize, la
     const out_cap: u64 = @as(u64, from.out.len) * 4;
     const log_cap: u64 = from.logs.len;
     for (from.receipts[first..last], receipts[first..last]) |*src, *dst| {
-        if (src.status == 0 or src.out_len != 0 or src.log_count != 0) return false;
+        if (src.status == 0 or src.out_len != 0 or src.log_count != 0 or src.log_words != 0) return false;
         if (@as(u64, src.out_off) * 4 > out_cap or @as(u64, src.log_off) + src.log_words > log_cap) return false;
         dst.* = .{
             .status = @fromBackingInt(src.status),
@@ -205,7 +205,10 @@ fn fillChunkKnown(
             .output = output,
             .created = if (hasCreated(&src.created)) src.created.wire() else null,
         };
-        if (src.log_count == 0) continue;
+        if (src.log_count == 0) {
+            if (src.log_words != 0) return false;
+            continue;
+        }
         dst.logs = copyLogs(from, logs_buf[0..end.logs], topics_buf[0..end.topics], bytes_buf[0..end.bytes], src, &at) orelse return false;
     }
     return at.logs == end.logs and at.topics == end.topics and at.bytes == end.bytes;
@@ -225,27 +228,14 @@ fn copyLogs(
     const logs = logs_buf[at.logs..][0..receipt.log_count];
     at.logs += logs.len;
     for (logs) |*log| {
-        if (words.len < abi.log_header or words[5] > 4) return null;
-        const addr: abi.Addr = .{ .w = words[0..5].* };
-        const topic_count: usize = words[5];
-        const topic_words = topic_count * 8;
-        const len: usize = words[6];
-        const size_u64: u64 = @as(u64, abi.log_header) + @as(u64, topic_words) + (@as(u64, len) + 3) / 4;
-        if (words.len < size_u64) return null;
-        if (at.topics + topic_count > topics_buf.len or at.bytes + len > bytes_buf.len) return null;
-        const size: usize = @intCast(size_u64);
-        const topics = topics_buf[at.topics..][0..topic_count];
+        const event = readLog(&words) orelse return null;
+        if (at.topics + event.topics.len > topics_buf.len or at.bytes + event.data.len > bytes_buf.len) return null;
+        const topics = topics_buf[at.topics..][0..event.topics.len];
         at.topics += topics.len;
-        if (topic_count != 0) {
-            @memcpy(
-                std.mem.sliceAsBytes(topics),
-                std.mem.sliceAsBytes(words[abi.log_header..][0..topic_words]),
-            );
-        }
-        const data = std.mem.sliceAsBytes(words[abi.log_header + topic_words .. size])[0..len];
-        log.* = .{ .address = addr.wire(), .topics = topics, .data = keepBytes(bytes_buf, data, at) };
-        words = words[size..];
+        @memcpy(std.mem.sliceAsBytes(topics), std.mem.sliceAsBytes(event.topics));
+        log.* = .{ .address = event.address, .topics = topics, .data = keepBytes(bytes_buf, event.data, at) };
     }
+    if (words.len != 0) return null;
     return logs;
 }
 
@@ -440,6 +430,14 @@ pub fn decodeKnown(
         total.bytes += part.bytes;
     }
     needs[chunk_count] = total;
+
+    // The producer reserves disjoint records. Synthetic sources can share
+    // spans across receipts, so remeasure unusual totals before allocating
+    // from device counts. A late corrupt flag above still discards all totals.
+    if (total.topics > 4 * total.logs) return error.CorruptReceipt;
+    if (total.logs > from.logs.len / abi.log_header or total.topics > from.logs.len / 8 or
+        total.bytes > 4 * (from.logs.len + from.out.len))
+        try validate(from, parts);
 
     const receipts = try allocator.alloc(types.Receipt, count);
     errdefer allocator.free(receipts);
@@ -727,7 +725,7 @@ test "validate checks every receipt and log without changing decoder acceptance"
             else => return error.BadTestCase,
         }
         const source: Source = .{ .receipts = &.{receipt}, .logs = &logs, .out = &out };
-        const valid = case <= 2 or case == 16 or case == 18;
+        const valid = case <= 1 or case == 16 or case == 18;
         const parts = [_]kernels.FeePart{.{
             .logs = if (case == 18) 0 else 2,
             .topics = if (case == 18) 0 else 5,
@@ -756,10 +754,10 @@ test "validate preserves plain totals and whole batch fallback across chunk boun
     const out = [_]u32{0x44434241};
     const source: Source = .{ .receipts = &receipts, .logs = &.{}, .out = &out };
     var parts: [4]kernels.FeePart = @splat(.{});
-    // The existing plain path ignores topic-only totals.
+    // Even plain batches cannot have topics without logs.
     parts[2].topics = 7;
-    try validate(source, parts[0..3]);
-    _ = try decodeKnown(&pool, arena.allocator(), source, parts[0..3]);
+    try std.testing.expectError(error.CorruptReceipt, validate(source, parts[0..3]));
+    try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, parts[0..3]));
     parts[2].topics = 0;
     receipts[255].out_len = 2;
     receipts[256].out_len = 1;
@@ -834,8 +832,9 @@ test "validate differential generated receipts and mutated chunk totals" {
                 part.topics += topics;
                 part.bytes += len;
             }
-            used += random.uintLessThan(usize, 3);
             receipt.log_words = @intCast(used - receipt.log_off);
+            // Arena gaps between reservations are outside each receipt.
+            used += random.uintLessThan(usize, 3);
         }
         const source: Source = .{ .receipts = receipts[0..count], .logs = logs[0..used], .out = &out };
         try validate(source, parts[0..chunks]);
@@ -854,7 +853,7 @@ test "validate differential generated receipts and mutated chunk totals" {
         const index = random.uintLessThan(usize, count);
         const original = receipts[index];
         const totals = parts;
-        for (0..19) |mutation| {
+        for (0..21) |mutation| {
             _ = arena.reset(.retain_capacity);
             receipts[index] = original;
             parts = totals;
@@ -881,6 +880,8 @@ test "validate differential generated receipts and mutated chunk totals" {
                     parts[chunks - 1].corrupt = 1;
                 },
                 13, 14, 15 => {},
+                19 => receipts[index].log_words += 1,
+                20 => receipts[index].log_count -|= 1,
                 16, 17, 18 => {
                     inline for (.{ "logs", "topics", "bytes" }, 16..) |field, tag| {
                         if (mutation == tag and chunks > 1 and @field(parts[chunks - 1], field) != 0) {
@@ -979,4 +980,39 @@ test "borrowed log iterator confines even unchecked input to the receipt" {
     try std.testing.expectError(error.CorruptReceipt, it.next());
     item.log_off = std.math.maxInt(u32);
     try std.testing.expectError(error.CorruptReceipt, from.logIterator(0));
+}
+
+test "a receipt cannot hide log records beyond its declared count" {
+    var pool = try threads.Pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const words: [2 * abi.log_header]u32 = @splat(0);
+    for ([_]u32{ 0, 1 }) |declared| {
+        const item: abi.Receipt = .{ .status = 1, .log_words = words.len, .log_count = declared };
+        const source: Source = .{ .receipts = &.{item}, .logs = &words, .out = &.{} };
+        const parts = [_]kernels.FeePart{.{ .logs = declared }};
+        try std.testing.expectError(error.CorruptReceipt, validate(source, &parts));
+        try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+        try std.testing.expectError(error.CorruptReceipt, decode(&pool, arena.allocator(), source));
+        var it = try source.logIterator(0);
+        for (0..declared) |_| _ = (try it.next()).?;
+        try std.testing.expectError(error.CorruptReceipt, it.next());
+    }
+}
+
+test "impossible chunk totals fail before allocating payloads" {
+    var pool = try threads.Pool.init(std.testing.allocator, 1);
+    defer pool.deinit();
+    const source: Source = .{ .receipts = &.{.{ .status = 1 }}, .logs = &.{}, .out = &.{} };
+    for ([_]kernels.FeePart{
+        .{ .logs = std.math.maxInt(u32) },
+        .{ .bytes = std.math.maxInt(u32) },
+        .{ .topics = std.math.maxInt(u32) },
+    }) |part| {
+        var tiny: [256]u8 = undefined;
+        var buf = std.heap.FixedBufferAllocator.init(&tiny);
+        try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, buf.allocator(), source, &.{part}));
+        try std.testing.expectError(error.CorruptReceipt, validate(source, &.{part}));
+    }
 }
