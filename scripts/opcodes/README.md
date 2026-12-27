@@ -676,3 +676,24 @@ addresses, a clean target slot and successful child calls. They check
 empty-call gas and copy lengths, warm SSTORE gas deltas from the recorded
 baseline, and readback arithmetic after simulation or commit. They do
 not verify the benchmark contracts or independently derive the baseline.
+
+## Traced comparisons
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| EQ trace at end of code and behind a jump | 978ec5f9, 46dff645 |
+| LT, GT, SLT and SGT operand order, then ISZERO | 6afa4653, ad05967d, 9c5a303a, 4699839e |
+
+Run discovery with `-p test_comparison_traces.py` and run
+`python3 -B scripts/opcodes/prove_comparison_traces.py`. The test enables
+tracing on all four cases disabled in 978ec5f9. The direct pairs are 5/5
+and 5/10. The pairs behind a JUMP to offset 69 are 100/100 and 100/99.
+Each original program ends on EQ. Appending STOP exposes the resulting
+stack. Generated traces compare stack, opcode, PC, cost and gas before
+each instruction. The CLI returns the flag in a 32-byte word.
+
+The model checks 256-bit equality against zero XOR and signed comparisons
+against unsigned order with the sign bit flipped. Source checks connect
+the formulas to stack reads and tracer projections. They assume the trace
+receives the actual stack in top-first order. They do not establish
+capture, serialization or allocation correctness.

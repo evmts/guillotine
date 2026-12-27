@@ -108,6 +108,7 @@ jobs:
           python3 -B scripts/opcodes/prove_recovered.py
           python3 -B scripts/opcodes/prove_iteration.py
           python3 -B scripts/opcodes/prove_benchmark_host.py
+          python3 -B scripts/opcodes/prove_comparison_traces.py
       - name: Differential storage pricing across Frontier through Osaka
         run: |
           zig build-exe -OReleaseSafe -fstrip -femit-bin="$RUNNER_TEMP/check-legacy" \
