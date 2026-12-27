@@ -46,6 +46,11 @@ diagnostic naming that assumption. Compiler and import errors fail the test.
   bounds outstanding fees for any finite sequence of launches, reports and
   payments obeying its queue limits. Its no-overflow result assumes a low
   starting balance and a bound on blind credits.
+- [Costs](GpuEvm/Costs.lean) proves that carry propagation yields the exact
+  low digits and final carry, a nonzero carry detects overflow, and the
+  temporary widths for 32-bit digit multiplication and addition suffice.
+  The cost result assumes the two products fit before their final addition.
+  It does not establish how Metal compiles the arithmetic.
 - [Quotes](GpuEvm/Quotes.lean) proves that an arbitrary padded reduction tree
   covering every indexed quote once selects the same maximum net and earliest
   index as a sequential scan. The count includes exactly valid, profitable

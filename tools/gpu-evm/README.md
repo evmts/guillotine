@@ -119,6 +119,8 @@ To run the [16,384-candidate synthetic MEV workload](MEV.md) from the repository
 
 ```sh
 zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 256 --sizes 32 --reuse-input 1 --blocking-wait 1
+# Optional large-grid search with on-device ranking and compact scratch
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 1024 --sizes 32 --reuse-input 1 --blocking-wait 1 --gpu-reduce 1 --fuse-reduce 1 --compact-lanes 1
 ```
 
 The result measures simulated quotes per second. Timings exclude loading the

@@ -101,7 +101,7 @@ done
 ## Scheduler proofs and differential model
 
 The [GPU Lean library](verify/lean/README.md) builds with Lean 4.35.0. The audit
-checked 1,036 declarations and 34 required theorems. Its negative test rejected
+checked 1,213 declarations and 45 required theorems. Its negative test rejected
 a private assumption outside the usual namespace. This covers the mathematical
 model under the stated hypotheses. Device execution still needs independent
 differential tests.
@@ -164,3 +164,22 @@ Debug host code on the M4 Pro, except where the table says otherwise.
 
 The example and benchmark accept decoded transactions with a supplied sender. They do not validate an
 entire block or calculate a state root.
+
+## December 27 Metal reduction checks
+
+The [optional quote path](MEV.md#on-device-ranking) passed seven directed
+Metal tests in both Debug and ReleaseFast on the M4 Pro. Cases include
+partial threadgroups, ties, high words, overflow, poisoned uncommitted
+buffers, stale requests, retries, split execution and refusal. A twenty-grid
+matrix compared host, standalone and fused rankings over 6,708,528 measured
+candidates. Every run also checked the reference receipts and post-state.
+
+An independent interpreter campaign ran 100 consecutive cases for each
+combination of profile (mixed, program, conflict, transfer, create), fork
+(Cancun, Prague, Osaka) and limits (normal, tight), in that order with limits
+varying fastest. Use the [fuzzer](fuzz.zig) with `--engine interpreter --tries 0`
+and starting seed `271000000 + 100 * combination_index`, starting at index zero.
+All 3,000 cases passed. The counters reported 207,135 executed transactions,
+22,234 retries, 85 splits and 779 refused batches. Refusals do not count as
+successful transactions. This campaign covers the underlying execution
+engine. Use the separate matrix to exercise on-device ranking.

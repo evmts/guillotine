@@ -13,6 +13,7 @@ import GpuEvm.Reuse
 import GpuEvm.FeeBounds
 import GpuEvm.Payers
 import GpuEvm.Quotes
+import GpuEvm.Costs
 
 /-!
 # Axiom audit
@@ -35,7 +36,7 @@ def modules : List Name :=
   [`GpuEvm.Model, `GpuEvm.Sum, `GpuEvm.Overlay, `GpuEvm.Records,
     `GpuEvm.Schedule, `GpuEvm.Program, `GpuEvm.Counterexample,
     `GpuEvm.Rounds, `GpuEvm.Coinbase, `GpuEvm.Cells, `GpuEvm.Carry, `GpuEvm.Shares,
-    `GpuEvm.Reuse, `GpuEvm.FeeBounds, `GpuEvm.Payers, `GpuEvm.Quotes]
+    `GpuEvm.Reuse, `GpuEvm.FeeBounds, `GpuEvm.Payers, `GpuEvm.Quotes, `GpuEvm.Costs]
 
 /-- Required anchors in the imported library. -/
 def theorems : List Name :=
@@ -53,6 +54,8 @@ def theorems : List Name :=
     ``GpuEvm.Payers.clean_of_checks, ``GpuEvm.Payers.rounding_edge,
     ``GpuEvm.Quotes.saturated_comparison, ``GpuEvm.Quotes.selected, ``GpuEvm.Quotes.dominates,
     ``GpuEvm.Quotes.invalid_visible, ``GpuEvm.Quotes.count_exact, ``GpuEvm.Quotes.reduction_exact,
+    ``GpuEvm.Costs.quote_cost, ``GpuEvm.Costs.overflow_flag, ``GpuEvm.Costs.mul_step,
+    ``GpuEvm.Costs.add_step, ``GpuEvm.Costs.exact_value,
     ``GpuEvm.blind_credits_no_overflow, ``GpuEvm.needs_le_base, ``GpuEvm.share_mono]
 
 /-- Fails unless every declaration of the library uses only the allowed axioms. -/

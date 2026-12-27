@@ -89,6 +89,16 @@ pub const Launcher = struct {
 
     /// Queues one round. The counters of the flight say where the arenas and tables continue.
     pub fn launch(self: *Launcher, world: *state.State, flight: *Flight, order: Order) !Flight.Launched {
+        return self.launchQuote(world, flight, order, null);
+    }
+
+    pub fn launchQuote(
+        self: *Launcher,
+        world: *state.State,
+        flight: *Flight,
+        order: Order,
+        quote: anytype,
+    ) !Flight.Launched {
         std.debug.assert(order.runs.len <= schedule.max_runs);
         if (self.wraps()) {
             if (order.after != null) return error.EpochsUsedUp;
@@ -148,6 +158,10 @@ pub const Launcher = struct {
             out = .{ .exec = out.main, .main = next };
         }
         self.conclude(&out.main, flight, order, &settle);
+        if (comptime @TypeOf(quote) != @TypeOf(null)) {
+            const request: *@import("mev_reduce.zig").Request = quote;
+            request.append(&out.main, flight, order, self.profile);
+        }
         out.main.commit();
         return out;
     }

@@ -1373,3 +1373,5 @@ Registry discovery performs no allocation or free. Each
 queries leave outputs untouched. C coverage: `sdks/c/test_v5_chains.c`; Zig
 coverage: `chain ABI registry mirrors every canonical specification`.
 
+
+The optional [Metal quote reducer](tools/gpu-evm/mev_reduce.zig) borrows the engine device and owns a pipeline, a 32-byte address table and one 112-byte summary per group of 256 candidates (at most 28 KiB of summaries). Initialization releases the shader library on return and each acquired resource on error. The benchmark destroys the reducer before the device. The synchronous call keeps the flight and reduction buffers alive through command completion. A retry discards speculative summaries and can reduce only a committed flight. The first lane class of the optional compact profile uses the existing lazy lane allocator and teardown.

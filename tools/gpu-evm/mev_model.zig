@@ -12,6 +12,28 @@ pub const Config = struct {
     seed: u64 = 901,
     reuse_input: bool = false,
     blocking_wait: bool = false,
+    gpu_reduce: bool = false,
+    fuse_reduce: bool = false,
+    compact_lanes: bool = false,
+
+    /// Only the synthetic quote program uses this smaller initial scratch layout.
+    /// Keep all larger retry classes intact.
+    pub fn classes(self: Config) @TypeOf(@import("gpu").engine.lanes.default) {
+        var result = @import("gpu").engine.lanes.default;
+        if (self.compact_lanes) result[0] = .{
+            .lanes = @min(16384, std.mem.alignForward(u32, @intCast(self.count()), 32)),
+            .budget = 4096,
+            .stack = 32,
+            .memory = 256,
+            .accts = 4,
+            .slots = 8,
+            .journal = 16,
+            .frames = 2,
+            .logs = 8,
+            .code = 32,
+        };
+        return result;
+    }
 
     pub fn count(self: Config) usize {
         return self.markets * self.sizes * 2;
@@ -44,6 +66,15 @@ pub fn parse(args: anytype) error{BadArguments}!Config {
         } else if (std.mem.eql(u8, key, "--reuse-input")) {
             if (n > 1) return error.BadArguments;
             cfg.reuse_input = n == 1;
+        } else if (std.mem.eql(u8, key, "--gpu-reduce")) {
+            if (n > 1) return error.BadArguments;
+            cfg.gpu_reduce = n == 1;
+        } else if (std.mem.eql(u8, key, "--fuse-reduce")) {
+            if (n > 1) return error.BadArguments;
+            cfg.fuse_reduce = n == 1;
+        } else if (std.mem.eql(u8, key, "--compact-lanes")) {
+            if (n > 1) return error.BadArguments;
+            cfg.compact_lanes = n == 1;
         } else if (std.mem.eql(u8, key, "--blocking-wait")) {
             if (n > 1) return error.BadArguments;
             cfg.blocking_wait = n == 1;
@@ -52,6 +83,7 @@ pub fn parse(args: anytype) error{BadArguments}!Config {
     if (cfg.markets == 0 or cfg.markets > 1024 or cfg.sizes == 0 or cfg.sizes > 512 or
         cfg.count() > 65536 or cfg.rounds == 0 or cfg.rounds > 100 or cfg.warmup > 20 or cfg.gas_gwei > 10000)
         return error.BadArguments;
+    if (cfg.fuse_reduce and !cfg.gpu_reduce) return error.BadArguments;
     return cfg;
 }
 
@@ -357,5 +389,35 @@ test "ranking differential arbitrary words, sizes and gas, seeds 901 and 0x72616
             const actual = try rank(cfg, receipts[0..cfg.count()]);
             try std.testing.expect(std.meta.eql(expected, actual));
         }
+    }
+}
+
+test "GPU quote reduction is explicitly opt-in" {
+    try std.testing.expect(!(try parse(&[_][]const u8{})).gpu_reduce);
+    try std.testing.expect((try parse(&[_][]const u8{ "--gpu-reduce", "1" })).gpu_reduce);
+    try std.testing.expect(!(try parse(&[_][]const u8{ "--gpu-reduce", "0" })).gpu_reduce);
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--gpu-reduce", "2" }));
+}
+
+test "fused quote reduction requires explicit GPU reduction" {
+    try std.testing.expect(!(try parse(&[_][]const u8{})).fuse_reduce);
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--fuse-reduce", "1" }));
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--fuse-reduce", "2" }));
+    const cfg = try parse(&[_][]const u8{ "--gpu-reduce", "1", "--fuse-reduce", "1" });
+    try std.testing.expect(cfg.gpu_reduce and cfg.fuse_reduce);
+}
+
+test "compact lanes only change the first class on request" {
+    const lanes = @import("gpu").engine.lanes;
+    try std.testing.expectEqualDeep(lanes.default, (try parse(&[_][]const u8{})).classes());
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--compact-lanes", "2" }));
+    const cfg = try parse(&[_][]const u8{ "--compact-lanes", "1" });
+    for ([_]usize{ 1, 16, 17, 8192, 8193, 32768 }, [_]u32{ 32, 32, 64, 16384, 16384, 16384 }) |markets, expected| {
+        var grid = cfg;
+        grid.markets = markets;
+        grid.sizes = 1;
+        const classes = grid.classes();
+        try std.testing.expectEqual(expected, classes[0].lanes);
+        try std.testing.expectEqualDeep(lanes.default[1..].*, classes[1..].*);
     }
 }

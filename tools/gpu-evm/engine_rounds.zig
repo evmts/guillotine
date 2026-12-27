@@ -143,6 +143,11 @@ pub const Rounds = struct {
 
     /// Queues the next command buffer of a flight, behind `after` when that batch still runs.
     pub fn launch(self: *Rounds, f: *Flight, after: ?*const Flight) !void {
+        return self.launchQuote(f, after, null);
+    }
+
+    /// `null` specializes the ordinary path without reduction state or runtime checks.
+    pub fn launchQuote(self: *Rounds, f: *Flight, after: ?*const Flight, quote: anytype) !void {
         const p = &f.progress;
         var flags: u32 = 0;
         if (p.round > 1) flags |= kernels.stale;
@@ -159,7 +164,7 @@ pub const Rounds = struct {
         }
         const runs = p.plan.list()[p.at..];
         for (runs) |run| f.stats.lane_class = @max(f.stats.lane_class, run.how.class);
-        f.commands = try self.launcher.launch(self.world, f, .{
+        f.commands = try self.launcher.launchQuote(self.world, f, .{
             .runs = if (p.settle_only or p.xfer) &.{} else runs,
             .range = p.part.range,
             .flags = flags,
@@ -167,7 +172,7 @@ pub const Rounds = struct {
             .xfer = p.xfer,
             .after = after,
             .units = self.units,
-        });
+        }, quote);
         f.stats.launches += 1;
     }
 

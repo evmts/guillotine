@@ -56,6 +56,7 @@ const suites = [_]Suite{
     .{ .name = "ref", .shaders = &.{} },
     .{ .name = "acceptance", .shaders = &engine_shaders },
     .{ .name = "engine_batch", .shaders = &engine_shaders },
+    .{ .name = "mev_reduce", .shaders = &engine_shaders },
     .{ .name = "engine_regroup", .shaders = &engine_shaders },
     .{ .name = "engine_schedule", .shaders = &engine_shaders },
     .{ .name = "engine_state", .shaders = &engine_shaders },
@@ -196,6 +197,23 @@ pub fn addSteps(b: *std.Build, options: Options) void {
             smoke.has_side_effects = true;
             _ = smoke.captureStdOut(.{});
             tests.dependOn(&smoke.step);
+            const reduced = b.addRunArtifact(exe);
+            reduced.addArgs(&.{
+                "--markets",  "17", "--sizes",       "8", "--rounds",     "2", "--warmup", "0",
+                "--gas-gwei", "0",  "--reuse-input", "1", "--gpu-reduce", "1",
+            });
+            reduced.has_side_effects = true;
+            _ = reduced.captureStdOut(.{});
+            tests.dependOn(&reduced.step);
+            const fused = b.addRunArtifact(exe);
+            fused.addArgs(&.{
+                "--markets",       "17", "--sizes",       "8", "--rounds",     "2", "--warmup",      "0",
+                "--gas-gwei",      "0",  "--reuse-input", "1", "--gpu-reduce", "1", "--fuse-reduce", "1",
+                "--compact-lanes", "1",
+            });
+            fused.has_side_effects = true;
+            _ = fused.captureStdOut(.{});
+            tests.dependOn(&fused.step);
         }
     }
     for (suites) |suite| {

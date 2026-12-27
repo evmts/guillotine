@@ -224,7 +224,7 @@ const Core = struct {
         return if (flight.number == number) flight else error.StaleBatch;
     }
 
-    fn enter(core: *Core, flight: *Flight, block: types.Block) !void {
+    fn enter(core: *Core, flight: *Flight, block: types.Block, quote: anytype) !void {
         flight.started = now();
         flight.coinbase = block.coinbase;
         flight.params = flights.blockParams(block, core.options.fork, flight.input.count);
@@ -252,7 +252,7 @@ const Core = struct {
             );
         }
         try core.rounds.prepare(flight, .{ .range = .{ .first = 0, .count = flight.input.count } });
-        try core.pump();
+        try core.pump(quote);
     }
 
     /// The batch needs no device.
@@ -262,7 +262,7 @@ const Core = struct {
 
     /// Launches the queued batches that wait. A batch runs behind another one when that one is still in
     /// its first command buffer and pays the same coinbase account.
-    fn pump(core: *Core) !void {
+    fn pump(core: *Core, quote: anytype) !void {
         var before: ?*Flight = null;
         for (core.queue.items) |flight| {
             if (idle(flight)) continue;
@@ -274,7 +274,7 @@ const Core = struct {
                     const same = std.mem.eql(u8, &other.coinbase, &flight.coinbase);
                     if (!same or other.stats.launches != 1 or core.launcher.wraps()) return;
                 } else try core.pay();
-                try core.rounds.launch(flight, before);
+                try core.rounds.launchQuote(flight, before, quote);
             }
             before = flight;
         }
@@ -474,14 +474,37 @@ pub const Engine = struct {
         return self.finish();
     }
 
+    /// Synthetic benchmark only: depth one, synchronous, first launch only. The request is never
+    /// retained. Retries use the ordinary launcher; the caller falls back after a committed outcome.
+    pub fn executeQuote(
+        self: *Engine,
+        encoded: Batch,
+        block: types.Block,
+        quote: *@import("mev_reduce.zig").Request,
+    ) !Outcome {
+        quote.reset();
+        if (self.core.queue.items.len != 0) return error.BatchesInProgress;
+        if (quote.reducer.dev.state != self.core.dev.state) return error.WrongReductionDevice;
+        try quote.reducer.validate(quote.settings, encoded.count);
+        try self.submitQuote(encoded, block, quote);
+        quote.submitted();
+        const outcome = try self.finish();
+        if (outcome == .committed) quote.accept(encoded, outcome.committed);
+        return outcome;
+    }
+
     /// Queues a batch behind those that were submitted before.
     pub fn submit(self: *Engine, encoded: Batch, block: types.Block) !void {
+        return self.submitQuote(encoded, block, null);
+    }
+
+    fn submitQuote(self: *Engine, encoded: Batch, block: types.Block, quote: anytype) !void {
         const core = self.core;
         if (core.failed) return error.EngineFailed;
         if (encoded.owner != core) return error.StaleBatch;
         const flight = try core.find(encoded.flight, encoded.number);
         if (flight.phase != .encoded) return error.StaleBatch;
-        core.enter(flight, block) catch |err| {
+        core.enter(flight, block, quote) catch |err| {
             core.abandon();
             return err;
         };
@@ -503,7 +526,7 @@ pub const Engine = struct {
         core.rounds.release();
         flight.phase = .finished;
         _ = core.queue.orderedRemove(0);
-        try core.pump();
+        try core.pump(null);
         return outcome;
     }
 

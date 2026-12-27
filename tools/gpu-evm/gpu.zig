@@ -12,3 +12,4 @@ pub const diff = @import("diff.zig");
 pub const fuzz = @import("fuzz_lib.zig");
 pub const eest = @import("eest_lib.zig");
 pub const workloads = @import("workloads.zig");
+pub const mev_reduce = @import("mev_reduce.zig");

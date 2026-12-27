@@ -56,6 +56,70 @@ class Paired(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate(r)
 
+    def test_reduction_checks_eligibility_and_timing(self):
+        candidate = run()
+        for r in candidate:
+            r["config"].update(gpu_reduce=True, fuse_reduce=True, compact_lanes=True)
+            r.update(reduction_mode="fused", fused_samples=2, appended_samples=2)
+            for s in r["samples"]:
+                s.update(reduction_fused=True, reduction_appended=True,
+                         reduction_device_ns=0, reduction_ns=5, launches=1, parts=1,
+                         rounds=1, reduction_groups=1, gpu_ns=s["gpu_ns"] + 5,
+                         reduced_search_ns=s["encode_ns"] + s["execute_ns"] + 5)
+        with self.assertRaises(ValueError):
+            list(compare([(run(), candidate)]))
+        row = next(compare([(run(), candidate)], allow_strategy_change=True))
+        self.assertEqual(row["new_search_ns"], 60)
+        self.assertEqual(row["new_gpu_ns"], 80)
+        self.assertEqual(row["base_search_ns"], 75)
+        for k, v in (("reduction_groups", 0), ("reduced_search_ns", 1),
+                     ("reduction_appended", False), ("launches", 2),
+                     ("rounds", 2), ("parts", 2), ("reduction_device_ns", 4),
+                     ("reduction_ns", -1), ("rank_ns", -1)):
+            broken = copy.deepcopy(candidate)
+            broken[0]["samples"][0][k] = v
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                validate(broken)
+        mixed = copy.deepcopy(candidate)
+        for r in mixed:
+            r.update(reduction_mode="mixed", fused_samples=1)
+            r["samples"][0].update(reduction_fused=False, launches=2, reduction_device_ns=1)
+        validate(mixed)
+        with self.assertRaises(ValueError):
+            list(compare([(run(), candidate), (run(), mixed)], allow_strategy_change=True))
+        for r in candidate:
+            r["config"]["blocking_wait"] = False
+        with self.assertRaises(ValueError):
+            list(compare([(run(), candidate)], allow_strategy_change=True))
+
+    def test_wrapping_seed_uses_json_safe_strings(self):
+        r = run()
+        for item in r:
+            item["config"]["seed"] = str(2**64 - 1)
+            item["samples"][0]["seed"] = str(2**64 - 1)
+            item["samples"][1]["seed"] = 0
+        validate(r)
+        r[0]["samples"][1]["seed"] = 2**64
+        with self.assertRaises(ValueError):
+            validate(r)
+
+    def test_standalone_and_cpu_fallback(self):
+        r = run()
+        for item in r:
+            item["config"].update(gpu_reduce=True, fuse_reduce=False)
+            item.update(reduction_mode="cpu_unsupported_group", fused_samples=0, appended_samples=0)
+        validate(r)
+        for item in r:
+            item["reduction_mode"] = "standalone"
+            for s in item["samples"]:
+                s.update(reduction_fused=False, reduction_appended=False,
+                         reduction_device_ns=1, reduction_ns=5, reduction_groups=1,
+                         gpu_ns=s["gpu_ns"] + 5, reduced_search_ns=s["encode_ns"] + 35)
+        validate(r)
+        r[0]["samples"][0]["reduction_device_ns"] = 0
+        with self.assertRaises(ValueError):
+            validate(r)
+
     def test_drift_between_pairs_is_an_error(self):
         for key, value in (("host", {"cpu": "M1"}), ("config", {"blocking_wait": False})):
             a, b = run(), run()

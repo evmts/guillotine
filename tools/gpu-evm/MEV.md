@@ -75,6 +75,92 @@ per second, separate from the [transfer throughput target](BENCHMARK.md).
 
 The product of markets, two directions and sizes must fit in 65,536 candidates.
 
+## On-device ranking
+
+All three switches are optional and default to zero. They apply to this
+benchmark only. They do not change the default EVM or zEVM configuration.
+
+| Option | Meaning when set to 1 |
+| --- | --- |
+| `--gpu-reduce` | Use Metal to return a profitable count and winner per 256 candidates. |
+| `--fuse-reduce` | Require `--gpu-reduce 1` and try to append ranking to the first EVM command. |
+| `--compact-lanes` | Size the initial scratch class for this contract and preserve all larger retry classes. |
+
+For a repeated 65,536-candidate grid, run the following command.
+
+```sh
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 1024 --sizes 32 \
+  --rounds 12 --warmup 3 --seed 901 --gas-gwei 20 --reuse-input 1 --blocking-wait 1 \
+  --gpu-reduce 1 --fuse-reduce 1 --compact-lanes 1
+```
+
+The compact class rounds the candidate count up to a multiple of 32, capped
+at 16,384 lanes. It uses 78 MiB of lane scratch at the cap, down from about
+260 MiB for the default first class. Additional classes can allocate more.
+Check `first_class` and `scratch_bytes` on the target device. A smaller grid
+may run faster with the default class.
+
+### What the timers include
+
+`reduced_search_ns` ends when the host has folded the GPU summaries. It
+includes input encoding or reuse, submission, waiting and reduction. A fused
+dispatch is inside `execute_ns`. Its `reduction_device_ns` is zero because
+the command has one device timer. A standalone dispatch has its own device
+timer, and its full host cost is in `reduction_ns`. The `gpu_ns` timer
+continues through full receipt decoding and a separate CPU ranking. The
+CPU reference, storage rollback, full-width ranking and individual quote
+checks still run on every snapshot. The first measured snapshot pays for
+encoding even after warmup.
+
+To compare the command above with the same grid and all three switches off,
+save the JSONL files and alternate the order of the two runs each pair.
+
+```sh
+python3 -B tools/gpu-evm/mev_compare.py --allow-strategy-change \
+  base1.jsonl new1.jsonl base2.jsonl new2.jsonl
+```
+
+The checker permits a fixed difference in these three switches only when
+requested. It rejects changes to workload, hardware, results or execution
+tiers. In the CSV, `search_ns` measures time to a ranked answer and
+`gpu_ns` includes full decoding and host ranking. Corresponding totals include
+every measured sample. Check both columns and the busy flags.
+
+### When the GPU result is usable
+
+The [reducer](mev_reduce.zig) accepts one synchronous submission on an idle
+engine. Only an initial full-range parallel launch without profiling, a
+transfer shortcut or a predecessor may append the [kernel](shaders/mev_reduce.metal).
+A buffer barrier orders it after settlement. Each group checks the device
+commit flag, output and log extents and fault flag before reading receipts.
+Inactive tail lanes participate in the reduction barriers. All valid leaves
+check the revert shape and use checked 256-bit input and gas costs. Even
+invalid losing candidates invalidate the result. Equal net profits keep the
+lowest original index. At the maximum grid, the CPU folds 256 summaries
+(28 KiB).
+
+The host checks the committed flight, serial number, settings and reduction
+generation before using the summaries. Retries and splits take the standalone
+path only after commitment. Refusal or GPU errors fail the run. A pipeline
+that cannot run the required group size reports `cpu_unsupported_group`.
+Inspect `reduction_mode`, `appended_samples` and `fused_samples` to distinguish
+a successful attachment from fallback.
+
+Run the [device tests](tests/mev_reduce.zig) and independent models from the
+repository root. The solver scripts require Python Z3. The [Lean audit](verify/lean/README.md)
+covers selection and cost arithmetic under its stated hypotheses. The models
+do not prove the Metal compiler, driver or entire transaction engine correct.
+
+```sh
+zig build test-gpu-evm -Dtest-filter='quote reduction'
+zig build gpu-evm-build -Doptimize=ReleaseFast
+python3 -B tools/gpu-evm/mev_matrix.py zig-out/bin/guillotine-gpu-mev --extra 10
+python3 -B tools/gpu-evm/verify/model/mev_reduce.py
+python3 -B tools/gpu-evm/verify/model/mev_fused.py
+python3 -B tools/gpu-evm/verify/smt/mev_reduce.py
+python3 -B tools/gpu-evm/verify/smt/mev_fused.py
+```
+
 ## Repeated searches and dispatch cost
 
 For a fixed grid, use the same encoded candidates with a new reserve snapshot each round.
@@ -252,3 +338,44 @@ pair order as in the dispatch comparison and compare the two rank columns.
 
 See the [bounded differential model](verify/model/mev_rank.py),
 [arithmetic checks](verify/smt/mev_rank.py) and [selection proofs](verify/lean/GpuEvm/Quotes.lean).
+
+## December 27 search measurements
+
+Eight alternating pairs per grid on a 40-core Apple M3 Max, macOS 27.2.1,
+Zig 0.17.1 ReleaseFast and Metal 3.2. The first build used the GPU sources
+from `98a7cb8e`. The second used the dispatch, rank and fused reduction
+prototypes with default lanes. These are development builds. The final
+integration adds stricter request checks, the untimed full-width oracle
+and the compact profile switch. Revisions printed by the host reflect the
+working directory, so use the build identities and settings below.
+
+The table gives median paired ratios of run medians, with dislocated first
+and balanced second. The per-second column is the median rate of the
+candidate runs. Each run used 32 sizes, seed 901, 20 gwei, three warmups,
+12 measured snapshots, fixed input reuse and blocking waits. At least 14
+of the 16 runs in each row reported a busy host. Treat these results as
+diagnostic. They exclude snapshot preparation, refer only to the
+synthetic reverted quote workload and cannot predict live block throughput.
+
+| Candidates | Time to answer vs prior GPU | Including full decode and host rank vs prior GPU | Million candidates/s | Time to answer vs serial CPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 1.06× / 1.04× | 1.01× / 1.00× | 3.91 / 3.88 | 3.71× / 3.66× |
+| 16,384 | 1.26× / 1.18× | 1.08× / 1.06× | 11.68 / 10.38 | 11.86× / 10.67× |
+| 65,536 | 1.87× / 1.87× | 1.59× / 1.61× | 18.40 / 18.47 | 19.22× / 19.16× |
+
+At 65,536, including every sample and the first encode in the total gave
+1.89× / 1.84× to the answer. Submission consumed 27.8× / 28.0× less
+calling-thread CPU time, while the device command took about 3% longer
+with the added work. Isolating fusion against standalone GPU ranking gave
+1.11× / 1.11×. Against host ranking in the same optimized build, fusion
+gave 1.17× / 1.18× to the answer and roughly even full timings. The
+10× goal against the prior GPU implementation remains open.
+
+The [per-pair CSV](mev-m3-pairs.csv) stores nanoseconds. The `search_total`
+columns sum the 12 measured times. Other time columns are medians. In
+`m3main*`, build fingerprints (SHA-256 prefixes) are `19025e6b5e23b265` and
+`4b92c2376ab4dc2d`. In `m3fuse65` and `m3rank65` both sides use the latter.
+The `m3lane*` rows compare default lanes with the compact prototype using
+16,384 lanes in the same binary. At 65,536 this improved device time by
+1.25× / 1.24×. On the M4 Pro, six separate pairs gave 1.06× / 1.06× at
+65,536 but 0.92× / 0.91× at 16,384. Keep these comparisons separate.
