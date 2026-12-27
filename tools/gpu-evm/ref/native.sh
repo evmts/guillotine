@@ -14,14 +14,18 @@ root=$(pwd)
 kzg=lib/voltaire/lib/c-kzg-4844
 cache=${GE_CACHE:-.scratch/cache-oracle}
 zig=${ZIG:-zig}
+cc=(clang -c -O3 -mcpu=native)
+if [ "$(uname -s)" = Linux ]; then
+  cc=(gcc -fPIC -c -O3 -march=native)
+fi
 
 if [ ! -f "$out/native/libblst.a" ]; then
-  clang -c -O3 -mcpu=native -std=c99 -I "$kzg/blst/bindings" "$kzg/blst/src/server.c" -o "$out/native/blst.o"
-  clang -c -O3 -mcpu=native -I "$kzg/blst/bindings" "$kzg/blst/build/assembly.S" -o "$out/native/blst_asm.o"
+  "${cc[@]}" -std=c99 -I "$kzg/blst/bindings" "$kzg/blst/src/server.c" -o "$out/native/blst.o"
+  "${cc[@]}" -I "$kzg/blst/bindings" "$kzg/blst/build/assembly.S" -o "$out/native/blst_asm.o"
   ar rcs "$out/native/libblst.a" "$out/native/blst.o" "$out/native/blst_asm.o"
 fi
 if [ ! -f "$out/native/libckzg.a" ]; then
-  clang -c -O3 -mcpu=native -std=c99 -I "$kzg/src" -I "$kzg/blst/bindings" "$kzg/src/ckzg.c" -o "$out/native/ckzg.o"
+  "${cc[@]}" -std=c99 -I "$kzg/src" -I "$kzg/blst/bindings" "$kzg/src/ckzg.c" -o "$out/native/ckzg.o"
   ar rcs "$out/native/libckzg.a" "$out/native/ckzg.o"
 fi
 

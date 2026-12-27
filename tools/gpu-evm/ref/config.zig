@@ -72,9 +72,12 @@ pub fn nativeFrames(comptime Vm: type, vm: *const Vm) u64 {
 
 extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 
-/// Monotonic nanoseconds (CLOCK_UPTIME_RAW).
+/// Monotonic nanoseconds, excluding suspension.
 pub fn now() u64 {
-    return clock_gettime_nsec_np(8);
+    if (@import("builtin").os.tag == .macos) return clock_gettime_nsec_np(8);
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 /// A stopwatch that can be paused.

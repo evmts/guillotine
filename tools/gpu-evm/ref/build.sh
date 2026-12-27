@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the CPU reference library of the GPU EVM: OUT/libguillotine_ref.dylib.
+# Builds the CPU reference library of the GPU EVM: OUT/libguillotine_ref.{dylib,so}.
 #
 #   tools/gpu-evm/ref/build.sh [UNIT ...]
 #
@@ -19,6 +19,12 @@ here=tools/gpu-evm
 [ -f "$here/ref_lib.zig" ] || { echo "run build.sh from the repository root" >&2; exit 2; }
 out=${GE_REF_OUT:-.scratch/ref}
 zig=${ZIG:-zig}
+pic=()
+case $(uname -s) in
+  Darwin) ext=dylib ;;
+  Linux) ext=so; pic=(-fPIC) ;;
+  *) echo "unsupported reference platform" >&2; exit 2 ;;
+esac
 export GE_CACHE=${GE_CACHE:-.scratch/cache-oracle}
 export GE_REF_OUT=$out ZIG=$zig
 mkdir -p "$out/obj" "$out/gen"
@@ -102,44 +108,58 @@ unit() { # UNIT: compiles one object
   # shellcheck disable=SC2086
   list local $names | put "$out/gen/options-$1.zig"
   module_flags "$1"
-  "$zig" build-obj -fllvm -lc --cache-dir "$GE_CACHE" "$emit" "${modules[@]}"
+  "$zig" build-obj ${pic[@]+"${pic[@]}"} -fllvm -lc --cache-dir "$GE_CACHE" "$emit" "${modules[@]}"
   [ -z "${GE_REF_CHECK:-}" ] || return 0
+  if [ "$ext" = so ]; then
+    # Each fork emits its own Voltaire helpers. Only the tables in ref_lib.zig
+    # cross object boundaries. Keep the other ELF definitions local.
+    objcopy --wildcard --keep-global-symbol='gref_engine_*' "$out/obj/$1.new"
+  fi
   # The old object stays usable until the new one is complete.
   mv "$out/obj/$1.new" "$out/obj/$1.o"
   echo "$inputs" > "$out/obj/$1.stamp"
   echo "$1: $((SECONDS - begin)) s"
 }
 
-revm() { # builds OUT/libgpu_evm_revm.dylib and OUT/gpu-evm-revm from the local cargo registry
+revm() { # builds the revm library and file runner from the local cargo registry
   local inputs begin=$SECONDS target
   inputs=$(fingerprint "$here/revm")
-  if [ -f "$out/libgpu_evm_revm.dylib" ] && same "$out/obj/revm.stamp" "$inputs"; then return; fi
+  if [ -f "$out/libgpu_evm_revm.$ext" ] && [ -x "$out/gpu-evm-revm" ] && same "$out/obj/revm.stamp" "$inputs"; then return; fi
   target=$(cd "$out" && pwd)
   (cd "$here/revm" && RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --offline \
     -j "${GE_REF_JOBS:-3}" --target-dir "$target/revm")
-  cp "$target/revm/release/libgpu_evm_revm.dylib" "$out/libgpu_evm_revm.dylib.new"
-  install_name_tool -id "$target/libgpu_evm_revm.dylib" "$out/libgpu_evm_revm.dylib.new"
-  codesign --force --sign - "$out/libgpu_evm_revm.dylib.new"
-  mv "$out/libgpu_evm_revm.dylib.new" "$out/libgpu_evm_revm.dylib"
-  cp "$target/revm/release/gpu-evm-revm" "$out/gpu-evm-revm"
+  cp "$target/revm/release/libgpu_evm_revm.$ext" "$out/libgpu_evm_revm.$ext.new"
+  if [ "$ext" = dylib ]; then
+    install_name_tool -id "$target/libgpu_evm_revm.$ext" "$out/libgpu_evm_revm.$ext.new"
+    codesign --force --sign - "$out/libgpu_evm_revm.$ext.new"
+  fi
+  mv "$out/libgpu_evm_revm.$ext.new" "$out/libgpu_evm_revm.$ext"
+  cp "$target/revm/release/gpu-evm-revm" "$out/gpu-evm-revm.new"
+  mv "$out/gpu-evm-revm.new" "$out/gpu-evm-revm"
   echo "$inputs" > "$out/obj/revm.stamp"
   echo "revm: $((SECONDS - begin)) s"
 }
 
 library() { # links all objects that exist
-  local linked=() objects=() extra=() object stamp name=libguillotine_ref.dylib with=false
+  local linked=() objects=() extra=() object stamp name=libguillotine_ref.$ext with=false
   for object in "$out"/obj/*.o; do
     # shellcheck disable=SC2207
     linked+=($(specs "$(basename "$object" .o)"))
     objects+=("$object")
   done
-  if [ -f "$out/libgpu_evm_revm.dylib" ]; then extra=("$out/libgpu_evm_revm.dylib"); with=true; fi
+  if [ -f "$out/libgpu_evm_revm.$ext" ]; then extra=("$out/libgpu_evm_revm.$ext"); with=true; fi
   stamp=$(fingerprint "${objects[@]}" "$out"/native/*.a ${extra[@]+"${extra[@]}"} "$here"/ref/{library,spec,api}.zig)
   if [ -f "$out/$name" ] && same "$out/obj/library.stamp" "$stamp"; then return; fi
   { list linked "${linked[@]}"; echo "pub const revm = $with;"; } |
     put "$out/gen/options-library.zig"
+  local link
+  if [ "$ext" = dylib ]; then
+    link=(-install_name "$(cd "$out" && pwd)/$name")
+  else
+    link=(--name guillotine_ref)
+  fi
   "$zig" build-lib -dynamic -fllvm -lc -O fast -fstrip --cache-dir "$GE_CACHE" "-femit-bin=$out/$name.new" \
-    -install_name "$(cd "$out" && pwd)/$name" "${objects[@]}" "$out/native/libcrypto_wrappers.a" \
+    "${link[@]}" "${objects[@]}" "$out/native/libcrypto_wrappers.a" \
     "$out/native/libckzg.a" "$out/native/libblst.a" ${extra[@]+"${extra[@]}"} \
     --dep ref_options "-Mroot=$here/ref/library.zig" "-Mref_options=$out/gen/options-library.zig"
   mv "$out/$name.new" "$out/$name"
@@ -177,7 +197,7 @@ pub const llvm_jit: bool = false;
 OPTIONS
 
 "$here/ref/native.sh" "$out"
-GE_REF_INPUTS="$("$zig" version) $(fingerprint src lib/ark lib/nitro-brotli lib/voltaire/src lib/voltaire/lib)"
+GE_REF_INPUTS="$ext $("$zig" version) $(fingerprint src lib/ark lib/nitro-brotli lib/voltaire/src lib/voltaire/lib)"
 export GE_REF_INPUTS
 units=("$@")
 if [ ${#units[@]} -eq 0 ]; then

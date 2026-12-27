@@ -37,6 +37,19 @@ cargo fetch --locked --manifest-path lib/voltaire/Cargo.toml
 cargo fetch --locked --manifest-path tools/gpu-evm/revm/Cargo.toml
 ```
 
+### Check the CPU references without Metal
+
+With those crates cached, run serial Guillotine against revm on Cancun,
+Prague and Osaka. Linux x86-64 needs Zig 0.17.1, Rust, GCC, GNU binutils
+and `shasum`. A cold build takes several minutes. The second run reuses
+`.scratch/ref`. The [checks](STATUS.md#cpu-references) cover receipts and
+final state. They cannot validate a GPU driver or shader.
+
+```sh
+bash tools/gpu-evm/ref/check.sh
+GE_REF_SEED=509 GE_REF_CASES=1 bash tools/gpu-evm/ref/check.sh
+```
+
 ## Try it
 
 ```
