@@ -147,3 +147,30 @@ valid call parameters reach those sites, working snapshots, 2300 stipend,
 tracing and database internals. Incorrect DELEGATECALL ownership, retrying
 a cold failure at warm cost and skipping the empty copy offset check must
 all produce counterexamples.
+
+## Contract creation
+
+| Behavior | Historical changes |
+| --- | --- |
+| CREATE and CREATE2 nonce, salt, price, initcode and collision | 2d6d233b, 92ce010e, d974d49a, b7797c34, 7b022003, 435772fb, 9a7447d1 |
+| Address formatting, constructor RETURN and stored runtime | 36883087, 2a0a3a19, 87602b60, a8f9ffd5, 2d2efaba, b177a306 |
+
+Factories copy constructor bytes from calldata. Both variants return the
+address and return-data size. Fixed addresses were computed independently
+with Foundry's `cast compute-address` for each deployer and nonce, or salt
+0xffff…ffff and initcode 0x69602a60005260206000f3600052600a6016f3.
+The direct tests fetch code, nonce and balances, then call the deployed
+contract. Seed 0xB7797C34 generates 192 more cases with arbitrary salts,
+nonces, endowments, runtime bytes and constructor padding. These check
+address width and the state at the reported address. Other cases cover
+initcode sizes through 49153, one gas below the admission threshold,
+insufficient funds, nonce exhaustion, collisions, oversized runtime and
+the reserved 0xEF prefix. Six CLI workloads include repeated deployment
+and revert for both variants.
+
+Run `python3 -B scripts/opcodes/prove_create.py`. The models cover default
+size limits, rounded word charges, runtime deposit bounds, nonce selection,
+snapshot ordering and address width. They assume standard Cancun prices,
+correct address derivation and working account and snapshot primitives.
+The script checks the order of snapshot and nonce calls in both Zig paths.
+The two negative models use floor rounding and an early nonce snapshot.

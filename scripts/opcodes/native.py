@@ -38,6 +38,8 @@ def library():
         ("evm_create_with_fork", handle, [c.POINTER(cli.BlockInfoFFI), c.c_uint8]),
         ("evm_destroy", None, [handle]),
         ("set_code", c.c_bool, [handle, Address, Buffer, c.c_size_t]),
+        ("get_code", c.c_bool, [handle, Address, c.POINTER(Buffer), c.POINTER(c.c_size_t)]),
+        ("free_code", None, [Buffer, c.c_size_t]),
         ("get_balance", c.c_bool, [handle, Address, Word]),
         ("set_balance", c.c_bool, [handle, Address, Word]),
         ("get_nonce", c.c_bool, [handle, Address, c.POINTER(c.c_uint64)]),
