@@ -57,3 +57,35 @@ existing handler shapes. It does not prove the compiler, the full handlers,
 the helper bodies, gas accounting, or any removed reference interpreter.
 The existing Lean Arithmetic module separately checks signed arithmetic,
 SIGNEXTEND, SAR, BYTE and EXP byte counting.
+
+## Copy, halt and stack boundaries
+
+| Regression | Historical commits |
+|---|---|
+| MCOPY pop order and overlapping ranges | 93a57017, ae7eb9c4, 9aedabb7, 4468ca58 |
+| CALLDATACOPY and CODECOPY offsets, truncation and zero padding | 7563b7f6, 692ae42d, 9af066f2, 084e5751 |
+| RETURN and REVERT ranges, data and expansion gas | 321ef456, a1aa044f, 74289cf4, d51f5d14, 33d83797, 9a986254, 71c1bd73 |
+| First-block validation, jump underflow and DUP/SWAP bounds | 846268bb, 6f02b479, c0ca0c65, 1281bb15, e939765b |
+| Conditional branch order and valid destinations | 0799b6f9, 8c11d8ca, 4b64a327, 0c2f1c01, 38f067e7, 36dd407d, 5691a55f, 610c0a71 |
+| Truncated PUSH termination | 435772fb, 0a1f6de5, e2a19f64 |
+
+The native memory tests compare exact bytes from an independent before-image
+and check intrinsic, copy and expansion gas separately from success. The 576
+generated copies use seed 0xAE7EB9C4. The CLI times 1 KiB copies and verifies
+both successful output and revert data. Stack tests exhaust all 528 truncated
+PUSH layouts and all 298 underflow depths for the selected opcodes, exercise
+capacity boundaries, and generate 256 stack permutations and 192 branches.
+Seeds are 0x435772FB, 0x1281BB15 and 0x0799B6F9. CLI runs independently
+check both exceptional and successful paths, with repeated deep stacks.
+
+Run `python3 -B scripts/opcodes/prove_paths.py` alongside the word proof.
+Z3 checks the two-window MCOPY index mapping for arbitrary overlap using
+the width table in handlers_memory.zig. The model assumes both loads see the
+original memory. The script checks the load/store ordering, derives argument
+positions from the named pop sequences, and checks copy charge rounding,
+64-bit source clamping and the haltFast slice bounds. Separate models cover
+the first-block guard at capacity 1024, DUP source bounds, SWAP involution,
+and the PUSH sentinel given the allocator's pad length. A 32-byte pad must
+yield a counterexample. These claims assume valid memory ownership, stack
+metadata and padded buffers. They exclude allocator internals, full copying
+loops, state rollback and compiler correctness.
