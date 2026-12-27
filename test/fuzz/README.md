@@ -17,7 +17,7 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 ## Zig Fuzz Targets (`test/fuzz/`)
 
 1. **`bytecode_fuzz.zig`** — Independent Yellow Paper JUMPDEST reference oracle, PUSH1–PUSH32 / truncated-EOF handling, fusion bounds & no-interior-JUMPDEST invariants, iterator traversal, and OOM resilience (`std.testing.FailingAllocator`).
-2. **`stack_fuzz.zig`** — Stateful model checker for 1024-slot, 32-slot (overflow boundary stress), and borrowed stacks across `push`, `pop`, `peek`, `set_top`, `dup_n(1..16)`, `swap_n(1..16)`, `reset`, and `binary_op_unsafe`.
+2. **`stack_fuzz.zig`** — Stateful models for 1,024-slot and 32-slot stacks cover `push`, `pop`, `peek`, `set_top`, `dup_n`, `swap_n`, and `binary_op_unsafe`. The `stack_borrowed_dup_swap` target compares checked and prevalidated paths with a bottom-up reference after every operation, including errors. It checks inactive slots and the sentinel as well as the live words.
 3. **`memory_fuzz.zig`** — Stateful byte-exact model checker for `Memory` (`set_data_evm`, `set_u256_evm`, `set_byte_evm`, `get_u256_evm`, `get_slice`, overlapping `copy_within`/MCOPY, nested `init_child` checkpoints, `memory_limit` overflow) + exact Yellow Paper quadratic gas expansion oracle ($3a + \lfloor a^2/512 \rfloor$).
 4. **`storage_journal_fuzz.zig`** — Stateful model checker for `Database` nested snapshots/reverts/commits, `begin_ephemeral_view`/`discard_ephemeral_view` (`simulate` isolation), `Journal` O(1) `original_storage` index vs brute-force log, transient storage, and EIP-2929 `AccessList` warm/cold gas accounting. `fuzzStorageSequenceModel` drives `Database`, `Journal` and `AccessList` together the way SSTORE and call frames do (account, slot, transient and code writes; frames reverted to any depth or committed; views discarded under open frames; transaction ends) against a naive array model, and checks that the EIP-2200 original value is the slot's value at the transaction start.
 5. **`arithmetic_u256_fuzz.zig`** — Runs all 22 arithmetic/signed/bitwise/shift/comparison/modular opcodes (`ADD`, `MUL`, `SUB`, `DIV`, `SDIV` including `MIN_INT256 / -1`, `MOD`, `SMOD`, 512-bit `ADDMOD`/`MULMOD`, `EXP`, `SIGNEXTEND`, `BYTE`, `SHL`, `SHR`, `SAR`, `LT`/`GT`/`SLT`/`SGT`/`EQ`/`ISZERO`, `AND`/`OR`/`XOR`/`NOT`) inside Guillotine (fusion ON & OFF) and checks exact results against an independent `std.math.big.int.Managed` oracle.
@@ -62,6 +62,10 @@ zig build fuzz-campaign-chains -Doptimize=ReleaseSafe -- --seconds=30 --threads=
 
 # 3. Filter to a specific subsystem
 zig build fuzz-campaign -- --seconds=30 --threads=4 --target=differential
+
+# Replay the borrowed stack campaign and check the pinned buffer and register models.
+zig build fuzz-campaign -Dfuzz-suite=core -- --target=stack_borrowed_dup_swap --threads=1 --seed=12272257 --iters=10000
+python3 verify/smt/run_smt_suite.py --only '^stack_(dup_swap_buffer|view_dup_swap_refinement)$'
 
 # 4. Deterministically replay a saved crash artifact (target inferred from filename prefix, or override with --target=<name>)
 zig build fuzz-campaign -Doptimize=ReleaseSafe -- --replay=.fuzz-crashes/<target>_seed<S>_iter<I>.bin

@@ -70,6 +70,7 @@ const core_targets = blk: {
         .{ .name = "stack_model", .weight = 6, .max_len = 256, .func = stack_fuzz.fuzzDefaultStack },
         .{ .name = "stack_overflow", .weight = 5, .max_len = 192, .func = stack_fuzz.fuzzSmallStackOverflow },
         .{ .name = "stack_dup_swap_domain", .weight = 3, .max_len = 96, .func = stack_fuzz.fuzzCheckedDupSwapDomain },
+        .{ .name = "stack_borrowed_dup_swap", .weight = 2, .max_len = 96, .func = stack_fuzz.fuzzBorrowedDupSwap },
         .{ .name = "stack_borrowed", .weight = 4, .max_len = 192, .func = stack_fuzz.fuzzBorrowedStack },
         .{ .name = "storage_db", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzDatabaseSnapshotsAndViews },
         .{ .name = "storage_slot_store", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzSlotStoreAndOverlayDirtiness },

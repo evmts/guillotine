@@ -2717,6 +2717,123 @@ so neither expression is evaluated.""",
 
 theorem(
     Theorem(
+        name="stack_dup_swap_buffer",
+        claim="""For every u12 capacity, valid stack pointer, byte operand and buffer of
+u256 words, checked DUPn and SWAPn implement a bottom-indexed sequence model.
+A failed check preserves the pointer and every slot, including unused space
+and the sentinel. A successful DUP writes one new top. A successful SWAP
+exchanges exactly the indicated slots. All accessed slots are below capacity.""",
+        logic="QF_ABV",
+        decls="""(define-sort Index () (_ BitVec 16))
+(define-sort Buffer () (Array Index Word))
+(declare-const capacity (_ BitVec 12))
+(declare-const sp Index)
+(declare-const operand (_ BitVec 8))
+(declare-const slot Index)
+(declare-const before Buffer)
+(define-fun cap () Index ((_ zero_extend 4) capacity))
+(define-fun n () Index ((_ zero_extend 8) operand))
+(define-fun height () Index (bvsub cap sp))
+; Downward-growing implementation. Check the operand before checking room.
+(define-fun dupUnder () Bool (or (= n #x0000) (bvugt n height)))
+(define-fun dupOver () Bool (and (not dupUnder) (= sp #x0000)))
+(define-fun dupOk () Bool (not (or dupUnder dupOver)))
+(define-fun dupRead () Index (bvadd sp (bvsub n #x0001)))
+(define-fun dupSp () Index (ite dupOk (bvsub sp #x0001) sp))
+(define-fun dupBuf () Buffer
+  (ite dupOk (store before dupSp (select before dupRead)) before))
+(define-fun swapOk () Bool (and (distinct n #x0000) (bvult n height)))
+(define-fun target () Index (bvadd sp n))
+(define-fun swapBuf () Buffer
+  (ite swapOk (store (store before sp (select before target)) target (select before sp)) before))
+; Specification: one-based rank from the bottom. Rank 0 is the sentinel.
+(define-fun rank () Index (bvsub cap slot))
+(define-fun item ((r Index)) Word (select before (bvsub cap r)))
+(define-fun existsNth () Bool (and (bvuge n #x0001) (bvule n height)))
+(define-fun nextHeight () Index (bvadd height #x0001))
+(define-fun canDup () Bool (and existsNth (bvule nextHeight cap)))
+(define-fun canSwap () Bool (and (bvuge n #x0001) (bvule (bvadd n #x0001) height)))
+(define-fun other () Index (bvsub height n))""",
+        hyps=[
+            ("stack pointer in buffer, possibly at the sentinel", "(bvule sp cap)"),
+            ("arbitrary physical slot, including unused space and sentinel", "(bvule slot cap)"),
+        ],
+        goal="""(and
+  (= dupUnder (not existsNth))
+  (= dupOver (and existsNth (= height cap)))
+  (= (bvsub cap dupSp) (ite canDup nextHeight height))
+  (=> canDup (and (bvult dupSp sp) (bvuge dupRead sp) (bvult dupRead cap)))
+  (= (select dupBuf slot)
+     (ite (and canDup (= rank nextHeight)) (item (bvsub nextHeight n)) (item rank)))
+  (= swapOk canSwap)
+  (=> canSwap (and (bvult sp target) (bvult target cap)))
+  (= (select swapBuf slot)
+     (ite (and canSwap (= rank height)) (item other)
+     (ite (and canSwap (= rank other)) (item height) (item rank)))))""",
+        sources=src(VERIFIED_OPS, "checkedDupIndex", "checkedSwapIndex")
+        + src(STACK, "size_internal", "dup_n", "push_unsafe", "swap_n"),
+        notes="""Model aligned, live pointers as word offsets from the start of one
+buffer. SWAP leaves sp alone. As in stack_checked_dup_swap_index, widen n before
+arithmetic. Sixteen bits suffice for all in-domain sums (4095 + 255). Array reads
+outside the active range in unselected ite arms do not model actual accesses.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="stack_view_dup_swap_refinement",
+        claim="""For any admissible DUP1..16 or SWAP1..16, materializing the register
+stack after the operation gives exactly the buffer produced by materializing
+first and using Stack's prevalidated operation. The incoming spill slot can
+hold any stale word, even for DUP1. Unused slots and the sentinel agree too.""",
+        logic="QF_ABV",
+        decls="""(define-sort Index () (_ BitVec 16))
+(define-sort Buffer () (Array Index Word))
+(declare-const capacity (_ BitVec 12))
+(declare-const sp Index)
+(declare-const n Index)
+(declare-const tos Word)
+(declare-const incoming Buffer)
+(define-fun cap () Index ((_ zero_extend 4) capacity))
+(define-fun height () Index (bvsub cap sp))
+(define-fun dupRead () Index (bvadd sp (bvsub n #x0001)))
+(define-fun dupSp () Index (bvsub sp #x0001))
+(define-fun other () Index (bvadd sp n))
+; Native.StackView: old top lives in a register until spilled.
+(define-fun dupTop () Word (ite (= n #x0001) tos (select incoming dupRead)))
+(define-fun afterDup () Buffer (store incoming sp tos))
+(define-fun afterSwap () Buffer (store incoming other tos))
+(define-fun swapTop () Word (select incoming other))
+; Stack: start with the register materialized by Native.flush.
+(define-fun before () Buffer (store incoming sp tos))
+(define-fun dupBuf () Buffer (store before dupSp (select before dupRead)))
+(define-fun swapBuf () Buffer
+  (store (store before sp (select before other)) other (select before sp)))""",
+        hyps=[
+            ("valid nonempty stack", "(bvult sp cap)"),
+            ("opcode operand", "(and (bvuge n #x0001) (bvule n #x0010))"),
+            ("depth does not exceed height", "(bvule n height)"),
+        ],
+        goal="""(and
+  ; DUP needs one free slot. DUP1 uses the register instead of the stale spill.
+  (=> (bvugt sp #x0000)
+      (and (bvult dupSp sp) (bvult dupRead cap)
+           (= (store afterDup dupSp dupTop) dupBuf)))
+  ; SWAP needs one additional item.
+  (=> (bvult n height)
+      (and (bvult sp other) (bvult other cap)
+           (= (store afterSwap sp swapTop) swapBuf))))""",
+        sources=src(HANDLER_ABI, "dup_n_unsafe", "push_unsafe", "swap_n_unsafe", "flush", "spill")
+        + src(STACK, "dup_n_unsafe", "push_unsafe", "swap_n_unsafe"),
+        notes="""Assume valid word-aligned stack storage, spill as an exact u256 store,
+and entry height validated by the block planner. DUP decrements sp and SWAP
+leaves it unchanged in both models. Offsets are in words, with room to widen
+the u12 capacity and add the opcode depth without overflow.""",
+    )
+)
+
+theorem(
+    Theorem(
         name="arena_checked_capacity_add",
         claim="""For ALL 64-bit used, len, limit, checkedCapacityAdd(used, len, limit):
   (1) is some  iff  used + len <= limit over the integers (65-bit sum): a sum that

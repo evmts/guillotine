@@ -302,3 +302,92 @@ test "fuzz checked dup_n and swap_n over every operand byte" {
 test "fuzz borrowed stack buffer alignment and reset" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzBorrowedStack), .{ .corpus = seed_corpus });
 }
+
+/// Two little-endian height bytes, then (operation, depth) pairs. The array
+/// model grows upward. The two borrowed buffers grow downward, starting with
+/// poisoned spare slots so an out-of-range write is visible even on failure.
+pub fn fuzzBorrowedDupSwap(_: void, input: []const u8) !void {
+    if (input.len < 4) return;
+    inline for (.{ SmallStack, DefaultStack }) |S| {
+        const capacity: usize = S.stack_capacity;
+        const poison = std.math.maxInt(u256);
+        var checked_buf: [S.buffer_len]u256 align(64) = @splat(poison);
+        var fast_buf: [S.buffer_len]u256 align(64) = @splat(poison);
+        var checked = S.initBorrowed(&checked_buf);
+        var fast = S.initBorrowed(&fast_buf);
+        var model: [capacity]u256 = undefined;
+        var height: usize = std.mem.readInt(u16, input[0..2], .little) % (capacity + 1);
+        for (0..height) |index| {
+            // Distinguish every depth even when a seed generates many zero words.
+            const word = (makeWord(input[index % input.len], index) & ~@as(u256, 0xffff)) | index;
+            model[index] = word;
+            try checked.push(word);
+            fast.push_unsafe(word);
+        }
+
+        var i: usize = 2;
+        while (i + 1 < input.len) : (i += 2) {
+            const n = input[i + 1];
+            if (input[i] & 1 == 0) {
+                if (n == 0 or n > height) {
+                    try std.testing.expectError(S.Error.StackUnderflow, checked.dup_n(n));
+                } else if (height == capacity) {
+                    try std.testing.expectError(S.Error.StackOverflow, checked.dup_n(n));
+                } else {
+                    try checked.dup_n(n);
+                    fast.dup_n_unsafe(n);
+                    model[height] = model[height - n];
+                    height += 1;
+                }
+            } else if (n == 0 or n >= height) {
+                try std.testing.expectError(S.Error.StackUnderflow, checked.swap_n(n));
+            } else {
+                try checked.swap_n(n);
+                fast.swap_n_unsafe(n);
+                std.mem.swap(u256, &model[height - 1], &model[height - 1 - n]);
+            }
+
+            try checkStackMatchesModel(S, &checked, model[0..height]);
+            try std.testing.expectEqual(height, fast.size());
+            try std.testing.expect(std.mem.allEqual(u256, checked_buf[0 .. capacity - height], poison));
+            try std.testing.expectEqual(@as(u256, 0), checked_buf[capacity]);
+            try std.testing.expectEqualSlices(u256, &checked_buf, &fast_buf);
+        }
+    }
+}
+
+test "fuzz borrowed stack DUP and SWAP against bottom-indexed model" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzBorrowedDupSwap), .{ .corpus = &.{
+        &.{ 0, 0, 0, 0, 1, 0, 0, 1, 1, 1 },
+        &.{ 16, 0, 1, 16, 0, 16, 1, 16, 1, 16 },
+        &.{ 31, 0, 0, 31, 0, 1, 1, 31, 1, 32, 0, 0 },
+        &.{ 255, 0, 1, 255, 0, 255, 1, 255 },
+        &.{ 255, 3, 0, 1, 0, 255, 1, 255, 0, 0 },
+        &.{ 0, 4, 0, 16, 1, 16, 1, 0, 0, 0 },
+    } });
+}
+
+test "borrowed stack DUP and SWAP at every opcode depth boundary" {
+    for (1..17) |depth| {
+        const n: u8 = @intCast(depth);
+        for ([_]u16{ n - 1, n, n + 1, 31, 32, 1023, 1024 }) |height| {
+            const lo: u8 = @truncate(height);
+            const hi: u8 = @intCast(height >> 8);
+            try fuzzBorrowedDupSwap({}, &.{ lo, hi, 1, n, 1, n, 0, n, 1, n });
+        }
+    }
+}
+
+test "borrowed stack DUP and SWAP cover every starting height and operand byte" {
+    // SWAP first: even on failure it leaves the height unchanged, so both
+    // operations see the same depth boundary. This exhausts the control inputs
+    // for both capacities, while the fuzzer varies word values and sequences.
+    for (0..DefaultStack.stack_capacity + 1) |height| {
+        const lo: u8 = @truncate(height);
+        const hi: u8 = @intCast(height >> 8);
+        for (0..256) |depth| {
+            const n: u8 = @intCast(depth);
+            try fuzzBorrowedDupSwap({}, &.{ lo, hi, 1, n, 0, n });
+        }
+    }
+}

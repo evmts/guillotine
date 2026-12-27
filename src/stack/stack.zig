@@ -1205,3 +1205,30 @@ test "W3-14: checked dup_n and swap_n accept exactly the operands the stack heig
         try std.testing.expectEqual(height, stack.size());
     }
 }
+
+test "borrowed stack DUP and SWAP failures preserve all slots and order errors at capacity" {
+    const S = Stack(.{ .stack_size = 16 });
+    var buffer: [S.buffer_len]u256 align(64) = @splat(std.math.maxInt(u256));
+    var stack = S.initBorrowed(&buffer);
+
+    for (0..S.stack_capacity + 1) |height| {
+        if (height > 0) try stack.push(height);
+        const before = buffer;
+        const sp = stack.stack_ptr;
+        for (0..256) |depth| {
+            const n: u8 = @intCast(depth);
+            if (depth == 0 or depth > height) {
+                try std.testing.expectError(S.Error.StackUnderflow, stack.dup_n(n));
+            } else if (height == S.stack_capacity) {
+                try std.testing.expectError(S.Error.StackOverflow, stack.dup_n(n));
+            }
+            try std.testing.expectEqual(sp, stack.stack_ptr);
+            try std.testing.expectEqualSlices(u256, &before, &buffer);
+            if (depth == 0 or depth >= height) {
+                try std.testing.expectError(S.Error.StackUnderflow, stack.swap_n(n));
+                try std.testing.expectEqual(sp, stack.stack_ptr);
+                try std.testing.expectEqualSlices(u256, &before, &buffer);
+            }
+        }
+    }
+}
