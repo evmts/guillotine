@@ -5,12 +5,14 @@ import re
 
 from native import Call, cli
 from prove_words import prove, source
+from test_access import Destruction, StorageAccess
 from test_receipts import Log
 from transactions import RUNNER
 
 
 def layout(fields):
     offset = 0
+    alignment = 1
     slots = {}
     for name, raw in fields:
         kind = raw.strip()
@@ -23,10 +25,11 @@ def layout(fields):
             width = align = 8
         else:
             raise ValueError((name, kind))
+        alignment = max(alignment, align)
         offset = (offset+align-1)//align*align
         slots[name] = (offset, width)
         offset += width
-    return slots, (offset+7)//8*8
+    return slots, (offset+alignment-1)//alignment*alignment
 
 
 def struct(text, pattern):
@@ -39,7 +42,7 @@ def check(name, py, zig, rust):
     python = {("from" if key == "from_addr" else key): (getattr(py, key).offset, c.sizeof(dtype))
               for key, dtype in py._fields_}
     bindings = {"Python": (python, c.sizeof(py))}
-    if name not in ("CallParams", "LogEntry"):
+    if name not in ("CallParams", "LogEntry", "StorageAccessRecord", "SelfDestructRecord"):
         bindings["Rust"] = struct(rust, "#[repr(C)]\nstruct " + name)
     for binding, (actual, length) in bindings.items():
         if called.keys() != actual.keys():
@@ -63,5 +66,6 @@ if __name__ == "__main__":
     zig = source("evm_c_api.zig")
     rust = (RUNNER.parents[1] / "guillotine-rs/src/main.rs").read_text()
     for key, record in [("BlockInfoFFI", cli.BlockInfoFFI), ("TxParamsFFI", cli.TxParamsFFI),
-                        ("EvmResult", cli.EvmResult), ("CallParams", Call), ("LogEntry", Log)]:
+                        ("EvmResult", cli.EvmResult), ("CallParams", Call), ("LogEntry", Log),
+                        ("StorageAccessRecord", StorageAccess), ("SelfDestructRecord", Destruction)]:
         check(key, record, zig, rust)

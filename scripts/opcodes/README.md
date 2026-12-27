@@ -321,3 +321,27 @@ burn arithmetic, and replay exclusion under an exact nonce. The claims
 assume the default balance checks, distinct payer and beneficiary, valid
 execution gas and no blob charges. Replacing the checked calculations
 with wrapping math or omitting the legacy floor yields counterexamples.
+
+## Access lists and failed calls
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Returned storage and address sets, including reverted reads | a4209ffe, ff2f50dc, 0cf0d2f4 |
+| SELFDESTRUCT records across Shanghai and Cancun | a8213aad, 34817436 |
+| Full-width CALL memory ranges and failed transfers | 9637eb56, 5620c39f, 401baaf1, 066298e1 |
+
+Run the discovery command above with `-p test_access.py`. The native
+cases compare the exact access sets and destruction records with the
+prewarmed and committed entries. Generated repeated reads check both
+deduplication and gas. CLI replays check execution and gas, since the
+CLI does not expose access records. A failed value transfer must leave
+both balances unchanged while returning the unused stipend and gas.
+
+Run `python3 -B scripts/opcodes/prove_access.py` and
+`python3 -B scripts/opcodes/prove_abi.py`. The arithmetic models check
+range admission, access fees, failed value transfer costs, rollback
+lengths, and byte offsets in the C records. The rollback model assumes
+a valid ordered checkpoint, unchanged prefixes on pop and shrink, and
+a 64-bit host. It excludes allocator, hash-table and cache correctness.
+Its deliberate stale checkpoint and premature range check variants
+have counterexamples. Separate tests check the returned data.
