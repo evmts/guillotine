@@ -5,6 +5,7 @@ import re
 
 from native import Call, cli
 from prove_words import prove, source
+from test_receipts import Log
 from transactions import RUNNER
 
 
@@ -38,7 +39,7 @@ def check(name, py, zig, rust):
     python = {("from" if key == "from_addr" else key): (getattr(py, key).offset, c.sizeof(dtype))
               for key, dtype in py._fields_}
     bindings = {"Python": (python, c.sizeof(py))}
-    if name != "CallParams":
+    if name not in ("CallParams", "LogEntry"):
         bindings["Rust"] = struct(rust, "#[repr(C)]\nstruct " + name)
     for binding, (actual, length) in bindings.items():
         if called.keys() != actual.keys():
@@ -62,5 +63,5 @@ if __name__ == "__main__":
     zig = source("evm_c_api.zig")
     rust = (RUNNER.parents[1] / "guillotine-rs/src/main.rs").read_text()
     for key, record in [("BlockInfoFFI", cli.BlockInfoFFI), ("TxParamsFFI", cli.TxParamsFFI),
-                        ("EvmResult", cli.EvmResult), ("CallParams", Call)]:
+                        ("EvmResult", cli.EvmResult), ("CallParams", Call), ("LogEntry", Log)]:
         check(key, record, zig, rust)

@@ -228,3 +228,27 @@ The model assumes LP64 natural alignment, byte-sized bools and 8-byte
 pointers, usize and u64. The old 224-byte transaction must produce a
 counterexample. These are field-layout claims, excluding pointer contents,
 marshalling semantics and compiler behavior.
+
+## Receipts, logs and tracing
+
+| Behavior | Historical changes |
+| --- | --- |
+| C handle identity, error reporting, database isolation and teardown | a1fdf331, 7cec9954, b02662d9, 44c23189, 7aa2b26b |
+| LOG0 through LOG4, allocation lifetime and rollback | d68a1c6b, 26e8a225, 03bedd00, 7a49eb6d, 82ec9da1, c4674582 |
+| Instruction stepping, gas, tracing and stack order | 3f3ab122, b097f14c, 692ae42d, 8b887960, 1138255c |
+
+For 96 generated programs the SDK tests retain four results on each handle
+across code replacement and later executions, via both call and execute_tx.
+They inspect every topic and data byte and release each result separately.
+Nested calls bracket child logs with two parent events, including static
+protection and reverts at either depth. The CLI repeats 100-event batches.
+Tests cover 72 overlapping handle lifetimes, all 250 invalid call tags and
+96 instruction traces with independent PCs, stack values, gas and output.
+Use a memory checker separately to detect leaks.
+
+Run `python3 -B scripts/opcodes/prove_receipts.py` and the ABI proof. They
+check LogEntry layout, the call tag mapping, one handle allocation induction
+step, the LOG topic window, fast range checks and disjoint rollback tails.
+They assume serialized handle issuance, valid memory and correct snapshot
+markers. Removing the exhaustion or empty-range checks produces a witness.
+Trace formatting and allocation lifetime are tested by execution only.

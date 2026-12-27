@@ -88,6 +88,7 @@ jobs:
           python3 -B scripts/opcodes/prove_create.py
           python3 -B scripts/opcodes/prove_forks.py
           python3 -B scripts/opcodes/prove_abi.py
+          python3 -B scripts/opcodes/prove_receipts.py
       - name: IR translator unit tests
         run: python3 -m unittest discover -s verify/llvm -p 'test_*.py' -v
       - name: Verify compiled Zig ReleaseFast LLVM 20 IR equivalence & UB-freedom

@@ -36,6 +36,8 @@ def library():
     for name, returns, args in [
         ("init", None, []),
         ("evm_create_with_fork", handle, [c.POINTER(cli.BlockInfoFFI), c.c_uint8]),
+        ("evm_create_tracing", handle, [c.POINTER(cli.BlockInfoFFI)]),
+        ("execute_tx", result, [handle, c.POINTER(cli.TxParamsFFI)]),
         ("evm_destroy", None, [handle]),
         ("set_code", c.c_bool, [handle, Address, Buffer, c.c_size_t]),
         ("get_code", c.c_bool, [handle, Address, c.POINTER(Buffer), c.POINTER(c.c_size_t)]),
@@ -63,11 +65,14 @@ def buffer(data):
 
 
 @contextmanager
-def machine(code, fork=16, block=None):
+def machine(code, fork=16, block=None, *, tracing=False):
     lib = library()
     if block is None:
         block = cli.BlockInfoFFI(number=1, timestamp=1, chain_id=1, gas_limit=GAS)
-    handle = lib.guillotine_evm_create_with_fork(c.byref(block), fork)
+    if tracing:
+        handle = lib.guillotine_evm_create_tracing(c.byref(block))
+    else:
+        handle = lib.guillotine_evm_create_with_fork(c.byref(block), fork)
     if not handle:
         raise RuntimeError(lib.guillotine_get_last_error())
     try:
