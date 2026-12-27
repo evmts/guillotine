@@ -66,7 +66,8 @@ in the official state fixtures passed. This covers a small subset of those fixtu
 
 - At `788d4023a`, 26 of 34 CPU reference tests passed. The eight disagreements with revm involved
   nonce limits, creation over existing storage, delegation and gas refunds. The device precompile suite
-  passed 18 of 21. Three MODEXP comparisons failed. These remain open.
+  passed 18 of 21. Three MODEXP comparisons failed on that build. The CPU
+  reference disagreements remain open. See the output fix below for MODEXP.
 
 ## Fee settlement and refusal
 
@@ -216,3 +217,64 @@ passed seeds 27281–27288 in pairs, with 12 programs per scene. The counters
 reported 1,446 compiled and 1,626 interpreted transactions, 803 retries and
 zero mismatches. That test compares both the receipts and the full state
 against serial execution.
+
+## Metal precompile output
+
+On `8934e451`, returning the 17 bytes `01 02 … 11` through MODEXP gave
+`11 02 … 11` on both the M3 Max and the M4 Pro. The
+[writer](shaders/precompile_modexp.h) now addresses each four-word
+vector and component explicitly. The arithmetic and gas rules are unchanged.
+
+The [regression](tests/precompiles_modexp.zig) uses exponent one and a
+larger modulus so the expected bytes follow directly from the input.
+It checks widths 1–65, both full and left-padded results, and both
+uninterrupted and sliced execution. The M3 Max passed all 22 device
+precompile tests and all 304 cases in the Cancun and Prague
+`stPreCompiledContracts/modexp` fixtures. The [Z3 model](verify/smt/output_bytes.py)
+checks word indices, shifts and the four output byte positions up to
+1,024 bytes. It assumes an already computed result and does not verify
+the calculation that produced it.
+
+```sh
+GE_OPT=fast bash tools/gpu-evm/dev.sh test tests/precompiles.zig shaders/precompile_unit.metal
+python3 -B tools/gpu-evm/verify/smt/output_bytes.py
+```
+
+### Official state fixtures
+
+The interpreter ran the complete `ported_static` directories from the
+pinned `tests@v21.0.3` fixtures. On the M4 Pro before the fix, 167 cases
+failed. On the M3 Max after the fix, 19,689 passed, 606 were refused and
+zero failed. The harness reported no broken files. These counts include
+the 304 targeted cases above. Refusals include unsupported precompiles,
+transaction types and resource limits.
+
+| Fork | Cases | Failed before | Passed after | Failed after | Refused in both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cancun | 6,923 | 83 | 6,678 | 0 | 245 |
+| Prague | 6,923 | 83 | 6,678 | 0 | 245 |
+| Osaka | 6,449 | 1 | 6,333 | 0 | 116 |
+
+```sh
+fixtures=$(bash scripts/fetch-eest-fixtures.sh --print-dir) || exit 1
+zig build gpu-evm-build -Doptimize=ReleaseFast || exit 1
+for fork in cancun prague osaka; do
+  ./zig-out/bin/guillotine-gpu-eest --engine interpreter --threads 1 --explain \
+    --fixtures "$fixtures/for_$fork/ported_static" || exit 1
+done
+```
+
+### Limits of random comparisons
+
+The pre-fix loader build passed 118,000 interpreter cases across 7,438,019
+executed transactions, with 38,511 refused batches counted separately.
+This includes the 12,000 cases above. Those campaigns missed the output
+defect found by the official fixtures. The other two campaigns used the
+following settings with `--engine interpreter --tries 0`.
+
+- M4 Pro, 200 cases per combination in the order of the reduction checks
+  above, starting at `272500000 + 200 * combination_index`.
+- M3 Max, 100 groups of 1,000, starting at `273000000 + 1000 * group`.
+  Use the seed-selected fork and profile. Alternate normal and tight limits.
+  Use one thread for groups 0 and 1, two threads for 2 and 3, then repeat
+  the four-group cycle.

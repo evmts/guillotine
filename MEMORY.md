@@ -1384,3 +1384,9 @@ capacity is available. A failed probe can move an index, but cannot move a
 record buffer during insertion. A mismatch rebuilds both indexes and a failed
 engine forces a fresh load. The [reload benchmark](tools/gpu-evm/reload_bench.zig)
 frees both state instances, the device and its input arena on every exit.
+
+The [Metal result writer](tools/gpu-evm/shaders/precompile_modexp.h)
+reads the existing thread-local vectors by component. It adds no buffer.
+The new width regression keeps concatenated call data in the test suite's
+arena. The suite owns its input and result copies and releases the arena
+and device in the deferred teardown.

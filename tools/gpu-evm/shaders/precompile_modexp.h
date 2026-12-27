@@ -151,14 +151,18 @@ GE_FN uint modexp_first_bit(thread const In& in, uint len, uint start, uint byte
 }
 // Writes x / 2^shift as a big-endian number of `bytes` bytes, x < 2^(32 n).
 GE_FN void modexp_put(thread uint* out, uint bytes, thread const uint4* from, uint n, uint shift) {
-    thread const uint* x = modexp_words(from);
+    // Keep the vector index and component explicit. Flattening the short
+    // uint4[2] result through a uint pointer repeats the low word on Metal.
     for (uint i = 0; i * 4u < bytes; ++i) {
         uint left = bytes - i * 4u;
         uint w = left > 4u ? (left - 4u) >> 2 : 0u, s = shift + (left > 4u ? (left & 3u) * 8u : 0u);
         w += s >> 5;
         s &= 31u;
-        uint v = w < n ? x[w] >> s : 0u;
-        if (s != 0u && w + 1u < n) v |= x[w + 1u] << (32u - s);
+        uint v = w < n ? from[w >> 2][w & 3u] >> s : 0u;
+        if (s != 0u && w + 1u < n) {
+            uint next = w + 1u;
+            v |= from[next >> 2][next & 3u] << (32u - s);
+        }
         if (left < 4u) v <<= 32u - 8u * left;
         out[i] = bswap32(v);
     }

@@ -259,3 +259,27 @@ test "MODEXP length rules" {
     const light = try suite.harness.run(arena, .{ .heavy = false }, &.{.{ .id = 5, .input = one }});
     try std.testing.expectEqual(h.retry, light[0].status);
 }
+
+test "MODEXP serializes every byte across vector boundaries" {
+    var suite = try Suite.init();
+    defer suite.deinit();
+    // With exponent one and a larger modulus the result is the input,
+    // left-padded to the requested width. No big integer oracle is needed.
+    const exponent = [_]u8{1};
+    const modulus: [65]u8 = @splat(0xff);
+    var data: [65]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @intCast(i + 1);
+    for (1..66) |width| {
+        for ([_]usize{ width, 1 }) |len| {
+            const input = try std.mem.concat(suite.memory.allocator(), u8, &.{
+                &length(len), &length(1), &length(width), data[0..len], &exponent, modulus[0..width],
+            });
+            var expected: [65]u8 = @splat(0);
+            @memcpy(expected[width - len .. width], data[0..len]);
+            const gas: u32 = @intCast(price(.osaka, len, &exponent, 1, width));
+            try suite.add(.{ .id = 5, .input = input, .gas = gas }, .{ .gas = gas, .output = expected[0..width] });
+        }
+    }
+    try std.testing.expectEqual(130, try suite.check(.{}));
+    try std.testing.expectEqual(130, try suite.check(.{ .slice = 100 }));
+}
