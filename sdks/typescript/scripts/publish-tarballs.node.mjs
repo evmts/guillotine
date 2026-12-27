@@ -130,3 +130,43 @@ test('retry policy matches the finite registry model for every two-package state
 		assert.equal(step, blocked < 0 ? initial.length : blocked + 1, replay)
 	}
 })
+
+for (const [target, extension] of [
+	['darwin-arm64', 'dylib'],
+	['darwin-x64', 'dylib'],
+	['linux-arm64-gnu', 'so'],
+	['linux-x64-gnu', 'so'],
+	['win32-x64-msvc', 'dll'],
+]) {
+	test(`${target} manifest selects the right host and packs both native exports`, (t) => {
+		const sdk = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+		const source = readFileSync(new URL(`../npm/${target}/package.json`, import.meta.url), 'utf8')
+		const manifest = JSON.parse(source)
+		const [os, cpu] = target.split('-')
+		assert.equal(manifest.name, `@tevm/guillotine-${target}`)
+		assert.equal(manifest.version, sdk.version)
+		assert.equal(sdk.optionalDependencies[manifest.name], manifest.version)
+		assert.deepEqual(manifest.os, [os])
+		assert.deepEqual(manifest.cpu, [cpu])
+		if (os === 'linux') assert.deepEqual(manifest.libc, ['glibc'])
+
+		// Exercise npm's actual files rules without needing a cross-compiled build.
+		const scratch = mkdtempSync(join(tmpdir(), 'guillotine-pack-'))
+		t.after(() => rmSync(scratch, { recursive: true, force: true }))
+		writeFileSync(join(scratch, 'package.json'), source)
+		const binaries = ['guillotine.node', `libguillotine_ffi.${extension}`]
+		for (const file of binaries) {
+			assert.equal(manifest.exports[`./${file}`], `./${file}`)
+			writeFileSync(join(scratch, file), file)
+		}
+		const [pack] = JSON.parse(
+			execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--offline', '--json'], {
+				cwd: scratch,
+				encoding: 'utf8',
+			}),
+		)
+		for (const file of binaries) {
+			assert.ok(pack.files.some((entry) => entry.path === file), `${manifest.name} omits ${file}`)
+		}
+	})
+}

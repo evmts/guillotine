@@ -13,5 +13,12 @@ bun "$consumer/packed-smoke.mjs"
 target=$(node -p 'process.platform + "-" + process.arch + (process.platform === "linux" ? "-gnu" : process.platform === "win32" ? "-msvc" : "")')
 prebuild="$consumer/node_modules/@tevm/guillotine-$target"
 test ! -d "$consumer/node_modules/@tevm/guillotine/prebuilds" 
-shared=("$prebuild"/libguillotine_ffi.*)
-GUILLOTINE_LIB_PATH="${shared[0]}" bun "$consumer/packed-smoke.mjs"
+case "$target" in
+  darwin-*) shared=libguillotine_ffi.dylib ;;
+  linux-*) shared=libguillotine_ffi.so ;;
+  win32-*) shared=libguillotine_ffi.dll ;;
+  *) echo "Unknown native target: $target" >&2; exit 1 ;;
+esac
+test -s "$prebuild/guillotine.node"
+test -s "$prebuild/$shared"
+GUILLOTINE_LIB_PATH="$prebuild/$shared" bun "$consumer/packed-smoke.mjs"
