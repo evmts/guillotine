@@ -442,3 +442,27 @@ write cursors and first-entry retention on tail truncation. It checks
 source patterns for snapshot failure propagation. It assumes correct
 map operations, no direct writes to the internal entry list and a reset
 only between transactions. It does not model allocation failure.
+
+## Balance aliases, fee overflow and contract tracking
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Self-transfer and coincident sender, recipient and fee beneficiary | 33cd1bda, e377c2a4, 1138255c, dca0965d, 3adee5e5 |
+| Cleanup of creation and destruction tables, repeated recipients and rollback | 640d9653, 8b887960, 34817436 |
+
+Run discovery with `-p test_transfers.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_transfers.py`. The five address
+partitions check the fee, tip, burn, nonce and transferred amount. CLI
+workloads observe balance and gas during a write and either return or
+revert. Version 0.1.1 incorrectly accepts all four beneficiary credit
+overflow cases. Use a new SDK build to exercise the rejection and retry.
+The direct database test checks the optimized plain-transfer path outside
+the SDK's outer snapshot. The EVM integration test deinitializes populated
+creation and destruction maps with an allocator that reports leaks.
+
+The models compare coalesced deltas against sequential debit and credit,
+check the combined credit bound, and model ordered checkpoint truncation
+and recipient restoration. They assume valid inputs and distinct map
+entries for distinct addresses. Cleanup calls are checked structurally.
+Allocation safety, pointer lifetime and database rollback remain outside
+the proofs.
