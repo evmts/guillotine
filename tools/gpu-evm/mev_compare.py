@@ -66,6 +66,9 @@ def validate(records):
     """Return the hardware, settings and checked results that must match across runs."""
     require([r["scenario"] for r in records] == ["dislocated", "balanced"], "missing scenario")
     config = records[0]["config"]
+    profile = config.get("profile", False)
+    require(isinstance(profile, bool), "invalid profiling mode")
+    require(not (profile and config.get("fuse_reduce")), "profiling disables fusion")
     signature = []
     timed = any("gpu_state_load_ns" in r or any("state_load_ns" in s for s in r["samples"])
                 for r in records)
@@ -81,12 +84,22 @@ def validate(records):
                         for s in r["samples"]), "invalid or missing snapshot time")
         validate_reduction(r, n)
         workload = {k: v for k, v in config.items() if k not in STRATEGY}
+        # An old binary without this option always used a single command.
+        workload.setdefault("profile", False)
         signature.append((workload, r["fork"], host, scenario))
         for i, s in enumerate(r["samples"]):
             require(int(s["seed"]) == (int(config["seed"]) + i) % 2**64, "wrong seed")
             require(s["reused_input"] is (config["reuse_input"] and i > 0), "wrong reuse")
             require(s["compiled"] + s["interpreted"] == n, "missing candidates")
             require(min(s["gpu_ns"], s["device_ns"], s["serial_ns"]) > 0, "missing times")
+            execution = s.get("device_exec_ns", 0)
+            settlement = s.get("device_settle_ns", 0)
+            require(type(execution) is int and type(settlement) is int, "invalid device times")
+            if profile:
+                require(min(execution, settlement) > 0 and
+                        execution + settlement == s["device_ns"], "bad device split")
+            else:
+                require(execution == settlement == 0, "unexpected device split")
             phases = ("encode_ns", "execute_ns", "decode_ns", "rank_ns")
             require(min(s[k] for k in phases) >= 0, "negative phase time")
             require(sum(s[k] for k in phases) + s.get("reduction_ns", 0) == s["gpu_ns"],
@@ -120,6 +133,10 @@ def compare(pairs, allow_strategy_change=False):
                 row[label + "busy"] = int(record["busy"])
                 row[label + "mode"] = record.get("reduction_mode", "cpu")
                 row[label + "compact"] = int(record["config"].get("compact_lanes", False))
+                profile = record["config"].get("profile", False)
+                row[label + "profile"] = int(profile)
+                for k in ("device_exec_ns", "device_settle_ns"):
+                    row[label + k] = statistics.median(s[k] for s in samples) if profile else None
                 search = [s.get("reduced_search_ns") or s["gpu_ns"] for s in samples]
                 row[label + "search_ns"] = statistics.median(search)
                 row[label + "search_total_ns"] = sum(search)

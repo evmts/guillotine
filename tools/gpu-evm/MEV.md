@@ -72,6 +72,7 @@ per second, separate from the [transfer throughput target](BENCHMARK.md).
 | `--rounds` | 12 | 1–100 measured snapshots per scenario |
 | `--reuse-input` | 0 | 1 keeps the same transaction grid in GPU memory across snapshots |
 | `--blocking-wait` | 0 | 1 waits for Metal without the engine's 2 ms spin loop |
+| `--profile` | 0 | 1 measures execution and settlement separately. Requires fusion off. |
 
 The product of markets, two directions and sizes must fit in 65,536 candidates.
 
@@ -446,6 +447,43 @@ original GPU. Reaching 10× would require the device interval itself to
 shrink by at least 3.19× / 3.18× in this model, even with zero host
 overhead. These bounds describe latency for the measured command sequence.
 They do not predict the effect of changing kernels or overlapping snapshots.
+
+### Profile GPU execution and settlement
+
+Use a separate diagnostic run to see which part of the GPU work dominates.
+
+```sh
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 1024 --sizes 32 \
+  --rounds 12 --warmup 3 --seed 901 --gas-gwei 20 --reuse-input 1 --blocking-wait 1 \
+  --gpu-reduce 1 --compact-lanes 1 --profile 1
+```
+
+The engine uses a separate command buffer for execution. Each sample
+reports `device_exec_ns` and `device_settle_ns`. Both must be positive
+and their sum must equal `device_ns`. Standalone ranking has its own
+`reduction_device_ns`. The host timer `execute_ns` includes submitting and
+waiting for GPU work. The extra command changes scheduling, so
+`--profile 1` rejects `--fuse-reduce 1`. The comparison tool refuses to
+mix profiling settings even with `--allow-strategy-change`.
+
+The [M3 Max diagnostic CSV](mev-profile-m3.csv) gives one row per scenario
+and invocation. Six trials used all permutations of split timing, ordinary
+standalone ranking and fused ranking. All 18 invocations reported a busy
+host. The prototype used the GPU sources from `8934e451` with the profiling
+option added (executable SHA-256 prefix `7e0230df520d0e17`). Each timing is
+a run median in nanoseconds. Empty cells mean the phase was not measured
+separately.
+
+| Split command | Dislocated | Balanced |
+| --- | ---: | ---: |
+| GPU execution | 824 µs | 824 µs |
+| GPU settlement | 493 µs | 474 µs |
+| Standalone ranking | 47 µs | 37 µs |
+| Execution share of execution plus settlement | 64.6% | 65.1% |
+
+Numbers are medians of six run medians. Compute the share for each
+snapshot before taking medians. This breakdown excludes loading and
+host work. It applies to the profiled command sequence only.
 
 ### Include the first encode and every measured round
 

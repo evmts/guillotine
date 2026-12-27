@@ -244,8 +244,9 @@ python3 -B tools/gpu-evm/verify/smt/output_bytes.py
 
 The interpreter ran the complete `ported_static` directories from the
 pinned `tests@v21.0.3` fixtures. On the M4 Pro before the fix, 167 cases
-failed. On the M3 Max after the fix, 19,689 passed, 606 were refused and
-zero failed. The harness reported no broken files. These counts include
+failed. After the fix both the M3 Max and the M4 Pro produced the same
+result across all three forks. On each device 19,689 passed, 606 were
+refused and zero failed. The harness reported no broken files. These counts include
 the 304 targeted cases above. Refusals include unsupported precompiles,
 transaction types and resource limits.
 
@@ -278,3 +279,16 @@ following settings with `--engine interpreter --tries 0`.
   Use the seed-selected fork and profile. Alternate normal and tight limits.
   Use one thread for groups 0 and 1, two threads for 2 and 3, then repeat
   the four-group cycle.
+
+After the output fix, the M3 Max repeated the 30 profile, fork and limit
+combinations with a new ReleaseFast binary (SHA-256 prefix
+`2c0c02f8f9890148`). Each combination used 500 cases, two threads, the
+interpreter, zero shrink attempts and seed `274000000 + 500 * combination_index`.
+All 15,000 cases agreed across 1,045,952 executed transactions. The GPU
+reported 4,428 refused batches, 114,172 retries and 471 splits.
+
+The corrected build also passed the ten default [MEV matrix](mev_matrix.py)
+grids with 1,509,156 measured candidates across three ranking modes. With
+separate execution and settlement timing enabled, host and standalone GPU
+ranking matched at 2, 258, 4,096 and 65,536 candidates. The CLI rejected
+a request for both profiling and fusion.

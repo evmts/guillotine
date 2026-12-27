@@ -49,7 +49,8 @@ def exercise(binary, grid):
         for record in records:
             actual = dict(record["config"])
             actual["seed"] = int(actual["seed"])
-            require(actual == cfg, "wrong configuration")
+            actual.setdefault("profile", False)
+            require(actual == dict(cfg, profile=False), "wrong configuration")
             require(record["reduction_mode"] == mode, "requested path did not run")
             if compact:
                 lanes = min(16384, (count + 31) // 32 * 32)

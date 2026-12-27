@@ -15,6 +15,7 @@ pub const Config = struct {
     gpu_reduce: bool = false,
     fuse_reduce: bool = false,
     compact_lanes: bool = false,
+    profile: bool = false,
 
     /// Only the synthetic quote program uses this smaller initial scratch layout.
     /// Keep all larger retry classes intact.
@@ -75,6 +76,9 @@ pub fn parse(args: anytype) error{BadArguments}!Config {
         } else if (std.mem.eql(u8, key, "--compact-lanes")) {
             if (n > 1) return error.BadArguments;
             cfg.compact_lanes = n == 1;
+        } else if (std.mem.eql(u8, key, "--profile")) {
+            if (n > 1) return error.BadArguments;
+            cfg.profile = n == 1;
         } else if (std.mem.eql(u8, key, "--blocking-wait")) {
             if (n > 1) return error.BadArguments;
             cfg.blocking_wait = n == 1;
@@ -83,7 +87,7 @@ pub fn parse(args: anytype) error{BadArguments}!Config {
     if (cfg.markets == 0 or cfg.markets > 1024 or cfg.sizes == 0 or cfg.sizes > 512 or
         cfg.count() > 65536 or cfg.rounds == 0 or cfg.rounds > 100 or cfg.warmup > 20 or cfg.gas_gwei > 10000)
         return error.BadArguments;
-    if (cfg.fuse_reduce and !cfg.gpu_reduce) return error.BadArguments;
+    if (cfg.fuse_reduce and (!cfg.gpu_reduce or cfg.profile)) return error.BadArguments;
     return cfg;
 }
 
@@ -420,4 +424,13 @@ test "compact lanes only change the first class on request" {
         try std.testing.expectEqual(expected, classes[0].lanes);
         try std.testing.expectEqualDeep(lanes.default[1..].*, classes[1..].*);
     }
+}
+
+test "device profiling uses separate command buffers and excludes fused ranking" {
+    try std.testing.expect(!(try parse(&[_][]const u8{})).profile);
+    try std.testing.expect(!(try parse(&[_][]const u8{ "--profile", "0" })).profile);
+    try std.testing.expect((try parse(&[_][]const u8{ "--profile", "1" })).profile);
+    try std.testing.expect((try parse(&[_][]const u8{ "--gpu-reduce", "1", "--profile", "1" })).profile);
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--profile", "2" }));
+    try std.testing.expectError(error.BadArguments, parse(&[_][]const u8{ "--profile", "1", "--gpu-reduce", "1", "--fuse-reduce", "1" }));
 }

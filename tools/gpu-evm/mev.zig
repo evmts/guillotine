@@ -9,7 +9,8 @@ const Allocator = std.mem.Allocator;
 const types = gpu.types;
 
 const usage =
-    \\guillotine-gpu-mev [--markets 64] [--sizes 32] [--seed 901] [--gas-gwei 20] [--warmup 3] [--rounds 12] [--reuse-input 0] [--blocking-wait 0] [--gpu-reduce 0] [--fuse-reduce 0] [--compact-lanes 0]
+    \\guillotine-gpu-mev [--markets 64] [--sizes 32] [--seed 901] [--gas-gwei 20] [--warmup 3] [--rounds 12] [--reuse-input 0] [--blocking-wait 0] [--gpu-reduce 0] [--fuse-reduce 0] [--compact-lanes 0] [--profile 0]
+    \\  Set --profile 1 for separate execution and settlement device timers. Incompatible with fusion.
     \\  Set --reuse-input 1 to encode the fixed grid once per measured series and reuse its GPU buffers.
     \\  Set --gpu-reduce 1 for standalone reduction; add --fuse-reduce 1 to try the first EVM command.
     \\  Fusion requires one full-range launch; retries fall back to standalone. Full verification stays on.
@@ -88,6 +89,8 @@ const Sample = struct {
     seed: u64,
     reused_input: bool = false,
     state_load_ns: u64 = 0,
+    device_exec_ns: u64 = 0,
+    device_settle_ns: u64 = 0,
     encode_ns: u64 = 0,
     execute_ns: u64 = 0,
     execute_thread_ns: u64 = 0,
@@ -219,6 +222,14 @@ fn measure(
             sample.reused_input = resident.* != null;
             if (cfg.reuse_input) resident.* = batch;
             sample.device_ns = outcome.committed.gpu_ns;
+            if (cfg.profile) {
+                // Engine.wait accumulates both command durations in gpu_ns.
+                // Stats.settle_ns is host time and must never enter this sum.
+                const exec_ns = outcome.committed.exec_ns;
+                if (exec_ns == 0 or exec_ns >= sample.device_ns) return error.InvalidTiming;
+                sample.device_exec_ns = exec_ns;
+                sample.device_settle_ns = sample.device_ns - exec_ns;
+            }
             sample.launches = outcome.committed.launches;
             sample.parts = outcome.committed.parts;
             sample.rounds = outcome.committed.rounds;
@@ -298,6 +309,7 @@ pub fn main(init: std.process.Init) !u8 {
         .data_bytes = @intCast(96 * cfg.count()),
         .blocking_wait = cfg.blocking_wait,
         .classes = cfg.classes(),
+        .profile = cfg.profile,
     });
     defer device.deinit();
     var reducer: ?gpu.mev_reduce.Reducer = null;
@@ -360,6 +372,8 @@ pub fn main(init: std.process.Init) !u8 {
             .gpu_search_ns = metal,
             .gpu_device_ns = summary(samples, "device_ns"),
             .gpu_state_load_ns = summary(samples, "state_load_ns"),
+            .gpu_device_exec_ns = if (cfg.profile) summary(samples, "device_exec_ns") else null,
+            .gpu_device_settle_ns = if (cfg.profile) summary(samples, "device_settle_ns") else null,
             .reduction_mode = if (reducer == null)
                 (if (cfg.gpu_reduce) "cpu_unsupported_group" else "cpu")
             else if (!cfg.fuse_reduce) "standalone" else if (fused == samples.len) "fused" else if (fused == 0) "standalone_fallback" else "mixed",

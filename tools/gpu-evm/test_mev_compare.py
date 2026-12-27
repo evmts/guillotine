@@ -167,6 +167,32 @@ class Paired(unittest.TestCase):
         self.assertEqual(row["new_loaded_search_total_ns"], 266)
         self.assertEqual(row["new_loaded_full_total_ns"], 326)
 
+    def test_profile_must_account_for_all_device_time_and_stay_fixed(self):
+        split = run()
+        for record in split:
+            record["config"]["profile"] = True
+            for sample in record["samples"]:
+                sample.update(device_exec_ns=8, device_settle_ns=2)
+        row = next(compare([(split, split)]))
+        self.assertEqual(row["base_device_exec_ns"], 8)
+        self.assertEqual(row["new_device_settle_ns"], 2)
+        with self.assertRaises(ValueError):
+            list(compare([(run(), split)], allow_strategy_change=True))
+        for k, v in [("device_exec_ns", 0), ("device_settle_ns", 3),
+                     ("device_exec_ns", 8.0), ("device_settle_ns", None)]:
+            invalid = copy.deepcopy(split)
+            invalid[0]["samples"][0][k] = v
+            with self.subTest(key=k, value=v), self.assertRaises(ValueError):
+                validate(invalid)
+        for record in split:
+            record["config"]["profile"] = False
+        with self.assertRaises(ValueError):
+            validate(split)
+        for record in split:
+            for sample in record["samples"]:
+                sample.update(device_exec_ns=0, device_settle_ns=0)
+        self.assertIsNone(next(compare([(run(), split)]))["new_device_exec_ns"])
+
     def test_drift_between_pairs_is_an_error(self):
         for key, value in (("host", {"cpu": "M1"}), ("config", {"blocking_wait": False})):
             a, b = run(), run()
