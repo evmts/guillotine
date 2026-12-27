@@ -27,13 +27,15 @@ def memory_cost(size):
     return 3 * words + words * words // 512
 
 
-def run(code, data=b"", repeats=1):
+def run(code, data=b"", repeats=1, storage=(), value=0):
     if not os.environ.get("GUILLOTINE_FFI_LIB"):
         raise RuntimeError("Set GUILLOTINE_FFI_LIB to the guillotine_ffi shared library")
     if len(code) > 24_576:
         raise ValueError("Contract exceeds the EIP-170 limit")
     workload = json.loads(FIXTURE.read_text())
     workload["accounts"][0]["code"] = "0x" + code.hex()
+    workload["accounts"][0]["storage"] = [[hex(k), hex(v)] for k, v in storage]
+    workload["tx"]["value"] = hex(value)
     workload["hardfork"] = "CANCUN"
     workload["tx"]["input"] = "0x" + data.hex()
     with tempfile.TemporaryDirectory() as directory:
@@ -48,8 +50,8 @@ def run(code, data=b"", repeats=1):
     return json.loads(result.stdout)
 
 
-def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1):
-    receipt = run(code, data, repeats)
+def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1, storage=(), value=0):
+    receipt = run(code, data, repeats, storage, value)
     test.assertEqual(receipt["internal_runs"], repeats)
     test.assertIs(receipt["success"], success)
     intrinsic = 21_000 + sum(16 if byte else 4 for byte in data)

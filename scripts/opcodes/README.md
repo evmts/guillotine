@@ -89,3 +89,33 @@ and the PUSH sentinel given the allocator's pad length. A 32-byte pad must
 yield a counterexample. These claims assume valid memory ownership, stack
 metadata and padded buffers. They exclude allocator internals, full copying
 loops, state rollback and compiler correctness.
+
+## Persistent state and context
+
+| Behavior | Historical changes |
+| --- | --- |
+| SSTORE update cost, refunds, operand order and cold access | 499cc16a, c81ae52b, 435772fb, 817fdfde, eee84be5, 4be05995, ff2f50dc |
+| Successful snapshots, reverted transfers and sender nonce | d8659c69, bcceb882, 9faccc7c |
+| Self-transfer balance | 33cd1bda, e377c2a4 |
+| CHAINID width, warm beneficiary, opcode 0x44 and transaction origin | 1e65ac31, 9a7447d1, 5e9700bf, f05dd1c9, eee84be5, 53f26e06 |
+
+The direct SDK tests perform a simulation and two calls per case on the
+same handle. They observe balances, storage, an adjacent slot, nonce, gas
+and output. They cover 108 three-write combinations with success or revert
+and 192 generated sequences of up to 12 writes (seed 0xC81AE52B). Two
+additional calls bracket the 2300 gas sentry. The context test varies 128
+blocks and messages including wide chain IDs, then exercises self-transfer
+on 68 balances (seeds 0x1E65AC31 and 0x33CD1BDA). The CLI repeats five
+write patterns with success and revert and two message contexts, with
+independent literal gas checks on successful writes.
+
+Run `python3 -B scripts/opcodes/prove_state.py`. Z3 compares a transcription of
+Cancun SSTORE branches, using Zig prices, with a refund entitlement model
+over all triples of 256-bit values. It also checks the guarded in-place
+shortcut, cold surcharge and maximal refund under the London cap. Other
+claims cover chain ID width on admitted inputs, big-endian PREVRANDAO,
+and zero-fee transfer conservation. Extra cold charges, truncating to 16
+bits and writing a stale self-transfer balance must yield counterexamples.
+These are algebraic models with selected source checks. They assume correct
+account selection, no overflow, valid snapshots and the stated byte order.
+Commit, rollback and nonce handling are checked by execution only.

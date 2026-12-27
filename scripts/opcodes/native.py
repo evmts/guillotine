@@ -38,6 +38,10 @@ def library():
         ("evm_create_with_fork", handle, [c.POINTER(cli.BlockInfoFFI), c.c_uint8]),
         ("evm_destroy", None, [handle]),
         ("set_code", c.c_bool, [handle, Address, Buffer, c.c_size_t]),
+        ("get_balance", c.c_bool, [handle, Address, Word]),
+        ("set_balance", c.c_bool, [handle, Address, Word]),
+        ("get_nonce", c.c_bool, [handle, Address, c.POINTER(c.c_uint64)]),
+        ("set_nonce", c.c_bool, [handle, Address, c.c_uint64]),
         ("get_storage", c.c_bool, [handle, Address, Word, Word]),
         ("set_storage", c.c_bool, [handle, Address, Word, Word]),
         ("call", result, [handle, c.POINTER(Call)]),
@@ -57,9 +61,10 @@ def buffer(data):
 
 
 @contextmanager
-def machine(code, fork=16):
+def machine(code, fork=16, block=None):
     lib = library()
-    block = cli.BlockInfoFFI(number=1, timestamp=1, chain_id=1, gas_limit=GAS)
+    if block is None:
+        block = cli.BlockInfoFFI(number=1, timestamp=1, chain_id=1, gas_limit=GAS)
     handle = lib.guillotine_evm_create_with_fork(c.byref(block), fork)
     if not handle:
         raise RuntimeError(lib.guillotine_get_last_error())
@@ -71,9 +76,10 @@ def machine(code, fork=16):
         lib.guillotine_evm_destroy(handle)
 
 
-def call(handle, data=b"", gas=GAS, simulate=False):
+def call(handle, data=b"", gas=GAS, simulate=False, value=0, target=TARGET):
     lib = library()
-    params = Call(caller=CALLER, to=TARGET, gas=gas, input=buffer(data), input_len=len(data))
+    params = Call(caller=CALLER, to=target, gas=gas, input=buffer(data), input_len=len(data),
+                  value=buffer(value.to_bytes(32, "big")))
     invoke = lib.guillotine_simulate if simulate else lib.guillotine_call
     result = invoke(handle, c.byref(params))
     if not result:
