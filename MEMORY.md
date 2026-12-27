@@ -13,7 +13,9 @@ The [GPU compilation manager](tools/gpu-evm/engine_jit.zig) owns a growable reco
 [Resident transaction inputs](tools/gpu-evm/engine.zig) stay in the existing flight's Metal buffers. A batch handle borrows its engine and owns no memory. Reissuing it requires a matching finished generation and invalidates the old receipt views. Mapped slices must no longer be used after sealing. The [Metal bridge](tools/gpu-evm/metal/bridge.m) omits the per-command signal object and completion block in blocking mode. Both modes retain the command buffer until the completion check in `ge_commands_wait`. The acceptance tests release both engines and their receipt arenas with `defer`.
 
 The [checked receipt view](tools/gpu-evm/engine_receipts.zig) borrows the finished
-flight's buffers and reads the receipt and chunk bounds without allocating. The
+flight's buffers and reads the receipt and chunk bounds without allocating.
+Its log iterator borrows word-aligned topics and unpadded bytes from each
+receipt's checked span. Both expire when the flight is recycled. The
 [projection benchmark](tools/gpu-evm/receipt_bench.zig) owns a fixture arena per
 case for at most 65,536 records, two result arrays, chunk totals and payloads.
 Each owned decode uses a nested arena. Both arenas and the worker pool are

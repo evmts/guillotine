@@ -16,8 +16,55 @@ const parallel_min: usize = 16384;
 const stack_chunks: usize = 64;
 const known_stack_chunks: usize = 256;
 
-/// What the kernels wrote.
-pub const Source = struct { receipts: []const abi.Receipt, logs: []const u32, out: []const u32 };
+/// What the kernels wrote. All slices, including iterator results, borrow the flight.
+pub const Source = struct {
+    receipts: []const abi.Receipt,
+    logs: []const u32,
+    out: []const u32,
+
+    /// Iterate in emission order without allocating. Also safe on an unchecked view.
+    pub fn logIterator(self: Source, index: usize) !LogIterator {
+        if (index >= self.receipts.len) return error.CorruptReceipt;
+        const item = &self.receipts[index];
+        if (@as(u64, item.log_off) + item.log_words > self.logs.len) return error.CorruptReceipt;
+        return .{ .words = self.logs[item.log_off..][0..item.log_words], .remaining = item.log_count };
+    }
+};
+
+pub const LogView = struct {
+    address: types.Address,
+    // Logs start on a word boundary. A topic need not be aligned for a native u256.
+    topics: []align(4) const u256,
+    data: []const u8,
+};
+
+pub const LogIterator = struct {
+    words: []const u32,
+    remaining: u32,
+
+    pub fn next(self: *LogIterator) !?LogView {
+        if (self.remaining == 0) return null;
+        const event = readLog(&self.words) orelse return error.CorruptReceipt;
+        self.remaining -= 1;
+        return event;
+    }
+};
+
+inline fn readLog(rest: *[]const u32) ?LogView {
+    const words = rest.*;
+    if (words.len < abi.log_header or words[5] > 4) return null;
+    const payload = abi.log_header + @as(usize, words[5]) * 8;
+    const len: usize = words[6];
+    const size = payload + (len + 3) / 4;
+    if (size > words.len) return null;
+    const addr: abi.Addr = .{ .w = words[0..5].* };
+    rest.* = words[size..];
+    return .{
+        .address = addr.wire(),
+        .topics = @ptrCast(words[abi.log_header..payload]),
+        .data = std.mem.sliceAsBytes(words[payload..size])[0..len],
+    };
+}
 
 /// Exact room besides the receipts themselves.
 const Need = struct {
@@ -40,14 +87,9 @@ fn measureReceipt(from: Source, receipt: *const abi.Receipt, need: *Need) bool {
     need.logs += receipt.log_count;
     var words = from.logs[receipt.log_off..][0..receipt.log_words];
     for (0..receipt.log_count) |_| {
-        if (words.len < abi.log_header or words[5] > 4) return false;
-        const topic_count: usize = words[5];
-        const len: usize = words[6];
-        const size: u64 = @as(u64, abi.log_header) + @as(u64, topic_count) * 8 + (@as(u64, len) + 3) / 4;
-        if (words.len < size) return false;
-        need.topics += topic_count;
-        need.bytes += len;
-        words = words[@intCast(size)..];
+        const event = readLog(&words) orelse return false;
+        need.topics += event.topics.len;
+        need.bytes += event.data.len;
     }
     return true;
 }
@@ -797,6 +839,18 @@ test "validate differential generated receipts and mutated chunk totals" {
         }
         const source: Source = .{ .receipts = receipts[0..count], .logs = logs[0..used], .out = &out };
         try validate(source, parts[0..chunks]);
+        const owned = try decodeKnown(&pool, arena.allocator(), source, parts[0..chunks]);
+        for (owned, 0..) |item, i| {
+            var it = try source.logIterator(i);
+            for (item.logs) |expected| {
+                const event = (try it.next()).?;
+                try std.testing.expectEqual(expected.address, event.address);
+                try std.testing.expectEqual(expected.topics.len, event.topics.len);
+                for (expected.topics, event.topics) |a, b| try std.testing.expectEqual(a, b);
+                try std.testing.expectEqualSlices(u8, expected.data, event.data);
+            }
+            try std.testing.expect(try it.next() == null);
+        }
         const index = random.uintLessThan(usize, count);
         const original = receipts[index];
         const totals = parts;
@@ -893,4 +947,36 @@ test "validate matches parallel decoding for plain, payload and corrupt batches"
     receipts[count - 1].status = 0;
     try std.testing.expectError(error.CorruptReceipt, validate(source, &parts));
     try std.testing.expectError(error.CorruptReceipt, decodeKnown(&pool, arena.allocator(), source, &parts));
+}
+
+test "borrowed log iterator confines even unchecked input to the receipt" {
+    var words: [20]u32 = @splat(0);
+    words[5] = 1;
+    words[6] = 5;
+    words[7] = 1;
+    words[14] = 0x80000000;
+    var item: abi.Receipt = .{ .status = 1, .log_words = 17, .log_count = 1 };
+    const from: Source = .{ .receipts = (&item)[0..1], .logs = &words, .out = &.{} };
+    try std.testing.expectError(error.CorruptReceipt, from.logIterator(1));
+    var it = try from.logIterator(0);
+    const first = (try it.next()).?;
+    try std.testing.expectEqual((@as(u256, 1) << 255) | 1, first.topics[0]);
+    try std.testing.expect(first.data.ptr == std.mem.sliceAsBytes(words[15..]).ptr);
+    try std.testing.expectEqual(5, first.data.len);
+    try std.testing.expect(try it.next() == null);
+    for (0..17) |n| {
+        item.log_words = @intCast(n);
+        it = try from.logIterator(0);
+        try std.testing.expectError(error.CorruptReceipt, it.next());
+    }
+    item.log_words = 20;
+    item.log_count = 2;
+    it = try from.logIterator(0);
+    _ = try it.next();
+    try std.testing.expectError(error.CorruptReceipt, it.next());
+    words[5] = 5;
+    it = try from.logIterator(0);
+    try std.testing.expectError(error.CorruptReceipt, it.next());
+    item.log_off = std.math.maxInt(u32);
+    try std.testing.expectError(error.CorruptReceipt, from.logIterator(0));
 }

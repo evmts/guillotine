@@ -2,7 +2,7 @@
 """Arithmetic obligations for engine_receipts.validate (64-bit host).
 
 Run from the repository root with the existing Z3 Python environment. These are
-lemmas for the source-level argument in CHECKED-VIEW.md, not extracted Zig proofs.
+arithmetic models of the source, independent of the Zig tests.
 """
 from z3 import And, Ints, Not, Or, Solver, unsat
 
@@ -33,6 +33,20 @@ prove("accepted log contains all topic words and payload bytes", header,
          length > 4 * (size - 7 - 8 * topics), size < 7, size > u64))
 prove("accepted log advances within the remaining words", header,
       Or(words - size < 0, words - size >= words))
+
+# LogIterator exposes unaligned u256 topics and omits the final word's padding.
+topic, byte = Ints("topic byte")
+prove("each borrowed topic is entirely before the payload",
+      header + [0 <= topic, topic < topics],
+      Or(4 * 7 + 32 * topic < 4 * 7,
+         4 * 7 + 32 * topic + 32 > 4 * (7 + 8 * topics)))
+prove("each borrowed data byte is in bounds and excludes padding",
+      header + [0 <= byte, byte < length],
+      Or(4 * (7 + 8 * topics) + byte >= 4 * size,
+         4 * (7 + 8 * topics) + byte >= 4 * words))
+prove("payload end discards at most three padding bytes", header,
+      Or(4 * (size - 7 - 8 * topics) - length < 0,
+         4 * (size - 7 - 8 * topics) - length > 3))
 
 # Each parsed log consumes its header, topics and ceil(length/4) data words.
 # Inductively its payload contributes at most four times the consumed words.

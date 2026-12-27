@@ -582,11 +582,20 @@ test "checkedView preserves borrowed receipts, split fallback and batch lifetime
             try testing.expect(@field(raw, field).ptr == @field(borrowed, field).ptr);
             try testing.expectEqual(@field(raw, field).len, @field(borrowed, field).len);
         }
-        for (borrowed.receipts, decoded) |receipt, copied| {
+        for (borrowed.receipts, decoded, 0..) |receipt, copied, i| {
             try testing.expectEqual(@backingInt(copied.status), receipt.status);
             try testing.expectEqual(copied.gas_used, receipt.gas_used);
             try testing.expectEqual(copied.gas_refund, receipt.gas_refund);
             try testing.expectEqual(copied.logs.len, receipt.log_count);
+            var it = try borrowed.logIterator(i);
+            for (copied.logs) |expected| {
+                const event = (try it.next()).?;
+                try testing.expectEqual(expected.address, event.address);
+                try testing.expectEqual(expected.topics.len, event.topics.len);
+                for (expected.topics, event.topics) |a, b| try testing.expectEqual(a, b);
+                try testing.expectEqualSlices(u8, expected.data, event.data);
+            }
+            try testing.expect(try it.next() == null);
             const bytes = std.mem.sliceAsBytes(borrowed.out);
             try testing.expectEqualSlices(u8, copied.output, bytes[receipt.out_off * 4 ..][0..receipt.out_len]);
         }

@@ -162,16 +162,26 @@ with `load` before continuing.
 
 ## Reading receipts without allocating
 
-Use `try engine.checkedView(outcome)` immediately after finishing a batch when
-you need a few fields such as gas and log counts. It returns the same borrowed
-ABI slices as `view` after checking receipt status, output bounds, log framing
-and applicable chunk totals. A refused batch returns `error.BatchRefused`, a
-recycled handle returns `error.StaleBatch` and malformed data returns
-`error.CorruptReceipt`. Structural validation does not establish EVM correctness.
+Use `checkedView` after finishing a batch. It checks receipt status, output
+bounds, log framing and applicable chunk totals. Iterate a transaction's
+events in order without copying payloads.
 
-Copy the values you need before recycling the flight or destroying the engine.
-For owned results, call `receipts` with an arena. See the
-[projection benchmark](BENCHMARK.md#receipt-projection).
+```zig
+const view = try engine.checkedView(outcome);
+var logs = try view.logIterator(tx_index);
+while (try logs.next()) |event| {
+    // Address in wire order, up to four u256 topics and unpadded data.
+    try consume(event.address, event.topics, event.data);
+}
+```
+
+Topic slices have 4-byte alignment. Copy borrowed data before recycling the
+flight or destroying the engine. For owned receipts, use `receipts` with an
+arena. See the [projection benchmark](BENCHMARK.md#receipt-projection).
+
+Refusal returns `error.BatchRefused`, a recycled handle `error.StaleBatch`
+and malformed records `error.CorruptReceipt`. These checks cover the data
+layout. Compare execution results separately.
 
 ## Intended coverage
 
