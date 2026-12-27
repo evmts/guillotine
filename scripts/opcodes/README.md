@@ -466,3 +466,25 @@ and recipient restoration. They assume valid inputs and distinct map
 entries for distinct addresses. Cleanup calls are checked structurally.
 Allocation safety, pointer lifetime and database rollback remain outside
 the proofs.
+
+## Dispatch reuse and handle serialization
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Cached code replacement, pinned parent, eviction and bitmap reuse | 35d0fe09, db9008b1, 9a7447d1, 1138255c |
+| Concurrent independent and shared SDK handles | 40683f91 |
+
+Run discovery with `-p test_dispatch.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_dispatch.py`. The Zig test compares
+a packed slot bitmap to a linear list on every update. Generated native
+programs and CLI runs issue four passes of shuffled STATICCALLs to up to
+288 distinct children. Each child returns a unique word, with exact
+output and gas checks. CLI samples report time per transaction without
+a machine-specific gate. A bounded subprocess uses four workers to
+increment one shared slot and replace code independently on private VMs.
+
+The models check slot updates, partial words, child pin accounting and
+distinct increment results under serialization. They assume correctly
+derived code keys, balanced acquisition and release, working mutexes and
+a serialized state update per completed call. The proof does not establish
+thread scheduling, eviction policy, hit rates or interpreter termination.
