@@ -649,3 +649,30 @@ fits the PC type and the initial offset starts an instruction. It compares
 the analyzed range against iterator advancement and next-PC lookup. A
 separate model checks byte positions in the slow zero-padding path. These
 claims exclude fast loads, the Solidity program and the dispatcher.
+
+## Empty calls and benchmark receipts
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Empty child success, gas preservation and return buffer replacement | 37d601f5, 41c8d015, e6fb6ff1 |
+| ContractCalls storage, benchmark gas and output digests | 13be02fd, 792a8561, 8a915291, 15b9cf82 |
+
+Run discovery with `-p test_benchmark_host.py` and
+`python3 -B scripts/opcodes/prove_benchmark_host.py`. The old
+`TestHost.inner_call` from #840 is gone. The new checks send CALL,
+CALLCODE, DELEGATECALL and STATICCALL to an empty account after a
+nonempty identity call. The caller must get success, no return data,
+unchanged output memory and the entire forwarded amount back.
+
+The SDK runs ContractCalls with generated initial storage. A simulation
+and two transactions distinguish committed child writes from discarded
+ones. The CLI checks each Rust suite workload against its recorded gas
+and output digest, including ERC20, SnailTracer and recursive workloads.
+Timings check the normalization of internal runs. The suite uses no
+fixed machine-speed threshold and does not test the retired JS runner.
+
+The models assume successful dispatch, distinct parent and target
+addresses, a clean target slot and successful child calls. They check
+empty-call gas and copy lengths, warm SSTORE gas deltas from the recorded
+baseline, and readback arithmetic after simulation or commit. They do
+not verify the benchmark contracts or independently derive the baseline.
