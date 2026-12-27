@@ -101,6 +101,11 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/smithers-auth.mjs sandbox-env --trust "$SMITHERS_TRUST"
+      - name: Validate agent eval selection and reference solutions
+        run: |
+          node evals/validate-suite.mjs
+          node --test evals/runner.test.mjs
+          node evals/runner.mjs --self-check
       - name: Validate engineering wiki and Mythical History
         run: node .smithers/wiki/build-feed.mjs --check
       - name: Validate Lighthouse backpressure audit report

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Fast (<5s) local pre-push check mirroring the static gates in .github/workflows/ci.yml.
+# Local pre-push checks. The AST pass scans the paths listed below and skips
+# engines and build artifacts. CI checks every tracked Zig file, then runs
+# additional jobs including Smithers factory and agent evaluation tests.
 # Usage: scripts/check-fast.sh   (or `zig build check`)
 set -euo pipefail
 
@@ -47,9 +49,10 @@ python3 scripts/check-memory-audit.py --self-test
 python3 -m unittest scripts/test_check_memory_audit.py
 python3 scripts/check-memory-audit.py --stats
 
-echo "==> [7/10] C ABI header <-> Zig export parity (+ unit tests)"
+echo "==> [7/10] C ABI parity and FFI fuzz campaign partition"
 python3 scripts/check-c-abi-parity.py --stats
 python3 -m unittest scripts/test_check_c_abi_parity.py
+python3 -m unittest scripts/test_ffi_partition.py
 
 echo "==> [8/10] Lean 4 proof hygiene (+ unit tests)"
 python3 scripts/check-lean-hygiene.py --stats
