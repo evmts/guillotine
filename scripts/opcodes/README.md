@@ -379,3 +379,24 @@ any original, current and new words of that status. It also checks an
 inductive lower bound on refund credit. It assumes the host reports the
 correct status, slot identity and access warmth. This check stops before
 Amsterdam's separate state gas reservoir.
+
+## Simulation and ephemeral account views
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Repeated simulations, fresh balances, existence, nonce and code | 39c0a3b3, 3ea19da8, ea856163, 2256cb04 |
+| Nested views, deletion markers and spill from the inline account | 8b887960, 94c3bdde |
+
+Run discovery with `-p test_overlay.py`, then `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_overlay.py`. Payments and factory
+deployments compare repeated simulated results, the unchanged base state
+and a subsequent committed call. Separate CLI workloads check committed
+execution. A subprocess runs 96 traced simulations with a timeout.
+The timing sample reports creation batch costs, with no cross-host
+threshold. The database tests exercise deletion and spill, nesting and
+discarding multiple code entries under the test allocator.
+
+The model proves account presence, field selection and last-write
+precedence assuming a valid map, cache and snapshot layer. It checks
+source patterns for disposal order. It does not prove allocator safety,
+iterator validity, or termination of execution.
