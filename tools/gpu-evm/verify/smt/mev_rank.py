@@ -90,3 +90,20 @@ prove("wide winner preserves cached maximum invariant",
       [0 <= best, best <= u256, 0 < net, net <= u256],
       If(If(net > best, net, best) > u128, u128, If(net > best, net, best)) !=
       If(net > u128, u128, If(net > peak, net, peak)))
+
+# mev_compare.validate_winner decodes the input and gas by divmod. Given a
+# nonnegative dividend and positive divisor, Python supplies quotient and
+# remainder satisfying these equations. Zero price is checked separately.
+sizes, units, rest, charge = Ints("sizes units rest charge")
+prove("input divmod accepts exactly the advertised steps",
+      [1 <= sizes, sizes <= 512, 0 <= rest, rest < unit, amount == units * unit + rest],
+      (And(rest == 0, 1 <= units, units <= sizes)) !=
+      And(amount % unit == 0, unit <= amount, amount <= sizes * unit))
+prove("an accepted nonzero-price charge reconstructs an integral gas amount",
+      [0 < price, price <= 10000 * billion, 21000 <= units, units <= 100000,
+       charge == units * price + rest, rest == 0],
+      Or(charge < 21000 * price, charge > 100000 * price, charge != units * price))
+prove("reported profit cannot rely on wrapping",
+      [0 <= cost, 0 < amount, 0 <= output, output <= u256, 0 < net,
+       output == amount + cost + net],
+      Or(amount + cost >= output, net > u256, net != output - amount - cost))

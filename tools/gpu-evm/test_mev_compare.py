@@ -26,6 +26,83 @@ def run():
 
 
 class Paired(unittest.TestCase):
+    def test_reject_impossible_matched_runs(self):
+        # Two identical bad runs must not corroborate each other.
+        for bad in (dict(compiled=3, interpreted=-1), dict(compiled=2.0),
+                    dict(seed=10.25), dict(device_ns=True), dict(serial_ns=float("inf")),
+                    dict(submit_thread_ns=-1), dict(profitable=False),
+                    dict(decode_ns=10.0), dict(reduction_groups=False)):
+            records = run()
+            records[0]["samples"][0].update(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                list(compare([(records, records)]))
+        for bad in (dict(seed=-1), dict(markets=True), dict(sizes=1.0),
+                    dict(reuse_input=1), dict(blocking_wait="false"),
+                    dict(gpu_reduce=0), dict(warmup=21), dict(gas_gwei=10001)):
+            records = run()
+            for record in records:
+                record["config"].update(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate(records)
+
+    def test_winner_must_fit_the_grid_and_pay_for_gas(self):
+        records = run()
+        for r in records:
+            r["config"]["gas_gwei"] = 20
+        amount = 10**18 // 4
+        gas = 21_000 * 20 * 10**9
+        winner = dict(market=0, direction="B-A", input_wei=str(amount),
+                      output_wei=str(amount + gas + 1), gas_wei=gas, net_wei=1)
+        records[0]["samples"][0].update(profitable=1, winner=winner)
+        validate(records)
+        for bad in (dict(market=-1), dict(market=1), dict(direction="A-A"),
+                    dict(net_wei=True), dict(net_wei=0), dict(net_wei=2),
+                    dict(net_wei="1.0"), dict(net_wei="+1"),
+                    dict(input_wei=amount + 1, output_wei=amount + gas + 2),
+                    dict(input_wei=0, output_wei=gas + 1),
+                    dict(input_wei=amount * 2, output_wei=amount * 2 + gas + 1),
+                    dict(gas_wei=gas + 1, output_wei=amount + gas + 2),
+                    dict(gas_wei=0, output_wei=amount + 1),
+                    dict(output_wei=2**256, net_wei=2**256 - amount - gas)):
+            records[0]["samples"][0]["winner"] = dict(winner, **bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate(records)
+
+    def test_zero_gas_positive_control(self):
+        records = run()
+        for record in records:
+            record["config"]["gas_gwei"] = 0
+        with self.assertRaisesRegex(ValueError, "missing profit"):
+            validate(records)
+
+    def test_generated_winners_and_single_field_mutations(self):
+        from random import Random
+
+        rng = Random(901260)
+        for trial in range(512):
+            r = run()
+            sizes = rng.randint(1, 512)
+            markets = rng.randint(1, min(1024, 32768 // sizes))
+            price = rng.choice([0, 1, 10_000, rng.randint(1, 10_000)])
+            for item in r:
+                item["config"].update(markets=markets, sizes=sizes, gas_gwei=price)
+                item["candidates"] = 2 * markets * sizes
+                for sample in item["samples"]:
+                    sample["compiled"] = item["candidates"]
+            value = rng.randint(1, sizes) * 250_000_000_000_000_000
+            gas = price * 10**9 * rng.randint(21_000, 100_000)
+            net = rng.randint(1, 2**256 - 1 - value - gas)
+            winner = dict(market=rng.randrange(markets), direction=rng.choice(["A-B", "B-A"]),
+                          input_wei=value, gas_wei=gas, output_wei=str(value + gas + net),
+                          net_wei=str(net))
+            for sample in r[0]["samples"]:
+                sample.update(profitable=1, winner=winner)
+            validate(r)
+            key = rng.choice(["market", "input_wei", "output_wei", "gas_wei", "net_wei"])
+            winner[key] = markets if key == "market" else int(winner[key]) + 1
+            with self.subTest(trial=trial, mutation=key), self.assertRaises(ValueError):
+                validate(r)
+
     def test_summary_includes_the_first_encode_and_every_pair(self):
         a = run()
         b = copy.deepcopy(a)

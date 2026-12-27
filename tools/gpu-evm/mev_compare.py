@@ -15,6 +15,57 @@ def require(ok, message):
 STRATEGY = ("gpu_reduce", "fuse_reduce", "compact_lanes")
 
 
+def unsigned(value, bits, name):
+    """Zig quotes integers outside JSON's portable range. Never coerce floats or flags."""
+    if isinstance(value, str):
+        require(value.isascii() and value.isdecimal() and len(value) <= len(str(1 << bits)),
+                f"invalid {name}")
+        value = int(value)
+    require(type(value) is int and 0 <= value < 1 << bits, f"invalid {name}")
+    return value
+
+
+def validate_grid(cfg):
+    require(isinstance(cfg, dict), "invalid configuration")
+    for key, low, high in (("markets", 1, 1024), ("sizes", 1, 512), ("rounds", 1, 100),
+                           ("warmup", 0, 20), ("gas_gwei", 0, 10000)):
+        value = cfg.get(key, 0)
+        require(type(value) is int and low <= value <= high, f"invalid {key}")
+    for k in STRATEGY + ("reuse_input", "blocking_wait", "profile"):
+        require(type(cfg.get(k, False)) is bool, f"invalid {k}")
+    require(cfg["markets"] * cfg["sizes"] * 2 <= 65536, "oversized grid")
+    unsigned(cfg["seed"], 64, "seed")
+
+
+def validate_winner(winner, cfg):
+    require(isinstance(winner, dict), "invalid winner")
+    market = winner.get("market")
+    require(type(market) is int and 0 <= market < cfg["markets"], "invalid market")
+    require(winner.get("direction") in ("A-B", "B-A"), "invalid direction")
+    amount, output, gas, net = (unsigned(winner.get(k), 256, k)
+                                for k in ("input_wei", "output_wei", "gas_wei", "net_wei"))
+    size, remainder = divmod(amount, 10**18 // 4)
+    require(remainder == 0 and 1 <= size <= cfg["sizes"], "input outside quote grid")
+    require(net > 0 and output == amount + gas + net, "wrong net profit")
+    price = cfg["gas_gwei"] * 10**9
+    if price:
+        units, remainder = divmod(gas, price)
+        require(remainder == 0 and 21_000 <= units <= 100_000, "invalid gas cost")
+    else:
+        require(gas == 0, "gas cost at zero price")
+
+
+def validate_counters(sample):
+    require(isinstance(sample, dict), "invalid sample")
+    for key, value in sample.items():
+        if key.endswith("_ns"):
+            require(type(value) is int and 0 <= value < 1 << 64, f"invalid {key}")
+    for k in ("compiled", "interpreted", "profitable", "reduction_groups",
+              "parts", "rounds", "launches"):
+        value = sample.get(k, 0)
+        require(type(value) is int and value >= 0, f"invalid {k}")
+
+
 def strategy(records):
     cfg = records[0]["config"]
     return (tuple(cfg.get(k, False) for k in STRATEGY),
@@ -66,8 +117,13 @@ def validate(records):
     """Return the hardware, settings and checked results that must match across runs."""
     require([r["scenario"] for r in records] == ["dislocated", "balanced"], "missing scenario")
     config = records[0]["config"]
+    for r in records:
+        validate_grid(r["config"])
+        require(isinstance(r["samples"], list), "invalid snapshots")
+        for sample in r["samples"]:
+            validate_counters(sample)
+    seed = int(config["seed"])
     profile = config.get("profile", False)
-    require(isinstance(profile, bool), "invalid profiling mode")
     require(not (profile and config.get("fuse_reduce")), "profiling disables fusion")
     signature = []
     timed = any("gpu_state_load_ns" in r or any("state_load_ns" in s for s in r["samples"])
@@ -76,8 +132,12 @@ def validate(records):
         scenario = r["scenario"]
         n = config["markets"] * config["sizes"] * 2
         require(r["verified"] is True, "unverified search")
+        require(type(r["busy"]) is bool and type(r["candidates"]) is int, "invalid metadata")
+        for k in ("appended_samples", "fused_samples"):
+            require(type(r.get(k, 0)) is int, f"invalid {k}")
         require(r["config"] == config and r["candidates"] == n > 0, "grid changed")
         require(len(r["samples"]) == config["rounds"] > 0, "missing snapshots")
+        require(isinstance(r["host"], dict), "invalid host")
         host = {k: v for k, v in r["host"].items() if k not in ("revision", "date")}
         if timed:
             require(all(type(s.get("state_load_ns")) is int and s["state_load_ns"] >= 0
@@ -88,25 +148,27 @@ def validate(records):
         workload.setdefault("profile", False)
         signature.append((workload, r["fork"], host, scenario))
         for i, s in enumerate(r["samples"]):
-            require(int(s["seed"]) == (int(config["seed"]) + i) % 2**64, "wrong seed")
+            require(unsigned(s["seed"], 64, "sample seed") == (seed + i) % 2**64, "wrong seed")
             require(s["reused_input"] is (config["reuse_input"] and i > 0), "wrong reuse")
             require(s["compiled"] + s["interpreted"] == n, "missing candidates")
             require(min(s["gpu_ns"], s["device_ns"], s["serial_ns"]) > 0, "missing times")
             execution = s.get("device_exec_ns", 0)
             settlement = s.get("device_settle_ns", 0)
-            require(type(execution) is int and type(settlement) is int, "invalid device times")
             if profile:
                 require(min(execution, settlement) > 0 and
                         execution + settlement == s["device_ns"], "bad device split")
             else:
                 require(execution == settlement == 0, "unexpected device split")
             phases = ("encode_ns", "execute_ns", "decode_ns", "rank_ns")
-            require(min(s[k] for k in phases) >= 0, "negative phase time")
             require(sum(s[k] for k in phases) + s.get("reduction_ns", 0) == s["gpu_ns"],
                     "unaccounted search time")
             require(0 <= s["profitable"] <= n, "bad profitable count")
             require((s["winner"] is None) == (s["profitable"] == 0), "inconsistent winner")
             require(scenario != "balanced" or s["winner"] is None, "balanced winner")
+            if scenario == "dislocated" and config.get("gas_gwei") == 0:
+                require(s["winner"] is not None, "missing profit at zero gas price")
+            if s["winner"] is not None:
+                validate_winner(s["winner"], config)
             signature.append((s["seed"], s["compiled"], s["interpreted"],
                               s["winner"], s["profitable"]))
     return signature

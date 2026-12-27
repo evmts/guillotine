@@ -315,10 +315,11 @@ python3 -B tools/gpu-evm/mev_compare.py base1.jsonl new1.jsonl base2.jsonl new2.
 python3 -B tools/gpu-evm/test_mev_compare.py
 ```
 
-The checker compares winners, profitable counts, execution tiers, hardware and
-configuration across the full series. It requires verified searches and checks
-timing and sample counts. The CSV includes per-run phase medians and total
-search time in nanoseconds. Phase medians can come from different snapshots.
+The checker requires verified runs with matching hardware, settings, execution
+tiers, winners and profitable counts. It rejects invalid timing or counts and
+checks each winner’s size, market, direction, gas cost and net profit. A
+zero-price dislocated grid must have a winner. The CSV reports per-run medians
+and totals in nanoseconds. Phase medians may come from different snapshots.
 
 ## Exact ranking
 
