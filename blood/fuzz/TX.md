@@ -36,7 +36,7 @@ Do not count `blood_only` runs as evidence of agreement with Zig.
 | Malformed bytes, every truncation, buffers one byte short, wrong lengths, check order | Status 8, 9 or 11 from TX.md, with every buffer unchanged and `meta` zero |
 | A NULL slice for each input | A trap that `blood_cdylib_last_trap()` reports and the next call clears |
 
-Each comparison covers admission, success, gas left, output, logs, created address, storage, balances, nonces and code. It covers every account and slot that was listed, that Zig touched, or that Blood reported, so state that Blood leaves out is a failure.
+Each comparison covers admission, success, gas left, output, logs, created address, storage, balances, nonces and code. The comparator reads the union of the prestate, Zig’s state dump, its receipt’s accessed addresses and slots, its created address, and Blood’s reported state. This catches a missing contract on the transaction that creates it even if the contract has no storage writes and only Zig’s receipt names it.
 
 Every admitted result must also obey rules that need no second engine:
 

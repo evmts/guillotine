@@ -214,9 +214,13 @@ class Zig(ke.Zig):
         return name
 
     def receipt(self, result):
-        """Read and free one result: (success, gas_left, output, logs, created address), accessed slots."""
+        """Copy the receipt, accessed or created addresses and accessed slots before freeing the result."""
         try:
             r, logs, pairs = result.contents, (), b""
+            addresses = set()
+            if r.accessed_addresses_len:
+                raw = ctypes.string_at(r.accessed_addresses, 20 * r.accessed_addresses_len)
+                addresses.update(raw[at : at + 20] for at in range(0, len(raw), 20))
             if r.accessed_storage_len:
                 pairs = ctypes.string_at(r.accessed_storage, 52 * r.accessed_storage_len)
             records = [pairs[at : at + 52] for at in range(0, len(pairs), 52)]
@@ -231,18 +235,22 @@ class Zig(ke.Zig):
                     for e in ctypes.cast(r.logs, POINTER(ce.LogEntry))[: r.logs_len]
                 )
             created = bytes(r.created_address) if r.has_created_address else None
-            return (r.success, r.gas_left, ctypes.string_at(r.output, r.output_len), logs, created), accessed
+            if created is not None:
+                addresses.add(created)
+            ended = (r.success, r.gas_left, ctypes.string_at(r.output, r.output_len), logs, created)
+            return ended, addresses, accessed
         finally:
             self.lib.guillotine_free_result(result)
 
-    def after(self, handle, sent, reported, accessed):
+    def after(self, handle, sent, reported, observed, accessed):
         """(nonzero slots, non-empty accounts) among what was listed, touched, or reported by Blood.
 
+        `observed` includes nested creations even when the dump and Blood both omit the account.
         `accessed` finds storage left on an account that became empty, which the dump omits.
         """
         touched, written = self.dumped(handle)
         keys = {*sent.slots, *written, *reported.slots, *accessed}
-        addresses = {*sent.accounts, *touched, *reported.accounts, *(address for address, _ in keys)}
+        addresses = {*sent.accounts, *touched, *reported.accounts, *observed, *(address for address, _ in keys)}
         self.known |= addresses
         self.filled |= keys
         slots, value = {}, ctypes.create_string_buffer(32)
@@ -268,5 +276,5 @@ class Zig(ke.Zig):
         result = self.lib.guillotine_execute_tx(handle, byref(tx_params(sent.tx)))
         if not result:
             return rejected(self.verdict())
-        ended, accessed = self.receipt(result)
-        return Settled(None, *ended, *self.after(handle, sent, reported, accessed))
+        ended, observed, accessed = self.receipt(result)
+        return Settled(None, *ended, *self.after(handle, sent, reported, observed, accessed))

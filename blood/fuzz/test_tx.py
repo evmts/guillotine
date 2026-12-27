@@ -360,8 +360,38 @@ class Binding(unittest.TestCase):
             success=True, gas_left=9, output=ctypes.addressof(output), output_len=2,
             accessed_storage=ctypes.addressof(pairs), accessed_storage_len=1)
         zig, pointer = self.zig(b""), ctypes.pointer(native)
-        self.assertEqual(zig.receipt(pointer), ((True, 9, b"hi", (), None), {(cc.B, 3)}))
+        self.assertEqual(zig.receipt(pointer), ((True, 9, b"hi", (), None), set(), {(cc.B, 3)}))
         zig.lib.guillotine_free_result.assert_called_once_with(pointer)
+
+    def test_missing_created_account_fails_on_the_creation_transaction(self):
+        # The engine's receipt can be the only evidence of a new address:
+        # no listed prestate, storage write or account in the state dump.
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                sent = tc.sent(tc.make(create=direct, accounts={}))
+                made = cc.create_address(ORIGIN if direct else TARGET, 1)
+                record = ctypes.create_string_buffer(cc.A + made, 40)
+                native = engines.EvmResult(success=True, gas_left=9)
+                if direct:
+                    native.has_created_address = True
+                    native.created_address[:] = made
+                else:
+                    native.accessed_addresses = ctypes.addressof(record)
+                    native.accessed_addresses_len = 2
+                zig = self.zig(b"")
+                zig.known, zig.filled, zig.runs = set(), set(), 0
+                zig.handle = lambda fork: 1
+                zig.install_world = zig.install_state = zig.install_access_list = mock.Mock()
+                zig.lib.guillotine_execute_tx.return_value = ctypes.pointer(native)
+                zig.dumped = lambda handle: ({}, {})
+                contract = Account(0, 1, b"\x00")
+                zig.account = lambda handle, address: contract if address == made else Account(0, 0, b"")
+                missing = te.Outcome(0, sent.tx.gas_limit - 9, 9, 0, b"", (), {}, {}, made if direct else None)
+                got = zig.execute(sent, missing)
+                failures = tf.against_zig(missing, got)
+                self.assertEqual([x.split(":")[0] for x in failures], ["accounts"])
+                self.assertEqual(tf.against_zig(missing._replace(accounts={made: contract}), got), [])
+                self.assertIn(made, zig.known)  # the next transaction must clear it
 
     def test_storage_that_only_the_access_record_names_is_read(self):
         zig = self.zig(b"")
@@ -374,7 +404,7 @@ class Binding(unittest.TestCase):
             return True
 
         zig.lib.guillotine_get_storage = storage
-        slots, accounts = zig.after(1, self.sent, te.refused(te.INVALID), {(cc.B, 3)})
+        slots, accounts = zig.after(1, self.sent, te.refused(te.INVALID), set(), {(cc.B, 3)})
         self.assertEqual((slots, accounts), ({(cc.B, 3): 8}, {}))
         self.assertIn((cc.B, 3), zig.filled)  # so the next case clears it
 
