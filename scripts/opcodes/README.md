@@ -507,3 +507,24 @@ two requests within the default aligned memory limit. A constant charge
 mutation must produce a counterexample. This assumes successful growth
 and exact integer arithmetic within the model bounds. These checks cover
 the current counterparts of issue #707. The old C memory API is gone.
+
+## State dumps and trace endings
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Quiet account and storage dumps, nonzero slots, CLI diagnostics | 6381fdd7, 8ecdf1a3, 562123fc, 1c8d34ee, bf5d0de6 |
+| Terminal trace PCs, implicit stop, first block gas and JSON stacks | 2f673899, d2ac7202, 4b7f6991, d3823a49, c3e523e7 |
+
+Run discovery with `-p test_observations.py` and run
+`python3 -B scripts/opcodes/prove_observations.py`. A subprocess saves
+two SDK state dumps up to 256 slots each. It checks the retained bytes
+after changes and VM shutdown and requires empty output streams. The
+CLI emits one receipt without diagnostics for twelve timed workloads.
+Trace checks cover all PUSH widths, explicit and implicit stops and a
+jump to the last byte. An implicit stop must add no synthetic trace step.
+
+The model checks straight-line cursor progression, static gas accounting
+and nonzero slot serialization, assuming valid widths, funded execution,
+correct big-endian conversion and unique keys in an existing account.
+Logger checks are structural. The model excludes I/O, allocation lifetime
+and whole-tracer semantics. The original #541 reproducer is unknown.

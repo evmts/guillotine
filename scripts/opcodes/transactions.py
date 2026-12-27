@@ -27,7 +27,7 @@ def memory_cost(size):
     return 3 * words + words * words // 512
 
 
-def run(code, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN"):
+def run(code, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN", clean_output=False):
     if not os.environ.get("GUILLOTINE_FFI_LIB"):
         raise RuntimeError("Set GUILLOTINE_FFI_LIB to the guillotine_ffi shared library")
     if len(code) > 24_576:
@@ -52,11 +52,13 @@ def run(code, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANC
         )
     if result.returncode:
         raise RuntimeError(f"CLI exit {result.returncode}: {result.stderr}")
+    if clean_output and (result.stderr or len(result.stdout.splitlines()) != 1):
+        raise AssertionError(f"expected one receipt and no diagnostics: {result.stdout!r} {result.stderr!r}")
     return json.loads(result.stdout)
 
 
-def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN"):
-    receipt = run(code, data, repeats, storage, value, contracts, fork)
+def check(test, code, expected, execution_gas, *, success=True, data=b"", repeats=1, storage=(), value=0, contracts=(), fork="CANCUN", clean_output=False):
+    receipt = run(code, data, repeats, storage, value, contracts, fork, clean_output=clean_output)
     test.assertEqual(receipt["internal_runs"], repeats)
     test.assertIs(receipt["success"], success)
     intrinsic = 21_000 + sum(16 if byte else 4 for byte in data)
