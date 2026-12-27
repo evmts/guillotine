@@ -15,8 +15,9 @@ ZERO = "(_ bv0 256)"
 TOP = ["x", "y", "z"]
 
 
-def prove(name, claim, domain="true", negative=False, integer=False):
-    sort, logic = ("Int", "QF_LIA") if integer else (WORD, "QF_BV")
+def prove(name, claim, domain="true", negative=False, integer=False, nonlinear=False):
+    logic = "QF_NIA" if nonlinear else "QF_LIA"
+    sort, logic = ("Int", logic) if integer or nonlinear else (WORD, "QF_BV")
     script = f"""
     (set-logic {logic})
     (declare-const x {sort})

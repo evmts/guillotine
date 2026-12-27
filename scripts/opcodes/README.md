@@ -298,3 +298,26 @@ copy and terminator arithmetic, wide PCs, narrowing after a guard and PUSH
 boundary progress. It assumes correct lookup of recorded entries, owned
 source storage and a representable output length plus terminator. A missing
 terminator reserve or a 16-bit printable PC must give counterexamples.
+
+## Transaction admission and payment
+
+| Behavior | Historical changes |
+| --- | --- |
+| Intrinsic cost, sender checks, fee caps and upfront math | 0ee3560a, 3053295a, 40683f91, d3e01dd0, be8067f3, 5e9a1a9b |
+| Plain transfer, fee settlement, replay and revert | d51bf421, 3adee5e5, f9ae09b7, d8659c69 |
+
+The native transaction tests compare balance changes, nonce, charged gas,
+miner tip and output on plain transfers, successful calls and reverts.
+They retry each exact nonce and exercise 15 fixed fee boundaries and 192
+generated envelopes (seed 0xD51BF421). The CLI checks repeated fee-field
+reads and an upfront value overflow. Use a fresh build. Version 0.1.1
+accepts transactions on the overflowing cap product, overflowing upfront
+sum and underpriced legacy paths, including the CLI overflow case.
+
+Run `python3 -B scripts/opcodes/prove_admission.py`. The solver extracts
+the checked product and addition in the cap path of tx_runner.zig. It
+checks representability, cap reservation, effective price, refund and
+burn arithmetic, and replay exclusion under an exact nonce. The claims
+assume the default balance checks, distinct payer and beneficiary, valid
+execution gas and no blob charges. Replacing the checked calculations
+with wrapping math or omitting the legacy floor yields counterexamples.
