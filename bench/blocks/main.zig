@@ -4,9 +4,8 @@
 //! 26,498,000..26,498,099, Osaka) offline against pre-fetched pre-state,
 //! running EIP-4788 beacon root + EIP-2935 history pre-block system calls,
 //! all legacy / EIP-2930 / EIP-1559 / EIP-4844 / EIP-7702 transactions,
-//! EIP-7002 withdrawal + EIP-7251 consolidation post-block system calls, and
-//! EIP-4895 withdrawals, while verifying per-transaction status and gas against
-//! mainnet receipts.
+//! EIP-4895 withdrawals, then EIP-7002 and EIP-7251 request system calls,
+//! while verifying per-transaction status and gas against mainnet receipts.
 const std = @import("std");
 const builtin = @import("builtin");
 const evm = @import("guillotine");
@@ -1126,6 +1125,19 @@ pub fn runSystemCall(vm: anytype, target: Address, input: []const u8) !void {
     vm.resetForTx();
 }
 
+/// Osaka apply_body credits the entire withdrawal batch before either
+/// request contract runs. Discovery and measured replay must see the same state.
+fn finishBlock(vm: anytype, withdrawals: []const Withdrawal) !void {
+    for (withdrawals) |w| {
+        if (w.amount_wei == 0) continue;
+        var acc = (try vm.database.get_account(w.address.bytes)) orelse Account.zero();
+        acc.balance += w.amount_wei;
+        try vm.database.set_account(w.address.bytes, acc);
+    }
+    try runSystemCall(vm, WITHDRAWAL_REQUEST_ADDRESS, &.{});
+    try runSystemCall(vm, CONSOLIDATION_REQUEST_ADDRESS, &.{});
+}
+
 pub fn executeOneTx(
     allocator: std.mem.Allocator,
     db: anytype,
@@ -1416,15 +1428,7 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
             _ = try executeOneTx(allocator, &db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
         }
 
-        try runSystemCall(vm, WITHDRAWAL_REQUEST_ADDRESS, &.{});
-        try runSystemCall(vm, CONSOLIDATION_REQUEST_ADDRESS, &.{});
-
-        for (blk.withdrawals) |w| {
-            if (w.amount_wei == 0) continue;
-            var acc = (try db.get_account(w.address.bytes)) orelse Account.zero();
-            acc.balance += w.amount_wei;
-            try db.set_account(w.address.bytes, acc);
-        }
+        try finishBlock(vm, blk.withdrawals);
     }
 
     return .{
@@ -2118,15 +2122,7 @@ pub fn replayAllBlocksWithMode(
             }
         }
 
-        try runSystemCall(vm, WITHDRAWAL_REQUEST_ADDRESS, &.{});
-        try runSystemCall(vm, CONSOLIDATION_REQUEST_ADDRESS, &.{});
-
-        for (blk.withdrawals) |w| {
-            if (w.amount_wei == 0) continue;
-            var acc = (try db.get_account(w.address.bytes)) orelse Account.zero();
-            acc.balance += w.amount_wei;
-            try db.set_account(w.address.bytes, acc);
-        }
+        try finishBlock(vm, blk.withdrawals);
     }
 
     const t_end = nowNs(io);
@@ -3088,12 +3084,17 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     // PUSH0 SLOAD PUSH1 1 ADD PUSH0 SSTORE STOP
     var code_empty = [_]u8{};
     var code_counter = [_]u8{ 0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00 };
-    var codes = [_][]u8{ &code_empty, &code_counter };
+    // SELFBALANCE PUSH0 SSTORE STOP. Each request contract records the
+    // balance visible during its end-of-block call, before the next block.
+    var code_request = [_]u8{ 0x47, 0x5f, 0x55, 0x00 };
+    var codes = [_][]u8{ &code_empty, &code_counter, &code_request };
 
     var pre_accounts = [_]PreAccount{
         .{ .address = sender_a.bytes, .balance = 10_000_000_000, .nonce = 0, .code_id = 0, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
         .{ .address = sender_b.bytes, .balance = 10_000_000_000, .nonce = 0, .code_id = 0, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
         .{ .address = counter.bytes, .balance = 0, .nonce = 1, .code_id = 1, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
+        .{ .address = WITHDRAWAL_REQUEST_ADDRESS.bytes, .balance = 0, .nonce = 1, .code_id = 2, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
+        .{ .address = CONSOLIDATION_REQUEST_ADDRESS.bytes, .balance = 0, .nonce = 1, .code_id = 2, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
     };
 
     var empty_input = [_]u8{};
@@ -3155,7 +3156,21 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
             .expected_status = true,
         },
     };
+    var withdrawals_blk0 = [_]Withdrawal{
+        .{ .address = WITHDRAWAL_REQUEST_ADDRESS, .amount_wei = 1_000_000_000 },
+        .{ .address = CONSOLIDATION_REQUEST_ADDRESS, .amount_wei = 2_000_000_000 },
+    };
+    // First observed in block 1. Discovery must recognize both slots as
+    // outputs of block 0 rather than loading them from the initial state.
+    var slots = [_]StorageSlot{
+        .{ .addr = WITHDRAWAL_REQUEST_ADDRESS.bytes, .slot = 0, .val = 1_000_000_000, .first_block = 1, .first_tx = 0 },
+        .{ .addr = CONSOLIDATION_REQUEST_ADDRESS.bytes, .slot = 0, .val = 2_000_000_000, .first_block = 1, .first_tx = 0 },
+    };
     var withdrawals_blk1 = [_]Withdrawal{
+        .{ .address = CONSOLIDATION_REQUEST_ADDRESS, .amount_wei = 4_000_000_000 },
+        .{ .address = WITHDRAWAL_REQUEST_ADDRESS, .amount_wei = 0 },
+        .{ .address = WITHDRAWAL_REQUEST_ADDRESS, .amount_wei = 3_000_000_000 },
+        .{ .address = CONSOLIDATION_REQUEST_ADDRESS, .amount_wei = 1_000_000_000 },
         .{ .address = receiver, .amount_wei = 500_000_000_000 },
     };
     var blocks = [_]Block{
@@ -3173,7 +3188,7 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
             .blob_gas_used = 0,
             .blob_base_fee = 1,
             .beacon_root = null,
-            .withdrawals = &.{},
+            .withdrawals = &withdrawals_blk0,
             .txs = &txs_blk0,
         },
         .{
@@ -3203,7 +3218,7 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
         .ancestor_hashes = @splat(@splat(0)),
         .codes = &codes,
         .accounts = &pre_accounts,
-        .slots = &.{},
+        .slots = &slots,
         .blocks = &blocks,
     };
 
@@ -3217,6 +3232,7 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     defer allocator.free(true_pre.code_hashes);
     defer allocator.free(true_pre.accounts);
     defer allocator.free(true_pre.slots);
+    try std.testing.expectEqual(@as(usize, 0), true_pre.slots.len);
 
     // Serial replay (oracle)
     var serial_db = evm.Database.init(allocator);
@@ -3231,6 +3247,9 @@ test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState
     try std.testing.expectEqual(@as(usize, 3), serial_stats.status_matches);
     try std.testing.expectEqual(@as(u256, 2), try serial_db.get_storage(counter.bytes, 0));
     try std.testing.expectEqual(@as(u256, 1_000 + 500_000_000_000), try serial_db.get_balance(receiver.bytes));
+
+    try std.testing.expectEqual(@as(u256, 4_000_000_000), try serial_db.get_storage(WITHDRAWAL_REQUEST_ADDRESS.bytes, 0));
+    try std.testing.expectEqual(@as(u256, 7_000_000_000), try serial_db.get_storage(CONSOLIDATION_REQUEST_ADDRESS.bytes, 0));
 
     // Parallel replay (2 workers) + exact verifyState parity against serial oracle
     var par_db = evm.Database.init(allocator);
