@@ -113,9 +113,19 @@ and fails if the completed count differs. Run from `tools/gpu-evm/verify/model`:
 
 ```sh
 python3 -B -m unittest test_check
+python3 -B e2e_check.py
+python3 -B prove_random_jobs.py  # requires z3-solver
 python3 -B check.py --mutants
 python3 -B check.py --random 1000000 --seed 2026122701
 ```
+
+The tests compare 512 generated counts and seeds (seed `0xDD29FE74`) with a
+case-by-case round robin. A separate CLI check runs all exhaustive sweeps and
+requests 13 random cases, exposing the lost remainder from before `dd29fe74`.
+The Z3 check executes `check.random_jobs` with symbolic integers for both
+inputs. It proves the exact stream sizes and consecutive seeds for every
+nonnegative count under the arithmetic assumptions in `prove_random_jobs.py`.
+The proof ends at the plan. The CLI check exercises worker delivery.
 
 ## Checks observed on December 24–25, 2026
 
