@@ -180,9 +180,10 @@ python3 -B tools/gpu-evm/compare.py --pairs 6 --require-target \
 
 ## Receipt projection
 
-The zEVM shadow bridge needs a success flag, gas used and a log count per
-transaction. This host-only comparison measures two ways to fill the same
-array from completed GPU buffers. The first decodes all owned receipts and
+This host-only test measures two ways to fill an array of status, gas and
+log counts from completed GPU buffers. It excludes the cost of
+[checking full logs in zEVM](https://github.com/evmts/zevm/blob/6b16dc3f120056433c409c12df1aa880cc7f20e0/tools/metal/README.md#measure-log-comparison).
+The first decodes all owned receipts and
 then selects the three fields. The second validates the borrowed view and
 reads them directly. Both must match the fixture for every index.
 

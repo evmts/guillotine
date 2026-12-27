@@ -1,11 +1,10 @@
 # GPU schedule proofs
 
-From this directory run the following with the pinned Lean 4.35.0 toolchain.
-The project uses only Lean and its standard library.
+Install the pinned Lean 4.35.0 toolchain with elan. From the repository
+root, build the proofs and run the negative audit test with one command.
 
 ```sh
-lake build
-bash test-audit.sh
+bash tools/gpu-evm/verify/lean/test-audit.sh
 ```
 
 The build treats warnings as errors. [Audit](GpuEvm/Audit.lean) checks each
