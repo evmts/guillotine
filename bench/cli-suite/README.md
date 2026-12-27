@@ -45,6 +45,27 @@ for two boundary fixtures and 12 generated workloads (seed `0xEA728C03`).
 python3 bench/cli-suite/runners/guillotine-python/e2e_cli.py
 ```
 
+## Check PUSH data and jump destinations
+
+With the same library, run both the C analyzer and the Python transaction
+runner. The analyzer has its own scanner. A passing list of destinations
+alone cannot establish whether a transaction would accept the jump.
+
+```sh
+python3 -B scripts/check_jumpdest.py
+python3 -B scripts/prove_jumpdest.py  # requires z3-solver
+```
+
+The native checks cover all PUSH widths and truncations, 512 generated
+layouts (seed `0x1A177EA4`), a 24 KiB contract filled with fake destinations
+and five JUMP or JUMPI transactions. They guard against classifying operand
+bytes as instructions (`1a177ea4`) and invalid jump targets (`43df99db`).
+The Z3 proof covers the non-fused scanner step for every opcode, operand
+byte and cursor with up to 24,576 code bytes. Its handwritten models follow
+`buildBitmapsAndValidateWithTracer` and `bytecodeAnalyze`. It proves strict
+progress, cursor agreement and payload exclusion. The proof assumes the
+cursor starts at an instruction boundary and excludes dispatch and fusions.
+
 ## Compare Zig and revm on Linux
 
 Use a benchmark host with Zig 0.17.1, Rust with Cargo, Python 3 and `taskset`.
