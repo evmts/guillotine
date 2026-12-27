@@ -618,3 +618,34 @@ untouched slots and nonzero writes, plus byte offsets across the
 constructor and copy ranges. It assumes valid memory and successful
 deployment. See also the access, state and creation models. These cases
 address selected skipped tests in #696. They do not inventory all skips.
+
+## PUSH iteration and SnailTracer jumps
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| Bitmap ranges, iterator PCs and zero-filled PUSH suffixes | cd13efc5, 0a1f6de5, 435772fb |
+| PUSH32 of negative eight followed by SDIV and PC | b4c70b06, d10bbb00 |
+| SnailTracer deployment, runtime variants and PC 0x2e0 | 59ff444b, 26f0d4c9, 5b71a67b |
+
+Run discovery with `-p test_iteration.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_iteration.py`. The Zig test uses
+the unfused iterator on empty code and all 560 combinations of PUSH
+width and available suffix size. It checks counts, instruction offsets,
+jump destinations, immediate values and repeated end-of-code reads.
+It exercises current analysis APIs for #477. The old optional instruction
+array and EVM constructor no longer exist.
+
+The SDK runs the original SnailTracer constructor and compares the
+complete output with its deployed fixture. For jumps it replaces the
+first two PUSH1 instructions with an equally long jump sequence. Positive
+cases return the PC just beyond the destination. Negative cases retain
+the full suffix and must consume the transaction gas. The tests run
+both deployed and metadata-free fixtures, without assuming the engine
+strips metadata. The CLI repeats selected jumps and SDIV sequences. The
+SDIV tests expose both operand orders and check PC after all operations.
+
+Z3 checks one unfused PUSH step over integer indices, assuming the code
+fits the PC type and the initial offset starts an instruction. It compares
+the analyzed range against iterator advancement and next-PC lookup. A
+separate model checks byte positions in the slow zero-padding path. These
+claims exclude fast loads, the Solidity program and the dispatcher.
