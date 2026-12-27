@@ -58,7 +58,8 @@ pub const Encoded = struct {
     wide_gas: ?u32 = null,
     /// True when every transaction is a type 0..2 call with a recipient and empty calldata/access list.
     all_plain_xfer: bool = false,
-    /// True when encoding already verified that every sender in `[0..count)` is distinct.
+    /// True when encoding or a full initial schedule proved every sender in `[0..count)` distinct.
+    /// Input-only evidence: survives `Engine.reuse` and state loads, never a new encoding.
     unique_senders: bool = false,
     /// True when every transaction is a non-creation call with non-empty calldata targeting the same
     /// contract address and 4-byte calldata selector.
@@ -137,6 +138,12 @@ const Job = struct {
     reject: std.atomic.Value(u64) = .init(none),
     wide: std.atomic.Value(u64) = .init(none),
     non_xfer: std.atomic.Value(bool) = .init(false),
+    /// Workers compare against transaction zero, not their own chunk's first transaction.
+    uniform_candidate: bool,
+    uniform_to: abi.Addr,
+    uniform_sel: u32,
+    non_uniform: std.atomic.Value(bool) = .init(false),
+    short_call: std.atomic.Value(bool) = .init(false),
 
     fn work(job: *Job, _: u32) void {
         while (job.chunks.take()) |range| job.part(range.first, range.last);
@@ -158,11 +165,20 @@ const Job = struct {
         var data = job.data.fetchAdd(bytes, .monotonic);
         var aux = job.aux.fetchAdd(words, .monotonic);
         if (data + bytes > job.out.data.len or aux + words > job.out.aux.len) return;
+        var uniform = job.uniform_candidate;
+        var short = false;
         for (job.txs[first..last], job.out.txs[first..last], first..) |*tx, *out, index| {
             job.one(tx, out, index, data, aux);
+            if (uniform) {
+                short = short or out.data_len < 4;
+                uniform = out.flags & abi.tx_create == 0 and out.data_len != 0 and
+                    out.reserved[0] == job.uniform_sel and addrEq(&out.to, &job.uniform_to);
+            }
             data += span(tx.data.len);
             aux += out.acl_words;
         }
+        if (job.uniform_candidate and !uniform) job.non_uniform.store(true, .monotonic);
+        if (short) job.short_call.store(true, .monotonic);
     }
 
     fn one(job: *Job, tx: *const types.Transaction, out: *abi.Tx, index: usize, data: usize, aux: usize) void {
@@ -414,19 +430,34 @@ pub fn encode(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays) 
 pub fn encodeWithProbe(pool: *threads.Pool, txs: []const types.Transaction, out: Arrays, probe: ?SenderProbe) Encoded {
     @memset(out.data[0..data_start], 0);
     if (!pool.parallelInput(txs.len)) return encodeSerial(txs, out, probe);
-    var job: Job = .{ .txs = txs, .out = out, .chunks = .{ .len = txs.len, .step = chunk } };
+    // The parallel path has at least one transaction. Summaries are published only if all
+    // chunks fit; sender uniqueness is learned later from the complete initial schedule.
+    var job: Job = .{
+        .txs = txs,
+        .out = out,
+        .chunks = .{ .len = txs.len, .step = chunk },
+        .uniform_candidate = txs[0].to != null and txs[0].data.len != 0,
+        .uniform_to = if (txs[0].to) |*to| address(to) else .{},
+        .uniform_sel = selector(txs[0].data),
+    };
     pool.run(&job, Job.work);
     const data = job.data.load(.monotonic);
     const aux = job.aux.load(.monotonic);
     const wide = job.wide.load(.monotonic);
+    const fits = data <= out.data.len and aux <= out.aux.len;
+    const uniform = fits and job.uniform_candidate and !job.non_uniform.load(.monotonic);
     return .{
         .count = @intCast(txs.len),
         .data = data,
         .aux = aux,
-        .fits = data <= out.data.len and aux <= out.aux.len,
+        .fits = fits,
         .reject = rejection(job.reject.load(.monotonic)),
         .wide_gas = if (wide == none) null else @intCast(wide),
         .all_plain_xfer = txs.len != 0 and !job.non_xfer.load(.monotonic),
+        .uniform_call = uniform,
+        .uniform_min4 = uniform and !job.short_call.load(.monotonic),
+        .uniform_to = job.uniform_to,
+        .uniform_sel = job.uniform_sel,
     };
 }
 

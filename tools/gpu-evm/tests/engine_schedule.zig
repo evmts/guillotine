@@ -270,3 +270,76 @@ test "planFast reuses identity groups for uniform unique-sender batches and inva
     const xfer = scheduler.planXferDirect(.{ .first = 0, .count = 64 }, to);
     try std.testing.expect(xfer.xfer and xfer.groups == 64 and xfer.run_count == 1);
 }
+
+test "resident input learns unique senders once and resolves current programs after reload" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var dev = try gpu.device.Device.init(std.testing.allocator);
+    defer dev.deinit();
+    var world = try gpu.state.State.init(std.testing.allocator, dev, .{});
+    defer world.deinit();
+    const target = addressOf(0x9999);
+    try world.load(&.{.{ .address = target.wire(), .code = "\x60\x01" }});
+    var pool = try schedule.threads.Pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+    const n = 8193;
+    try std.testing.expect(pool.parallelInput(n));
+    var scheduler = try schedule.Scheduler.init(std.testing.allocator, &pool, .{ .max_txs = n });
+    defer scheduler.deinit();
+    const txs = try alloc.alloc(abi.Tx, n);
+    for (txs, 0..) |*tx, i| tx.* = .{
+        .from = addressOf(@intCast(i + 1)),
+        .to = target,
+        .gas_limit = 50_000,
+        .data_len = 4,
+        .reserved = .{ 7, 0 },
+    };
+    const to: schedule.Target = .{ .groups = try alloc.alloc(abi.Group, n), .order = try alloc.alloc(u32, n) };
+    const fresh: gpu.batch.Encoded = .{ .count = n, .uniform_call = true, .uniform_to = target, .uniform_sel = 7 };
+    var input = fresh;
+    var identity: u32 = 0;
+    const range: schedule.Range = .{ .first = 0, .count = n };
+    _ = try scheduler.planInput(&world, txs, range, to, &input, &identity);
+    try std.testing.expect(input.unique_senders);
+    const generation = scheduler.generation;
+    const reused = try scheduler.planInput(&world, txs, range, to, &input, &identity);
+    try std.testing.expectEqual(generation, scheduler.generation); // No sender hashing or pool run.
+    try std.testing.expectEqual(@as(u32, n), reused.groups);
+    try std.testing.expectEqual(@as(u32, n), identity);
+    for (to.groups, to.order, 0..) |group, tx, i| {
+        try std.testing.expectEqual(abi.Group{ .first = @intCast(i), .count = 1 }, group);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), tx);
+    }
+
+    // Snapshot and code identity can change. Only sender evidence survives; the program lookup
+    // and adaptive lane choice still run. No old compiled-unit id is cached in the input.
+    try world.load(&.{.{ .address = target.wire(), .code = "\x60\x02" }});
+    scheduler.known.clear();
+    const account = world.findAccount(target).?;
+    world.code.record(account.code & abi.code_mask).jit = 7 << gpu.jit.unit_shift | 1;
+    const changed = try scheduler.planInput(&world, txs, range, to, &input, &identity);
+    try std.testing.expectEqual(@as(u16, 7), changed.list()[0].how.unit);
+    const kind = scheduler.kindOf(&txs[0]);
+    scheduler.known.raise(kind, .{ .class = 2, .heavy = true });
+    const raised = try scheduler.planInput(&world, txs, range, to, &input, &identity);
+    try std.testing.expectEqual(@as(u8, 2), raised.list()[0].how.class);
+    try std.testing.expect(raised.list()[0].how.heavy);
+    try std.testing.expectEqual(@as(u16, 0), raised.list()[0].how.unit);
+    try std.testing.expectEqual(generation, scheduler.generation);
+
+    // New input of the SAME length with a duplicate sender must discard the evidence.
+    txs[n - 1].from = txs[0].from;
+    input = fresh;
+    _ = try scheduler.planInput(&world, txs, .{ .first = 0, .count = n - 1 }, to, &input, &identity);
+    try std.testing.expect(!input.unique_senders); // A unique prefix says nothing about its suffix.
+    const duplicate = try scheduler.planInput(&world, txs, range, to, &input, &identity);
+    try std.testing.expect(!input.unique_senders);
+    try std.testing.expectEqual(@as(u32, n - 1), duplicate.groups);
+    var found_pair = false;
+    for (to.groups[0..duplicate.groups]) |group| if (group.count == 2) {
+        try std.testing.expectEqualSlices(u32, &.{ 0, n - 1 }, to.order[group.first..][0..2]);
+        found_pair = true;
+    };
+    try std.testing.expect(found_pair);
+}

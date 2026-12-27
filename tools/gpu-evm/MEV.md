@@ -183,3 +183,51 @@ modeled net gain was 0.246381306509440692 units.
 
 All 24 winners (including null results) and profitable counts also matched the
 interpreter build `54f4b2b55` and the earlier compiled build `ca7a67c50`.
+
+## Retaining sender evidence across snapshots
+
+Large grids use parallel encoding. Each worker compares its calls against the
+first transaction in the **whole** input. A failed size check discards the
+uniform-call summary. After a full initial CPU schedule, one group per
+transaction proves that the immutable input has distinct senders. Reissued
+batches can keep that fact across state loads. A partial schedule, native
+transfer shortcut or conflict regrouping cannot supply it. The next encoding
+starts over. Program lookup and conflict detection still run against current
+state. See the [Lean proof](verify/lean/GpuEvm/Reuse.lean),
+[finite model](verify/model/reuse_schedule.py) and [SMT checks](verify/smt/reuse_schedule.py).
+
+[Paired measurements](perf/mev-dispatch-m4pro.csv) compare the GPU sources
+at `9d7bd6ada` with just this scheduling change on a 14-core M4 Pro with 20 GPU
+cores, 64 GiB, macOS 26.6.2, Zig 0.17.1 ReleaseFast and Metal 3.2 at `-O2`.
+All runs reported a busy host. These numbers describe contention on that
+machine. They are unsuitable for predicting throughput on an idle machine.
+
+| Candidates | Reuse | Pairs | Search speedup | Submission CPU speedup | Device speedup |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 65,536 | Yes | 8 | 1.78× / 1.58× | 35.61× / 35.40× | 0.99× / 1.00× |
+| 16,384 | Yes | 8 | 0.99× / 0.98× | 0.98× / 0.98× | 1.01× / 1.00× |
+| 65,536 | No | 6 | 1.14× / 1.11× | 1.31× / 1.29× | 1.00× / 1.00× |
+
+Each cell gives dislocated / balanced median paired ratios of baseline to
+candidate time. Each run uses the median of 12 snapshots including the
+first encode. At 65,536 with reuse the calling thread spent roughly 0.24 ms
+submitting work, down from 8.5–8.6 ms. Both scenarios won all eight search
+comparisons. Taking **total** search time per run instead gives 1.73× / 1.44×.
+Device times barely changed. The smaller control already used serial encoding.
+
+To reproduce, alternate the order of the two builds every pair. Keep stdout
+from each invocation as a separate JSONL file. Use 256 markets for the smaller
+grid or `--reuse-input 0` for fresh encoding. Run the checker separately for
+each configuration, always listing the baseline first within a pair.
+
+```sh
+zig build gpu-evm-mev -Doptimize=ReleaseFast -- --markets 1024 --sizes 32 \
+  --rounds 12 --warmup 3 --seed 901 --gas-gwei 20 --reuse-input 1 --blocking-wait 1
+python3 -B tools/gpu-evm/mev_compare.py base1.jsonl new1.jsonl base2.jsonl new2.jsonl
+python3 -B tools/gpu-evm/test_mev_compare.py
+```
+
+The checker compares winners, profitable counts, execution tiers, hardware and
+configuration across the full series. It requires verified searches and checks
+timing and sample counts. The CSV includes per-run phase medians and total
+search time in nanoseconds. Phase medians can come from different snapshots.

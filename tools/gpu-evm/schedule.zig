@@ -152,7 +152,26 @@ pub const Scheduler = struct {
         return out;
     }
 
-    /// Fast scheduling using metadata already proved during `batch.encodeWithProbe`, plus
+    /// Schedules immutable resident input, retaining only evidence about its senders. The full
+    /// CPU initial schedule has exactly one group per distinct sender. A subrange or an optimistic
+    /// native-transfer plan cannot prove uniqueness for the whole input. Never learn from regrouping.
+    pub fn planInput(
+        self: *Scheduler,
+        world: *const state.State,
+        txs: []const abi.Tx,
+        range: Range,
+        to: Target,
+        input: *batch.Encoded,
+        identity_len: *u32,
+    ) !Plan {
+        const out = try self.planFast(world, txs, range, to, input.*, identity_len);
+        if (range.first == 0 and range.count == input.count and !out.xfer and out.groups == range.count) {
+            input.unique_senders = true;
+        }
+        return out;
+    }
+
+    /// Fast scheduling using metadata proved during encoding or a previous initial schedule, plus
     /// reuse of identity singleton `groups`/`order` buffers tracked by `identity_len`.
     pub fn planFast(
         self: *Scheduler,

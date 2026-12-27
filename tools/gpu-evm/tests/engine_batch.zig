@@ -268,3 +268,65 @@ test "encodeWithProbe detects unique senders, uniform calls, and mixed plain-to-
     try std.testing.expect(mixed.fits and !mixed.all_plain_xfer and !mixed.unique_senders and !mixed.uniform_call);
     for (txs, buffers.txs) |tx, got| try expectSame(tx, got, buffers);
 }
+
+test "parallel encoding retains uniform call evidence across chunks and clears it on changed input" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var serial = try gpu.schedule.threads.Pool.init(std.testing.allocator, 1);
+    defer serial.deinit();
+    var parallel = try gpu.schedule.threads.Pool.init(std.testing.allocator, 2);
+    defer parallel.deinit();
+    const n = 8193; // One transaction past the two-thread threshold; a partial last chunk.
+    try std.testing.expect(parallel.parallelInput(n));
+    const txs = try alloc.alloc(types.Transaction, n);
+    const target: types.Address = @splat(0x42);
+    const payload = [_]u8{ 0, 0, 0, 0, 7 };
+    for (txs, 0..) |*tx, i| {
+        var from: types.Address = @splat(0x41);
+        std.mem.writeInt(u32, from[16..20], @intCast(i), .big);
+        tx.* = .{ .from = from, .to = target, .gas_limit = 60_000, .data = &payload };
+    }
+    const a = try Buffers.init(alloc, n, batch.data_start + n * 44, 0);
+    const b = try Buffers.init(alloc, n, batch.data_start + n * 44, 0);
+    const small = try Buffers.init(alloc, n, batch.data_start, 0);
+    // Distinct full/short selectors with the same zero padding, mixed destinations, empty
+    // calldata and creation must agree with serial encoding, including chunk boundaries.
+    for ([_]usize{ 0, 1024, n - 1 }) |at| {
+        const original = txs[at];
+        for (0..6) |variant| {
+            txs[at] = original;
+            switch (variant) {
+                0 => {},
+                1 => txs[at].data = &.{ 0, 0 },
+                2 => txs[at].data = &.{ 0, 0, 0, 1 },
+                3 => txs[at].to = @as(types.Address, @splat(0x43)),
+                4 => txs[at].data = &.{},
+                5 => txs[at].to = null,
+                else => return error.InvalidVariant,
+            }
+            const expected = batch.encode(&serial, txs, a.arrays());
+            const actual = batch.encode(&parallel, txs, b.arrays());
+            try std.testing.expect(actual.fits);
+            try std.testing.expectEqual(expected.uniform_call, actual.uniform_call);
+            try std.testing.expectEqual(expected.uniform_min4, actual.uniform_min4);
+            try std.testing.expectEqual(variant <= 1, actual.uniform_call);
+            try std.testing.expectEqual(variant == 0, actual.uniform_min4);
+            try std.testing.expect(!actual.unique_senders); // No sender proof from this pass.
+            if (actual.uniform_call) {
+                try std.testing.expectEqual(expected.uniform_to, actual.uniform_to);
+                try std.testing.expectEqual(expected.uniform_sel, actual.uniform_sel);
+            }
+            try expectSame(txs[at], b.txs[at], b);
+        }
+        txs[at] = original;
+    }
+    // Every chunk could be uniform on its own yet disagree with transaction zero.
+    for (txs[1024..2048]) |*tx| tx.data = &.{ 0, 0, 0, 2 };
+    try std.testing.expect(!batch.encode(&parallel, txs, b.arrays()).uniform_call);
+    for (txs[1024..2048]) |*tx| tx.data = &payload;
+    const missed = batch.encode(&parallel, txs, small.arrays());
+    try std.testing.expect(!missed.fits and !missed.uniform_call and !missed.uniform_min4);
+    const retry = batch.encode(&parallel, txs, b.arrays());
+    try std.testing.expect(retry.fits and retry.uniform_call and retry.uniform_min4);
+}

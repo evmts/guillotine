@@ -107,7 +107,7 @@ pub const Rounds = struct {
             .parallel => if (allow_xfer)
                 self.scheduler.planXferDirect(part.range, to)
             else
-                try self.scheduler.planFast(self.world, f.txs.slice(abi.Tx), part.range, to, f.input, &f.identity_len),
+                try self.scheduler.planInput(self.world, f.txs.slice(abi.Tx), part.range, to, &f.input, &f.identity_len),
             .single, .serial => blk: {
                 f.identity_len = 0;
                 break :blk schedule.Scheduler.whole(part.range, to, .{ .class = schedule.classFor(count) });
