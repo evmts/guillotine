@@ -24,6 +24,25 @@ stops the runner. Check these paths with a stub library in both Python modes.
 ```sh
 python3 bench/cli-suite/runners/guillotine-python/test_cli.py
 python3 -O bench/cli-suite/runners/guillotine-python/test_cli.py
+python3 -OO bench/cli-suite/runners/guillotine-python/test_cli.py
+```
+
+For the optimized setup regression (`ea728c03`), the unit suite checks
+identical compiled CPython programs at optimization levels 0, 1 and 2.
+This equivalence assumes the same interpreter and external behavior.
+It also exhausts 402 call traces for one run with zero to two accounts,
+optional code, and zero to two slots per account. Every possible first
+failure and the all-success path are covered for boolean setter outcomes
+and null or valid handles and results. The trace model checks call order
+and cleanup. It does not model exceptions from the library or its internals.
+
+With `GUILLOTINE_FFI_LIB` pointing to the native shared library, exercise
+all three interpreter modes on a contract that returns a seeded storage
+word. The test checks success, gas and the digest of the returned word
+for two boundary fixtures and 12 generated workloads (seed `0xEA728C03`).
+
+```sh
+python3 bench/cli-suite/runners/guillotine-python/e2e_cli.py
 ```
 
 ## Compare Zig and revm on Linux

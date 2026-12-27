@@ -3,7 +3,9 @@
 import ctypes
 import importlib.util
 import io
+import itertools
 import json
+import marshal
 import os
 from pathlib import Path
 import sys
@@ -41,6 +43,71 @@ class RunnerTest(unittest.TestCase):
              patch.object(ctypes, "CDLL", return_value=self.lib), redirect_stdout(output):
             runner.main()
         return json.loads(output.getvalue())
+
+    def test_optimization_preserves_the_entire_program(self):
+        # Check structural equality of the compiled module, including nested functions,
+        # constants, jump targets and exception handlers.
+        script = HERE / "cli.py"
+        source = script.read_bytes()
+        baseline = compile(source, str(script), "exec", dont_inherit=True, optimize=0)
+        for level in (1, 2):
+            with self.subTest(level=level):
+                optimized = compile(source, str(script), "exec", dont_inherit=True, optimize=level)
+                self.assertEqual(marshal.dumps(optimized), marshal.dumps(baseline))
+
+    def test_only_transaction_execution_is_measured(self):
+        # Large warmup, then measured durations of 7 and 11 ns.
+        self.lib.clock.side_effect = [0, 1000, 1100, 1107, 1200, 1211]
+        with patch.object(runner.time, "perf_counter_ns", self.lib.clock):
+            result = self.run_workload(2)
+        self.assertEqual(result["exec_total_ns"], 18)
+        self.assertEqual(result["exec_per_run_ns"], 9)
+        calls = [call[0] for call in self.lib.method_calls]
+        self.assertEqual(calls.count("clock"), 6)
+        for index, name in enumerate(calls):
+            if name == "guillotine_execute_tx":
+                self.assertEqual(calls[index - 1:index + 2], ["clock", name, "clock"])
+
+    def test_all_setup_traces_through_two_accounts_and_two_slots(self):
+        # The first failed call determines the entire remaining trace. Enumerate
+        # each such prefix and the all-success case, quotienting unused outcomes.
+        workload = json.loads(self.path.read_text())
+        layouts = list(itertools.product((False, True), range(3)))
+        for count in range(3):
+            for shape in itertools.product(layouts, repeat=count):
+                workload["accounts"] = []
+                calls = ["evm_create_with_fork"]
+                for index, (has_code, slots) in enumerate(shape):
+                    workload["accounts"].append(dict(
+                        self.account, address=hex(index + 1),
+                        code="0x00" if has_code else "0x",
+                        storage=[[hex(key), "0x01"] for key in range(slots)],
+                    ))
+                    calls += ["set_balance", "set_nonce"]
+                    if has_code:
+                        calls.append("set_code")
+                    calls += ["set_storage"] * slots
+                calls.append("execute_tx")
+                self.path.write_text(json.dumps(workload))
+                for stop in range(len(calls) + 1):
+                    with self.subTest(shape=shape, stop=stop):
+                        self.lib.reset_mock(side_effect=True)
+                        for name in set(calls):
+                            outcomes = [i != stop for i, call in enumerate(calls) if call == name]
+                            if name == "execute_tx":
+                                outcomes = [self.result if outcomes[0] else None]
+                            getattr(self.lib, "guillotine_" + name).side_effect = outcomes
+                        expected = ["init", *calls[:stop + 1]]
+                        if stop == len(calls):
+                            self.assertTrue(self.run_workload()["success"])
+                            expected.append("free_result")
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                self.run_workload()
+                        if stop > 0:
+                            expected.append("evm_destroy")
+                        self.assertEqual([call[0] for call in self.lib.method_calls],
+                                         ["guillotine_" + name for name in expected])
 
     def test_applies_account_state_before_execution(self):
         self.assertTrue(self.run_workload()["success"])
