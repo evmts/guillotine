@@ -105,7 +105,7 @@ class FetchEestFixturesE2E(unittest.TestCase):
         meta.write_text(json.dumps({"tag_name": tag, "assets": [asset]}), encoding="utf-8")
         return digest
 
-    def fetch(self, *args, tag=V1, repo="local/fixtures", code=0):
+    def fetch(self, *args, tag=V1, repo="local/fixtures", code=0, digest=""):
         env = {
             "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
             "HOME": str(self.root),
@@ -113,6 +113,7 @@ class FetchEestFixturesE2E(unittest.TestCase):
             "https_proxy": "http://127.0.0.1:9",
             "EEST_CACHE_DIR": str(self.cache),
             "EEST_REPO": repo,
+            "EEST_SHA256": digest,
             "EEST_RELEASE_TAG": tag,
         }
         command = ["bash", str(SCRIPT_PATH), *args]
@@ -177,6 +178,41 @@ class FetchEestFixturesE2E(unittest.TestCase):
         (state_tests / "stale.json").write_text("{}", encoding="utf-8")
         self.fetch("--force")
         self.assert_active(V1, "one")
+
+    def test_offline_uses_exact_stamp_without_querying_github(self):
+        digest = self.publish(V1, make_archive(release_files("one")))
+        path = self.fetch("--print-dir").stdout
+        self.publish(V2, make_archive(release_files("two")))
+        self.fetch(tag=V2)
+        # Make every GitHub invocation observable, including gh auth status.
+        (self.root / "bin" / "gh").write_text('#!/bin/sh\ntouch "$HOME/contacted"\nexit 1\n')
+        before = self.server.requests.copy()
+        result = self.fetch("--offline", "--print-dir", digest=digest)
+        self.assertEqual(result.stdout, path)
+        self.assert_active(V1, "one")
+        for bad in ("", "0" * 64):
+            self.assertIn("offline", self.fetch("--offline", tag=V2, digest=bad, code=1).stderr)
+        self.assertIn("offline", self.fetch("--offline", "--force", digest=digest, code=1).stderr)
+        self.assert_active(V1, "one")
+        self.assertFalse((self.root / "contacted").exists())
+        self.assertEqual(self.server.requests, before)
+
+    def test_offline_pin_needs_both_the_stamp_and_the_state_directory(self):
+        pinned = "tests@v21.0.3"
+        root = self.cache / pinned.replace("@", "_")
+        args = dict(tag="", repo="")
+        self.assertIn("offline", self.fetch("--offline", code=1, **args).stderr)
+        (root / "fixtures").mkdir(parents=True)
+        digest = "46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24"
+        stamp = f"tag={pinned}\nasset=fixtures.tar.gz\nsha256={digest}\n"
+        (root / "STAMP").write_text(stamp)
+        self.assertIn("offline", self.fetch("--offline", code=1, **args).stderr)
+        state = root / "fixtures" / "state_tests"
+        state.mkdir()
+        self.assertEqual(self.fetch("--offline", "--print-dir", **args).stdout.strip(), str(state))
+        (root / "STAMP").write_text(stamp.replace("fixtures.tar.gz", "other.tar.gz"))
+        self.assertIn("offline", self.fetch("--offline", code=1, **args).stderr)
+        self.assertEqual(self.server.requests, [])
 
     def test_pinned_release_with_another_digest_is_refused_before_download(self):
         self.publish("tests@v21.0.3", make_archive(release_files("moved")), repo="ethereum/execution-specs")

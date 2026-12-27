@@ -10,7 +10,9 @@
 # of the tarball. A second run with the same release does no network download.
 #
 # Usage:
-#   scripts/fetch-eest-fixtures.sh [--force] [--print-dir]
+#   scripts/fetch-eest-fixtures.sh [--force | --offline] [--print-dir]
+#   --offline requires a matching installed stamp and state-test directory.
+#   Custom releases also require EEST_SHA256. Extracted files are not rehashed.
 #
 # Environment:
 #   EEST_CACHE_DIR      Destination (default: <repo>/.cache/eest-fixtures)
@@ -31,12 +33,14 @@
 set -euo pipefail
 
 FORCE=0
+OFFLINE=0
 PRINT_DIR=0
 for arg in "$@"; do
   case "$arg" in
     --force) FORCE=1 ;;
+    --offline) OFFLINE=1 ;;
     --print-dir) PRINT_DIR=1 ;;
-    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "fetch-eest-fixtures: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -101,10 +105,14 @@ sys.exit("release %s has no asset named %s" % (release.get("tag_name"), asset_na
 ' "$ASSET"
 }
 
-ENCODED_TAG="$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TAG")"
-FIELDS="$(api "releases/tags/$ENCODED_TAG" | release_fields)" || die "cannot read release $TAG of $REPO"
-
-IFS=$'\t' read -r TAG URL API_SHA <<<"$FIELDS"
+API_SHA=
+if [ "$OFFLINE" = 1 ]; then
+  [ "$FORCE" = 0 ] || die "--offline cannot be combined with --force"
+else
+  ENCODED_TAG="$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TAG")"
+  FIELDS="$(api "releases/tags/$ENCODED_TAG" | release_fields)" || die "cannot read release $TAG of $REPO"
+  IFS=$'\t' read -r TAG URL API_SHA <<<"$FIELDS"
+fi
 DEFAULT_SHA="$API_SHA"
 if [ "$TAG" = "$PINNED_TAG" ] && [ "$ASSET" = "fixtures.tar.gz" ] && [ "$REPO" = "ethereum/execution-specs" ]; then
   DEFAULT_SHA="$PINNED_SHA256"
@@ -113,6 +121,9 @@ if [ "$TAG" = "$PINNED_TAG" ] && [ "$ASSET" = "fixtures.tar.gz" ] && [ "$REPO" =
   fi
 fi
 EXPECTED_SHA="${EEST_SHA256:-$DEFAULT_SHA}"
+if [ "$OFFLINE" = 1 ] && ! [[ "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  die "--offline needs EEST_SHA256 for an unpinned release"
+fi
 [ -n "$EXPECTED_SHA" ] || die "release $TAG publishes no SHA-256 digest for $ASSET; set EEST_SHA256"
 
 TAG_DIR_NAME="$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' '_')"
@@ -137,6 +148,8 @@ if [ "$FORCE" = 0 ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT_STAMP" ] 
   [ "$PRINT_DIR" = 1 ] && echo "$STATE_DIR"
   exit 0
 fi
+
+[ "$OFFLINE" = 0 ] || die "--offline found no matching installation of $TAG/$ASSET"
 
 mkdir -p "$TAG_DIR"
 TARBALL="$TAG_DIR/$ASSET"

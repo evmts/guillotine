@@ -242,28 +242,38 @@ python3 -B tools/gpu-evm/verify/smt/output_bytes.py
 
 ### Official state fixtures
 
-The interpreter ran the complete `ported_static` directories from the
-pinned `tests@v21.0.3` fixtures. On the M4 Pro before the fix, 167 cases
-failed. After the fix both the M3 Max and the M4 Pro produced the same
-result across all three forks. On each device 19,689 passed, 606 were
-refused and zero failed. The harness reported no broken files. These counts include
-the 304 targeted cases above. Refusals include unsupported precompiles,
-transaction types and resource limits.
+On December 27 the ReleaseFast interpreter at `44e91f3e` (binary SHA-256
+prefix `6e59561b0f57fc09`) ran the three complete state-test directories
+below on an M4 Pro. The pinned `tests@v21.0.3` release produced zero failed
+cases and zero broken files. The 88 cases outside the engine required
+signature or chain ID checks. Refusals include unsupported transaction
+types, precompiles and resource limits.
 
-| Fork | Cases | Failed before | Passed after | Failed after | Refused in both |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Cancun | 6,923 | 83 | 6,678 | 0 | 245 |
-| Prague | 6,923 | 83 | 6,678 | 0 | 245 |
-| Osaka | 6,449 | 1 | 6,333 | 0 | 116 |
+| Fork | Cases | Passed | Refused | Outside engine |
+| --- | ---: | ---: | ---: | ---: |
+| Cancun | 11,569 | 10,155 | 1,388 | 26 |
+| Prague | 13,919 | 10,730 | 3,158 | 31 |
+| Osaka | 14,664 | 11,576 | 3,057 | 31 |
+| Total | 40,152 | 32,461 | 7,603 | 88 |
+
+Run from the repository root. For the first download, omit `--offline`.
+Offline mode requires a matching release stamp and installed state tests.
+It does not rehash extracted files. Use `--force` online to replace an
+edited tree.
 
 ```sh
-fixtures=$(bash scripts/fetch-eest-fixtures.sh --print-dir) || exit 1
+fixtures=$(bash scripts/fetch-eest-fixtures.sh --offline --print-dir) || exit 1
 zig build gpu-evm-build -Doptimize=ReleaseFast || exit 1
 for fork in cancun prague osaka; do
-  ./zig-out/bin/guillotine-gpu-eest --engine interpreter --threads 1 --explain \
-    --fixtures "$fixtures/for_$fork/ported_static" || exit 1
+  ./zig-out/bin/guillotine-gpu-eest --engine interpreter --threads 2 --explain \
+    --fixtures "$fixtures/for_$fork" || exit 1
 done
 ```
+
+These directories include the earlier `ported_static` subset. After the
+MODEXP fix the M3 Max and M4 Pro each passed 19,689 cases there with 606
+refusals. The M4 Pro had previously failed 167. These figures overlap
+the table and should not be added to it.
 
 ### Limits of random comparisons
 
