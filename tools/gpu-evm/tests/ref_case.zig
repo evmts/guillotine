@@ -67,14 +67,31 @@ fn encode(comptime item: anytype) []const u8 {
 
 pub const all = [_]ref.Kind{ .serial, .serial_jit, .parallel, .parallel_jit, .shards, .shards_jit, .minimal, .revm };
 
-/// The executors under test, in the order of `all`.
-pub fn enabled(kind: ref.Kind) bool {
-    const text = std.c.getenv("GE_REF_KINDS") orelse return true;
-    var names = std.mem.splitScalar(u8, std.mem.span(text), ',');
+pub const Kinds = std.EnumSet(ref.Kind);
+
+fn parseKinds(text: []const u8) !Kinds {
+    var selected: Kinds = .initMany(&.{});
+    var names = std.mem.splitScalar(u8, text, ',');
     while (names.next()) |name| {
-        if (std.mem.eql(u8, name, @tagName(kind))) return true;
+        const kind = std.meta.stringToEnum(ref.Kind, name) orelse return error.UnknownExecutor;
+        if (selected.contains(kind)) return error.DuplicateExecutor;
+        selected.insert(kind);
     }
-    return false;
+    return selected;
+}
+
+pub fn selection() !Kinds {
+    const text = std.c.getenv("GE_REF_KINDS") orelse return .initMany(&all);
+    return parseKinds(std.mem.span(text));
+}
+
+test "reference selection rejects typos and empty or repeated fields" {
+    for ([_][]const u8{ "", "serial,", ",revm", "serial,revmm", "serial, revm" }) |bad| {
+        try std.testing.expectError(error.UnknownExecutor, parseKinds(bad));
+    }
+    try std.testing.expectError(error.DuplicateExecutor, parseKinds("serial,revm,serial"));
+    const kinds = try parseKinds("revm,serial");
+    try std.testing.expect(kinds.count() == 2 and kinds.contains(.serial) and kinds.contains(.revm));
 }
 
 /// Executors live as long as the test program: `load` has to replace everything of the case before.
@@ -88,9 +105,10 @@ pub fn executor(kind: ref.Kind, fork: types.Fork) !*ref.Reference {
 
 /// Runs the case on every executor and returns the result of the judge.
 pub fn run(arena: Allocator, case: Case) !diff.Execution {
+    const kinds = try selection();
     var judge: ?diff.Execution = null;
     for (all) |kind| {
-        if (!enabled(kind) or std.mem.findScalar(ref.Kind, case.except, kind) != null) continue;
+        if (!kinds.contains(kind) or std.mem.findScalar(ref.Kind, case.except, kind) != null) continue;
         const result = (try runOn(arena, kind, case)) orelse continue;
         const want = judge orelse {
             judge = result;

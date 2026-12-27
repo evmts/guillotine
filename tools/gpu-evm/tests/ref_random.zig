@@ -12,20 +12,40 @@ fn number(name: [*:0]const u8, default: u64) !u64 {
     return std.fmt.parseInt(u64, std.mem.span(text), 0);
 }
 
+fn validate(first: u64, cases: u64, kinds: c.Kinds) !void {
+    if (cases == 0) return error.EmptyCampaign;
+    if (cases - 1 > std.math.maxInt(u64) - first) return error.SeedOverflow;
+    if (kinds.count() < 2) return error.NeedTwoExecutors;
+}
+
+test "random reference campaigns need a pair and a nonempty representable range" {
+    const pair: c.Kinds = .initMany(&.{ .serial, .revm });
+    const last = std.math.maxInt(u64);
+    try validate(last, 1, pair);
+    try validate(last - 9, 10, pair);
+    try std.testing.expectError(error.EmptyCampaign, validate(1, 0, pair));
+    try std.testing.expectError(error.SeedOverflow, validate(last - 9, 11, pair));
+    try std.testing.expectError(error.NeedTwoExecutors, validate(1, 1, .initMany(&.{.serial})));
+}
+
 fn sweep(fork: types.Fork) !void {
     const first = try number("GE_REF_SEED", 1);
     const cases = try number("GE_REF_CASES", 150);
+    const kinds = try c.selection();
+    try validate(first, cases, kinds);
     var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
     defer arena.deinit();
     var stats: Stats = .{};
-    for (first..first + cases) |seed| {
+    for (0..cases) |offset| {
+        const seed = first + offset;
         _ = arena.reset(.retain_capacity);
         errdefer std.debug.print("replay with GE_REF_SEED={d} GE_REF_CASES=1, fork {t}\n", .{ seed, fork });
         const case = try gpu.fuzz.batch.generate(arena.allocator(), seed, .{ .fork = fork });
-        try run(arena.allocator(), try case.plan(arena.allocator()), &stats);
+        try run(arena.allocator(), try case.plan(arena.allocator()), kinds, &stats);
     }
-    std.debug.print("{t}: {d} cases, {d} transactions, {d} valid, {d} succeeded, {d} logs, {d} left out: ", .{
-        fork, cases, stats.txs, stats.valid, stats.succeeded, stats.logs, stats.skipped,
+    if (stats.comparisons == 0) return error.NoComparisons;
+    std.debug.print("{t}: {d} cases, {d} transactions, {d} valid, {d} succeeded, {d} logs, {d} batch comparisons, {d} left out: ", .{
+        fork, cases, stats.txs, stats.valid, stats.succeeded, stats.logs, stats.comparisons, stats.skipped,
     });
 }
 
@@ -36,6 +56,7 @@ const Stats = struct {
     succeeded: u64 = 0,
     logs: u64 = 0,
     skipped: u64 = 0,
+    comparisons: u64 = 0,
 
     fn count(self: *Stats, receipts: []const types.Receipt) void {
         self.txs += receipts.len;
@@ -47,11 +68,13 @@ const Stats = struct {
     }
 };
 
-fn run(arena: std.mem.Allocator, plan: gpu.fuzz.case.Plan, stats: *Stats) !void {
+fn run(arena: std.mem.Allocator, plan: gpu.fuzz.case.Plan, kinds: c.Kinds, stats: *Stats) !void {
     const judged = try arena.alloc(gpu.diff.Execution, plan.batches.len);
-    var judge: ?gpu.ref.Kind = null;
+    // An executor can stop partway through a plan (dependent shards).
+    // The next executor compares the prefix, then supplies the missing suffix.
+    var initialized: usize = 0;
     for (c.all) |kind| {
-        if (!c.enabled(kind)) continue;
+        if (!kinds.contains(kind)) continue;
         const executor = try c.executor(kind, plan.fork);
         executor.load(plan.accounts) catch |err| {
             if (!c.unsupported(kind, executor)) return err;
@@ -68,14 +91,21 @@ fn run(arena: std.mem.Allocator, plan: gpu.fuzz.case.Plan, stats: *Stats) !void 
                     stats.skipped += 1;
                     break;
                 },
+                error.ReferenceFailed => {
+                    std.debug.print("{t}: {s}\n", .{ kind, executor.failure });
+                    return err;
+                },
                 else => return err,
             };
             const got: gpu.diff.Execution = .{ .receipts = receipts, .state = try executor.dump(arena) };
-            if (judge == null or judge == kind) {
-                judge = kind;
+            if (n == initialized) {
+                initialized += 1;
                 want.* = got;
                 stats.count(receipts);
-            } else try c.agree(kind, try c.comparable(arena, kind, want.*), try c.comparable(arena, kind, got));
+            } else {
+                try c.agree(kind, try c.comparable(arena, kind, want.*), try c.comparable(arena, kind, got));
+                stats.comparisons += 1;
+            }
         }
     }
 }

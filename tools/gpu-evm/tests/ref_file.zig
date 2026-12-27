@@ -32,7 +32,8 @@ test "a batch file keeps everything" {
 }
 
 test "the revm program agrees with the judge" {
-    if (!c.enabled(.revm)) return error.SkipZigTest;
+    const kinds = try c.selection();
+    if (!kinds.contains(.revm) or !kinds.contains(.serial)) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const program = if (std.c.getenv("GE_REF_REVM")) |path| std.mem.span(path) else ".scratch/ref/gpu-evm-revm";
