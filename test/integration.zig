@@ -55,6 +55,7 @@ test {
     _ = @import("evm/journal_snapshot_test.zig");
     _ = @import("evm/contract_tracker_test.zig");
     _ = @import("evm/dispatch_slots_test.zig");
+    _ = @import("evm/memory_expansion_test.zig");
     _ = @import("evm/access_list_test.zig");
     _ = @import("evm/access_list_model_check_test.zig");
     _ = @import("evm/erc20_deployment_issue.zig");

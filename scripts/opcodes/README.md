@@ -488,3 +488,22 @@ distinct increment results under serialization. They assume correctly
 derived code keys, balanced acquisition and release, working mutexes and
 a serialized state update per completed call. The proof does not establish
 thread scheduling, eviction policy, hit rates or interpreter termination.
+
+## Memory expansion charges
+
+| Exercised behavior | Historical changes |
+| --- | --- |
+| MSTORE and MSTORE8 expansion charges, word rounding and reuse | 436e3a51, 7dd9469c, 070fd3fa, b4505220, 39389a89 |
+
+Run discovery with `-p test_expansion.py`, `zig build test-integration`
+and `python3 -B scripts/opcodes/prove_expansion.py`. The Zig test checks
+flat and indirect memory through 128 resets per layout, including failed
+growth. Generated SDK workloads return the GAS delta and MSIZE before
+constructing their output. Single stores run at exact and one-short gas
+budgets. CLI timings compare growing and reusing the same memory span.
+
+The model checks word rounding, monotonicity and order independence for
+two requests within the default aligned memory limit. A constant charge
+mutation must produce a counterexample. This assumes successful growth
+and exact integer arithmetic within the model bounds. These checks cover
+the current counterparts of issue #707. The old C memory API is gone.
