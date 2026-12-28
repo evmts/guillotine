@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-/0/drC+CPoOkUD/JJgycUXm6nhYjan6VPf+vMgz2XFQ='; style-src 'sha256-V0xAgQfDhYrc6VIMczbTMURltsJbLYV4ln0M7dehd70='; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-brGJShEPGlv+P2ar0qq2j1PxkcEXvytG6ZHMpVzCJyg='; style-src 'sha256-V0xAgQfDhYrc6VIMczbTMURltsJbLYV4ln0M7dehd70='; base-uri 'none'; form-action 'none'; connect-src 'none'">
 <title>Guillotine EVM Playground</title>
 <style>
 :root { color-scheme: light dark; font: 15px/1.5 system-ui, -apple-system, sans-serif }
@@ -49,7 +49,7 @@ th, td { padding: 6px 8px; border-bottom: 1px solid GrayText }
         <option value="PRAGUE">Prague</option>
         <option value="CANCUN">Cancun</option>
         <option value="SHANGHAI">Shanghai</option>
-        <option value="LONDON">London</option>
+        <option value="LONDON">London (Analyze only)</option>
       </select>
     </label>
     <label>Gas limit
@@ -82,6 +82,15 @@ th, td { padding: 6px 8px; border-bottom: 1px solid GrayText }
 <script>
 const host = "https://smithers.sh"
 const form = document.querySelector("form")
+const mode = form.elements.namedItem("mode")
+const hardfork = form.elements.namedItem("hardfork")
+function updateForks() {
+  const london = hardfork.querySelector('option[value="LONDON"]')
+  london.disabled = mode.value === "execute"
+  if (london.disabled && london.selected) hardfork.value = "OSAKA"
+}
+mode.addEventListener("change", updateForks)
+updateForks()
 const button = form.querySelector("button")
 const status = document.querySelector("#status")
 const result = document.querySelector("#result")

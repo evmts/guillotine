@@ -21,10 +21,11 @@ const MAX_BYTECODE_BYTES = 4096
 const MAX_CALLDATA_BYTES = 2048
 const MIN_GAS = 21_000
 const MAX_GAS = 500_000
+const NATIVE_FORKS = new Set(["SHANGHAI", "CANCUN", "PRAGUE", "OSAKA"])
 const HARDFORKS = new Set([
   "FRONTIER", "HOMESTEAD", "TANGERINE_WHISTLE", "SPURIOUS_DRAGON",
   "BYZANTIUM", "CONSTANTINOPLE", "PETERSBURG", "ISTANBUL",
-  "BERLIN", "LONDON", "SHANGHAI", "CANCUN", "PRAGUE", "OSAKA"
+  "BERLIN", "LONDON", ...NATIVE_FORKS
 ])
 
 const OPCODES = {
@@ -73,6 +74,10 @@ export function validateRequest(raw) {
 
   const hardfork = typeof raw.hardfork === "string" ? raw.hardfork.toUpperCase() : "OSAKA"
   if (!HARDFORKS.has(hardfork)) return { error: `unsupported hardfork: ${hardfork}` }
+
+  if (mode === "execute" && !NATIVE_FORKS.has(hardfork)) {
+    return { error: "Execute supports Shanghai, Cancun, Prague and Osaka. Choose Analyze for earlier forks." }
+  }
 
   return { mode, bytecode: bytecode.toLowerCase(), calldata: calldata.toLowerCase(), gas, hardfork }
 }
@@ -135,12 +140,33 @@ export function analyzeBytecode(hex) {
   }
 }
 
+export async function executeCall(req, { Address, Bytes, GuillotineEvm, U256 }) {
+  const hardfork = req.hardfork.toLowerCase()
+  const evm = await GuillotineEvm.create({}, { hardfork })
+  try {
+    const caller = Address.fromHex("0x1000000000000000000000000000000000000001")
+    const to = Address.fromHex("0x2000000000000000000000000000000000000002")
+    const gas = BigInt(req.gas)
+    await evm.setBalance(caller, U256.fromBigInt(10n ** 18n))
+    await evm.setCode(to, Bytes.fromHex(req.bytecode))
+    const result = await evm.call({ caller, to, input: Bytes.fromHex(req.calldata), gas, value: U256.zero() })
+    return {
+      success: result.success,
+      gasUsed: Number(result.getGasUsed(gas)),
+      gasLeft: Number(result.gasLeft),
+      output: result.output.toHex()
+    }
+  } finally {
+    evm.dispose()
+  }
+}
+
 export function executeNative(req, repoRoot = process.cwd()) {
   const libName = process.platform === "darwin" ? "libguillotine_ffi.dylib" : "libguillotine_ffi.so"
   const candidates = [
     process.env.GUILLOTINE_LIB_PATH,
     resolve(repoRoot, "zig-out/lib", libName),
-    resolve(repoRoot, "sdks/typescript/prebuilds", `${process.platform === "darwin" ? "darwin-arm64" : "linux-x64"}`, libName)
+    resolve(repoRoot, "sdks/typescript/prebuilds", `${process.platform}-${process.arch}`, libName)
   ].filter(Boolean)
   const libPath = candidates.find((p) => existsSync(p))
   if (!libPath) {
@@ -151,26 +177,12 @@ export function executeNative(req, repoRoot = process.cwd()) {
   }
 
   const script = `
-    import { createEvm, Hardfork } from "./sdks/typescript/src/index.ts";
-    const req = JSON.parse(process.env.PLAYGROUND_REQ);
-    const evm = createEvm({ hardfork: Hardfork[req.hardfork] ?? Hardfork.OSAKA });
-    try {
-      const caller = "0x1000000000000000000000000000000000000001";
-      const target = "0x2000000000000000000000000000000000000002";
-      evm.setBalance(caller, 10n ** 18n);
-      evm.setCode(target, req.bytecode);
-      const res = evm.call({ caller, to: target, data: req.calldata, gas: BigInt(req.gas), value: 0n });
-      console.log(JSON.stringify({
-        success: res.success,
-        gasUsed: Number(res.gasUsed ?? (BigInt(req.gas) - BigInt(res.gasLeft ?? 0n))),
-        gasLeft: Number(res.gasLeft ?? 0n),
-        output: res.output ?? "0x"
-      }));
-    } finally {
-      evm.close();
-    }
+    import * as sdk from "./sdks/typescript/src/index.ts"
+    import { executeCall } from "./.smithers/playground/run.mjs"
+    const req = JSON.parse(process.env.PLAYGROUND_REQ)
+    console.log(JSON.stringify(await executeCall(req, sdk)))
   `
-  const proc = spawnSync("bun", ["-e", script], {
+  const proc = spawnSync("bun", ["--no-install", "-e", script], {
     cwd: repoRoot,
     env: { ...process.env, GUILLOTINE_LIB_PATH: libPath, PLAYGROUND_REQ: JSON.stringify(req) },
     encoding: "utf8",
