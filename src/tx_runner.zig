@@ -337,7 +337,7 @@ fn executeTxInternal(
     vm.resetForTxKeepingTouches();
     // The next entry point may be call or simulate on this same VM.
     // Keep block-level dump touches but discard transaction-local state.
-    defer vm.resetForTxKeepingTouches();
+    defer vm.discardTransactionState();
     const db = vm.database;
     var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-3607: reject transactions from accounts with code. A delegated EOA
@@ -933,7 +933,7 @@ fn executeFrameTxInternal(
     vm.resetForTxKeepingTouches();
     // The next entry point may be call or simulate on this same VM.
     // Keep block-level dump touches but discard transaction-local state.
-    defer vm.resetForTxKeepingTouches();
+    defer vm.discardTransactionState();
     const db = vm.database;
     const sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-8141 relaxes EIP-3607 for Type 0x06 so smart-contract PQ wallets originate directly.
@@ -2407,4 +2407,63 @@ test "a call after a serial transaction starts with cold storage and empty trans
         try testing.expectEqual(gas - fresh.gas_left, gas - reused.gas_left);
         try testing.expectEqualSlices(u8, fresh.output, reused.output);
     }
+}
+
+test "a transaction that reads a pending write keeps the failure the scheduler retries on" {
+    const Database = @import("storage/database.zig").Database;
+    const SpeculativeDb = @import("block/speculative_db.zig").SpeculativeDb;
+    const mv = @import("block/mv_memory.zig");
+    const Vm = @import("evm.zig").Evm(.{ .eips = .{ .hardfork = .OSAKA }, .DatabaseType = SpeculativeDb });
+    const allocator = testing.allocator;
+    const sender = Address.fromU256(0x1111);
+    const target = Address.fromU256(0x2222);
+    const miner = Address.fromU256(0x3333);
+    const code = [_]u8{ 0x5f, 0x54, 0x00 }; // SLOAD(0), STOP
+
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var sender_account = Account.zero();
+    sender_account.balance = 1_000_000;
+    try base.set_account(sender.bytes, sender_account);
+    var contract = Account.zero();
+    contract.nonce = 1;
+    contract.code_hash = try base.set_code(&code);
+    try base.set_account(target.bytes, contract);
+
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+    var writer = SpeculativeDb.start(allocator, &memory, &base, 0, miner.bytes);
+    defer writer.deinit();
+    try writer.set_storage(target.bytes, 0, 7);
+    var affected: [1]u64 = .{0};
+    try writer.publish(0, 0, null, &affected);
+    writer.markEstimate();
+
+    var reader = SpeculativeDb.start(allocator, &memory, &base, 1, miner.bytes);
+    defer reader.deinit();
+    var vm = try Vm.init(allocator, &reader, .{
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = miner,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    }, .{ .gas_limit = 100_000, .coinbase = miner, .chain_id = 1 }, 0, sender);
+    defer vm.deinit();
+    const tx: Transaction = .{ .from = sender, .to = target, .gas_limit = 100_000 };
+
+    try testing.expectError(error.HostFailure, executeTx(Vm, allocator, &vm, tx));
+    try testing.expectEqual(@as(?anyerror, error.Dependency), reader.failure);
+    try testing.expectEqual(@as(?u32, 0), reader.dependency);
+
+    // The retry sees the republished value and starts without the old failure.
+    try writer.publish(0, 1, null, &affected);
+    reader.reset(&memory, &base, 1, miner.bytes);
+    var retried = try executeTx(Vm, allocator, &vm, tx);
+    defer retried.deinit(allocator);
+    try testing.expect(retried.success);
+    try testing.expectEqual(@as(?anyerror, null), reader.failure);
+    try testing.expectEqual(@as(u256, 7), try reader.get_storage(target.bytes, 0));
 }
