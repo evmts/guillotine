@@ -42,6 +42,7 @@ From the Guillotine repository root, use Go 1.26 and TinyGo 0.45.0 on PATH.
 
 ```sh
 go -C bench/compare/runners/tinygo test ./...
+python3 -m unittest discover -s bench/compare/runners/tinygo
 zig build bench-compare-build
 python3 bench/compare/runners/tinygo/compare.py --samples 101 --rounds 3
 python3 bench/compare/runners/tinygo/compare.py --samples 31 --rounds 3 \
@@ -49,6 +50,8 @@ python3 bench/compare/runners/tinygo/compare.py --samples 31 --rounds 3 \
 ```
 
 On Linux, prefix the Python command with `taskset -c 6` to pin all six engines to CPU 6. Use `--zig PATH` or `--tinygo PATH` to select an existing binary. Pass workload names or fixture JSON paths after the options. Each reported row requires equal success, total gas used, and every return byte across all six engines. Separate alternate-input checks compare frame gas, halt reason, and output between the TinyGo interpreter and AOT.
+
+Alternate inputs whose calldata floor exceeds the fixture's gas limit are skipped. If both modes reject an alternate input at the same unsupported instruction, the check passes. The runner accepts `-` in place of calldata hex and then reads the hex from stdin.
 
 ## Execution coverage
 

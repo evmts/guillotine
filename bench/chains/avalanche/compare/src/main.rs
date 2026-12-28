@@ -1,6 +1,8 @@
 //! Head-to-head in-process Avalanche C-Chain (`43114`, Granite) benchmark:
 //! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `revm` (2 Avalanche-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB + asm-keccak).
+//! vs `revm` (2 configs: default fresh EVM per sample vs tuned EVM reused across samples).
+//! Both revm configs clone their `CacheDB` inside the timed region, and both are
+//! built with `asm-keccak`.
 //!
 //! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`,
 //! `burnt_contract` balance, `coinbase` balance, and `slot0` across EVERY engine & config.
@@ -66,8 +68,9 @@ const COMPUTE_SQUARE_CODE: &[u8] = &[
     0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+// Stores the XOR of keccak256(pad32(i) || pad32(2)) for i in 1..=64 in slot 0.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
     0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
     0x50, 0x60, 0x00, 0x55, 0x00,
 ];
@@ -317,5 +320,39 @@ fn main() {
             g_outs[3].median_ns,
             speedup,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::primitives::keccak256;
+
+    #[test]
+    fn keccak_workload_stores_xor_of_64_distinct_digests() {
+        let expected = (1u64..=64).fold(U256::ZERO, |acc, key| {
+            let mut preimage = [0u8; 64];
+            preimage[24..32].copy_from_slice(&key.to_be_bytes());
+            preimage[63] = 2;
+            acc ^ U256::from_be_bytes(keccak256(preimage).0)
+        });
+        assert_ne!(expected, U256::ZERO);
+
+        let wl = WorkloadDef {
+            name: "keccak_mapping_slot_64",
+            is_create: false,
+            to: CONTRACT,
+            code: KECCAK_MAPPING_CODE,
+            input: vec![],
+            gas_limit: 1_000_000,
+            value: 0,
+            warmup: 0,
+            iters: 1,
+        };
+        for persistent_vm in [false, true] {
+            let out = bench_revm_avalanche(&wl, persistent_vm);
+            assert_eq!(out.success, 1);
+            assert_eq!(out.slot0, *expected.as_limbs(), "persistent_vm={persistent_vm}");
+        }
     }
 }

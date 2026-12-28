@@ -112,6 +112,13 @@ The package publishes six Zig modules (`src/modules.build.zig`): `evm`,
 needs Cargo and a C compiler, because the dependency builds its native crypto
 libraries.
 
+`chains` is on `main` only and is not in `v0.1.1`. To use it, fetch `main`
+instead of the tag; `zig fetch` records the resolved commit:
+
+```bash
+zig fetch --save=guillotine 'git+https://github.com/evmts/guillotine#main'
+```
+
 ## Clone and build
 
 ```bash

@@ -1,9 +1,16 @@
 //! Head-to-head in-process Polygon PoS (`137`, Bor `lisovo-pro`) benchmark:
 //! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `revm` (2 Polygon-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB + asm-keccak).
+//! vs `revm` (2 configs: default builds a fresh EVM per transaction, tuned reuses one EVM).
 //!
-//! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`,
-//! `burnt_contract` balance, `coinbase` balance, and `slot0` across EVERY engine & config.
+//! Both revm configs are compiled with `asm-keccak`, and both build their bytecode before timing.
+//! Each timed revm sample includes cloning the base CacheDB and dropping a previously
+//! created one.
+//!
+//! Enforces exact parity on `success`, `gas_used`, and the low 64 bits of the
+//! `burnt_contract` balance, `coinbase` balance, and `slot0` across every engine & config.
+//!
+//! Verification workloads, which are checked but not listed in the table, expose the P256
+//! result and the value credited to a called contract through `slot0`.
 
 use revm::{
     Context, ExecuteCommitEvm, MainBuilder, MainContext,
@@ -68,8 +75,9 @@ const COMPUTE_CLZ_CODE: &[u8] = &[
     0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+// Hashes (i, 2) for i in 1..=64, so the XORed digests do not cancel to zero.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
     0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
     0x50, 0x60, 0x00, 0x55, 0x00,
 ];
@@ -82,6 +90,16 @@ const AMM_QUOTE_CODE: &[u8] = &[
 ];
 
 const INIT_28K: &[u8] = &[0x61, 0x6d, 0x60, 0x60, 0x00, 0xf3];
+
+// Stores `call success + returndatasize + returned word` in slot 0: a valid signature
+// gives 1 + 32 + 1 = 34, a rejected signature gives 1, and a failed call gives 0.
+const P256_CHECK_CODE: &[u8] = &[
+    0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0xa0, 0x36, 0x60, 0x00, 0x61, 0x01, 0x00,
+    0x5a, 0xfa, 0x3d, 0x01, 0x60, 0xa0, 0x51, 0x01, 0x60, 0x00, 0x55, 0x00,
+];
+
+// Stores SELFBALANCE in slot 0.
+const BALANCE_CHECK_CODE: &[u8] = &[0x47, 0x60, 0x00, 0x55, 0x00];
 
 const P256_VECTOR_HEX: &str = concat!(
     "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d",
@@ -258,9 +276,40 @@ fn bench_revm_polygon(wl: &WorkloadDef, persistent_vm: bool) -> PolygonBenchOutc
     last
 }
 
+/// Workloads whose defining result is stored in slot 0, paired with the expected value.
+fn verification_workloads(p256_vec: &[u8]) -> Vec<(WorkloadDef, u64)> {
+    let mut bad_p256 = p256_vec.to_vec();
+    bad_p256[0] ^= 1;
+    let check = |name, code, input, value| WorkloadDef { name, is_create: false, to: CONTRACT, code, input, gas_limit: 200_000, value, warmup: 4, iters: 20 };
+    vec![
+        (check("verify_p256_valid", P256_CHECK_CODE, p256_vec.to_vec(), 0), 34),
+        (check("verify_p256_invalid", P256_CHECK_CODE, bad_p256, 0), 1),
+        (check("verify_value_credit", BALANCE_CHECK_CODE, vec![], 1_000_000_000), 1_000_000_000),
+    ]
+}
+
+fn parity_mismatch(expected: &PolygonBenchOutcome, actual: &PolygonBenchOutcome) -> Option<String> {
+    let fields = [
+        ("success", u64::from(expected.success), u64::from(actual.success)),
+        ("gas_used", expected.gas_used, actual.gas_used),
+        ("burnt_balance_lo", expected.burnt_balance_lo, actual.burnt_balance_lo),
+        ("coinbase_balance_lo", expected.coinbase_balance_lo, actual.coinbase_balance_lo),
+        ("slot0_lo", expected.slot0_lo, actual.slot0_lo),
+    ];
+    fields
+        .into_iter()
+        .find(|(_, e, a)| e != a)
+        .map(|(name, e, a)| format!("{name}: expected {e}, got {a}"))
+}
+
+fn best_median(outs: &[PolygonBenchOutcome]) -> f64 {
+    outs.iter().map(|o| o.median_ns).fold(f64::INFINITY, f64::min)
+}
+
 fn main() {
     let bridge = load_bridge();
     let p256_vec = hex::decode(P256_VECTOR_HEX).unwrap();
+    let checks = verification_workloads(&p256_vec);
     let workloads = [
         WorkloadDef { name: "pol_transfer_burnt_contract", is_create: false, to: RECIPIENT, code: &[], input: vec![], gas_limit: 100_000, value: 1_000_000_000, warmup: 24, iters: 80 },
         WorkloadDef { name: "compute_clz_loop_200", is_create: false, to: CONTRACT, code: COMPUTE_CLZ_CODE, input: vec![], gas_limit: 1_000_000, value: 0, warmup: 24, iters: 80 },
@@ -271,14 +320,22 @@ fn main() {
     ];
 
     println!("# Cross-EVM Polygon PoS (`137`, Bor `lisovo-pro`) Benchmark: Guillotine vs revm\n");
-    println!("| Workload | Gas | revm-default (ns) | revm-tuned (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs revm-tuned |");
-    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("Both revm columns use asm-keccak, and their timings include cloning and dropping a CacheDB.\n");
+    println!("| Workload | Gas | revm-default (ns) | revm-tuned (ns) | guillotine-portable (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs revm-tuned |");
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
-    for wl in &workloads {
+    let all = checks
+        .iter()
+        .map(|(wl, expected)| (wl, Some(*expected)))
+        .chain(workloads.iter().map(|wl| (wl, None)));
+    for (wl, expected_slot0) in all {
         let revm_def = bench_revm_polygon(wl, false);
         let revm_opt = bench_revm_polygon(wl, true);
         assert_eq!(revm_def.success, 1, "revm-default failed on {}", wl.name);
-        assert_eq!(revm_def.gas_used, revm_opt.gas_used, "revm gas mismatch on {}", wl.name);
+        assert_eq!(parity_mismatch(&revm_opt, &revm_def), None, "revm-default vs revm-tuned on {}", wl.name);
+        if let Some(expected) = expected_slot0 {
+            assert_eq!(revm_opt.slot0_lo, expected, "unexpected result on {}", wl.name);
+        }
 
         let mut g_outs = [PolygonBenchOutcome::default(); 4];
         for (pid, out) in g_outs.iter_mut().enumerate() {
@@ -303,25 +360,83 @@ fn main() {
             let rc = unsafe { bridge(&req, out) };
             assert_eq!(rc, 0, "guillotine bridge error rc={rc} on {} pid={pid}", wl.name);
             // 0-tolerance consensus parity gate: Guillotine vs revm!
-            assert_eq!(out.success, revm_opt.success, "success mismatch on {}", wl.name);
-            assert_eq!(out.gas_used, revm_opt.gas_used, "gas mismatch on {}: g={} r={}", wl.name, out.gas_used, revm_opt.gas_used);
-            assert_eq!(out.burnt_balance_lo, revm_opt.burnt_balance_lo, "BurntContract balance mismatch on {}", wl.name);
-            assert_eq!(out.coinbase_balance_lo, revm_opt.coinbase_balance_lo, "coinbase balance mismatch on {}", wl.name);
-            assert_eq!(out.slot0_lo, revm_opt.slot0_lo, "slot0 mismatch on {}", wl.name);
+            assert_eq!(parity_mismatch(&revm_opt, out), None, "guillotine vs revm on {} pid={pid}", wl.name);
         }
 
-        let best_g = g_outs[1].median_ns.min(g_outs[2].median_ns).min(g_outs[3].median_ns);
+        if expected_slot0.is_some() {
+            continue;
+        }
+
+        let best_g = best_median(&g_outs);
         let speedup = revm_opt.median_ns / best_g;
         println!(
-            "| `{}` | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | **{:.2}x** |",
+            "| `{}` | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | **{:.2}x** |",
             wl.name,
             revm_opt.gas_used,
             revm_def.median_ns,
             revm_opt.median_ns,
+            g_outs[0].median_ns,
             g_outs[1].median_ns,
             g_outs[2].median_ns,
             g_outs[3].median_ns,
             speedup,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::primitives::keccak256;
+
+    #[test]
+    fn keccak_workload_stores_varied_key_digest() {
+        let wl = WorkloadDef { name: "keccak", is_create: false, to: CONTRACT, code: KECCAK_MAPPING_CODE, input: vec![], gas_limit: 1_000_000, value: 0, warmup: 0, iters: 1 };
+        let mut expected = U256::ZERO;
+        for key in 1..=64u8 {
+            let mut words = [0u8; 64];
+            words[31] = key;
+            words[63] = 2;
+            expected ^= U256::from_be_bytes(keccak256(words).0);
+        }
+        let expected = expected.as_limbs()[0];
+        assert_ne!(expected, 0);
+        for persistent in [false, true] {
+            assert_eq!(bench_revm_polygon(&wl, persistent).slot0_lo, expected);
+        }
+    }
+
+    #[test]
+    fn verification_workloads_expose_results() {
+        for (wl, expected) in verification_workloads(&hex::decode(P256_VECTOR_HEX).unwrap()) {
+            for persistent in [false, true] {
+                let out = bench_revm_polygon(&wl, persistent);
+                assert_eq!((out.success, out.slot0_lo), (1, expected), "{}", wl.name);
+            }
+        }
+    }
+
+    #[test]
+    fn parity_rejects_each_changed_field() {
+        let base = PolygonBenchOutcome::default();
+        assert_eq!(parity_mismatch(&base, &base), None);
+        let changes: [fn(&mut PolygonBenchOutcome); 5] = [
+            |o| o.success = 1,
+            |o| o.gas_used = 1,
+            |o| o.burnt_balance_lo = 1,
+            |o| o.coinbase_balance_lo = 1,
+            |o| o.slot0_lo = 1,
+        ];
+        for change in changes {
+            let mut changed = base;
+            change(&mut changed);
+            assert!(parity_mismatch(&base, &changed).is_some());
+        }
+    }
+
+    #[test]
+    fn best_median_includes_portable() {
+        let outs = [1.0, 2.0, 3.0, 4.0].map(|median_ns| PolygonBenchOutcome { median_ns, ..Default::default() });
+        assert_eq!(best_median(&outs), 1.0);
     }
 }

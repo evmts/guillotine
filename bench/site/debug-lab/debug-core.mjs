@@ -997,11 +997,18 @@ export function diffBytecodes(hexA, hexB, labelA = "Bytecode A", labelB = "Bytec
 
   const ops = [];
   const MAX_LCS = 450;
+  // Instructions left out of `ops` for display; the summary still counts them.
+  const hidden = { added: 0, removed: 0, changed: 0, equal: 0 };
 
   if (identical) {
     const cap = Math.min(insA.length, 200);
     for (let i = 0; i < cap; i++) {
       ops.push({ type: "eq", a: insA[i], b: insB[i] });
+    }
+    const omitted = insA.length - cap;
+    if (omitted > 0) {
+      hidden.equal = omitted;
+      ops.push({ type: "skip", count: omitted, label: `${omitted} identical trailing instructions omitted` });
     }
   } else if (insA.length <= MAX_LCS && insB.length <= MAX_LCS) {
     // Classic DP LCS on instruction signatures
@@ -1039,6 +1046,7 @@ export function diffBytecodes(hexA, hexB, labelA = "Bytecode A", labelB = "Bytec
     const showPref = Math.min(pref, 40);
     for (let k = 0; k < showPref; k++) ops.push({ type: "eq", a: insA[k], b: insB[k] });
     if (pref > showPref) {
+      hidden.equal += pref - showPref;
       ops.push({ type: "skip", count: pref - showPref, label: `${pref - showPref} identical leading instructions omitted` });
     }
     const maxWindow = 250;
@@ -1053,14 +1061,17 @@ export function diffBytecodes(hexA, hexB, labelA = "Bytecode A", labelB = "Bytec
     }
     const rem = Math.max(sigA.length, sigB.length) - lim;
     if (rem > 0) {
+      for (let k = lim; k < lim + rem; k++) {
+        if (k >= sigB.length) hidden.removed++;
+        else if (k >= sigA.length) hidden.added++;
+        else if (sigA[k] === sigB[k]) hidden.equal++;
+        else hidden.changed++;
+      }
       ops.push({ type: "skip", count: rem, label: `${rem} trailing instructions truncated for display` });
     }
   }
 
-  let added = 0;
-  let removed = 0;
-  let changed = 0;
-  let equal = 0;
+  let { added, removed, changed, equal } = hidden;
   for (const op of ops) {
     if (op.type === "add") added++;
     else if (op.type === "del") removed++;
@@ -1211,7 +1222,7 @@ export function diffExecutionOutputs(a, b) {
     gasB,
     gasDelta,
     gasHints,
-    outputMatch: hexA === hexB && (a?.output_sha256 ? a.output_sha256 === b?.output_sha256 : true),
+    outputMatch: hexA === hexB && (a?.output_sha256 && b?.output_sha256 ? a.output_sha256 === b.output_sha256 : true),
     outputBytesA: a?.output_bytes ?? bytesA.length,
     outputBytesB: b?.output_bytes ?? bytesB.length,
     firstDiffByte,
@@ -1472,12 +1483,13 @@ export function diffEnginesOnWorkload({ workloadName, workloadAnalysis, mode, en
   const coldRatioA = coldA > 0 && nsA > 0 ? coldA / nsA : null;
   const coldRatioB = coldB > 0 && nsB > 0 ? coldB / nsB : null;
 
-  // Amortization breakeven calls when comparing JIT vs Interpreter (if compile time known and faster warm)
+  // Calls the warm winner needs to recover its extra compile time (a missing compile time counts as 0)
   let breakevenCalls = null;
-  if (compileA > 0 && nsA > 0 && nsB > nsA) {
-    breakevenCalls = Math.ceil(compileA / (nsB - nsA));
-  } else if (compileB > 0 && nsB > 0 && nsA > nsB) {
-    breakevenCalls = Math.ceil(compileB / (nsA - nsB));
+  const compileDeltaA = (compileA ?? 0) - (compileB ?? 0);
+  if (compileDeltaA > 0 && nsA > 0 && nsB > nsA) {
+    breakevenCalls = Math.ceil(compileDeltaA / (nsB - nsA));
+  } else if (compileDeltaA < 0 && nsB > 0 && nsA > nsB) {
+    breakevenCalls = Math.ceil(-compileDeltaA / (nsA - nsB));
   }
 
   // Build concrete evidence factors explaining WHY
@@ -1665,8 +1677,8 @@ export function diffEnginePairAcrossSuite({ modeResults, workloadMetaMap, worklo
     ties,
     byCategory: Object.fromEntries(Object.entries(byCategory).map(([k, v]) => [k, { count: v.length, geomeanAOverB: gm(v) }])),
     byRegime: Object.fromEntries(Object.entries(byRegime).map(([k, v]) => [k, { count: v.length, geomeanAOverB: gm(v) }])),
-    topWinsA: sortedByRatio.slice(0, 6),
-    topWinsB: [...sortedByRatio].reverse().slice(0, 6),
+    topWinsA: sortedByRatio.filter((r) => r.winner === engineAId).slice(0, 6),
+    topWinsB: sortedByRatio.filter((r) => r.winner === engineBId).reverse().slice(0, 6),
     rows: sortedByRatio,
   };
 }
@@ -1742,7 +1754,7 @@ export function detectBenchmarkIssues({ bareMetalResults, verification, jitAllWo
           why: `Dominant workload factor: ${regime}. ${
             wa?.primaryContract?.bottleneck?.factors?.[0]?.evidence || "Inspect bytecode disassembly and hot-loop dispatch."
           }`,
-          reproCmd: `node bench/compare/run.mjs --filter ${wName} --engines ${targetId === "guillotine-jit" ? "guillotine-jit" : "guillotine"},revm --modes warm`,
+          reproCmd: `node bench/compare/run.mjs --filter ${wName} --engines ${targetId},${peerId} --modes warm`,
         });
       }
     }

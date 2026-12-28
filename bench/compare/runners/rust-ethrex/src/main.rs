@@ -16,6 +16,9 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::{env, fs, hint::black_box, sync::Arc, time::Instant};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Deserialize)]
 struct JsonBlock {
     number: String,
@@ -92,7 +95,21 @@ fn parse_args() -> Opts {
         i += 1;
     }
     assert!(!opts.workload.is_empty(), "--workload required");
+    if let Err(message) = validate_opts(&opts) {
+        eprintln!("error: {message}");
+        std::process::exit(2);
+    }
     opts
+}
+
+fn validate_opts(opts: &Opts) -> Result<(), String> {
+    if !matches!(opts.mode.as_str(), "warm" | "cold" | "init") {
+        return Err(format!("--mode must be warm, cold or init, got {:?}", opts.mode));
+    }
+    if opts.max_samples == 0 {
+        return Err("--max-samples must be at least 1".into());
+    }
+    Ok(())
 }
 
 fn trim_hex(s: &str) -> &str {
@@ -175,26 +192,51 @@ impl Database for EmptyStore {
     }
 }
 
-fn build_cache(w: &JsonWorkload) -> FxHashMap<Address, Account> {
+struct DecodedAccount {
+    address: Address,
+    balance: U256,
+    nonce: u64,
+    code: Bytes,
+    storage: Vec<(H256, U256)>,
+}
+
+fn decode_accounts(accounts: &[JsonAccount]) -> Vec<DecodedAccount> {
+    accounts
+        .iter()
+        .map(|acc| DecodedAccount {
+            address: parse_addr(&acc.address),
+            balance: parse_u256(&acc.balance),
+            nonce: acc.nonce,
+            code: parse_bytes(&acc.code),
+            storage: acc.storage.iter().map(|[k, v]| (parse_h256(k), parse_u256(v))).collect(),
+        })
+        .collect()
+}
+
+fn build_cache(accounts: &[DecodedAccount]) -> FxHashMap<Address, Account> {
     let mut cache = FxHashMap::default();
-    for acc in &w.accounts {
-        let addr = parse_addr(&acc.address);
-        let code_bytes = parse_bytes(&acc.code);
-        let code = Code::from_bytecode(code_bytes, &NativeCrypto);
-        let mut storage = FxHashMap::default();
-        for [k, v] in &acc.storage {
-            storage.insert(parse_h256(k), parse_u256(v));
-        }
-        cache.insert(addr, Account::new(parse_u256(&acc.balance), code, acc.nonce, storage));
+    for acc in accounts {
+        let code = Code::from_bytecode(acc.code.clone(), &NativeCrypto);
+        let storage = acc.storage.iter().copied().collect();
+        cache.insert(acc.address, Account::new(acc.balance, code, acc.nonce, storage));
     }
     cache
 }
 
+// Escapes strings while the callers keep their field order and number format.
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).expect("serialize string")
+}
+
+fn failure_record(opts: &Opts, w: &JsonWorkload, status: &str, gas_used: u64, reason: &str) -> String {
+    format!(
+        "{{\"engine\":{},\"workload\":{},\"mode\":{},\"status\":{},\"hardfork\":{},\"success\":false,\"gas_used\":{},\"reason\":{}}}",
+        json_str(&opts.engine), json_str(&w.name), json_str(&opts.mode), json_str(status), json_str(&w.hardfork), gas_used, json_str(reason)
+    )
+}
+
 fn emit_failure(opts: &Opts, w: &JsonWorkload, gas_used: u64, reason: &str) {
-    println!(
-        "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"failed\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":{},\"reason\":\"{}\"}}",
-        opts.engine, w.name, opts.mode, w.hardfork, gas_used, reason
-    );
+    println!("{}", failure_record(opts, w, "failed", gas_used, reason));
 }
 
 fn emit_success(opts: &Opts, w: &JsonWorkload, gas_used: u64, output: &[u8], warmup_runs: usize, samples: &[u64]) {
@@ -214,10 +256,17 @@ fn emit_success(opts: &Opts, w: &JsonWorkload, gas_used: u64, output: &[u8], war
     let mgas_per_sec = if median_ns > 0.0 { (gas_used as f64 * 1000.0) / median_ns } else { 0.0 };
     let samples_str: Vec<String> = samples.iter().map(|v| v.to_string()).collect();
     println!(
-        "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"ok\",\"hardfork\":\"{}\",\"success\":true,\"gas_used\":{},\"output_hex\":\"0x{}\",\"jit_compiled\":false,\"compile_ns\":null,\"warmup_runs\":{},\"sample_count\":{},\"median_ns\":{:.2},\"mean_ns\":{:.2},\"min_ns\":{:.2},\"max_ns\":{:.2},\"p25_ns\":{:.2},\"p75_ns\":{:.2},\"iqr_ns\":{:.2},\"p95_ns\":{:.2},\"mgas_per_sec\":{:.2},\"samples_ns\":[{}]}}",
-        opts.engine, w.name, opts.mode, w.hardfork, gas_used, hex::encode(output), warmup_runs, n,
+        "{{\"engine\":{},\"workload\":{},\"mode\":{},\"status\":\"ok\",\"hardfork\":{},\"success\":true,\"gas_used\":{},\"output_hex\":\"0x{}\",\"jit_compiled\":false,\"compile_ns\":null,\"warmup_runs\":{},\"sample_count\":{},\"median_ns\":{:.2},\"mean_ns\":{:.2},\"min_ns\":{:.2},\"max_ns\":{:.2},\"p25_ns\":{:.2},\"p75_ns\":{:.2},\"iqr_ns\":{:.2},\"p95_ns\":{:.2},\"mgas_per_sec\":{:.2},\"samples_ns\":[{}]}}",
+        json_str(&opts.engine), json_str(&w.name), json_str(&opts.mode), json_str(&w.hardfork), gas_used, hex::encode(output), warmup_runs, n,
         median_ns, mean_ns, min_ns, max_ns, p25_ns, p75_ns, iqr_ns, p95_ns, mgas_per_sec, samples_str.join(",")
     );
+}
+
+fn warmup_count(requested: usize, preflight_ns: u64) -> usize {
+    if preflight_ns == 0 {
+        return requested;
+    }
+    requested.min(((500_000_000 / preflight_ns) as usize).max(2))
 }
 
 fn main() {
@@ -227,10 +276,7 @@ fn main() {
     let fork = match parse_fork(&w.hardfork) {
         Some(f) => f,
         None => {
-            println!(
-                "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}}",
-                opts.engine, w.name, opts.mode, w.hardfork
-            );
+            println!("{}", failure_record(&opts, &w, "unsupported_hardfork", 0, "unsupported hardfork"));
             return;
         }
     };
@@ -265,12 +311,13 @@ fn main() {
         ..Default::default()
     });
 
-    let mut warm_db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+    let accounts = decode_accounts(&w.accounts);
+    let mut warm_db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&accounts));
 
     if is_init {
         let warmups = opts.warmup.min(20);
         for _ in 0..warmups {
-            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&accounts));
             let vm = VM::new(env.clone(), &mut db, &tx, LevmCallTracer::disabled(), VMType::L1, &NativeCrypto, None).unwrap();
             black_box(vm);
         }
@@ -279,7 +326,7 @@ fn main() {
         let mut elapsed_ns: u64 = 0;
         while samples.len() < opts.max_samples {
             if samples.len() >= opts.min_samples && elapsed_ns >= target_ns { break; }
-            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&accounts));
             let t0 = Instant::now();
             let vm = VM::new(env.clone(), &mut db, &tx, LevmCallTracer::disabled(), VMType::L1, &NativeCrypto, None).unwrap();
             let dt = t0.elapsed().as_nanos() as u64;
@@ -294,7 +341,7 @@ fn main() {
     let mut run_once = |cold: bool| -> Result<(bool, u64, Vec<u8>, u64), String> {
         if cold {
             let t0 = Instant::now();
-            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&accounts));
             let mut vm = VM::new(env.clone(), &mut db, &tx, LevmCallTracer::disabled(), VMType::L1, &NativeCrypto, None)
                 .map_err(|e| format!("{e:?}"))?;
             let report = black_box(vm.stateless_execute()).map_err(|e| format!("{e:?}"))?;
@@ -324,11 +371,7 @@ fn main() {
         return;
     }
 
-    let budget_warmup = if preflight_ns > 0 {
-        opts.warmup.min((500_000_000 / preflight_ns.max(1)) as usize).max(2)
-    } else {
-        opts.warmup
-    };
+    let budget_warmup = warmup_count(opts.warmup, preflight_ns);
     for _ in 0..budget_warmup {
         let (ok, gas, out, _) = run_once(is_cold).expect("warmup");
         if !ok || gas != ref_gas || out != ref_out {

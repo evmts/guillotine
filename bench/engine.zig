@@ -289,6 +289,7 @@ test "engine Runner validates opcode, contract algorithm, and precompile workloa
     const UnfusedRunner = Runner(evm, false, .suite);
     const opts = cli.Options{ .warmup = 1, .iterations = 2 };
     var verified: usize = 0;
+    var skipped: usize = 0;
     for (targets) |name| {
         var found: ?workloads.Workload = null;
         for (suite) |w| {
@@ -298,7 +299,12 @@ test "engine Runner validates opcode, contract algorithm, and precompile workloa
             }
         }
         const workload = found orelse return error.MissingBenchmarkWorkload;
-        if (SuiteRunner.available(workload) != null) continue;
+        if (SuiteRunner.available(workload) != null) {
+            // Only forks before Osaka may lack a target.
+            try std.testing.expect(!SuiteRunner.hardfork.isAtLeast(.OSAKA));
+            skipped += 1;
+            continue;
+        }
 
         var fused_row = report.Row{
             .name = workload.name,
@@ -329,5 +335,6 @@ test "engine Runner validates opcode, contract algorithm, and precompile workloa
         try std.testing.expectEqual(fused_row.gas_used, unfused_row.gas_used);
         verified += 1;
     }
-    try std.testing.expectEqual(targets.len, verified);
+    try std.testing.expect(verified > 0);
+    try std.testing.expectEqual(targets.len, verified + skipped);
 }

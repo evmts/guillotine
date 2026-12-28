@@ -9,6 +9,9 @@ The component bundle and tokens go to `packages/ui/dist`. The full `bun run buil
 the separate `apps/benchmarks/src/main.tsx` host, which is absent in this checkout. Keep the visual
 fixtures out of deployment artifacts.
 
+Run the debug lab tests with
+`node --test debug-lab/debug-core.test.mjs debug-lab/apply-debug-lab.test.mjs` (Node 20.11 or later).
+
 ## Directory Layout
 ```
 bench/site/

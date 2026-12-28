@@ -430,7 +430,11 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const poly_bench_step = b.step("bench-chain-polygon", "Run Polygon PoS multi-config benchmark (ReleaseFast)");
     poly_bench_step.dependOn(&poly_bench_run.step);
     const chains_bench_step = b.step("bench-chains", "Run all multi-chain EVM benchmarks (ReleaseFast)");
-    chains_bench_step.dependOn(&poly_bench_run.step);
+    // `bench-chains` gets its own run steps (see `orderChainRuns`), so running
+    // a single chain does not build the others.
+    var chain_exes: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    var chain_bridges: std.ArrayList(*std.Build.Step) = .empty;
+    chain_exes.append(b.allocator, poly_bench_exe) catch @panic("OOM");
 
     const builtins_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/builtins/bench_builtins.zig"),
@@ -459,8 +463,9 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
         const chain_run = b.addRunArtifact(chain_exe);
         chain_run.setCwd(repository);
         chain_run.has_side_effects = true;
+        chain_run.addPassthruArgs();
         b.step(b.fmt("bench-chain-{s}", .{slug}), b.fmt("Run {s} seven-profile benchmark", .{slug})).dependOn(&chain_run.step);
-        chains_bench_step.dependOn(&chain_run.step);
+        chain_exes.append(b.allocator, chain_exe) catch @panic("OOM");
 
         const bridge_mod = b.createModule(.{
             .root_source_file = directory.path(b, b.fmt("chains/{s}/guillotine_{s}_bridge.zig", .{ slug, slug })),
@@ -478,7 +483,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
         });
         const bridge_step = b.step(b.fmt("bench-chain-{s}-bridge", .{slug}), b.fmt("Build {s} cross-EVM bridge", .{slug}));
         bridge_step.dependOn(&b.addInstallArtifact(bridge_lib, .{}).step);
-        chains_bench_step.dependOn(bridge_step);
+        chain_bridges.append(b.allocator, bridge_step) catch @panic("OOM");
     }
 
     const poly_bridge_mod = b.createModule(.{
@@ -524,7 +529,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     tempo_bench_run.addPassthruArgs();
     const tempo_bench_step = b.step("bench-chain-tempo", "Run Tempo multi-config benchmark (ReleaseFast)");
     tempo_bench_step.dependOn(&tempo_bench_run.step);
-    chains_bench_step.dependOn(&tempo_bench_run.step);
+    chain_exes.append(b.allocator, tempo_bench_exe) catch @panic("OOM");
 
     const tempo_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/tempo/guillotine_tempo_bridge.zig"),
@@ -569,7 +574,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     worldchain_bench_run.addPassthruArgs();
     const worldchain_bench_step = b.step("bench-chain-worldchain", "Run World Chain multi-config benchmark (ReleaseFast)");
     worldchain_bench_step.dependOn(&worldchain_bench_run.step);
-    chains_bench_step.dependOn(&worldchain_bench_run.step);
+    chain_exes.append(b.allocator, worldchain_bench_exe) catch @panic("OOM");
 
     const worldchain_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/worldchain/guillotine_worldchain_bridge.zig"),
@@ -615,7 +620,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     rh_bench_run.addPassthruArgs();
     const rh_bench_step = b.step("bench-chain-robinhood", "Run Robinhood Chain multi-config benchmark (ReleaseFast)");
     rh_bench_step.dependOn(&rh_bench_run.step);
-    chains_bench_step.dependOn(&rh_bench_run.step);
+    chain_exes.append(b.allocator, rh_bench_exe) catch @panic("OOM");
 
     const rh_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/robinhood/guillotine_robinhood_bridge.zig"),
@@ -660,7 +665,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     hyper_bench_run.addPassthruArgs();
     const hyper_bench_step = b.step("bench-chain-hyperevm", "Run HyperEVM (Hyperliquid) multi-config benchmark (ReleaseFast)");
     hyper_bench_step.dependOn(&hyper_bench_run.step);
-    chains_bench_step.dependOn(&hyper_bench_run.step);
+    chain_exes.append(b.allocator, hyper_bench_exe) catch @panic("OOM");
 
     const hyper_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/hyperevm/guillotine_hyperevm_bridge.zig"),
@@ -706,7 +711,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     flare_bench_run.addPassthruArgs();
     const flare_bench_step = b.step("bench-chain-flare", "Run Flare multi-config benchmark (ReleaseFast)");
     flare_bench_step.dependOn(&flare_bench_run.step);
-    chains_bench_step.dependOn(&flare_bench_run.step);
+    chain_exes.append(b.allocator, flare_bench_exe) catch @panic("OOM");
 
     const flare_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/flare/guillotine_flare_bridge.zig"),
@@ -752,7 +757,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     ava_bench_run.addPassthruArgs();
     const ava_bench_step = b.step("bench-chain-avalanche", "Run Avalanche C-Chain multi-config benchmark (ReleaseFast)");
     ava_bench_step.dependOn(&ava_bench_run.step);
-    chains_bench_step.dependOn(&ava_bench_run.step);
+    chain_exes.append(b.allocator, ava_bench_exe) catch @panic("OOM");
 
     const ava_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/avalanche/guillotine_avalanche_bridge.zig"),
@@ -798,7 +803,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     bsc_bench_run.addPassthruArgs();
     const bsc_bench_step = b.step("bench-chain-bsc", "Run BNB Smart Chain multi-config benchmark (ReleaseFast)");
     bsc_bench_step.dependOn(&bsc_bench_run.step);
-    chains_bench_step.dependOn(&bsc_bench_run.step);
+    chain_exes.append(b.allocator, bsc_bench_exe) catch @panic("OOM");
 
     const bsc_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/bsc/guillotine_bsc_bridge.zig"),
@@ -843,7 +848,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     gnosis_bench_run.addPassthruArgs();
     const gnosis_bench_step = b.step("bench-chain-gnosis", "Run Gnosis Chain multi-config benchmark (ReleaseFast)");
     gnosis_bench_step.dependOn(&gnosis_bench_run.step);
-    chains_bench_step.dependOn(&gnosis_bench_run.step);
+    chain_exes.append(b.allocator, gnosis_bench_exe) catch @panic("OOM");
 
     const gnosis_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/gnosis/guillotine_gnosis_bridge.zig"),
@@ -888,7 +893,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     monad_bench_run.addPassthruArgs();
     const monad_bench_step = b.step("bench-chain-monad", "Run Monad multi-config benchmark (ReleaseFast)");
     monad_bench_step.dependOn(&monad_bench_run.step);
-    chains_bench_step.dependOn(&monad_bench_run.step);
+    chain_exes.append(b.allocator, monad_bench_exe) catch @panic("OOM");
 
     const monad_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/monad/guillotine_monad_bridge.zig"),
@@ -933,7 +938,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     plasma_bench_run.addPassthruArgs();
     const plasma_bench_step = b.step("bench-chain-plasma", "Run Plasma multi-config benchmark (ReleaseFast)");
     plasma_bench_step.dependOn(&plasma_bench_run.step);
-    chains_bench_step.dependOn(&plasma_bench_run.step);
+    chain_exes.append(b.allocator, plasma_bench_exe) catch @panic("OOM");
 
     const plasma_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/plasma/guillotine_plasma_bridge.zig"),
@@ -979,7 +984,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     xlayer_bench_run.addPassthruArgs();
     const xlayer_bench_step = b.step("bench-chain-xlayer", "Run X Layer multi-config benchmark (ReleaseFast)");
     xlayer_bench_step.dependOn(&xlayer_bench_run.step);
-    chains_bench_step.dependOn(&xlayer_bench_run.step);
+    chain_exes.append(b.allocator, xlayer_bench_exe) catch @panic("OOM");
 
     const xlayer_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/xlayer/guillotine_xlayer_bridge.zig"),
@@ -1025,7 +1030,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     cronos_bench_run.addPassthruArgs();
     const cronos_bench_step = b.step("bench-chain-cronos", "Run Cronos multi-config benchmark (ReleaseFast)");
     cronos_bench_step.dependOn(&cronos_bench_run.step);
-    chains_bench_step.dependOn(&cronos_bench_run.step);
+    chain_exes.append(b.allocator, cronos_bench_exe) catch @panic("OOM");
 
     const cronos_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/cronos/guillotine_cronos_bridge.zig"),
@@ -1071,7 +1076,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     arc_bench_run.addPassthruArgs();
     const arc_bench_step = b.step("bench-chain-arc", "Run Arc (Circle) multi-config benchmark (ReleaseFast)");
     arc_bench_step.dependOn(&arc_bench_run.step);
-    chains_bench_step.dependOn(&arc_bench_run.step);
+    chain_exes.append(b.allocator, arc_bench_exe) catch @panic("OOM");
 
     const arc_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/arc/guillotine_arc_bridge.zig"),
@@ -1116,7 +1121,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     ink_bench_run.addPassthruArgs();
     const ink_bench_step = b.step("bench-chain-ink", "Run Ink multi-config benchmark (ReleaseFast)");
     ink_bench_step.dependOn(&ink_bench_run.step);
-    chains_bench_step.dependOn(&ink_bench_run.step);
+    chain_exes.append(b.allocator, ink_bench_exe) catch @panic("OOM");
 
     const ink_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/ink/guillotine_ink_bridge.zig"),
@@ -1162,7 +1167,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     mantle_bench_run.addPassthruArgs();
     const mantle_bench_step = b.step("bench-chain-mantle", "Run Mantle multi-config benchmark (ReleaseFast)");
     mantle_bench_step.dependOn(&mantle_bench_run.step);
-    chains_bench_step.dependOn(&mantle_bench_run.step);
+    chain_exes.append(b.allocator, mantle_bench_exe) catch @panic("OOM");
 
     const mantle_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/mantle/guillotine_mantle_bridge.zig"),
@@ -1208,7 +1213,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     opm_bench_run.addPassthruArgs();
     const opm_bench_step = b.step("bench-chain-op_mainnet", "Run OP Mainnet multi-config benchmark (ReleaseFast)");
     opm_bench_step.dependOn(&opm_bench_run.step);
-    chains_bench_step.dependOn(&opm_bench_run.step);
+    chain_exes.append(b.allocator, opm_bench_exe) catch @panic("OOM");
 
     const opm_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/op_mainnet/guillotine_op_mainnet_bridge.zig"),
@@ -1230,6 +1235,8 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) opm_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const opm_bridge_step = b.step("bench-chain-op_mainnet-bridge", "Build libguillotine_op_mainnet_bench shared library for cross-EVM comparison");
     opm_bridge_step.dependOn(&b.addInstallArtifact(opm_bridge_lib, .{}).step);
+    chains_bench_step.dependOn(orderChainRuns(b, repository, chain_exes.items, chain_bridges.items));
+
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,
@@ -1314,6 +1321,28 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     });
     return .{ .exe = exe, .run = run, .bench = bench, .tests = test_step };
 }
+
+/// Add one run step per executable and return the last. The first run waits for
+/// every executable and bridge, and each later run waits for the previous one,
+/// so no chain is timed while another chain compiles or runs.
+fn orderChainRuns(b: *std.Build, repository: std.Build.LazyPath, exes: []const *std.Build.Step.Compile, bridges: []const *std.Build.Step) *std.Build.Step {
+    var previous: ?*std.Build.Step = null;
+    for (exes) |exe| {
+        const run = b.addRunArtifact(exe);
+        run.setCwd(repository);
+        run.has_side_effects = true;
+        run.addPassthruArgs();
+        if (previous) |step| {
+            run.step.dependOn(step);
+        } else {
+            for (exes) |other| run.step.dependOn(&other.step);
+            for (bridges) |bridge| run.step.dependOn(bridge);
+        }
+        previous = &run.step;
+    }
+    return previous.?;
+}
+
 
 // Copy the import graph with memoization (Voltaire/crypto have a cycle).
 // Keep include paths, native link objects and generated-file dependencies;

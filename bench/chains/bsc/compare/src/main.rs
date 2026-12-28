@@ -1,12 +1,15 @@
 //! Head-to-head in-process BNB Smart Chain (`56`, `pasteur`) benchmark:
 //! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `revm` (2 BSC-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB + asm-keccak).
+//! vs `revm` (2 configs: a fresh EVM per transaction vs one reused EVM instance).
+//! Both `revm` configs are compiled with `asm-keccak`, and both clone the seeded `CacheDB`
+//! and read back results inside the timed region.
+//! The portable profile is parity-checked, but its timing is not shown in the table.
 //!
 //! BSC rules mirrored in the `revm` setup: Osaka spec, base fee 0 (BEP-226), and the whole
 //! fee credited to Parlia's `SystemAddress` (configured as the block beneficiary).
 //!
-//! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`, `SystemAddress`
-//! balance, sender balance, and `slot0` across EVERY engine & config.
+//! Enforces 0-tolerance parity on `success`, `gas_used`, and the low 64 bits of the
+//! `SystemAddress` balance, sender balance, and `slot0` across EVERY engine & config.
 
 use revm::{
     Context, ExecuteCommitEvm, MainBuilder, MainContext,
@@ -59,7 +62,6 @@ const SENDER: Address = address!("0x00000000000000000000000000000000000a11ce");
 const RECIPIENT: Address = address!("0x0000000000000000000000000000000000000b0b");
 const CONTRACT: Address = address!("0x000000000000000000000000000000000000c0de");
 const SYSTEM_ADDRESS: Address = address!("0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE");
-const P256_ADDR: Address = address!("0x0000000000000000000000000000000000000100");
 const BLOCK_NUMBER: u64 = 60_000_000;
 const PASTEUR_TIME: u64 = 1_787_625_000;
 const BASE_FEE: u64 = 0;
@@ -71,10 +73,12 @@ const COMPUTE_CLZ_CODE: &[u8] = &[
     0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+// Hashes (loop counter, 2) for counters 64..=1 and stores the XOR of the digests in slot 0.
+// The preimage must vary: XORing the same digest an even number of times always gives zero.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
-    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
-    0x50, 0x60, 0x00, 0x55, 0x00,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50,
+    0x60, 0x00, 0x55, 0x00,
 ];
 
 const AMM_QUOTE_CODE: &[u8] = &[
@@ -82,6 +86,13 @@ const AMM_QUOTE_CODE: &[u8] = &[
     0x03, 0xe8, 0x61, 0x03, 0xe5, 0x02, 0x80, 0x82, 0x02, 0x90, 0x83, 0x61, 0x03, 0xe8, 0x02, 0x01,
     0x90, 0x04, 0x91, 0x50, 0x50, 0x90, 0x91, 0x01, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04,
     0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
+];
+
+// Copies calldata (the 160-byte P256VERIFY input) to memory, STATICCALLs 0x100 and stores
+// the returned word in slot 0. A rejected signature returns no data, so slot 0 stays zero.
+const P256_VERIFY_CODE: &[u8] = &[
+    0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0xa0, 0x36, 0x60, 0x00, 0x61, 0x01, 0x00,
+    0x5a, 0xfa, 0x50, 0x60, 0xa0, 0x51, 0x60, 0x00, 0x55, 0x00,
 ];
 
 const P256_VECTOR_HEX: &str = concat!(
@@ -251,18 +262,40 @@ fn bench_revm_bsc(wl: &WorkloadDef, persistent_vm: bool) -> BscBenchOutcome {
     last
 }
 
-fn main() {
-    let bridge = load_bridge();
+/// Compares every parity-gated field, so all engines and configs share one definition.
+fn check_parity(expected: &BscBenchOutcome, actual: &BscBenchOutcome) -> Result<(), String> {
+    let fields = [
+        ("success", u64::from(expected.success), u64::from(actual.success)),
+        ("gas_used", expected.gas_used, actual.gas_used),
+        ("system_balance_lo", expected.system_balance_lo, actual.system_balance_lo),
+        ("sender_balance_lo", expected.sender_balance_lo, actual.sender_balance_lo),
+        ("slot0_lo", expected.slot0_lo, actual.slot0_lo),
+    ];
+    for (field, want, got) in fields {
+        if want != got {
+            return Err(format!("{field} mismatch: expected {want}, got {got}"));
+        }
+    }
+    Ok(())
+}
+
+fn workloads() -> [WorkloadDef; 5] {
     let p256_vec = hex::decode(P256_VECTOR_HEX).unwrap();
-    let workloads = [
+    [
         WorkloadDef { name: "bnb_transfer_system_address", is_create: false, to: RECIPIENT, code: &[], input: vec![], gas_limit: 100_000, value: 1_000_000_000, warmup: 24, iters: 80 },
         WorkloadDef { name: "compute_clz_loop_200", is_create: false, to: CONTRACT, code: COMPUTE_CLZ_CODE, input: vec![], gas_limit: 1_000_000, value: 0, warmup: 24, iters: 80 },
         WorkloadDef { name: "keccak_mapping_slot_64", is_create: false, to: CONTRACT, code: KECCAK_MAPPING_CODE, input: vec![], gas_limit: 1_000_000, value: 0, warmup: 24, iters: 80 },
         WorkloadDef { name: "amm_constant_product_64", is_create: false, to: CONTRACT, code: AMM_QUOTE_CODE, input: vec![], gas_limit: 1_000_000, value: 0, warmup: 24, iters: 80 },
-        WorkloadDef { name: "p256_verify_eip7951_mendel", is_create: false, to: P256_ADDR, code: &[], input: p256_vec, gas_limit: 200_000, value: 0, warmup: 24, iters: 80 },
-    ];
+        WorkloadDef { name: "p256_verify_eip7951_mendel", is_create: false, to: CONTRACT, code: P256_VERIFY_CODE, input: p256_vec, gas_limit: 200_000, value: 0, warmup: 24, iters: 80 },
+    ]
+}
+
+fn main() {
+    let bridge = load_bridge();
+    let workloads = workloads();
 
     println!("# Cross-EVM BNB Smart Chain (`56`, `pasteur`) Benchmark: Guillotine vs revm\n");
+    println!("Both revm columns use asm-keccak: revm-default builds a fresh EVM per transaction, revm-tuned reuses one. The portable Guillotine profile is parity-checked but its timing is not shown.\n");
     println!("| Workload | Gas | revm-default (ns) | revm-tuned (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs revm-tuned |");
     println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
@@ -270,7 +303,7 @@ fn main() {
         let revm_def = bench_revm_bsc(wl, false);
         let revm_opt = bench_revm_bsc(wl, true);
         assert_eq!(revm_def.success, 1, "revm-default failed on {}", wl.name);
-        assert_eq!(revm_def.gas_used, revm_opt.gas_used, "revm gas mismatch on {}", wl.name);
+        check_parity(&revm_opt, &revm_def).unwrap_or_else(|e| panic!("revm-default on {}: {e}", wl.name));
 
         let mut g_outs = [BscBenchOutcome::default(); 4];
         for (pid, out) in g_outs.iter_mut().enumerate() {
@@ -295,11 +328,7 @@ fn main() {
             let rc = unsafe { bridge(&req, out) };
             assert_eq!(rc, 0, "guillotine bridge error rc={rc} on {} pid={pid}", wl.name);
             // 0-tolerance consensus parity gate: Guillotine vs revm!
-            assert_eq!(out.success, revm_opt.success, "success mismatch on {}", wl.name);
-            assert_eq!(out.gas_used, revm_opt.gas_used, "gas mismatch on {}: g={} r={}", wl.name, out.gas_used, revm_opt.gas_used);
-            assert_eq!(out.system_balance_lo, revm_opt.system_balance_lo, "SystemAddress balance mismatch on {}", wl.name);
-            assert_eq!(out.sender_balance_lo, revm_opt.sender_balance_lo, "sender balance mismatch on {}", wl.name);
-            assert_eq!(out.slot0_lo, revm_opt.slot0_lo, "slot0 mismatch on {}", wl.name);
+            check_parity(&revm_opt, out).unwrap_or_else(|e| panic!("guillotine on {} pid={pid}: {e}", wl.name));
         }
 
         let best_g = g_outs[1].median_ns.min(g_outs[2].median_ns).min(g_outs[3].median_ns);
@@ -315,5 +344,66 @@ fn main() {
             g_outs[3].median_ns,
             speedup,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::primitives::keccak256;
+
+    fn single_run(name: &str) -> WorkloadDef {
+        let mut wl = workloads().into_iter().find(|wl| wl.name == name).unwrap();
+        wl.warmup = 0;
+        wl.iters = 1;
+        wl
+    }
+
+    fn assert_revm_slot0(wl: &WorkloadDef, expected: u64) {
+        for persistent_vm in [false, true] {
+            let out = bench_revm_bsc(wl, persistent_vm);
+            assert_eq!(out.success, 1, "{} persistent_vm={persistent_vm}", wl.name);
+            assert_eq!(out.slot0_lo, expected, "{} persistent_vm={persistent_vm}", wl.name);
+        }
+    }
+
+    #[test]
+    fn keccak_workload_stores_xor_of_distinct_digests() {
+        let expected = (1u64..=64).fold(U256::ZERO, |acc, i| {
+            let mut preimage = [0u8; 64];
+            preimage[24..32].copy_from_slice(&i.to_be_bytes());
+            preimage[63] = 2;
+            acc ^ U256::from_be_bytes(keccak256(preimage).0)
+        });
+        let expected_lo = expected.as_limbs()[0];
+        assert_ne!(expected_lo, 0);
+        assert_revm_slot0(&single_run("keccak_mapping_slot_64"), expected_lo);
+    }
+
+    #[test]
+    fn p256_workload_records_verification_result() {
+        let mut wl = single_run("p256_verify_eip7951_mendel");
+        assert_revm_slot0(&wl, 1);
+        wl.input[0] ^= 1;
+        assert_revm_slot0(&wl, 0);
+    }
+
+    #[test]
+    fn parity_check_rejects_each_mutated_field() {
+        let expected = BscBenchOutcome { success: 1, gas_used: 21_000, ..Default::default() };
+        assert_eq!(check_parity(&expected, &expected), Ok(()));
+        let mutations: [(&str, fn(&mut BscBenchOutcome)); 5] = [
+            ("success", |o| o.success ^= 1),
+            ("gas_used", |o| o.gas_used ^= 1),
+            ("system_balance_lo", |o| o.system_balance_lo ^= 1),
+            ("sender_balance_lo", |o| o.sender_balance_lo ^= 1),
+            ("slot0_lo", |o| o.slot0_lo ^= 1),
+        ];
+        for (field, mutate) in mutations {
+            let mut actual = expected;
+            mutate(&mut actual);
+            let err = check_parity(&expected, &actual).unwrap_err();
+            assert!(err.starts_with(field), "{err}");
+        }
     }
 }

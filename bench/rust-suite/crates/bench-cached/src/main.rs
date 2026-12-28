@@ -1,6 +1,10 @@
 //! In-process Rust apples-to-apples benchmark suite — 131k KECCAK CACHE ON (100% symmetric).
 //! Compares Guillotine (ReleaseFast & ReleaseSafe + 131k KeccakCache),
 //! evm2 nightly (--cfg tco + keccak-cache-global), and revm v43 (+ keccak-cache-global).
+//!
+//! For evm2 and revm, database and transaction clones happen before the timer starts.
+//! Known difference: evm2's timed region includes `ExecutedTx::commit`, while revm's
+//! `transact` returns the state changes without writing them to its `CacheDB`.
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use evm2::{
@@ -104,22 +108,28 @@ impl EvmBackend for Evm2CachedBackend {
     }
 }
 
+/// Decode stored account code, recognising EIP-7702 delegation designators.
+fn revm_bytecode(code: Bytes) -> Result<RevmBytecode, String> {
+    RevmBytecode::new_raw_checked(code).map_err(|e| format!("{e:?}"))
+}
+
 struct RevmCachedBackend;
 struct PreparedRevm {
     cfg: CfgEnv,
     block: RevmBlockEnv,
     tx: TxEnv,
-    base_db: Arc<CacheDB<EmptyDB>>,
+    base_db: CacheDB<EmptyDB>,
 }
 impl PreparedWorkload for PreparedRevm {
     fn run_timed(&mut self) -> Result<(u64, ExecOutput), String> {
         let mut evm = Context::mainnet()
-            .with_db(CacheDB::new(Arc::clone(&self.base_db)))
+            .with_db(self.base_db.clone())
             .with_cfg(self.cfg.clone())
             .with_block(self.block.clone())
             .build_mainnet();
+        let tx = self.tx.clone();
         let t0 = Instant::now();
-        let out = black_box(evm.transact(self.tx.clone())).map_err(|e| format!("{e:?}"))?;
+        let out = black_box(evm.transact(tx)).map_err(|e| format!("{e:?}"))?;
         let dt = t0.elapsed().as_nanos() as u64;
         let exec = match out.result {
             ExecutionResult::Success { gas, output, .. } => {
@@ -177,7 +187,7 @@ impl EvmBackend for RevmCachedBackend {
             info.balance = U256::from_be_bytes(parse_fixed::<32>(&acc.balance));
             info.nonce = acc.nonce;
             if !code_bytes.is_empty() {
-                let bc = RevmBytecode::new_legacy(code_bytes);
+                let bc = revm_bytecode(code_bytes)?;
                 info.code_hash = bc.hash_slow();
                 info.code = Some(bc);
             }
@@ -190,7 +200,7 @@ impl EvmBackend for RevmCachedBackend {
                 );
             }
         }
-        Ok(Box::new(PreparedRevm { cfg, block, tx, base_db: Arc::new(db) }))
+        Ok(Box::new(PreparedRevm { cfg, block, tx, base_db: db }))
     }
 }
 
@@ -214,4 +224,28 @@ fn main() {
         .expect("cached suite failed");
     fs::write(out_path, serde_json::to_string_pretty(&report).unwrap() + "\n").expect("write out");
     eprintln!("[rust-in-process-cached] ALL {} fixtures x {} engines 100% PARITY PASSED -> {out_path}", report.fixture_count, report.engine_count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revm_decodes_delegated_code() {
+        let mut code = vec![0xef, 0x01, 0x00];
+        code.extend_from_slice(&[0x11; 20]);
+        assert!(revm_bytecode(Bytes::from(code)).unwrap().is_eip7702());
+    }
+
+    #[test]
+    fn revm_keeps_ordinary_code_legacy() {
+        let code = Bytes::from_static(&[0x60, 0x2a, 0x00]);
+        assert!(!revm_bytecode(code).unwrap().is_eip7702());
+    }
+
+    #[test]
+    fn revm_rejects_malformed_delegation() {
+        let code = Bytes::from_static(&[0xef, 0x01, 0x00, 0x11]);
+        assert!(revm_bytecode(code).is_err());
+    }
 }

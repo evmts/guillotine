@@ -30,6 +30,13 @@ use std::{
     time::Instant,
 };
 
+mod flz;
+#[cfg(test)]
+mod tests;
+
+/// Must match the exact op-revm pin in Cargo.toml.
+const OP_REVM_VERSION: &str = "20.0.0";
+
 #[repr(C)]
 struct L2StorageSlot {
     slot: [u8; 32],
@@ -86,7 +93,7 @@ struct L2OpTx {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 struct L2OpOutcome {
     success: u8,
     gas_used: u64,
@@ -202,6 +209,69 @@ fn make_payload(len: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// op-revm scales its compressed-size estimate by 1e6; convert it to bytes for display.
+fn estimated_compressed_bytes(data: &[u8]) -> f64 {
+    estimate_tx_compressed_size(data) as f64 / 1_000_000.0
+}
+
+/// Asserts that the timed FastLZ export matches the reference length. Fee parity cannot show
+/// this for small payloads because the size estimate is clamped to 100 bytes.
+fn check_flz_parity(g: &GuillotineL2, name: &str, data: &[u8]) -> u32 {
+    let g_len = unsafe { (g.flz)(data.as_ptr(), data.len()) };
+    assert_eq!(g_len, flz::reference_len(data), "FastLZ length mismatch on {name}");
+    g_len
+}
+
+/// Asserts Isthmus fee parity and returns op-revm's (L1 fee, operator fee).
+fn check_fee_parity(g: &GuillotineL2, name: &str, data: &[u8], gas: u64) -> (U256, U256) {
+    let mut g_l1 = [0u8; 32];
+    let mut g_op = [0u8; 32];
+    let rc = unsafe {
+        (g.calc_fees)(3, 15_000_000_000, 1368, 2_000_000_000, 810949, 500, 10_000, data.as_ptr(), data.len(), gas, &mut g_l1, &mut g_op)
+    };
+    assert_eq!(rc, 0, "gl2_calc_fees failed on {name}");
+    let mut l1_info = L1BlockInfo::default();
+    l1_info.l1_base_fee = U256::from(15_000_000_000u64);
+    l1_info.l1_base_fee_scalar = U256::from(1368u64);
+    l1_info.l1_blob_base_fee = Some(U256::from(2_000_000_000u64));
+    l1_info.l1_blob_base_fee_scalar = Some(U256::from(810949u64));
+    l1_info.operator_fee_scalar = Some(U256::from(500u64));
+    l1_info.operator_fee_constant = Some(U256::from(10_000u64));
+    let r_l1 = l1_info.calculate_tx_l1_cost(data, OpSpecId::ISTHMUS);
+    let r_op = l1_info.operator_fee_charge(data, U256::from(gas), OpSpecId::ISTHMUS);
+    assert_eq!(U256::from_be_bytes(g_l1), r_l1, "L1 fee mismatch on {name}");
+    assert_eq!(U256::from_be_bytes(g_op), r_op, "operator fee mismatch on {name}");
+    (r_l1, r_op)
+}
+
+const USAGE: &str = "usage: op-compare --lib <path> --out <path> [--fixtures <dir>] (fixtures default: current directory)";
+
+#[derive(Default)]
+struct CliArgs {
+    lib_path: String,
+    fixtures_dir: String,
+    out_path: String,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> {
+    let mut parsed = CliArgs::default();
+    while let Some(flag) = args.next() {
+        let dest = match flag.as_str() {
+            "--lib" => &mut parsed.lib_path,
+            "--fixtures" => &mut parsed.fixtures_dir,
+            "--out" => &mut parsed.out_path,
+            _ => return Err(format!("unknown argument {flag}")),
+        };
+        *dest = args.next().ok_or_else(|| format!("{flag} requires a value"))?;
+    }
+    for (flag, value) in [("--lib", &parsed.lib_path), ("--out", &parsed.out_path)] {
+        if value.is_empty() {
+            return Err(format!("{flag} is required"));
+        }
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone)]
@@ -442,11 +512,15 @@ fn run_op_scenario(g: &GuillotineL2, sc: &OpScenario) -> TxRow {
             g_op_bal, r_op_bal, g_slot0, r_slot0
         );
     }
+    // Matching reverts satisfy parity, but every scenario is meant to time a successful path.
+    assert!(r_ok, "{} reverted in both engines", sc.name);
+    let g_expected = g_out.clone();
 
     // ---- Timed samples (warm=5, samples=30) ----
     let samples = 30usize;
     for _ in 0..5 {
-        unsafe { (g.reset)(handle); (g.exec)(handle, &mut g_out); }
+        assert_eq!(unsafe { (g.reset)(handle) }, 0, "gl2_reset_op failed on {}", sc.name);
+        assert_eq!(unsafe { (g.exec)(handle, &mut g_out) }, 0, "gl2_exec_op failed on {}", sc.name);
         let mut evm = Context::op().with_db(make_op_revm_db()).with_cfg(cfg.clone()).with_block(block_env.clone()).with_chain(l1_info.clone()).build_op();
         let _ = evm.transact_commit(op_tx.clone()).unwrap();
     }
@@ -454,11 +528,12 @@ fn run_op_scenario(g: &GuillotineL2, sc: &OpScenario) -> TxRow {
     let mut g_times = Vec::with_capacity(samples);
     let mut r_times = Vec::with_capacity(samples);
     for _ in 0..samples {
-        unsafe { (g.reset)(handle) };
+        assert_eq!(unsafe { (g.reset)(handle) }, 0, "gl2_reset_op failed on {}", sc.name);
         let t0 = Instant::now();
         let rc = black_box(unsafe { (g.exec)(handle, &mut g_out) });
         g_times.push(t0.elapsed().as_nanos() as u64);
         assert_eq!(rc, 0);
+        assert!(g_out == g_expected, "Guillotine outcome drifted from preflight on {}", sc.name);
 
         let mut evm = Context::op()
             .with_db(make_op_revm_db())
@@ -498,43 +573,19 @@ fn run_op_scenario(g: &GuillotineL2, sc: &OpScenario) -> TxRow {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mut lib_path = String::new();
-    let mut fixtures_dir = String::new();
-    let mut out_path = String::new();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--lib" => { lib_path = args[i + 1].clone(); i += 2; }
-            "--fixtures" => { fixtures_dir = args[i + 1].clone(); i += 2; }
-            "--out" => { out_path = args[i + 1].clone(); i += 2; }
-            _ => { i += 1; }
-        }
-    }
+    let CliArgs { lib_path, fixtures_dir, out_path } = parse_args(env::args().skip(1)).unwrap_or_else(|err| {
+        eprintln!("op-compare: {err}\n{USAGE}");
+        std::process::exit(2)
+    });
     let g = GuillotineL2::load(Path::new(&lib_path));
 
     // ---- Part A: Microbenchmarks (FastLZ + Isthmus L1/Operator Fee) ----
     let mut micros = Vec::new();
     for (name, len) in [("fastlz_128b", 128usize), ("fastlz_4kb", 4096usize), ("fastlz_32kb", 32768usize)] {
         let data = make_payload(len);
-        // Note: op-revm `estimate_tx_compressed_size` = flz_compress_len(data) + 68 (or exact FastLZ; let's verify relation!)
-        let g_len = unsafe { (g.flz)(data.as_ptr(), data.len()) };
-        let r_est = estimate_tx_compressed_size(&data);
-        // Check L1BlockInfo Fjord L1 cost parity using exact same payload!
-        let mut g_l1 = [0u8; 32];
-        let mut g_op = [0u8; 32];
-        assert_eq!(unsafe { (g.calc_fees)(3, 15_000_000_000, 1368, 2_000_000_000, 810949, 500, 10_000, data.as_ptr(), data.len(), 200_000, &mut g_l1, &mut g_op) }, 0);
-        let mut l1_info = L1BlockInfo::default();
-        l1_info.l1_base_fee = U256::from(15_000_000_000u64);
-        l1_info.l1_base_fee_scalar = U256::from(1368u64);
-        l1_info.l1_blob_base_fee = Some(U256::from(2_000_000_000u64));
-        l1_info.l1_blob_base_fee_scalar = Some(U256::from(810949u64));
-        l1_info.operator_fee_scalar = Some(U256::from(500u64));
-        l1_info.operator_fee_constant = Some(U256::from(10_000u64));
-        let r_l1 = l1_info.calculate_tx_l1_cost(&data, OpSpecId::ISTHMUS);
-        let r_op = l1_info.operator_fee_charge(&data, U256::from(200_000u64), OpSpecId::ISTHMUS);
-        assert_eq!(U256::from_be_bytes(g_l1), r_l1, "L1 fee mismatch on {name}");
-        assert_eq!(U256::from_be_bytes(g_op), r_op, "operator fee mismatch on {name}");
+        let g_len = check_flz_parity(&g, name, &data);
+        let r_est = estimated_compressed_bytes(&data);
+        let (r_l1, _) = check_fee_parity(&g, name, &data, 200_000);
 
         let iters: u64 = if len <= 128 { 10_000 } else if len <= 4096 { 1_000 } else { 200 };
         let mut g_ts = Vec::with_capacity(40);
@@ -579,6 +630,7 @@ fn main() {
         let mut r_ts = Vec::with_capacity(40);
         let mut g_l1 = [0u8; 32];
         let mut g_op = [0u8; 32];
+        let expected = check_fee_parity(&g, "isthmus_l1_and_op_fee_1kb", &data, 300_000);
         for _ in 0..40 {
             let t0 = Instant::now();
             for _ in 0..iters {
@@ -601,6 +653,7 @@ fn main() {
             }
             r_ts.push(t1.elapsed().as_nanos() as u64);
         }
+        assert_eq!((U256::from_be_bytes(g_l1), U256::from_be_bytes(g_op)), expected, "timed 1KB fees differ from op-revm");
         let g_ns = median(g_ts) / iters as f64;
         let r_ns = median(r_ts) / iters as f64;
         let sp = r_ns / g_ns.max(0.01);
@@ -832,7 +885,7 @@ fn main() {
 
     let report = L2Report {
         suite: "op-stack-base-l2-head-to-head".into(),
-        op_revm_version: "20.0.0".into(),
+        op_revm_version: OP_REVM_VERSION.into(),
         op_evm2_status: "unavailable (alloy-rs/evm2 rev 3f3238d4ec87 has no OP Stack crate; github.com/alloy-rs/op-evm2 returns 404)".into(),
         parity_all_passed: true,
         microbenchmarks: micros,

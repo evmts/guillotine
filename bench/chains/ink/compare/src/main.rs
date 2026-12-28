@@ -6,9 +6,15 @@
 //! - `op-revm-ink-tuned`: one persistent EVM for the block, pre-analyzed bytecode, and the
 //!   block's `L1BlockInfo` loaded once.
 //!
+//! op-revm samples cover transaction execution, commit and the parity read. EVM construction,
+//! database cloning and teardown are excluded in both configurations.
+//!
 //! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`, the sender balance,
 //! the four fee vaults (`SequencerFeeVault`, `BaseFeeVault`, `L1FeeVault`,
 //! `OperatorFeeVault`) and storage slot 0 across EVERY engine and config.
+//!
+//! Not compared, because the bridge outcome does not carry them: return data, the recipient
+//! balance, and the created account's address and code.
 
 use op_revm::{
     DefaultOp, L1BlockInfo, OpBuilder, OpSpecId, OpTransaction,
@@ -114,10 +120,12 @@ const COMPUTE_LOOP_CODE: &[u8] = &[
     0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+/// XORs `keccak256(key ++ 2)` for keys 64 down to 1 and stores the result in slot 0. The keys
+/// must differ: an even number of identical digests would cancel to zero.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
-    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
-    0x50, 0x60, 0x00, 0x55, 0x00,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50,
+    0x60, 0x00, 0x55, 0x00,
 ];
 
 const AMM_QUOTE_CODE: &[u8] = &[
@@ -320,6 +328,14 @@ fn median(samples: &mut [u64]) -> f64 {
     if n % 2 == 1 { samples[n / 2] as f64 } else { (samples[n / 2 - 1] + samples[n / 2]) as f64 / 2.0 }
 }
 
+/// Run `run` on `state` and return its result with the elapsed nanoseconds. `state` is only
+/// borrowed, so its teardown is never part of the sample.
+fn timed<S, T>(state: &mut S, run: impl FnOnce(&mut S) -> T) -> (T, u64) {
+    let t0 = Instant::now();
+    let out = run(state);
+    (out, t0.elapsed().as_nanos() as u64)
+}
+
 /// Run `wl` on op-revm. `tuned` selects the persistent, pre-analyzed, pre-loaded configuration.
 fn bench_op_revm(wl: &WorkloadDef, tuned: bool) -> (Parity, f64) {
     let base_db = build_db(wl, tuned);
@@ -355,12 +371,12 @@ fn bench_op_revm(wl: &WorkloadDef, tuned: bool) -> (Parity, f64) {
     let mut last = None;
     for i in 0..(wl.warmup + wl.iters) {
         let tx = tx.clone();
-        let t0;
-        let parity = if tuned {
+        let (parity, dt) = if tuned {
             persistent.0.ctx.journaled_state.database = base_db.clone();
-            t0 = Instant::now();
-            let res = persistent.transact_commit(tx).expect("op-revm transact");
-            read_parity(&persistent.0.ctx.journaled_state.database, wl, &res)
+            timed(&mut persistent, |evm| {
+                let res = evm.transact_commit(tx).expect("op-revm transact");
+                read_parity(&evm.0.ctx.journaled_state.database, wl, &res)
+            })
         } else {
             let mut evm = Context::op()
                 .with_db(base_db.clone())
@@ -368,11 +384,11 @@ fn bench_op_revm(wl: &WorkloadDef, tuned: bool) -> (Parity, f64) {
                 .with_block(block.clone())
                 .with_chain(l1_info.clone())
                 .build_op();
-            t0 = Instant::now();
-            let res = evm.transact_commit(tx).expect("op-revm transact");
-            read_parity(&evm.0.ctx.journaled_state.database, wl, &res)
+            timed(&mut evm, |evm| {
+                let res = evm.transact_commit(tx).expect("op-revm transact");
+                read_parity(&evm.0.ctx.journaled_state.database, wl, &res)
+            })
         };
-        let dt = t0.elapsed().as_nanos() as u64;
         if let Some(prev) = last {
             assert_eq!(prev, parity, "op-revm result changed between iterations on {}", wl.name);
         }
@@ -519,4 +535,50 @@ fn main() {
         workloads.len(),
         workloads.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use op_revm::revm::primitives::keccak256;
+    use std::cell::Cell;
+
+    #[test]
+    fn keccak_mapping_stores_xor_of_distinct_digests() {
+        let mut wl = workloads().into_iter().find(|wl| wl.name == "keccak_mapping_slot_64").unwrap();
+        wl.warmup = 0;
+        wl.iters = 1;
+        let mut expected = U256::ZERO;
+        for key in 1u8..=64 {
+            let mut preimage = [0u8; 64];
+            preimage[31] = key;
+            preimage[63] = 2;
+            expected ^= U256::from_be_bytes(keccak256(preimage).0);
+        }
+        assert_ne!(expected, U256::ZERO);
+        for tuned in [false, true] {
+            let (parity, _) = bench_op_revm(&wl, tuned);
+            assert!(parity.success);
+            assert_eq!(parity.slot0, expected, "tuned={tuned}");
+        }
+    }
+
+    struct DropRecorder<'a>(&'a Cell<bool>);
+
+    impl Drop for DropRecorder<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn timed_leaves_state_teardown_outside_the_sample() {
+        let dropped = Cell::new(false);
+        let mut state = DropRecorder(&dropped);
+        let (dropped_in_run, _) = timed(&mut state, |state| state.0.get());
+        assert!(!dropped_in_run);
+        assert!(!dropped.get());
+        drop(state);
+        assert!(dropped.get());
+    }
 }

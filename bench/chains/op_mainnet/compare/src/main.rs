@@ -1,7 +1,7 @@
 //! Head-to-head in-process OP Mainnet (`10`, Jovian) benchmark:
 //! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `op-revm` 20.0.0 (2 configs: default fresh EVM + raw bytecode vs tuned
-//! persistent EVM + pre-analyzed bytecode).
+//! vs `op-revm` 20.0.0 (2 configs: default fresh EVM per transaction vs tuned
+//! persistent EVM; both run bytecode analyzed before timing starts).
 //!
 //! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`, the sender
 //! balance, the SequencerFeeVault, BaseFeeVault, L1FeeVault and OperatorFeeVault
@@ -102,8 +102,9 @@ const CONTRACT: Address = address!("0x000000000000000000000000000000000000c0de")
 const SEQUENCER_FEE_VAULT: Address = address!("0x4200000000000000000000000000000000000011");
 const L1_BLOCK: Address = address!("0x4200000000000000000000000000000000000015");
 const DEPOSITOR: Address = address!("0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001");
-const P256_ADDR: Address = address!("0x0000000000000000000000000000000000000100");
 
+/// Reported version; must match the exact pin in `Cargo.toml`.
+const OP_REVM_VERSION: &str = "20.0.0";
 const CHAIN_ID: u64 = 10;
 const BLOCK_NUMBER: u64 = 147_200_612;
 const TIMESTAMP: u64 = 1_770_000_001;
@@ -140,11 +141,20 @@ const AMM_QUOTE_CODE: &[u8] = &[
 ];
 
 /// The `L1Block.sol` Jovian setter's storage writes: slots 3, 0, 1, 7, 2, 4, 8.
+/// Slot 8 packs `daFootprintGasScalar << 96 | operatorFeeScalar << 64 | operatorFeeConstant`.
 const L1_BLOCK_WRITER_CODE: &[u8] = &[
     0x60, 0x04, 0x35, 0x60, 0x80, 0x1c, 0x60, 0x03, 0x55, 0x60, 0x14, 0x35, 0x60, 0x80, 0x1c, 0x60,
     0x00, 0x55, 0x60, 0x24, 0x35, 0x60, 0x01, 0x55, 0x60, 0x44, 0x35, 0x60, 0x07, 0x55, 0x60, 0x64,
     0x35, 0x60, 0x02, 0x55, 0x60, 0x84, 0x35, 0x60, 0x04, 0x55, 0x60, 0xa4, 0x35, 0x60, 0xa0, 0x1c,
-    0x60, 0x08, 0x55, 0x00,
+    0x60, 0xb0, 0x35, 0x60, 0xf0, 0x1c, 0x60, 0x60, 0x1b, 0x17, 0x60, 0x08, 0x55, 0x00,
+];
+
+/// Forwards calldata to the RIP-7212 precompile (`0x100`) and stores the returned word in
+/// slot 0, so parity covers the verification result. An invalid signature returns no data,
+/// which leaves the output word at `0xa0` (past the 160-byte input) zero.
+const P256_CALLER_CODE: &[u8] = &[
+    0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0xa0, 0x36, 0x60, 0x00, 0x61, 0x01, 0x00,
+    0x5a, 0xfa, 0x50, 0x60, 0xa0, 0x51, 0x60, 0x00, 0x55, 0x00,
 ];
 
 /// Input of transaction 0 of OP Mainnet block 147,200,612 (`setL1BlockValuesJovian()`).
@@ -257,14 +267,13 @@ fn l1_block_info() -> L1BlockInfo {
     info
 }
 
-fn build_db(wl: &WorkloadDef, preanalyze: bool) -> CacheDB<EmptyDB> {
+fn build_db(wl: &WorkloadDef) -> CacheDB<EmptyDB> {
     let mut db = CacheDB::<EmptyDB>::default();
     let mut sender = AccountInfo::default();
     sender.balance = U256::from(SENDER_BALANCE);
     db.insert_account_info(wl.sender, sender);
     if !wl.code.is_empty() {
-        let bytes = Bytes::copy_from_slice(wl.code);
-        let bytecode = if preanalyze { Bytecode::new_legacy(bytes) } else { Bytecode::new_raw(bytes) };
+        let bytecode = Bytecode::new_legacy(Bytes::copy_from_slice(wl.code));
         let mut target = AccountInfo::default();
         target.nonce = 1;
         target.code_hash = bytecode.hash_slow();
@@ -336,11 +345,12 @@ fn median(mut samples: Vec<u64>) -> f64 {
     if n % 2 == 1 { samples[n / 2] as f64 } else { (samples[n / 2 - 1] + samples[n / 2]) as f64 / 2.0 }
 }
 
-/// `tuned = false`: a fresh EVM and unanalyzed bytecode per transaction (EVM build timed).
-/// `tuned = true`: one persistent EVM over pre-analyzed bytecode (only `transact_commit` timed).
-/// The pre-state clone is outside the timed region in both.
+/// `tuned = false`: a fresh EVM per transaction (EVM build timed).
+/// `tuned = true`: one persistent EVM (only `transact_commit` timed).
+/// In both, bytecode is analyzed once while building the pre-state, and that analysis and the
+/// per-iteration pre-state clone are outside the timed region.
 fn bench_op_revm(wl: &WorkloadDef, tuned: bool, warmup: u32, iters: u32) -> (Digest, f64) {
-    let base_db = build_db(wl, tuned);
+    let base_db = build_db(wl);
     let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
     cfg.chain_id = CHAIN_ID;
     let block = BlockEnv {
@@ -498,18 +508,37 @@ fn workloads() -> Vec<WorkloadDef> {
         user("compute_loop_200", CONTRACT, COMPUTE_CODE, vec![], 0),
         user("keccak_mapping_slot_64", CONTRACT, KECCAK_MAPPING_CODE, vec![], 0),
         user("amm_constant_product_64", CONTRACT, AMM_QUOTE_CODE, vec![], 0),
-        user("p256_verify_rip7212", P256_ADDR, &[], hex::decode(P256_VECTOR_HEX).unwrap(), 0),
+        user("p256_verify_rip7212", CONTRACT, P256_CALLER_CODE, hex::decode(P256_VECTOR_HEX).unwrap(), 0),
         fastlz,
     ]
 }
 
+/// Parses `--out <path>`; the flag without a path is a usage error.
+fn parse_out_path(args: &[String]) -> Result<Option<String>, String> {
+    match args.iter().position(|a| a == "--out") {
+        None => Ok(None),
+        Some(i) => match args.get(i + 1) {
+            Some(path) => Ok(Some(path.clone())),
+            None => Err("--out requires a path".to_string()),
+        },
+    }
+}
+
+/// Fastest median across every Guillotine profile, portable included.
+fn best_guillotine_ns(medians: &[f64; 4]) -> f64 {
+    medians.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let out_path = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).cloned();
+    let out_path = parse_out_path(&args).unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        std::process::exit(2)
+    });
     let bridge = load_bridge();
     let (warmup, iters) = (24u32, 80u32);
 
-    println!("# Cross-EVM OP Mainnet (`10`, `jovian`) Benchmark: Guillotine vs op-revm 20.0.0\n");
+    println!("# Cross-EVM OP Mainnet (`10`, `jovian`) Benchmark: Guillotine vs op-revm {OP_REVM_VERSION}\n");
     println!("| Workload | Gas | L1 fee (wei) | op-revm-default (ns) | op-revm-tuned (ns) | guillotine-portable (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs op-revm-tuned |");
     println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
@@ -530,8 +559,11 @@ fn main() {
         if wl.name == "l1_attributes_deposit_jovian" {
             assert_eq!(tuned_digest.slot1, U256::from(L1_BASE_FEE), "L1Block.basefee slot");
         }
+        if wl.name == "p256_verify_rip7212" {
+            assert_eq!(tuned_digest.slot0, U256::from(1), "P256VERIFY result slot");
+        }
 
-        let best = guillotine_ns[1].min(guillotine_ns[2]).min(guillotine_ns[3]);
+        let best = best_guillotine_ns(&guillotine_ns);
         let speedup = tuned_ns / best;
         println!(
             "| `{}` | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | **{:.2}x** |",
@@ -569,10 +601,75 @@ fn main() {
             chain_id: CHAIN_ID,
             spec: "jovian".into(),
             block_number: BLOCK_NUMBER,
-            op_revm_version: "20.0.0".into(),
+            op_revm_version: OP_REVM_VERSION.into(),
             parity_all_passed: true,
             rows,
         };
         fs::write(&path, serde_json::to_string_pretty(&report).unwrap() + "\n").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workload(name: &str) -> WorkloadDef {
+        workloads().into_iter().find(|wl| wl.name == name).unwrap()
+    }
+
+    #[test]
+    fn p256_workload_records_the_verification_result() {
+        let mut wl = workload("p256_verify_rip7212");
+        let (valid, _) = bench_op_revm(&wl, true, 0, 1);
+        assert!(valid.success);
+        assert_eq!(valid.slot0, U256::from(1));
+
+        wl.input[0] ^= 1;
+        let (invalid, _) = bench_op_revm(&wl, true, 0, 1);
+        assert!(invalid.success);
+        assert_eq!(invalid.slot0, U256::ZERO);
+    }
+
+    #[test]
+    fn l1_attributes_workload_packs_slot_8() {
+        let mut wl = workload("l1_attributes_deposit_jovian");
+        wl.input[164..168].copy_from_slice(&3u32.to_be_bytes());
+        wl.input[168..176].copy_from_slice(&1_000u64.to_be_bytes());
+        let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
+        cfg.chain_id = CHAIN_ID;
+        let block = BlockEnv { number: U256::from(BLOCK_NUMBER), ..BlockEnv::default() };
+        let mut evm = Context::op()
+            .with_db(build_db(&wl))
+            .with_cfg(cfg)
+            .with_block(block)
+            .with_chain(l1_block_info())
+            .build_op();
+        let res = evm.transact_commit(build_tx(&wl)).unwrap();
+        assert!(res.is_success());
+
+        let slot8 = evm.0.ctx.journaled_state.database.cache.accounts[&L1_BLOCK].storage[&U256::from(8)];
+        let expected = (U256::from(DA_FOOTPRINT_GAS_SCALAR) << 96usize)
+            | (U256::from(3) << 64usize)
+            | U256::from(1_000);
+        assert_eq!(slot8, expected);
+    }
+
+    #[test]
+    fn best_guillotine_includes_portable() {
+        assert_eq!(best_guillotine_ns(&[90.0, 100.0, 110.0, 120.0]), 90.0);
+    }
+
+    #[test]
+    fn out_flag_requires_a_path() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_out_path(&args(&["compare", "--out"])).is_err());
+        assert_eq!(parse_out_path(&args(&["compare", "--out", "r.json"])), Ok(Some("r.json".to_string())));
+        assert_eq!(parse_out_path(&args(&["compare"])), Ok(None));
+    }
+
+    #[test]
+    fn reported_op_revm_version_is_pinned() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.contains(&format!("op-revm = \"={OP_REVM_VERSION}\"")));
     }
 }

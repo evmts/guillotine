@@ -152,7 +152,21 @@ fn parse_args() -> Opts {
         i += 1;
     }
     assert!(!opts.workload.is_empty(), "--workload required");
+    if let Err(e) = validate_opts(&opts) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     opts
+}
+
+fn validate_opts(opts: &Opts) -> Result<(), String> {
+    if !matches!(opts.mode.as_str(), "warm" | "cold" | "init" | "jit") {
+        return Err(format!("unknown --mode: {} (expected warm, cold, init or jit)", opts.mode));
+    }
+    if opts.max_samples == 0 {
+        return Err("--max-samples must be at least 1 (also set by --iterations)".into());
+    }
+    Ok(())
 }
 
 fn trim_hex(s: &str) -> &str {
@@ -377,10 +391,20 @@ impl InterpreterRunner<BaseEvmTypes> for FixedJitRunner {
     }
 }
 
+// Returns `s` as a quoted, escaped JSON string literal.
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).expect("serialize JSON string")
+}
+
 fn emit_failure(opts: &Opts, w: &JsonWorkload, gas_used: u64, reason: &str) {
     println!(
-        "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"failed\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":{},\"reason\":\"{}\"}}",
-        opts.engine, w.name, opts.mode, w.hardfork, gas_used, reason
+        "{{\"engine\":{},\"workload\":{},\"mode\":{},\"status\":\"failed\",\"hardfork\":{},\"success\":false,\"gas_used\":{},\"reason\":{}}}",
+        json_str(&opts.engine),
+        json_str(&w.name),
+        json_str(&opts.mode),
+        json_str(&w.hardfork),
+        gas_used,
+        json_str(reason)
     );
 }
 
@@ -423,11 +447,11 @@ fn emit_success(
     };
     let samples_str: Vec<String> = samples.iter().map(|v| v.to_string()).collect();
     println!(
-        "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"ok\",\"hardfork\":\"{}\",\"success\":true,\"gas_used\":{},\"output_hex\":\"0x{}\",\"jit_compiled\":{},\"compile_ns\":{},\"warmup_runs\":{},\"sample_count\":{},\"median_ns\":{:.2},\"mean_ns\":{:.2},\"min_ns\":{:.2},\"max_ns\":{:.2},\"p25_ns\":{:.2},\"p75_ns\":{:.2},\"iqr_ns\":{:.2},\"p95_ns\":{:.2},\"mgas_per_sec\":{:.2},\"samples_ns\":[{}]}}",
-        opts.engine,
-        w.name,
-        opts.mode,
-        w.hardfork,
+        "{{\"engine\":{},\"workload\":{},\"mode\":{},\"status\":\"ok\",\"hardfork\":{},\"success\":true,\"gas_used\":{},\"output_hex\":\"0x{}\",\"jit_compiled\":{},\"compile_ns\":{},\"warmup_runs\":{},\"sample_count\":{},\"median_ns\":{:.2},\"mean_ns\":{:.2},\"min_ns\":{:.2},\"max_ns\":{:.2},\"p25_ns\":{:.2},\"p75_ns\":{:.2},\"iqr_ns\":{:.2},\"p95_ns\":{:.2},\"mgas_per_sec\":{:.2},\"samples_ns\":[{}]}}",
+        json_str(&opts.engine),
+        json_str(&w.name),
+        json_str(&opts.mode),
+        json_str(&w.hardfork),
         gas_used,
         hex::encode(output),
         jit_compiled,
@@ -455,8 +479,11 @@ fn main() {
         Some(s) => s,
         None => {
             println!(
-                "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}}",
-                opts.engine, w.name, opts.mode, w.hardfork
+                "{{\"engine\":{},\"workload\":{},\"mode\":{},\"status\":\"unsupported_hardfork\",\"hardfork\":{},\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}}",
+                json_str(&opts.engine),
+                json_str(&w.name),
+                json_str(&opts.mode),
+                json_str(&w.hardfork)
             );
             return;
         }
@@ -513,6 +540,12 @@ fn main() {
         return;
     }
 
+    #[cfg(not(feature = "jit"))]
+    if is_jit {
+        emit_failure(&opts, &w, 0, "evm2-jit feature not enabled in this build");
+        return;
+    }
+
     #[cfg(feature = "jit")]
     let mut _compiler_guard = None;
     #[cfg(feature = "jit")]
@@ -553,11 +586,6 @@ fn main() {
                 jit_runner = Some(FixedJitRunner::new(Arc::new(funcs)));
                 _compiler_guard = Some(compiler);
             }
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            emit_failure(&opts, &w, 0, "evm2-jit feature not enabled in this build");
-            return;
         }
     }
 
@@ -711,7 +739,7 @@ fn main() {
     let budget_warmup = if preflight_ns > 0 {
         opts.warmup
             .min((500_000_000 / preflight_ns.max(1)) as usize)
-            .max(2)
+            .max(opts.warmup.min(2))
     } else {
         opts.warmup
     };

@@ -91,20 +91,57 @@ fn parse_fixed<const N: usize>(s: &str) -> [u8; N] {
 }
 fn parse_bytes(s: &str) -> Vec<u8> { let h = trim_hex(s); if h.is_empty() { Vec::new() } else { hex::decode(h).unwrap() } }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mut workload = String::new();
-    let mut internal_runs: usize = 1;
-    let mut measure_startup = false;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--measure-startup" => { measure_startup = true; i += 1; }
-            "--workload" => { workload = args[i + 1].clone(); i += 2; }
-            "--internal-runs" => { internal_runs = args[i + 1].parse().unwrap(); i += 2; }
-            _ => { i += 1; }
+struct Args {
+    workload: String,
+    internal_runs: usize,
+    measure_startup: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let mut parsed = Args { workload: String::new(), internal_runs: 1, measure_startup: false };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--measure-startup" => parsed.measure_startup = true,
+            "--workload" => {
+                parsed.workload = args.next().ok_or("--workload requires a value")?.clone();
+            }
+            "--internal-runs" => {
+                let value = args.next().ok_or("--internal-runs requires a value")?;
+                parsed.internal_runs = value
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --internal-runs value {value:?}: {e}"))?;
+            }
+            _ => {}
         }
     }
+    if parsed.internal_runs == 0 && !parsed.measure_startup {
+        return Err("--internal-runs must be at least 1".to_string());
+    }
+    Ok(parsed)
+}
+
+fn format_result(
+    name: &str,
+    internal_runs: usize,
+    success: bool,
+    gas_used: u64,
+    output_sha256: &str,
+    total_ns: u64,
+) -> String {
+    let name = serde_json::to_string(name).unwrap();
+    format!(
+        "{{\"engine\":\"guillotine-rs\",\"workload\":{},\"internal_runs\":{},\"success\":{},\"gas_used\":{},\"output_sha256\":\"{}\",\"exec_total_ns\":{},\"exec_per_run_ns\":{:.2}}}",
+        name, internal_runs, success, gas_used, output_sha256, total_ns, total_ns as f64 / internal_runs as f64
+    )
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Args { workload, internal_runs, measure_startup } = parse_args(&args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     if measure_startup {
         println!("{{\"engine\":\"guillotine-rs\",\"startup_only\":true}}");
         return;
@@ -237,8 +274,21 @@ fn main() {
             assert!(ok == ref_ok && gas_used == ref_gas && sha == ref_sha, "non-deterministic");
         }
     }
-    println!(
-        "{{\"engine\":\"guillotine-rs\",\"workload\":\"{}\",\"internal_runs\":{},\"success\":{},\"gas_used\":{},\"output_sha256\":\"{}\",\"exec_total_ns\":{},\"exec_per_run_ns\":{:.2}}}",
-        w.name, internal_runs, ref_ok, ref_gas, ref_sha, total_ns, total_ns as f64 / internal_runs as f64
-    );
+    println!("{}", format_result(&w.name, internal_runs, ref_ok, ref_gas, &ref_sha, total_ns));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_result;
+
+    #[test]
+    fn result_json_preserves_workload_name() {
+        for name in ["erc20", "erc20 \"hot\"", "back\\slash", "new\nline"] {
+            let line = format_result(name, 2, true, 21000, "ab", 5);
+            assert!(!line.contains('\n'));
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["workload"], name);
+            assert_eq!(parsed["exec_per_run_ns"], 2.5);
+        }
+    }
 }

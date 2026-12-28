@@ -26,7 +26,16 @@ use op_revm::{
         state::AccountInfo,
     },
 };
-use std::{env, ffi::CString, hint::black_box, path::Path, time::Instant};
+use std::{
+    env,
+    ffi::{CStr, CString},
+    hint::black_box,
+    path::Path,
+    time::Instant,
+};
+
+#[cfg(test)]
+mod tests;
 
 type Word = [u8; 32];
 
@@ -100,6 +109,22 @@ struct Bridge {
     bench: BenchFn,
 }
 
+/// dlopen `lib_path` as an absolute path, so a bare filename names the file in the current
+/// directory instead of triggering a loader search.
+fn open_library(lib_path: &str) -> Result<*mut libc::c_void, String> {
+    let path = std::path::absolute(lib_path).map_err(|err| format!("cannot resolve {lib_path}: {err}"))?;
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes()).expect("library path has no NUL byte");
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
+    if !handle.is_null() {
+        return Ok(handle);
+    }
+    let detail = unsafe { libc::dlerror() };
+    if detail.is_null() {
+        return Err("dlopen failed".to_string());
+    }
+    Err(format!("dlopen failed: {}", unsafe { CStr::from_ptr(detail) }.to_string_lossy()))
+}
+
 fn load_bridge() -> Bridge {
     let default_lib = if cfg!(target_os = "macos") {
         "zig-out/lib/libguillotine_worldchain_bench.dylib"
@@ -111,10 +136,8 @@ fn load_bridge() -> Bridge {
         Path::new(&lib_path).exists(),
         "Missing Guillotine World Chain bridge at {lib_path}; run `zig build bench-chain-worldchain-bridge -Dcpu=native`"
     );
-    let c_path = CString::new(lib_path).expect("library path has no NUL byte");
     unsafe {
-        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW);
-        assert!(!handle.is_null(), "dlopen failed");
+        let handle = open_library(&lib_path).unwrap_or_else(|err| panic!("{err}"));
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
                 let c_name = CString::new($name).expect("symbol name has no NUL byte");
@@ -311,12 +334,17 @@ fn execute(wl: &Workload, db: CacheDB<EmptyDB>, l1_info: L1BlockInfo, tx: OpTran
     let mut evm =
         Context::op().with_db(db).with_cfg(cfg_env(wl)).with_block(block_env(wl)).with_chain(l1_info).build_op();
     let result = evm.transact_commit(tx).unwrap_or_else(|err| panic!("op-revm rejected {}: {err:?}", wl.name));
+    digest_of(wl, &result, &evm.0.ctx.journaled_state.database)
+}
+
+/// Post-transaction facts from `result` and the committed `db`.
+fn digest_of<H>(wl: &Workload, result: &ExecutionResult<H>, db: &CacheDB<EmptyDB>) -> Digest {
     let (success, gas_used) = match result {
         ExecutionResult::Success { gas, .. } => (true, gas.tx_gas_used()),
         ExecutionResult::Revert { gas, .. } => (false, gas.tx_gas_used()),
         ExecutionResult::Halt { gas, .. } => (false, gas.tx_gas_used()),
     };
-    let accounts = &evm.0.ctx.journaled_state.database.cache.accounts;
+    let accounts = &db.cache.accounts;
     let balance = |addr: Address| accounts.get(&addr).map(|a| a.info.balance).unwrap_or(U256::ZERO);
     let storage = |slot: U256| {
         accounts.get(&wl.to).and_then(|a| a.storage.get(&slot)).copied().unwrap_or(U256::ZERO)
@@ -362,6 +390,26 @@ fn bench_fresh(wl: &Workload) -> (Digest, f64) {
     (digest, median(samples))
 }
 
+/// Time one `op-revm-tuned` transaction and check that the timed run itself produced `expected`.
+fn timed_run(
+    wl: &Workload,
+    db: CacheDB<EmptyDB>,
+    cfg: CfgEnv<OpSpecId>,
+    block: BlockEnv,
+    l1_info: L1BlockInfo,
+    tx: OpTransaction<TxEnv>,
+    expected: &Digest,
+) -> u64 {
+    let mut evm = Context::op().with_db(db).with_cfg(cfg).with_block(block).with_chain(l1_info).build_op();
+    let t0 = Instant::now();
+    let result = black_box(evm.transact_commit(tx));
+    let dt = t0.elapsed().as_nanos() as u64;
+    let result = result.unwrap_or_else(|err| panic!("op-revm-tuned rejected {}: {err:?}", wl.name));
+    let actual = digest_of(wl, &result, &evm.0.ctx.journaled_state.database);
+    assert_eq!(&actual, expected, "op-revm-tuned timed run diverged on {}", wl.name);
+    dt
+}
+
 /// `op-revm-tuned`: pre-built state, EVM and L1 attributes; only the transaction is timed.
 fn bench_tuned(wl: &Workload) -> (Digest, f64) {
     let tx = op_tx(wl);
@@ -372,17 +420,7 @@ fn bench_tuned(wl: &Workload) -> (Digest, f64) {
     let digest = execute(wl, template.clone(), l1_info.clone(), tx.clone());
     let mut samples = Vec::with_capacity(wl.iters);
     for i in 0..wl.warmup + wl.iters {
-        let mut evm = Context::op()
-            .with_db(template.clone())
-            .with_cfg(cfg.clone())
-            .with_block(block.clone())
-            .with_chain(l1_info.clone())
-            .build_op();
-        let run_tx = tx.clone();
-        let t0 = Instant::now();
-        let result = black_box(evm.transact_commit(run_tx));
-        let dt = t0.elapsed().as_nanos() as u64;
-        assert!(result.is_ok(), "op-revm-tuned rejected {}", wl.name);
+        let dt = timed_run(wl, template.clone(), cfg.clone(), block.clone(), l1_info.clone(), tx.clone(), &digest);
         if i >= wl.warmup {
             samples.push(dt);
         }
@@ -390,10 +428,25 @@ fn bench_tuned(wl: &Workload) -> (Digest, f64) {
     (digest, median(samples))
 }
 
+/// Profiles the bridge must enumerate (see the module docs).
+const PROFILE_COUNT: usize = 7;
+
+/// Reject a bridge enumeration that would skip comparisons yet still report parity.
+fn check_counts(workloads: usize, profiles: usize) -> Result<(), String> {
+    if workloads == 0 {
+        return Err("bridge reports no workloads; nothing to compare".to_string());
+    }
+    if profiles != PROFILE_COUNT {
+        return Err(format!("bridge reports {profiles} profiles, expected {PROFILE_COUNT}"));
+    }
+    Ok(())
+}
+
 fn main() {
     let bridge = load_bridge();
     let workload_count = unsafe { (bridge.workload_count)() };
     let profile_count = unsafe { (bridge.profile_count)() };
+    check_counts(workload_count, profile_count).unwrap_or_else(|err| panic!("{err}"));
     let slugs: Vec<String> = (0..profile_count)
         .map(|id| {
             let mut ptr: *const u8 = std::ptr::null();

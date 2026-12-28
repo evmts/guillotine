@@ -1,6 +1,11 @@
 //! Head-to-head in-process Monad (`143`, `MONAD_EIGHT`) benchmark:
-//! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `revm` (2 Monad-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB + asm-keccak).
+//! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive; portable is
+//! parity-checked but not listed in the timing table)
+//! vs `revm` (2 Monad-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB).
+//! `asm-keccak` is a compile-time feature, so it is enabled for both `revm` configs.
+//!
+//! `revm` samples include the per-iteration `CacheDB` reset (and, for the default config, EVM
+//! construction). Copying accounts out for the parity check is not timed.
 //!
 //! `revm` runs Prague with Monad's rules applied through its own configuration:
 //! cold account access 10_100 and cold storage access 8_100 (`GasParams`), 128 KiB
@@ -85,10 +90,11 @@ const COMPUTE_CODE: &[u8] = &[
     0x03, 0x80, 0x60, 0x04, 0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+/// XOR of keccak256(counter . 2) for counter = 64..=1, stored in slot 0.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
-    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
-    0x50, 0x60, 0x00, 0x55, 0x00,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50,
+    0x60, 0x00, 0x55, 0x00,
 ];
 
 const AMM_QUOTE_CODE: &[u8] = &[
@@ -189,6 +195,36 @@ fn monad_cfg() -> CfgEnv {
     cfg
 }
 
+/// Runs `run` under the timer, then `snapshot` on its output with the timer stopped.
+fn timed<T, S>(run: impl FnOnce() -> T, snapshot: impl FnOnce(T) -> S) -> (u64, S) {
+    let t0 = Instant::now();
+    let out = run();
+    let ns = t0.elapsed().as_nanos() as u64;
+    (ns, snapshot(out))
+}
+
+/// Compares every semantic field (everything except `median_ns`).
+fn check_parity(got: &MonadBenchOutcome, want: &MonadBenchOutcome) -> Result<(), String> {
+    let fields = [
+        ("success", u64::from(got.success), u64::from(want.success)),
+        ("gas_used", got.gas_used, want.gas_used),
+        ("gas_billed", got.gas_billed, want.gas_billed),
+        ("base_fee_paid_lo", got.base_fee_paid_lo, want.base_fee_paid_lo),
+        ("priority_fee_paid_lo", got.priority_fee_paid_lo, want.priority_fee_paid_lo),
+        ("sender_balance_lo", got.sender_balance_lo, want.sender_balance_lo),
+        ("sender_balance_hi", got.sender_balance_hi, want.sender_balance_hi),
+        ("coinbase_balance_lo", got.coinbase_balance_lo, want.coinbase_balance_lo),
+        ("slot0_lo", got.slot0_lo, want.slot0_lo),
+        ("deployed_code_len", got.deployed_code_len, want.deployed_code_len),
+    ];
+    for (name, g, w) in fields {
+        if g != w {
+            return Err(format!("{name} mismatch: got {g}, want {w}"));
+        }
+    }
+    Ok(())
+}
+
 fn bench_revm_monad(wl: &WorkloadDef, persistent_vm: bool) -> MonadBenchOutcome {
     let base_db = build_revm_db(wl, persistent_vm);
     let mut samples = Vec::with_capacity(wl.iters as usize);
@@ -227,21 +263,30 @@ fn bench_revm_monad(wl: &WorkloadDef, persistent_vm: bool) -> MonadBenchOutcome 
 
     for i in 0..(wl.warmup + wl.iters) {
         let tx = make_tx();
-        let t0 = Instant::now();
-        let (res, accounts) = if persistent_vm {
-            reusable.ctx.journaled_state.database = base_db.clone();
-            let res = reusable.transact_commit(tx).unwrap();
-            (res, reusable.ctx.journaled_state.database.cache.accounts.clone())
+        let (dt, (res, accounts)) = if persistent_vm {
+            let evm = &mut reusable;
+            timed(
+                || {
+                    evm.ctx.journaled_state.database = base_db.clone();
+                    let res = evm.transact_commit(tx).unwrap();
+                    (res, evm)
+                },
+                |(res, evm)| (res, evm.ctx.journaled_state.database.cache.accounts.clone()),
+            )
         } else {
-            let mut evm = Context::mainnet()
-                .with_db(base_db.clone())
-                .with_cfg(cfg.clone())
-                .with_block(block.clone())
-                .build_mainnet();
-            let res = evm.transact_commit(tx).unwrap();
-            (res, evm.ctx.journaled_state.database.cache.accounts.clone())
+            timed(
+                || {
+                    let mut evm = Context::mainnet()
+                        .with_db(base_db.clone())
+                        .with_cfg(cfg.clone())
+                        .with_block(block.clone())
+                        .build_mainnet();
+                    let res = evm.transact_commit(tx).unwrap();
+                    (res, evm)
+                },
+                |(res, evm)| (res, evm.ctx.journaled_state.database.cache.accounts.clone()),
+            )
         };
-        let dt = t0.elapsed().as_nanos() as u64;
         let success = matches!(res, ExecutionResult::Success { .. });
         let gas_used = res.tx_gas_used();
 
@@ -309,8 +354,9 @@ fn main() {
         let revm_def = bench_revm_monad(wl, false);
         let revm_opt = bench_revm_monad(wl, true);
         assert_eq!(revm_def.success, 1, "revm-default failed on {}", wl.name);
-        assert_eq!(revm_def.gas_used, revm_opt.gas_used, "revm gas mismatch on {}", wl.name);
-        assert_eq!(revm_def.sender_balance_lo, revm_opt.sender_balance_lo, "revm sender mismatch on {}", wl.name);
+        if let Err(e) = check_parity(&revm_def, &revm_opt) {
+            panic!("revm-default vs revm-tuned on {}: {e}", wl.name);
+        }
         if wl.is_create {
             assert_eq!(revm_opt.deployed_code_len, 98_304, "revm did not deploy 96 KiB on {}", wl.name);
         }
@@ -337,16 +383,9 @@ fn main() {
             let rc = unsafe { bridge(&req, out) };
             assert_eq!(rc, 0, "guillotine bridge error rc={rc} on {} pid={pid}", wl.name);
             // 0-tolerance consensus parity gate: Guillotine vs revm!
-            assert_eq!(out.success, revm_opt.success, "success mismatch on {}", wl.name);
-            assert_eq!(out.gas_used, revm_opt.gas_used, "gas mismatch on {}: g={} r={}", wl.name, out.gas_used, revm_opt.gas_used);
-            assert_eq!(out.gas_billed, wl.gas_limit, "gas billed must be the gas limit on {}", wl.name);
-            assert_eq!(out.base_fee_paid_lo, revm_opt.base_fee_paid_lo, "burned base fee mismatch on {}", wl.name);
-            assert_eq!(out.priority_fee_paid_lo, revm_opt.priority_fee_paid_lo, "tip mismatch on {}", wl.name);
-            assert_eq!(out.sender_balance_lo, revm_opt.sender_balance_lo, "sender balance mismatch on {}", wl.name);
-            assert_eq!(out.sender_balance_hi, revm_opt.sender_balance_hi, "sender balance (hi) mismatch on {}", wl.name);
-            assert_eq!(out.coinbase_balance_lo, revm_opt.coinbase_balance_lo, "beneficiary balance mismatch on {}", wl.name);
-            assert_eq!(out.slot0_lo, revm_opt.slot0_lo, "slot0 mismatch on {}", wl.name);
-            assert_eq!(out.deployed_code_len, revm_opt.deployed_code_len, "deployed code length mismatch on {}", wl.name);
+            if let Err(e) = check_parity(out, &revm_opt) {
+                panic!("guillotine pid={pid} vs revm-tuned on {}: {e}", wl.name);
+            }
         }
 
         let best_g = g_outs[1].median_ns.min(g_outs[2].median_ns).min(g_outs[3].median_ns);
@@ -365,4 +404,81 @@ fn main() {
         );
     }
     println!("\n0-tolerance parity: every Guillotine profile matched revm on success, gas used, sender balance, beneficiary balance, burned base fee, slot0 and deployed code length.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revm::primitives::keccak256;
+    use std::{thread::sleep, time::Duration};
+
+    #[test]
+    fn keccak_workload_result_depends_on_every_digest() {
+        let mut expected = U256::ZERO;
+        for counter in 1..=64u8 {
+            let mut preimage = [0u8; 64];
+            preimage[31] = counter;
+            preimage[63] = 2;
+            expected ^= U256::from_be_bytes(keccak256(preimage).0);
+        }
+        let expected = expected.as_limbs()[0];
+        assert_ne!(expected, 0);
+
+        let wl = WorkloadDef {
+            name: "keccak_mapping_slot_64",
+            is_create: false,
+            to: CONTRACT,
+            code: KECCAK_MAPPING_CODE,
+            input: vec![],
+            gas_limit: 1_000_000,
+            value: 0,
+            warmup: 0,
+            iters: 1,
+        };
+        for persistent_vm in [false, true] {
+            let out = bench_revm_monad(&wl, persistent_vm);
+            assert_eq!(out.success, 1);
+            assert_eq!(out.slot0_lo, expected);
+        }
+    }
+
+    #[test]
+    fn snapshot_is_not_timed() {
+        let delay = Duration::from_millis(250);
+        let (ns, out) = timed(
+            || 7,
+            |v| {
+                sleep(delay);
+                v + 1
+            },
+        );
+        assert_eq!(out, 8);
+        assert!(u128::from(ns) < delay.as_nanos(), "snapshot was timed: {ns} ns");
+    }
+
+    #[test]
+    fn parity_rejects_each_semantic_field() {
+        let want = MonadBenchOutcome::default();
+        let timing_only = MonadBenchOutcome { median_ns: 1.0, ..want };
+        assert!(check_parity(&timing_only, &want).is_ok());
+
+        let mutations: [(&str, fn(&mut MonadBenchOutcome)); 10] = [
+            ("success", |o| o.success ^= 1),
+            ("gas_used", |o| o.gas_used ^= 1),
+            ("gas_billed", |o| o.gas_billed ^= 1),
+            ("base_fee_paid_lo", |o| o.base_fee_paid_lo ^= 1),
+            ("priority_fee_paid_lo", |o| o.priority_fee_paid_lo ^= 1),
+            ("sender_balance_lo", |o| o.sender_balance_lo ^= 1),
+            ("sender_balance_hi", |o| o.sender_balance_hi ^= 1),
+            ("coinbase_balance_lo", |o| o.coinbase_balance_lo ^= 1),
+            ("slot0_lo", |o| o.slot0_lo ^= 1),
+            ("deployed_code_len", |o| o.deployed_code_len ^= 1),
+        ];
+        for (field, mutate) in mutations {
+            let mut got = want;
+            mutate(&mut got);
+            let err = check_parity(&got, &want).unwrap_err();
+            assert!(err.starts_with(&format!("{field} mismatch")), "{field}: {err}");
+        }
+    }
 }

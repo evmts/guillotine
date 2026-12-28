@@ -168,7 +168,7 @@ caller buffers on entry; failing setters leave prior values intact):
 | `guillotine_set_authorization_list(h, const AuthorizationFFI*, size_t count)` | `bool` | EIP-7702 authorization tuples (`tx_type == 4`, `call`, `simulate` on Prague+). |
 | `guillotine_set_trace_limits(h, uint64_t max_steps, uint64_t max_bytes)` | `bool` | Bounds `structLogs` capture on tracing handles (`GUILLOTINE_TRACE_UNLIMITED` removes a bound; defaults 1,000,000 steps / 256 MiB). |
 
-### Execution tiers and deterministic parallel blocks (C ABI v5)
+### Execution tiers and deterministic parallel blocks (C ABI v4)
 
 | Function | Returns | Notes |
 | --- | --- | --- |
@@ -286,7 +286,7 @@ asserts the sizes of `BlockInfoFFI`, `CallParams`, `EvmResult`, and
 Bytecode structs: `CBytecodeAnalysis` is 80 bytes, `CFusionInfo` 48,
 `CAdvancedFusion` 56, `COpcodeInfo` 4 (align 2).
 
-C ABI v5 block structs (comptime-pinned in `src/evm_c_api_block.zig`):
+C ABI v4 block structs (comptime-pinned in `src/evm_c_api_block.zig`):
 `GuillotineBlockTx` is 288 bytes (`authorizations_len` at offset 280),
 `GuillotineBlockTxResult` is 80 bytes (`has_created_address` at offset 76), and
 `GuillotineBlockResult` is 56 bytes (`validations` at offset 48). Take exact
@@ -406,9 +406,19 @@ an exact CHAINID round-trip for 1, 8453, 84532, 11155111, and `UINT64_MAX`.
 
 ## Binding templates
 
-Each template creates a handle, deploys code, calls it, copies the output, and
-frees everything. Error paths read the last error immediately. Adapt the
-structs from the layout tables; sizes must match the 64-bit values above.
+Every template creates and destroys a handle, and reads the last error
+immediately on failure. The Python and Bun templates deploy code, call it, copy
+the output, and free the result. The others are starting points:
+
+- Go and Rust wrap `guillotine_call` but not `guillotine_set_code`. Add a code
+  setter before calling a contract.
+- Swift calls an address that has no code, so its output is empty. Deploy code
+  with `guillotine_set_code` and check `success` before using the output.
+- Kotlin/JNI only reads a balance. Add `guillotine_set_code` and
+  `guillotine_call` bridges to execute code.
+
+Adapt the structs from the layout tables; sizes must match the 64-bit values
+above.
 
 ### Python (ctypes)
 
