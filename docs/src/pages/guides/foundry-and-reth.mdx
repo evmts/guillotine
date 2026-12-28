@@ -385,7 +385,7 @@ EvmHandle *evm = guillotine_evm_create_with_options(&block, &options);
 | `enable_fusion` | on | Tier 1 opcode fusion |
 | `enable_jit` | off | Tier 2 native code on AArch64 and x86_64 |
 | `jit_hot_threshold` | 2 (`GUILLOTINE_JIT_HOT_THRESHOLD_DEFAULT`) | 0 and 1 compile on first use |
-| `cold_tier0_osr_gas` | 50,000 (`GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT`) | Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1. A build constant: any other value fails creation |
+| `cold_tier0_osr_gas` | 50,000 (`GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT`) | Kept for ABI compatibility and no longer read: per-block visit counts decide when code moves to Tier 1. A build constant: any other value fails creation |
 
 Set `struct_size` through `guillotine_execution_options_default`; creation returns
 `NULL` for a smaller struct. Read the JIT counters with `guillotine_get_jit_stats`. For policy

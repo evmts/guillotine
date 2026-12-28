@@ -79,7 +79,7 @@ pub fn buildPrecompileOverrides(comptime spec: ChainSpec) []const PrecompileOver
 ///   contract diversity, disables unused L1 beacon/deposit/withdrawal system contracts,
 ///   and disables loop quota in ReleaseFast.
 /// - `keccak_cached`: `optimized` + bounded thread-local Keccak-256 memoization cache.
-/// - `jit_balanced`: `optimized` + Tier 2 native JIT with online Ski-Rental admission.
+/// - `jit_balanced`: `optimized` + Tier 2 native JIT with deterministic `.self_gas` admission.
 /// - `jit_aggressive`: `optimized` + eager Tier 2 native JIT (`call_count`, threshold 2, no min size).
 /// - `tier1_only`: `optimized` with Tier 0 cold baseline disabled (ablation).
 /// - `no_fusion`: `optimized` with opcode superinstruction fusion disabled (ablation).

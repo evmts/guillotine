@@ -23,7 +23,7 @@ Guillotine breaks the false tradeoff by promoting each contract automatically ac
                 ┌───────────────────────┴───────────────────────┐
                 │ Hot in JitCache?                              │
                 ▼                                               ▼
-      [ Tier 2: Native JIT ]                          [ Cold (Visit #1) ]
+      [ Tier 2: Native JIT ]                          [ Cold: first calls ]
       Direct AArch64 & x86_64 emitter                           │
       • 5.5 µs – 1.1 ms compile (no LLVM)                       ▼
       • Stateful host trampolines                     [ Tier 0: TCO Baseline ]
@@ -31,8 +31,8 @@ Guillotine breaks the false tradeoff by promoting each contract automatically ac
       • 64-bit narrow-word fast paths                 • preserve_none tailcall table
                 ▲                                     • Lazy stack-allocated JUMPDEST bitmap
                 │ promote (Ski-Rental / self_gas / call_count)  │
-                │                                               │ publish block on visit #2
-      [ Tier 1: Block-by-Block Fused Dispatch ] ◄───────────────┘ run in Tier 1 on visit #3+
+                │                                               │ hot loop, or later calls:
+      [ Tier 1: Block-by-Block Fused Dispatch ] ◄───────────────┘ a block's 2nd counted visit
       • Compiles only reached basic blocks (`BlockSchedule`, one block at a time)
       • Self-linking fall-through & static-jump exits (zero count overhead once linked)
       • 8-byte untagged Dispatch.Item + basic-block gas/stack batching
@@ -45,10 +45,10 @@ When a contract is seen for the first time and is not yet in `DispatchCache`, ea
 
 - **Zero schedule allocation (`src/frame/tco_tier0.zig`):** Executes raw bytecode directly through a `preserve_none` tail-call opcode table with `(ctx, pc, sp, gas, t0..t3)` pinned in registers (falling back to `src/frame/baseline_interpreter.zig` when `preserve_none` is unavailable) on Guillotine's pooled stack and memory buffers.
 - **Lazy JUMPDEST validation:** Nothing is scanned until the contract actually executes a `JUMP` or `JUMPI`. On the first jump, Tier 0 uses a stack-allocated 1-bit-per-byte bitmap (for contracts up to 24,576 bytes, or the call arena above that) and scans only up to the highest jump target (`JumpDests.scanThrough`) — code past the highest target is never touched.
-- **Block-by-block promotion into Tier 1 (`src/frame/block_schedule.zig`):** Instead of waiting for a fixed gas threshold or translating the entire contract at once, `BlockSchedule` tracks visits per basic-block entry PC:
+- **Block-by-block promotion into Tier 1 (`src/frame/block_schedule.zig`):** Instead of waiting for a fixed gas threshold or translating the entire contract at once, `BlockSchedule` tracks visits per basic-block entry PC. A contract's first calls run in Tier 0 and count no visits, because deriving a block costs more than interpreting it a few times. A loop that keeps repeating inside one of them moves to Tier 1 at once, starting with its own first block. Counting starts after those calls:
   1. **Visit #1:** Marks the block seen; Tier 0 interprets it.
-  2. **Visit #2:** Emits that single basic block's Tier 1 dispatch items (`Dispatch.emitBlock`) and publishes them; Tier 0 interprets it one more time.
-  3. **Visit #3+:** Runs the published Tier 1 block directly — including mid-call inside a cold loop (`snailtracer`, `burntpix`). Blocks that are never visited twice are never translated, and once a block's fall-through or static-jump exit links to another ready block, it jumps straight into Tier 1 with zero counter checks.
+  2. **Visit #2:** Emits that single basic block's Tier 1 dispatch items (`Dispatch.emitBlock`) publishes them, and runs them in Tier 1.
+  3. **Later visits:** Run the published Tier 1 block directly — including mid-call inside a cold loop (`snailtracer`, `burntpix`). Blocks that are never visited twice are never translated, and once a block's fall-through or static-jump exit links to another ready block, it jumps straight into Tier 1 with zero counter checks.
   *(Note: `EvmConfig.cold_tier0_osr_gas` is retained for C ABI v4 struct compatibility but is no longer read under visit-count block promotion. Builds with tracing or an inspector enabled still compile the full schedule up front via `Dispatch.initFromCode`.)*
 
 ## Measured impact (Apple M3 Max & Linux x86_64, commit `e2a19f64`, `100%` differential & EEST parity)
@@ -82,7 +82,7 @@ Follow a contract from cache lookup through compilation and execution in [How th
 Instead of pulling in LLVM (which costs seconds per contract to compile), Guillotine ships a **zero-dependency direct machine-code emitter** (`src/jit/`) targeting both **AArch64** and **x86_64**:
 
 - **Sub-millisecond compile time (`2–1,100 µs`):** `1,000×–13,000×` faster compilation than LLVM, using refcounted `ExecPool` slabs (`MAP_JIT` on macOS, dual RW/RX `memfd` on Linux) to eliminate per-contract mmap/mprotect churn.
-- **Online Ski-Rental admission, TinyLFU cache & optional async compilation:** `EvmConfig.tier_policy.admission` defaults to `.ski_rental_ticks` (self-calibrating hardware-tick Ski-Rental alongside `.self_gas` and `.call_count`) backed by a separated 4-way decaying hotness directory and TinyLFU eviction so cold contracts never thrash the compiled cache. `tier_policy.compile = .{ .background = n }` (`1..8` threads) moves compilation off the hot thread when desired, and `EvmConfig.enable_jit_audit` (`zig build bench-jit-audit`) records zero-overhead-when-off per-frame exclusive timing audits.
+- **Self-gas or online Ski-Rental admission, TinyLFU cache & optional async compilation:** `EvmConfig.tier_policy.admission` defaults to `.self_gas` (a deterministic gas budget; `.ski_rental_ticks`, self-calibrating on hardware ticks, and `.call_count` are opt-in) backed by a separated 4-way decaying hotness directory and TinyLFU eviction so cold contracts never thrash the compiled cache. `tier_policy.compile = .{ .background = n }` (`1..8` threads) moves compilation off the hot thread when desired, and `EvmConfig.enable_jit_audit` (`zig build bench-jit-audit`) records zero-overhead-when-off per-frame exclusive timing audits.
 - **Stateful EVM support:** All 10 environment opcodes (`ORIGIN`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`) inline directly from `JitContext` on both AArch64 and x86_64, while direct C-ABI host trampolines handle `SLOAD`/`SSTORE`, `TLOAD`/`TSTORE`, `CALL`/`STATICCALL`/`DELEGATECALL`, `LOG*`, and `CREATE*` natively.
 - **Intra-block register stack, static-jump carry & 64-bit narrow-word fast paths:** Virtual stack tracking eliminates `DUP`/`SWAP`/constant memory traffic, loop headers and forward static `PUSH;JUMP` targets carry up to 3 stack items in registers, and 64-bit narrow values lower to native instructions (`adds`, `mul`, `udiv`, Hacker's Delight const signed `SDIV` magic, `cmp`) with overflow bailouts to full 256-bit arithmetic.
 - **Inline memory & calldata fast paths:** Fused `LDP` ptr+len bounds checks let `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD` (and short constant `MCOPY`, incl. SSE on x86_64) execute inline without C helper calls whenever memory does not need to grow.

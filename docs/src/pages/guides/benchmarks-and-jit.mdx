@@ -350,7 +350,7 @@ Osaka and are reported as unavailable on Prague.
 `src/jit/` compiles hot EVM bytecode directly to **AArch64** or **x86_64**
 machine code with zero LLVM dependency and zero external assembler at runtime.
 Enable it at comptime via `EvmConfig.enable_jit = true` (default admission
-policy `.ski_rental_ticks`; every promotion knob lives in the comptime
+policy `.self_gas`; every promotion knob lives in the comptime
 `EvmConfig.tier_policy`: `call_threshold`, `cache_capacity`,
 `min_code_bytes`, `max_code_bytes`, `ski_mult_x10`, `compile`; plus
 `enable_jit_audit`).

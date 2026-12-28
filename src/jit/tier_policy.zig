@@ -26,8 +26,9 @@ pub const AdmissionPolicy = enum {
     call_count,
     /// Deterministic work: accumulate decayed exclusive gas executed in Tier 0/1
     /// and compile once it reaches
-    /// `gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`.
-    /// The same block promotes the same contracts on every host.
+    /// `gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`, or a quarter
+    /// of it with background compilation. The same block promotes the same contracts
+    /// on every host.
     self_gas,
     /// Measured work: accumulate decayed exclusive interpreter ticks
     /// (`rdtsc`/`cntvct_el0`) and compile once they reach
@@ -39,7 +40,8 @@ pub const AdmissionPolicy = enum {
 
 /// Where a promoted contract compiles.
 pub const CompileMode = union(enum) {
-    /// On the executing thread, inside the call that crosses the threshold.
+    /// On the executing thread, before it runs a call of a contract that has
+    /// reached its threshold.
     sync,
     /// On this many background threads (1 to 8). The interpreter keeps running
     /// the contract until the native code is installed.
@@ -134,8 +136,8 @@ pub const TierPolicy = struct {
     /// Compile with LLVM instead of Tier 2 when code is admitted.
     llvm_standalone: bool = false,
 
-    /// For a host with a spare core per `Evm`: one background compile thread,
-    /// the 0.2x async threshold and clone templates. Measured against the
+    /// For a host with a spare core per `Evm`: one background compile thread
+    /// and clone templates. Measured against the
     /// default on mainnet blocks 26,498,000 to 26,498,999 pinned to ONE core
     /// (2026-12-06, EPYC 7443P): Cold 8% to 9% slower, Realistic Warm within 2%,
     /// steady passes 1% to 4% faster. With a core of its own for the worker it

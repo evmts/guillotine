@@ -26,7 +26,7 @@ All three handles come from `guillotine_evm_create_with_options`. The report rec
 
 Before timing anything, `scaling.py` opens all three references and stops if any handle reports its JIT on. Background compilation could change the code between rounds, and the harness cannot isolate it.
 
-No reference isolates Tier 0. A block runs in Tier 1 from its third visit, even inside one call, and the handle keeps its schedule for later calls. The C ABI does not report which tier ran a block.
+No reference isolates Tier 0. A block runs in Tier 1 from its second counted visit, and a loop that keeps repeating moves there inside one call, and the handle keeps its schedule for later calls. The C ABI does not report which tier ran a block.
 
 ## Memory workloads
 

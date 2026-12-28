@@ -104,7 +104,7 @@ export interface ExecutionOptions {
 	/** Run code that misses the dispatch cache in the Tier 0 interpreter. Defaults to true. */
 	enableColdTier0?: boolean
 	/**
-	 * Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1.
+	 * Kept for compatibility and not read: visit counts promote a block to Tier 1.
 	 * With Tier 0 enabled, the native library accepts its build value (50000).
 	 * With Tier 0 disabled, it ignores this option.
 	 */

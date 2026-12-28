@@ -242,13 +242,13 @@ pub const ExecutionOptionsFFI = extern struct {
     enable_fusion: bool,
     /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
     jit_hot_threshold: u32,
-    /// Static gas a Tier 0 frame executes before a backward jump promotes it to
+    /// Kept for ABI compatibility and not read: visit counts promote a block to
     /// Tier 1. A constant of this library build: see `cold_tier0_osr_gas_default`.
     cold_tier0_osr_gas: u64,
 };
 
-/// The Tier 0 promotion threshold this library is compiled with. It is comptime
-/// configuration of the interpreter, so a handle cannot be created with another one.
+/// The only `cold_tier0_osr_gas` a handle accepts while Tier 0 is enabled. It is a
+/// compatibility field: nothing reads it to decide when code is promoted.
 pub const cold_tier0_osr_gas_default: u64 = default_config.cold_tier0_osr_gas;
 
 /// Counters of the native JIT of one handle (`guillotine_get_jit_stats`).

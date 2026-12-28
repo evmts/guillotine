@@ -71,7 +71,7 @@ Ethereum parallel block execution are rejected for chain handles. See
 | Component | File | Role |
 | --- | --- | --- |
 | **`ChainSpec` & `ChainId`** | `src/chains/chain_spec.zig`, `registry.zig` | Comptime chain descriptors (`ChainFamily`, `BaseFeeSink`, `GasAccountingModel`, EIP overrides, bytecode/initcode limits, disabled precompiles) and EIP-155 chain ID registry. |
-| **7 comptime `EvmProfiles`** | `src/chains/evm_profiles.zig` | `portable`, `optimized`, `keccak_cached`, `jit_balanced` (Ski-Rental), `jit_aggressive`, `tier1_only`, and `no_fusion`. |
+| **7 comptime `EvmProfiles`** | `src/chains/evm_profiles.zig` | `portable`, `optimized`, `keccak_cached`, `jit_balanced` (self-gas), `jit_aggressive`, `tier1_only`, and `no_fusion`. |
 | **`ChainHost`** | `src/chains/host_common.zig` | Reusable real-EVM transaction host with O(1) `Database` snapshots, `BaseFeeSink` (`.burn`, `.collector`, `.sponsored_zero`), EIP-2930/7702 intrinsic gas & authorization lists, EIP-7623 calldata floors, EIP-7825 gas caps, EIP-161 pruning, and zero-gas system calls. |
 | **Core EVM hooks** | `src/evm_config.zig`, `src/frame/frame_config.zig` | `EvmConfig.disabled_precompiles` (zero overhead when empty) and `FrameConfig.max_bytecode_size` ceiling raised to **256 KiB** (supporting Polygon 32 KiB and Monad 128 KiB), wired into EIP-170 and EIP-3860 enforcement. |
 

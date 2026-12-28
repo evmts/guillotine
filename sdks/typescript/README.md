@@ -16,7 +16,11 @@ npm install @tevm/guillotine
 bun add @tevm/guillotine
 ```
 
-The matching optional platform package supplies the binaries: no Zig, Rust, or
+Version `0.1.1` runs only in Bun, on macOS arm64 and Linux x64. It has no Node-API addon, so it fails
+to load in Node.js, and it has no platform packages, chain selection, execution tier options, or
+parallel blocks. If npm installs `0.1.1`, [build from a checkout](#develop) to use those.
+
+In later versions, the matching optional platform package supplies the binaries: no Zig, Rust, or
 node-gyp is needed. Prebuilds cover macOS arm64/x64 and Linux glibc arm64/x64.
 Linux requires glibc >= 2.28 and the system libunwind runtime. Keep optional
 dependencies enabled (npm install --include=optional).
@@ -119,7 +123,7 @@ Tiers change how fast code runs, never what it computes. Every combination retur
 | Option | Default | Tier |
 | --- | --- | --- |
 | `enableColdTier0` | `true` | Tier 0: baseline interpreter for code that misses the dispatch cache |
-| `coldTier0OsrGas` | `50000n` | Static gas before a Tier 0 loop promotes to Tier 1. Tier 0 accepts the build value; the option is ignored when Tier 0 is disabled |
+| `coldTier0OsrGas` | `50000n` | Kept for compatibility and no longer read: per-block visit counts decide when code moves to Tier 1. With Tier 0 on, any other value is rejected |
 | `enableFusion` | `true` | Tier 1: fuse common opcode sequences into one dispatch step |
 | `enableJit` | `false` | Tier 2: native code for hot contracts (AArch64 and x86_64) |
 | `jitHotThreshold` | `2` | Calls of one code hash before it compiles |
@@ -158,7 +162,7 @@ cd sdks/typescript
 bun install
 bun run build          # dist/ via tsup
 bun run typecheck
-bun test               # Bun FFI test suite
+bun test               # Bun FFI test suite, including the examples on this page
 npm run test:node      # Node.js native Node-API E2E test suite
 bun run test:napi      # the Node-API addon under Bun: tiers and parallel blocks
 bun run lint:package   # publint --strict + attw

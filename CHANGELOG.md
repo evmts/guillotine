@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Several pages and header comments described tier promotion and the default JIT policy wrongly. `tier_policy.admission` defaults to `.self_gas`, not `.ski_rental_ticks`. A block runs in Tier 1 on its second counted visit, not its third. `cold_tier0_osr_gas` is kept for compatibility and no longer decides when code is promoted.
+- The install pages now say that `@tevm/guillotine` 0.1.1 runs only in Bun.
+- Tests now run the getting-started and README examples and compare every documented `EvmConfig` default with `src/evm_config.zig`.
+
 ### Execution traces
 
 - The tracer reconstructs `SHL` and `SHR` before subtraction in constant-folded code. It previously lost instructions and could report an incorrect program counter after the shift.
