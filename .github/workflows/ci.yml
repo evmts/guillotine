@@ -1,7 +1,10 @@
 name: CI
 
+# Pull requests run the pull_request event only. A push run for the same branch
+# would repeat every job, including the ones in the shared macOS queue.
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
