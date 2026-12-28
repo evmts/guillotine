@@ -22,13 +22,9 @@ type reader struct {
 	accounts map[common.Address]*types.StateAccount
 	storage  map[common.Address]map[common.Hash]common.Hash
 	codes    map[common.Hash][]byte
-	seen     map[common.Address]bool
 }
 
 func (r *reader) Account(addr common.Address) (*types.StateAccount, error) {
-	if r.seen != nil {
-		r.seen[addr] = true
-	}
 	if account := r.accounts[addr]; account != nil {
 		return account.Copy(), nil
 	}
@@ -70,7 +66,7 @@ type preparedBlock struct {
 	parentHash  common.Hash
 }
 
-func prepareBlock(block *replay.Block, hashes map[uint64]common.Hash) (preparedBlock, error) {
+func prepareBlock(block *replay.Block) (preparedBlock, error) {
 	cfg := params.MainnetChainConfig
 	number := new(big.Int).SetUint64(block.Number)
 	rules := cfg.Rules(number, true, block.Timestamp)
@@ -81,7 +77,6 @@ func prepareBlock(block *replay.Block, hashes map[uint64]common.Hash) (preparedB
 		context: vm.BlockContext{
 			CanTransfer: core.CanTransfer,
 			Transfer:    core.Transfer,
-			GetHash:     func(number uint64) common.Hash { return hashes[number] },
 			Coinbase:    block.Coinbase, GasLimit: block.GasLimit, BlockNumber: number,
 			Time: block.Timestamp, Difficulty: new(big.Int), BaseFee: block.BaseFee.ToBig(),
 			BlobBaseFee: eip4844.CalcBlobFee(cfg, &types.Header{Time: block.Timestamp, ExcessBlobGas: &block.ExcessBlobGas}), Random: &block.Random,
@@ -138,6 +133,8 @@ type engine struct {
 	blocks     []preparedBlock
 	block      *preparedBlock
 	jumpCache  jumpCache
+	hashes     map[uint64]common.Hash
+	hashErr    error
 }
 
 func (e *engine) SeedAccount(account *replay.Account) {
@@ -161,21 +158,39 @@ func (e *engine) SeedSlot(slot replay.Slot) error {
 }
 
 func (e *engine) HasSeenAccount(addr common.Address) bool {
-	return e.reader.seen[addr] || e.reader.accounts[addr] != nil || e.state.Exist(addr)
+	return e.reader.accounts[addr] != nil || e.state.Exist(addr)
 }
 
 func (e *engine) SlotValue(slot replay.Slot) (common.Hash, error) {
 	return e.state.GetCommittedState(slot.Address, slot.Key), e.state.Error()
 }
 
+// blockHash records a missing bundle entry, because GetHash cannot return an error.
+func (e *engine) blockHash(number uint64) common.Hash {
+	hash, ok := e.hashes[number]
+	if !ok && e.hashErr == nil {
+		e.hashErr = fmt.Errorf("missing block hash %d", number)
+	}
+	return hash
+}
+
+func (e *engine) err() error {
+	if e.hashErr != nil {
+		return e.hashErr
+	}
+	return e.state.Error()
+}
+
 func (e *engine) StartBlock(index int) error {
 	e.block = &e.blocks[index]
-	e.vm = vm.NewEVM(e.block.context, e.state, params.MainnetChainConfig, vm.Config{})
+	context := e.block.context
+	context.GetHash = e.blockHash
+	e.vm = vm.NewEVM(context, e.state, params.MainnetChainConfig, vm.Config{})
 	e.vm.SetJumpDestCache(e.jumpCache)
 	e.gasPool = core.NewGasPool(e.block.context.GasLimit)
 	core.ProcessBeaconBlockRoot(e.block.beaconRoot, e.vm, nil)
 	core.ProcessParentBlockHash(e.block.parentHash, e.vm, nil)
-	return e.state.Error()
+	return e.err()
 }
 
 func (e *engine) Transact(index int) (bool, uint64, error) {
@@ -190,7 +205,7 @@ func (e *engine) Transact(index int) (bool, uint64, error) {
 		return false, 0, err
 	}
 	e.state.Finalise(e.vm.GetRules())
-	return !result.Failed(), result.UsedGas, e.state.Error()
+	return !result.Failed(), result.UsedGas, e.err()
 }
 
 func (e *engine) FinishBlock() error {
@@ -204,7 +219,7 @@ func (e *engine) FinishBlock() error {
 	if err := core.ProcessConsolidationQueue(&requests, rules, e.vm, index, nil); err != nil {
 		return err
 	}
-	return e.state.Error()
+	return e.err()
 }
 
 func (*engine) Close() {}
@@ -218,7 +233,7 @@ func prepare(bundle *replay.Bundle) (replay.Build, error) {
 	}
 	blocks := make([]preparedBlock, len(bundle.Blocks))
 	for i := range bundle.Blocks {
-		block, err := prepareBlock(&bundle.Blocks[i], bundle.Hashes)
+		block, err := prepareBlock(&bundle.Blocks[i])
 		if err != nil {
 			return nil, err
 		}
@@ -233,14 +248,13 @@ func prepare(bundle *replay.Bundle) (replay.Build, error) {
 		}
 		cache := warmJumpCache
 		if discovery {
-			r.seen = make(map[common.Address]bool)
 			cache = make(jumpCache)
 		}
 		db, err := state.NewWithReader(types.EmptyRootHash, state.NewDatabaseForTesting(), r)
 		if err != nil {
 			return nil, err
 		}
-		e := &engine{reader: r, state: db, codeHashes: codeHashes, blocks: blocks, jumpCache: cache}
+		e := &engine{reader: r, state: db, codeHashes: codeHashes, blocks: blocks, jumpCache: cache, hashes: bundle.Hashes}
 		for _, account := range seeds.Accounts {
 			e.SeedAccount(account)
 		}

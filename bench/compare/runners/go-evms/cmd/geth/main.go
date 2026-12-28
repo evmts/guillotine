@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"math/big"
+	"os"
 	"time"
 
 	gethcommon "github.com/ethereum/go-ethereum/common"
@@ -96,17 +97,21 @@ func buildGethState(w *common.JsonWorkload, chainCfg *params.ChainConfig) *geths
 func main() {
 	workloadPath := flag.String("workload", "", "path to canonical workload JSON")
 	_ = flag.String("engine", "geth", "engine")
-	mode := flag.String("mode", "warm", "mode: warm or cold")
+	mode := flag.String("mode", "warm", "mode: warm, cold or init")
 	warmup := flag.Int("warmup", 20, "warmup iterations")
 	minSamples := flag.Int("min-samples", 15, "min samples")
 	maxSamples := flag.Int("max-samples", 200, "max samples")
 	targetMs := flag.Int64("target-ms", 1500, "target measurement ms")
 	flag.Parse()
+	if err := common.ValidateOptions(*mode, *maxSamples); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	w := common.LoadWorkload(*workloadPath)
 	chainCfg, ok := gethChainConfig(w.Hardfork, common.ParseHexBig(w.Block.ChainID))
 	if !ok {
-		fmt.Printf("{\"engine\":\"geth\",\"workload\":\"%s\",\"mode\":\"%s\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"%s\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}\n", w.Name, *mode, w.Hardfork)
+		common.EmitUnsupported("geth", w, *mode)
 		return
 	}
 	prev := gethcommon.HexToHash(w.Block.Prevrandao)
@@ -117,7 +122,7 @@ func main() {
 	blockCtx := vm.BlockContext{
 		CanTransfer: core.CanTransfer,
 		Transfer:    core.Transfer,
-		GetHash:     func(u uint64) gethcommon.Hash { return crypto.Keccak256Hash([]byte(fmt.Sprintf("%d", u))) },
+		GetHash:     func(u uint64) gethcommon.Hash { return crypto.Keccak256Hash(common.BlockHashPreimage(u)) },
 		Coinbase:    gethcommon.HexToAddress(w.Block.Coinbase),
 		GasLimit:    common.ParseHexU64(w.Block.GasLimit),
 		BlockNumber: common.ParseHexBig(w.Block.Number),

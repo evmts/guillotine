@@ -392,7 +392,8 @@ mod tests {
     fn parity_check_rejects_each_mutated_field() {
         let expected = BscBenchOutcome { success: 1, gas_used: 21_000, ..Default::default() };
         assert_eq!(check_parity(&expected, &expected), Ok(()));
-        let mutations: [(&str, fn(&mut BscBenchOutcome)); 5] = [
+        type Mutation = fn(&mut BscBenchOutcome);
+        let mutations: [(&str, Mutation); 5] = [
             ("success", |o| o.success ^= 1),
             ("gas_used", |o| o.gas_used ^= 1),
             ("system_balance_lo", |o| o.system_balance_lo ^= 1),

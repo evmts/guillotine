@@ -4,7 +4,7 @@ import { NativeNode } from "@evmts/zevm";
 
 const args = process.argv.slice(2);
 let workloadPath = "";
-let internalRuns = 1;
+let internalRunsArg: string | undefined = "1";
 let measureStartup = false;
 const engineName = process.env.CLI_ENGINE_NAME || "tevm-bun";
 
@@ -12,9 +12,9 @@ for (let i = 0; i < args.length; i++) {
   if (args[i] === "--measure-startup") {
     measureStartup = true;
   } else if (args[i] === "--workload") {
-    workloadPath = args[++i]!;
+    workloadPath = args[++i] ?? "";
   } else if (args[i] === "--internal-runs") {
-    internalRuns = Number.parseInt(args[++i]!, 10);
+    internalRunsArg = args[++i];
   }
 }
 
@@ -22,6 +22,19 @@ if (measureStartup) {
   console.log(JSON.stringify({ engine: engineName, startup_only: true }));
   process.exit(0);
 }
+
+function fail(message: string): never {
+  console.error(`error: ${message}`);
+  process.exit(1);
+}
+
+if (!workloadPath) {
+  fail("--workload <path> is required");
+}
+if (!/^[1-9]\d*$/.test(internalRunsArg ?? "") || !Number.isSafeInteger(Number(internalRunsArg))) {
+  fail(`--internal-runs must be a positive integer, got ${internalRunsArg ?? "no value"}`);
+}
+const internalRuns = Number(internalRunsArg);
 
 const w = JSON.parse(readFileSync(workloadPath, "utf8"));
 const node = new NativeNode();

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/Giulio2002/gevm/host"
@@ -79,7 +80,9 @@ func (db *gevmMemDB) HasStorage(addr types.Address) (bool, error) {
 	st, ok := db.storage[addr]
 	return ok && len(st) > 0, nil
 }
-func (db *gevmMemDB) BlockHash(number uint64) (types.B256, error) { return types.B256{}, nil }
+func (db *gevmMemDB) BlockHash(number uint64) (types.B256, error) {
+	return types.Keccak256(common.BlockHashPreimage(number)), nil
+}
 
 func gevmFork(s string) (spec.ForkID, bool) {
 	switch s {
@@ -131,17 +134,21 @@ func gevmFork(s string) (spec.ForkID, bool) {
 func main() {
 	workloadPath := flag.String("workload", "", "path to canonical workload JSON")
 	_ = flag.String("engine", "gevm", "engine")
-	mode := flag.String("mode", "warm", "mode: warm or cold")
+	mode := flag.String("mode", "warm", "mode: warm, cold or init")
 	warmup := flag.Int("warmup", 20, "warmup iterations")
 	minSamples := flag.Int("min-samples", 15, "min samples")
 	maxSamples := flag.Int("max-samples", 200, "max samples")
 	targetMs := flag.Int64("target-ms", 1500, "target measurement ms")
 	flag.Parse()
+	if err := common.ValidateOptions(*mode, *maxSamples); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	w := common.LoadWorkload(*workloadPath)
 	fork, ok := gevmFork(w.Hardfork)
 	if !ok {
-		fmt.Printf("{\"engine\":\"gevm\",\"workload\":\"%s\",\"mode\":\"%s\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"%s\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}\n", w.Name, *mode, w.Hardfork)
+		common.EmitUnsupported("gevm", w, *mode)
 		return
 	}
 	prev := common.ParseHexU256(w.Block.Prevrandao)

@@ -156,6 +156,7 @@ struct Options {
     bundle: PathBuf,
     /// Every `--bundle`, in order. Two or more select stream mode.
     bundles: Vec<PathBuf>,
+    /// Blocks to skip before the realistic-warm window; a bundle boundary in stream mode.
     realistic_warm_after: Option<usize>,
     iterations: usize,
     warmup: usize,
@@ -414,9 +415,32 @@ struct PassTiming {
     realistic_warm_gas: u64,
 }
 
-fn timed_replay(mut engine: impl Replay, bundle: &Bundle, prestate: &Seeds) -> Result<PassTiming> {
+/// First block of the realistic-warm window in single-bundle mode. Defaults to the second half.
+fn single_warm_split(after: Option<usize>, blocks: usize) -> Result<usize> {
+    let split = after.unwrap_or(blocks / 2);
+    if split >= blocks {
+        return Err(format!("--realistic-warm-after {split} leaves no blocks to time").into());
+    }
+    Ok(split)
+}
+
+/// Middle value of non-empty `sorted`; the mean of the two middle values for an even count.
+fn median(sorted: &[f64]) -> f64 {
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    } else {
+        sorted[mid]
+    }
+}
+
+fn timed_replay(
+    mut engine: impl Replay,
+    bundle: &Bundle,
+    prestate: &Seeds,
+    split_idx: usize,
+) -> Result<PassTiming> {
     seed(&mut engine, bundle, prestate)?;
-    let split_idx = bundle.blocks.len() / 2;
     let mut split_start: Option<Instant> = None;
     let mut realistic_warm_gas: u64 = 0;
 
@@ -512,6 +536,7 @@ pub fn run<R: Replay, Build: FnMut(bool) -> R>(
         return Ok(());
     }
 
+    let warm_split = single_warm_split(opts.realistic_warm_after, bundle.blocks.len())?;
     let prestate = if opts.isolate_discovery {
         discover_in_child_process(&opts.bundle)?
     } else {
@@ -519,11 +544,11 @@ pub fn run<R: Replay, Build: FnMut(bool) -> R>(
         // Temporary discovery-only engine will be constructed via `prepare` below.
         let mut build = prepare(&bundle, &opts.engine, false)?;
         discover(&mut build(true), &bundle, &mut prestate, later)?;
-        return run_timed_passes(name, &opts, &bundle, &prestate, build);
+        return run_timed_passes(name, &opts, &bundle, &prestate, warm_split, build);
     };
 
     let build = prepare(&bundle, &opts.engine, false)?;
-    run_timed_passes(name, &opts, &bundle, &prestate, build)
+    run_timed_passes(name, &opts, &bundle, &prestate, warm_split, build)
 }
 
 fn run_timed_passes<R: Replay, Build: FnMut(bool) -> R>(
@@ -531,18 +556,19 @@ fn run_timed_passes<R: Replay, Build: FnMut(bool) -> R>(
     opts: &Options,
     bundle: &Bundle,
     prestate: &Seeds,
+    warm_split: usize,
     mut build: Build,
 ) -> Result<()> {
     let mut cold: Option<PassTiming> = None;
     for _ in 0..opts.warmup {
-        let timing = timed_replay(build(false), bundle, prestate)?;
+        let timing = timed_replay(build(false), bundle, prestate, warm_split)?;
         if cold.is_none() {
             cold = Some(timing);
         }
     }
     let mut samples = Vec::with_capacity(opts.iterations);
     for _ in 0..opts.iterations {
-        let timing = timed_replay(build(false), bundle, prestate)?;
+        let timing = timed_replay(build(false), bundle, prestate, warm_split)?;
         let elapsed = timing.total_ms;
         if cold.is_none() {
             cold = Some(timing);
@@ -550,7 +576,7 @@ fn run_timed_passes<R: Replay, Build: FnMut(bool) -> R>(
         samples.push(elapsed);
     }
     samples.sort_unstable_by(f64::total_cmp);
-    let median = samples[samples.len() / 2];
+    let median = median(&samples);
     let cold = cold.ok_or("no replay samples")?;
     let stats = Stats {
         engine: name,
@@ -603,8 +629,9 @@ fn exit_if_jit(opts: &Options) {
     }
 }
 
-/// Process CPU time (all threads, including JIT compile workers) in milliseconds.
-fn process_cpu_ms() -> f64 {
+/// Process CPU time (all threads, including JIT compile workers) in milliseconds, or `None` where
+/// it is not measured.
+fn process_cpu_ms() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         #[repr(C)]
@@ -618,10 +645,15 @@ fn process_cpu_ms() -> f64 {
         const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
         let mut ts = Timespec { sec: 0, nsec: 0 };
         if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
-            return ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6;
+            return Some(ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6);
         }
     }
-    0.0
+    None
+}
+
+/// Renders an optional measurement for the console.
+fn format_metric(value: Option<f64>, decimals: usize, unit: &str) -> String {
+    value.map_or_else(|| "unavailable".into(), |v| format!("{v:.decimals$} {unit}"))
 }
 
 /// One bundle's timed replay in stream mode.
@@ -634,7 +666,8 @@ struct Chunk {
     exact_matches: usize,
     gas: u64,
     ms: f64,
-    cpu_ms: f64,
+    /// `null` in JSON where process CPU time is not measured.
+    cpu_ms: Option<f64>,
     /// Load + discovery + state build before the clock starts.
     untimed_ms: f64,
     /// Part of `ms` spent waiting for background JIT compiles after the last block.
@@ -644,7 +677,7 @@ struct Chunk {
 /// Replays every block of `bundle` once on a seeded engine, verifying each receipt, block gas and
 /// the bundle totals. The clock covers exactly the block loop plus the background drain.
 /// Returns wall, CPU and drain milliseconds.
-fn stream_replay(engine: &mut impl Replay, bundle: &Bundle) -> Result<(f64, f64, f64)> {
+fn stream_replay(engine: &mut impl Replay, bundle: &Bundle) -> Result<(f64, Option<f64>, f64)> {
     let cpu_start = process_cpu_ms();
     let start = Instant::now();
     let mut total_txs = 0;
@@ -676,11 +709,34 @@ fn stream_replay(engine: &mut impl Replay, bundle: &Bundle) -> Result<(f64, f64,
     engine.drain_background();
     let drain_ms = drain_start.elapsed().as_secs_f64() * 1000.0;
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let cpu_ms = process_cpu_ms() - cpu_start;
+    let cpu_ms = process_cpu_ms().zip(cpu_start).map(|(end, start)| end - start);
     if total_txs != bundle.total_transactions || total_gas != bundle.total_gas_used {
         return Err("replay transaction count or gas total differs from bundle metadata".into());
     }
     Ok((wall_ms, cpu_ms, drain_ms))
+}
+
+/// Checks `--realistic-warm-after` against the bundle about to be replayed, so that a boundary
+/// inside it, or past the end of the last bundle, is rejected before that replay starts.
+fn check_warm_boundary(
+    after: usize,
+    done_blocks: usize,
+    bundle_blocks: usize,
+    is_last: bool,
+    path: &PathBuf,
+) -> Result<()> {
+    let end = done_blocks + bundle_blocks;
+    if done_blocks < after && after < end {
+        return Err(format!(
+            "--realistic-warm-after {after} falls inside bundle {} ({bundle_blocks} blocks starting after {done_blocks}); it must be a bundle boundary",
+            path.display()
+        )
+        .into());
+    }
+    if is_last && after >= end {
+        return Err(format!("--realistic-warm-after {after} leaves no blocks to time").into());
+    }
+    Ok(())
 }
 
 /// Stream mode: one cold pass over consecutive bundles, loaded and freed one at a time, on one
@@ -722,14 +778,7 @@ fn run_stream<R: Replay, Build: FnMut(bool) -> R>(
         }
         previous = Some((bundle.chain_id, bundle.end_block));
         if let Some(after) = opts.realistic_warm_after {
-            if done_blocks < after && after < done_blocks + bundle.blocks.len() {
-                return Err(format!(
-                    "--realistic-warm-after {after} falls inside bundle {} ({} blocks starting after {done_blocks}); it must be a bundle boundary",
-                    path.display(),
-                    bundle.blocks.len()
-                )
-                .into());
-            }
+            check_warm_boundary(after, done_blocks, bundle.blocks.len(), index + 1 == count, path)?;
         }
         let mut build = prepare(&bundle, &opts.engine, true)?;
         let prestate = if opts.isolate_discovery {
@@ -761,8 +810,9 @@ fn run_stream<R: Replay, Build: FnMut(bool) -> R>(
         done_blocks += chunk.blocks;
         done_ms += ms;
         done_gas += chunk.gas;
+        let cpu = format_metric(cpu_ms, 2, "ms");
         println!(
-            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu_ms:.2} ms | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s) | drain {drain_ms:.2} ms",
+            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu} | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s) | drain {drain_ms:.2} ms",
             index + 1,
             chunk.start_block,
             chunk.end_block,
@@ -803,7 +853,7 @@ fn stream_report(name: &str, opts: &Options, chunks: &[Chunk]) -> Result<()> {
     let txs: usize = chunks.iter().map(|c| c.transactions).sum();
     let gas: u64 = chunks.iter().map(|c| c.gas).sum();
     let cold_ms: f64 = chunks.iter().map(|c| c.ms).sum();
-    let cold_cpu_ms: f64 = chunks.iter().map(|c| c.cpu_ms).sum();
+    let cold_cpu_ms: Option<f64> = chunks.iter().map(|c| c.cpu_ms).sum();
     let untimed_ms: f64 = chunks.iter().map(|c| c.untimed_ms).sum();
     let cold_mgas = gas as f64 / cold_ms / 1000.0;
     let warm_mgas = warm_gas as f64 / warm_ms / 1000.0;
@@ -814,12 +864,12 @@ fn stream_report(name: &str, opts: &Options, chunks: &[Chunk]) -> Result<()> {
         chunks.len()
     );
     println!("Cold:           {cold_ms:.2} ms ({cold_mgas:.1} MGas/s)");
-    println!("CPU time:     cold {cold_cpu_ms:.2} ms");
+    println!("CPU time:     cold {}", format_metric(cold_cpu_ms, 2, "ms"));
     println!(
         "Realistic Warm: {warm_ms:.2} ms ({warm_mgas:.1} MGas/s), {warm_blocks} blocks after the first {after}"
     );
     println!("Untimed:        {untimed_ms:.2} ms (load, discovery, state build)");
-    println!("Peak RSS:       {peak:.1} MiB");
+    println!("Peak RSS:       {}", format_metric(peak, 1, "MiB"));
     if let Some(path) = &opts.json {
         let stats = serde_json::json!({
             "engine": name,
@@ -857,7 +907,8 @@ fn stream_report(name: &str, opts: &Options, chunks: &[Chunk]) -> Result<()> {
     Ok(())
 }
 
-fn peak_rss_mib() -> f64 {
+/// Peak resident set size, or `None` where `/proc` does not report it.
+fn peak_rss_mib() -> Option<f64> {
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
@@ -865,5 +916,150 @@ fn peak_rss_mib() -> f64 {
                 .find(|l| l.starts_with("VmHWM:"))
                 .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
         })
-        .map_or(0.0, |kb| kb / 1024.0)
+        .map(|kb| kb / 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reports a fixed gas amount for the single transaction in each block.
+    struct FakeEngine(Vec<u64>);
+
+    impl Replay for FakeEngine {
+        fn seed_account(&mut self, _: &Account) -> Result<()> {
+            Ok(())
+        }
+
+        fn seed_slot(&mut self, _: Slot) -> Result<()> {
+            Ok(())
+        }
+
+        fn has_seen_account(&self, _: Address) -> bool {
+            false
+        }
+
+        fn slot_value(&mut self, _: Slot) -> Result<U256> {
+            Ok(U256::ZERO)
+        }
+
+        fn start_block(&mut self, _: usize, _: &Block) -> Result<()> {
+            Ok(())
+        }
+
+        fn transact(&mut self, block: usize, _: usize) -> Result<(bool, u64)> {
+            Ok((true, self.0[block]))
+        }
+
+        fn finish_block(&mut self, _: &Block) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn block(number: u64, gas: u64) -> Block {
+        let transaction = Transaction {
+            r#type: 0,
+            from: Address::ZERO,
+            to: None,
+            nonce: 0,
+            gas,
+            gas_price: U256::ZERO,
+            max_fee_per_gas: U256::ZERO,
+            max_priority_fee_per_gas: U256::ZERO,
+            max_fee_per_blob_gas: U256::ZERO,
+            value: U256::ZERO,
+            input: Bytes::new(),
+            access_list: Vec::new(),
+            blob_versioned_hashes: Vec::new(),
+            authorization_list: Vec::new(),
+            expected_gas_used: gas,
+            expected_status: true,
+        };
+        Block {
+            number,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            timestamp: 0,
+            coinbase: Address::ZERO,
+            gas_limit: gas,
+            gas_used: gas,
+            base_fee: U256::ZERO,
+            prev_randao: B256::ZERO,
+            excess_blob_gas: 0,
+            blob_gas_used: 0,
+            parent_beacon_block_root: B256::ZERO,
+            withdrawals: Vec::new(),
+            transactions: vec![transaction],
+        }
+    }
+
+    fn bundle(gas: &[u64]) -> Bundle {
+        Bundle {
+            chain_id: 1,
+            hardfork: "OSAKA".into(),
+            start_block: 1,
+            end_block: gas.len() as u64,
+            block_count: gas.len(),
+            total_transactions: gas.len(),
+            total_gas_used: gas.iter().sum(),
+            ancestor_hashes: HashMap::new(),
+            codes: Vec::new(),
+            accounts: Vec::new(),
+            blocks: (1..).zip(gas).map(|(number, &gas)| block(number, gas)).collect(),
+        }
+    }
+
+    #[test]
+    fn single_bundle_honors_realistic_warm_after() {
+        let gas = [1u64, 10, 100, 1000];
+        let bundle = bundle(&gas);
+        for (after, expected) in [(None, 1100), (Some(0), 1111), (Some(1), 1110), (Some(3), 1000)] {
+            let split = single_warm_split(after, gas.len()).unwrap();
+            let timing =
+                timed_replay(FakeEngine(gas.to_vec()), &bundle, &Seeds::default(), split).unwrap();
+            assert_eq!(timing.realistic_warm_gas, expected, "after {after:?}");
+        }
+        assert!(single_warm_split(Some(4), gas.len()).is_err());
+    }
+
+    #[test]
+    fn median_averages_the_middle_pair() {
+        assert_eq!(median(&[10.0]), 10.0);
+        assert_eq!(median(&[10.0, 20.0]), 15.0);
+        assert_eq!(median(&[10.0, 20.0, 60.0]), 20.0);
+        assert_eq!(median(&[10.0, 20.0, 40.0, 90.0]), 30.0);
+    }
+
+    #[test]
+    fn unavailable_metrics_are_not_zero() {
+        let chunk = Chunk {
+            start_block: 1,
+            end_block: 1,
+            blocks: 1,
+            transactions: 0,
+            exact_matches: 0,
+            gas: 0,
+            ms: 1.0,
+            cpu_ms: None,
+            untimed_ms: 0.0,
+            drain_ms: 0.0,
+        };
+        let json = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(json.get("cpu_ms"), Some(&serde_json::Value::Null));
+        assert_eq!(format_metric(None, 2, "ms"), "unavailable");
+        assert_eq!(format_metric(Some(1.5), 2, "ms"), "1.50 ms");
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(process_cpu_ms(), None);
+    }
+
+    #[test]
+    fn stream_warm_boundary_is_checked_before_replay() {
+        let path = PathBuf::from("bundle.json");
+        let check = |after, done, last| check_warm_boundary(after, done, 100, last, &path).is_ok();
+        assert!(check(100, 0, false));
+        assert!(check(100, 100, true));
+        assert!(check(200, 0, false));
+        assert!(!check(150, 100, true));
+        assert!(!check(200, 100, true));
+    }
 }

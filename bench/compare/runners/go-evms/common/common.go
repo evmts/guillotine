@@ -133,6 +133,41 @@ func EmitFailure(engine string, w *JsonWorkload, mode string, gas uint64, reason
 	fmt.Println(string(b))
 }
 
+// ValidateOptions rejects flag values that would mislabel a benchmark or leave
+// it without samples.
+func ValidateOptions(mode string, maxSamples int) error {
+	switch mode {
+	case "warm", "cold", "init":
+	default:
+		return fmt.Errorf("invalid -mode %q: must be warm, cold or init", mode)
+	}
+	if maxSamples < 1 {
+		return fmt.Errorf("invalid -max-samples %d: must be at least 1", maxSamples)
+	}
+	return nil
+}
+
+// BlockHashPreimage returns the bytes every runner hashes with keccak256 to
+// produce the synthetic BLOCKHASH value for a block number.
+func BlockHashPreimage(number uint64) []byte {
+	return strconv.AppendUint(nil, number, 10)
+}
+
+// EmitUnsupported reports that the engine does not support the workload's hardfork.
+func EmitUnsupported(engine string, w *JsonWorkload, mode string) {
+	b, _ := json.Marshal(map[string]any{
+		"engine":   engine,
+		"workload": w.Name,
+		"mode":     mode,
+		"status":   "unsupported_hardfork",
+		"hardfork": w.Hardfork,
+		"success":  false,
+		"gas_used": 0,
+		"reason":   "unsupported hardfork",
+	})
+	fmt.Println(string(b))
+}
+
 func MeasureAndEmit(
 	engine string,
 	w *JsonWorkload,
