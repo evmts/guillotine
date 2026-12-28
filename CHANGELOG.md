@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Parallel block execution
 
 - A contract reading the beneficiary balance twice could observe two different tips in the same attempt if a lower transaction published its fee between the reads. Keep the first tip total until validation. A change from an earlier transaction forces a retry.
+- A transaction that read an account or slot still being written by an earlier transaction ended the block with `error.HostFailure` instead of retrying. The end-of-transaction reset cleared the reason before the scheduler could read it.
 
 ### JSON-RPC provider responses
 

@@ -697,3 +697,7 @@ against unsigned order with the sign bit flipped. Source checks connect
 the formulas to stack reads and tracer projections. They assume the trace
 receives the actual stack in top-first order. They do not establish
 capture, serialization or allocation correctness.
+
+Folded constants also trace SHL and SHR. The model checks the 8-bit count and
+the zero result for counts of 256 or more against full-width shifts, and pins
+the operand reads in both handlers. Removing the guard gives a counterexample.

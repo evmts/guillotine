@@ -1305,7 +1305,9 @@ pub fn build(b: *std.Build) void {
     const bun_check = b.addSystemCommand(&[_][]const u8{ "which", "bun" });
     bun_check.addCheck(.{ .expect_stdout_match = "bun" });
 
-    const run_specs_bun = b.addSystemCommand(&[_][]const u8{ "bun", "test", "ethereum-specs.test.ts" });
+    const run_specs_bun = b.addSystemCommand(&[_][]const u8{
+        "bun", "test", "runner-validation.test.ts", "post-state-validation.test.ts", "ethereum-specs.test.ts",
+    });
     run_specs_bun.setCwd(b.path("specs/bun-runner"));
     run_specs_bun.step.dependOn(&bun_check.step);
 
@@ -1316,9 +1318,7 @@ pub fn build(b: *std.Build) void {
         run_specs_bun.setEnvironmentVariable("MAX_SPEC_FILES", "999999"); // Run all test files
     }
 
-    // Pass test filter to bun tests if specified
-
-    const specs_bun_step = b.step("specs-bun", "Run Ethereum execution spec tests (Bun/TypeScript version) - use -Dspec-max-files=N to limit, -Dtest-filter=pattern to filter");
+    const specs_bun_step = b.step("specs-bun", "Run Ethereum execution spec tests (Bun/TypeScript version) - use -Dspec-max-files=N to limit, TEST_FILTER to select cases");
     specs_bun_step.dependOn(&run_specs_bun.step);
 
     // Focused fusion tests aggregator
