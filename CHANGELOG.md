@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Benchmark comparisons
+
+- The performance gate now returns `INCONCLUSIVE` if either run lacks the requested clean pairs or the control lacks a finite drift measurement. Reruns clear the previous aggregate before setup.
+- `bench-compare.py` matches successful results by name, mode and hardfork even when another mode failed. Duplicate rows are rejected. Timings exactly at the configured percentage threshold no longer cross it through rounding.
+
 ### Parallel block execution
 
 - A contract reading the beneficiary balance twice could observe two different tips in the same attempt if a lower transaction published its fee between the reads. Keep the first tip total until validation. A change from an earlier transaction forces a retry.

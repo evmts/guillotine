@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
+import random
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,12 +17,118 @@ SCRIPT_PATH = Path(__file__).resolve().parent / "bench-compare.py"
 SPEC = importlib.util.spec_from_file_location("bench_compare", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 bench_compare = importlib.util.module_from_spec(SPEC)
-import sys
 sys.modules["bench_compare"] = bench_compare
 SPEC.loader.exec_module(bench_compare)
 
 
 class BenchCompareTests(unittest.TestCase):
+    def test_partial_compare_report_keeps_the_regressed_mode(self) -> None:
+        fused = {"name": "opcode/ADD", "mode": "tailcall+fusions", "hardfork": "OSAKA",
+                 "status": "ok", "statistics": {"median_ns": 100}}
+        loop = dict(fused, mode="loop")
+        control = dict(fused, name="opcode/CLZ")
+        with tempfile.TemporaryDirectory() as tmp:
+            base, cand, summary = (Path(tmp) / name for name in ("base.json", "cand.json", "summary.json"))
+            base.write_text(json.dumps({"schema_version": 1, "results": [fused, loop, control]}))
+            cand.write_text(json.dumps({"schema_version": 1, "results": [
+                control, dict(loop, status="unavailable", statistics=None), dict(fused, statistics={"median_ns": 200})
+            ]}))
+            command = [sys.executable, str(SCRIPT_PATH), str(base), str(cand), "--json-out", str(summary)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            report = json.loads(summary.read_text())
+            self.assertEqual(report["matched"], 2)
+            self.assertEqual(report["regressed"], 1)
+            self.assertEqual([row["name"] for row in report["rows"]],
+                             ["opcode/ADD [tailcall+fusions/OSAKA]", "opcode/CLZ"])
+            filtered = subprocess.run(command + ["--filter", "FUSIONS/OSAKA"], capture_output=True, text=True)
+            self.assertEqual(filtered.returncode, 1, filtered.stdout + filtered.stderr)
+            self.assertEqual(json.loads(summary.read_text())["matched"], 1)
+
+    def test_single_rows_with_different_modes_or_hardforks_do_not_match(self) -> None:
+        row = {"name": "opcode/ADD", "mode": "loop", "hardfork": "OSAKA",
+               "status": "ok", "statistics": {"median_ns": 100}}
+        base = bench_compare._extract_series({"results": [row]})
+        for different in (dict(row, mode="tailcall+fusions"), dict(row, hardfork="PRAGUE")):
+            cand = bench_compare._extract_series({"results": [different]})
+            self.assertEqual(bench_compare.compare_series(base, cand), ([], 1.0))
+
+    def test_duplicate_identity_is_invalid_input(self) -> None:
+        row = {"name": "opcode/ADD", "mode": "loop", "hardfork": "OSAKA",
+               "status": "ok", "statistics": {"median_ns": 100}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_text(json.dumps({"results": [row, dict(row, statistics={"median_ns": 50})]}))
+            result = subprocess.run([sys.executable, str(SCRIPT_PATH), str(path), str(path)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("duplicate", result.stderr.lower())
+            self.assertIn("opcode/ADD", result.stderr)
+        micro = {"name": "slot_hash/hash_52b", "median_ns_per_op": 2}
+        with self.assertRaisesRegex(ValueError, "duplicate.*slot_hash"):
+            bench_compare._extract_series({"kind": "micro-bench", "results": [micro, micro]})
+
+    def test_report_variants_match_exactly_the_shared_successful_rows(self) -> None:
+        rng = random.Random(0xB3C4)
+        variants = [(name, mode, fork) for name in ("ADD", "CLZ")
+                    for mode in ("loop", "tailcall+fusions") for fork in ("PRAGUE", "OSAKA")]
+        for trial in range(100):
+            reports = []
+            successes = []
+            for side in (0, 1):
+                rows = []
+                timings = {}
+                for index, (name, mode, fork) in enumerate(variants):
+                    status = rng.choice(("ok", "ok", "failed", "unavailable"))
+                    stats = None
+                    if status == "ok":
+                        timings[index] = 100 + 10 * index + side
+                        stats = {"median_ns": timings[index]}
+                    rows.append(dict(name=name, mode=mode, hardfork=fork, status=status, statistics=stats))
+                rng.shuffle(rows)
+                reports.append(bench_compare._extract_series({"results": rows}))
+                successes.append(timings)
+            matched, _ = bench_compare.compare_series(*reports)
+            expected = [(successes[0][i], successes[1][i]) for i in successes[0] if i in successes[1]]
+            self.assertCountEqual([(row.base_median, row.cand_median) for row in matched], expected, trial)
+
+    def test_percent_gates_are_strict_with_and_without_samples(self) -> None:
+        # Each neighbor is one representable float from its exact threshold.
+        for count in (0, 10):
+            base = bench_compare.BenchSeries("bench", "ns/op", 100, 100, samples=(100,) * count)
+            for median, status in (
+                (math.nextafter(105, math.inf), "REGRESSED"),
+                (105, "UNCHANGED"),
+                (math.nextafter(105, 0), "UNCHANGED"),
+                (math.nextafter(97, math.inf), "UNCHANGED"),
+                (97, "UNCHANGED"),
+                (math.nextafter(97, 0), "IMPROVED"),
+            ):
+                with self.subTest(samples=count, median=median):
+                    cand = bench_compare.BenchSeries("bench", "ns/op", median, median, samples=(median,) * count)
+                    rows, _ = bench_compare.compare_series({"bench": base}, {"bench": cand}, bootstrap_resamples=20)
+                    self.assertEqual(rows[0].status, status)
+
+    def test_normalizing_per_call_medians_preserves_percent_boundaries(self) -> None:
+        for calls, median, expected in ((9, 105, 5.0), (11, 97, -3.0)):
+            row = {"name": "opcode/ADD", "mode": "loop", "hardfork": "OSAKA", "status": "ok",
+                   "operations_per_call": calls, "statistics": {"median_ns": 100}}
+            base = bench_compare._extract_series({"results": [row]})
+            cand = bench_compare._extract_series({"results": [dict(row, statistics={"median_ns": median})]})
+            rows, _ = bench_compare.compare_series(base, cand)
+            self.assertEqual(rows[0].status, "UNCHANGED")
+            self.assertEqual(rows[0].delta_pct, expected)
+
+    def test_block_percent_boundaries_exit_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base, cand = Path(tmp) / "base.json", Path(tmp) / "cand.json"
+            base.write_text('{"blocks":1,"warm_median_ms":1.0,"cold_ms":100.0}')
+            cand.write_text('{"blocks":1,"warm_median_ms":1.05,"cold_ms":97.0}')
+            result = subprocess.run([sys.executable, str(SCRIPT_PATH), str(base), str(cand)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("unchanged=2", result.stdout)
+
     def test_mann_whitney_distinguishes_shifted_vs_identical(self) -> None:
         base = tuple(100.0 + i for i in range(20))
         same = tuple(100.0 + i for i in range(20))

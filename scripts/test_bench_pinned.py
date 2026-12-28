@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "bench-pinned.py"
 SPEC = importlib.util.spec_from_file_location("bench_pinned", SCRIPT_PATH)
@@ -145,6 +150,25 @@ class CompareTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_failed_rerun_cannot_reuse_an_old_ab_report(self) -> None:
+        def simulate(cores, siblings, command, out, worst):
+            out.write_text(json.dumps(GOOD))
+            return {"rc": 0, "clean": True, "noise": []}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench_pinned.platform, "system", return_value="Linux"), \
+                patch.object(bench_pinned, "setup", return_value=([], {}, {})), \
+                patch.object(bench_pinned, "wait_for_idle", return_value=([0, 1], 0)), \
+                patch.object(bench_pinned, "run_pinned", side_effect=simulate) as run:
+            argv = ["ab", "--base", "a", "--cand", "b", "--rounds", "1", "--out-dir", tmp]
+            path = Path(tmp) / "ab.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(bench_pinned.main(argv), bench_pinned.EXIT_OK)
+            self.assertEqual(json.loads(path.read_text())["clean_pairs"], 1)
+            run.side_effect = None
+            run.return_value = {"rc": 1}
+            self.assertEqual(bench_pinned.main(argv), bench_pinned.EXIT_FAILED)
+            self.assertFalse(path.exists())
+
     def test_non_linux_refuses_with_exit_4(self) -> None:
         import platform
         if platform.system() == "Linux":

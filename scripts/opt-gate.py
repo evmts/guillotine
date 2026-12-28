@@ -73,6 +73,10 @@ def classify_paths(paths: list[str]) -> set[str]:
             profiles.add("l2")
         if p.startswith("bench/") or p in (
             "scripts/bench-compare.py",
+            "scripts/bench-pinned.py",
+            "scripts/ab-perf-gate.py",
+            "scripts/test_bench_pinned.py",
+            "scripts/test_ab_perf_gate.py",
             "scripts/audit-handler-asm.py",
             "scripts/test_bench_compare.py",
             "scripts/test_audit_handler_asm.py",
@@ -150,7 +154,8 @@ def build_plan(
         add("bench-zig-tests", ("zig", "build", "test-bench"))
         add(
             "bench-python-tests",
-            ("python3", "-m", "unittest", "scripts/test_bench_compare.py", "scripts/test_audit_handler_asm.py"),
+            ("python3", "-m", "unittest", "scripts/test_bench_compare.py", "scripts/test_audit_handler_asm.py",
+             "scripts/test_bench_pinned.py", "scripts/test_ab_perf_gate.py"),
         )
 
     # 3. Standard tier: LLVM 20 IR Alive2 translation validation + targeted ReleaseSafe fuzzing

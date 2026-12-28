@@ -26,6 +26,15 @@ class OptGateTests(unittest.TestCase):
         self.assertEqual(opt_gate.classify_paths(["bench/micro_bench.zig"]), {"bench"})
         self.assertEqual(opt_gate.classify_paths(["verify/lean/GuillotineVerify/PerfOptimizations.lean"]), {"verify"})
 
+    def test_ab_evidence_changes_run_both_sides_of_the_gate(self) -> None:
+        for path in ("ab-perf-gate.py", "bench-pinned.py", "test_ab_perf_gate.py", "test_bench_pinned.py"):
+            profiles = opt_gate.classify_paths(["scripts/" + path])
+            self.assertEqual(profiles, {"bench"})
+            steps = opt_gate.build_plan(profiles, tier="fast")
+            cmd = next(step.cmd for step in steps if step.label == "bench-python-tests")
+            self.assertIn("scripts/test_bench_pinned.py", cmd)
+            self.assertIn("scripts/test_ab_perf_gate.py", cmd)
+
     def test_fast_tier_jit_plan_contains_filtered_smt_and_test_jit(self) -> None:
         steps = opt_gate.build_plan({"jit"}, tier="fast")
         labels = [s.label for s in steps]

@@ -409,9 +409,12 @@ def cmd_run(args) -> int:
 
 
 def cmd_ab(args) -> int:
-    candidates, siblings, l3 = setup(args)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A failed rerun must never leave the previous aggregate available to the gate.
+    aggregate = out_dir / "ab.json"
+    aggregate.unlink(missing_ok=True)
+    candidates, siblings, l3 = setup(args)
     binaries = {"base": args.base, "cand": args.cand}
     pairs: list[dict] = []
     rejected: list[dict] = []
@@ -440,7 +443,7 @@ def cmd_ab(args) -> int:
             errors = parity_errors(result, args.expect_txs)
             if errors:
                 say(f"PARITY FAILURE ({label}, round {rnd}): " + "; ".join(errors))
-                Path(out_dir / "ab.json").write_text(json.dumps({"parity": False, "failed": label, "errors": errors}) + "\n")
+                aggregate.write_text(json.dumps({"parity": False, "failed": label, "errors": errors}) + "\n")
                 return EXIT_PARITY
         mismatch = config_mismatch(results["base"], results["cand"])
         if mismatch:
@@ -473,7 +476,7 @@ def cmd_ab(args) -> int:
         "rejected": rejected,
         **summarize_pairs(pairs),
     }
-    Path(out_dir / "ab.json").write_text(json.dumps(report, indent=1) + "\n")
+    aggregate.write_text(json.dumps(report, indent=1) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k not in ("pairs", "rejected")}, indent=1))
     if len(pairs) < args.rounds:
         say(f"only {len(pairs)} of {args.rounds} clean pairs after {max_rounds} rounds; the host is too busy to measure")

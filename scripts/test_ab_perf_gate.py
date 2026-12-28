@@ -55,6 +55,34 @@ Intro.
 
 
 class DecideTests(unittest.TestCase):
+    def test_requested_pair_count_is_a_lower_bound_on_both_reports(self) -> None:
+        # Exhaust every completion boundary for both the control and experiment.
+        for control in (False, True):
+            minimum = 3 if control else 5
+            for wanted in range(1, 12):
+                for clean in range(1, wanted + 1):
+                    trial = dict(report(0.0 if control else -3.0, pairs=clean), rounds_wanted=wanted)
+                    d = gate.decide(report(-3.0), aa=trial) if control else gate.decide(trial)
+                    expected = "KEEP" if clean == wanted and clean >= minimum else "INCONCLUSIVE"
+                    self.assertEqual(d["verdict"], expected, (control, wanted, clean, d))
+
+    def test_malformed_control_or_pair_counts_are_inconclusive(self) -> None:
+        for invalid in [None, True, "6", [], {}, float("nan"), float("inf")]:
+            aa = report(0.0)
+            aa["metrics"]["cold_ms"]["median_delta_pct"] = invalid
+            self.assertEqual(gate.decide(report(-3.0), aa=aa)["verdict"], "INCONCLUSIVE")
+            for field in ("clean_pairs", "rounds_wanted"):
+                self.assertEqual(gate.decide(dict(report(-3.0), **{field: invalid}))["verdict"], "INCONCLUSIVE")
+        aa = report(0.0)
+        del aa["metrics"]["cold_ms"]["median_delta_pct"]
+        self.assertEqual(gate.decide(report(-3.0), aa=aa)["verdict"], "INCONCLUSIVE")
+
+    def test_extra_guard_evidence_is_checked_before_display_rounding(self) -> None:
+        ab = report(-3.0)
+        for delta, verdict in [(0.5, "KEEP"), (0.5001, "DISCARD"), (float("nan"), "INCONCLUSIVE")]:
+            ab["metrics"]["extra"] = {"median_delta_pct": delta}
+            self.assertEqual(gate.decide(ab)["verdict"], verdict)
+
     def test_clear_win_is_kept(self) -> None:
         d = gate.decide(report(-2.5, -0.3))
         self.assertEqual(d["verdict"], "KEEP", d)
@@ -182,6 +210,21 @@ class LogTests(unittest.TestCase):
                 ab.write_text(json.dumps(rep))
                 rc, _ = self.run_cli(["decide", "--ab", str(ab), "--log", str(log), "--title", "T", "--hypothesis", "H"])
                 self.assertEqual(rc, want)
+            self.assertEqual(log.read_text(), LOG)
+
+    def test_incomplete_experiments_and_controls_never_issue_a_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ab, aa, log = (Path(tmp) / name for name in ("ab.json", "aa.json", "log.md"))
+            log.write_text(LOG)
+            argv = ["decide", "--ab", str(ab), "--aa", str(aa), "--log", str(log),
+                    "--title", "T", "--hypothesis", "H", "--json"]
+            for clean_ab, clean_aa in [(5, 4), (6, 3), (6, 4)]:
+                ab.write_text(json.dumps(dict(report(-2.5, pairs=clean_ab), rounds_wanted=6)))
+                aa.write_text(json.dumps(dict(report(0.1, pairs=clean_aa), rounds_wanted=4)))
+                rc, text = self.run_cli(argv)
+                complete = (clean_ab, clean_aa) == (6, 4)
+                self.assertEqual(rc, 0 if complete else 3, text)
+                self.assertEqual(json.loads(text)["verdict"], "KEEP" if complete else "INCONCLUSIVE")
             self.assertEqual(log.read_text(), LOG)
 
     def test_check_log_cli(self) -> None:

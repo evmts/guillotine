@@ -6,7 +6,7 @@ checked pairs). The gate applies one fixed rule so that no experiment is kept on
 without a record:
 
   PARITY     any parity failure                                        -> DISCARD
-  EVIDENCE   fewer than --min-pairs clean pairs                         -> INCONCLUSIVE
+  EVIDENCE   incomplete requested rounds or too few clean pairs         -> INCONCLUSIVE
   CONTROL    A/A control drifts by half the required gain or more       -> INCONCLUSIVE
   GAIN       primary metric median gain >= --min-gain-pct
              and (when set) best-of-N gain >= --min-gain-ms
@@ -48,6 +48,23 @@ HEADING = re.compile(r"^## (\d+)\. (.+) \((.+), (\d{4}-\d{2}-\d{2})\)\s*$")
 EXIT_KEEP, EXIT_DISCARD, EXIT_USAGE, EXIT_INCONCLUSIVE = 0, 1, 2, 3
 
 
+def incomplete(report: dict, minimum: int) -> str | None:
+    # bench-pinned writes the partial summary even when it exits EXIT_NOISY.
+    # Older summaries omit rounds_wanted, so keep the gate's own minimum.
+    clean = report.get("clean_pairs")
+    wanted = report.get("rounds_wanted", minimum)
+    if type(clean) is not int or clean < 0 or type(wanted) is not int or wanted < 1 or minimum < 1:
+        return "invalid clean_pairs or rounds_wanted"
+    required = max(minimum, wanted)
+    if clean < required:
+        return f"{clean} clean pairs, need {required} (rejected as noisy: {report.get('rejected_pairs', 0)})"
+    return None
+
+
+def finite(value) -> bool:
+    return (type(value) is int and abs(value) <= sys.float_info.max) or (type(value) is float and math.isfinite(value))
+
+
 def decide(
     ab: dict,
     *,
@@ -62,25 +79,23 @@ def decide(
     reasons: list[str] = []
     if ab.get("parity") is not True:
         return {"verdict": "DISCARD", "reasons": ["parity failure: " + "; ".join(ab.get("errors", ["not exact"]))], "primary": None, "others": {}}
-    pairs = int(ab.get("clean_pairs", 0))
-    metrics = ab.get("metrics", {})
-    if pairs < min_pairs or metric not in metrics:
-        return {
-            "verdict": "INCONCLUSIVE",
-            "reasons": [f"{pairs} clean pairs, need {min_pairs} (rejected as noisy: {ab.get('rejected_pairs', 0)})"],
-            "primary": None,
-            "others": {},
-        }
+    if problem := incomplete(ab, min_pairs):
+        return {"verdict": "INCONCLUSIVE", "reasons": ["A/B: " + problem], "primary": None, "others": {}}
+    pairs = ab["clean_pairs"]
+    metrics = ab.get("metrics")
+    if not isinstance(metrics, dict) or metric not in metrics:
+        return {"verdict": "INCONCLUSIVE", "reasons": [f"missing metric {metric}"], "primary": None, "others": {}}
     # Both metrics and every number the rule reads must be present and finite: a missing guard
     # metric or a NaN would otherwise fall through every comparison and read as KEEP.
     needed = ("median_delta_pct", "mean_delta_pct", "pair_sd_pct", "stderr_pct", "min_delta_ms", "base_min_ms", "cand_min_ms", "cand_wins")
-    for name in METRIC_LABEL:
+    for name in sorted(metrics.keys() | METRIC_LABEL.keys()):
         fields = metrics.get(name)
-        bad = [k for k in needed if not isinstance((fields or {}).get(k), (int, float)) or not math.isfinite(fields[k])]
-        if fields is None or bad:
+        required = needed if name in METRIC_LABEL else ("median_delta_pct",)
+        bad = [k for k in required if not isinstance(fields, dict) or not finite(fields.get(k))]
+        if bad:
             return {
                 "verdict": "INCONCLUSIVE",
-                "reasons": [f"report lacks finite `{name}` evidence ({', '.join(bad) or 'metric missing'})"],
+                "reasons": [f"report lacks finite `{name}` evidence ({', '.join(bad)})"],
                 "primary": None,
                 "others": {},
             }
@@ -100,13 +115,20 @@ def decide(
         "base_min_ms": m["base_min_ms"],
         "cand_min_ms": m["cand_min_ms"],
     }
-    others = {k: round(v["median_delta_pct"], 3) for k, v in metrics.items() if k != metric}
+    others = {k: v["median_delta_pct"] for k, v in metrics.items() if k != metric}
 
     if aa is not None:
-        aa_m = aa.get("metrics", {}).get(metric)
-        if aa.get("parity") is not True or aa_m is None or int(aa.get("clean_pairs", 0)) < 3:
-            return {"verdict": "INCONCLUSIVE", "reasons": ["A/A control has fewer than 3 clean pairs"], "primary": primary, "others": others}
-        drift = abs(aa_m["median_delta_pct"])
+        problem = incomplete(aa, 3)
+        control = aa.get("metrics")
+        fields = control.get(metric) if isinstance(control, dict) else None
+        delta = fields.get("median_delta_pct") if isinstance(fields, dict) else None
+        if aa.get("parity") is not True:
+            problem = "parity check failed"
+        elif not problem and not finite(delta):
+            problem = f"missing or non-finite {metric} median_delta_pct"
+        if problem:
+            return {"verdict": "INCONCLUSIVE", "reasons": ["A/A: " + problem], "primary": primary, "others": others}
+        drift = abs(delta)
         primary["aa_drift_pct"] = round(drift, 3)
         if drift >= min_gain_pct / 2.0:
             return {

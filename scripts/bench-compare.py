@@ -22,21 +22,32 @@ import math
 import random
 import statistics
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 
 @dataclass(frozen=True)
 class BenchSeries:
     name: str
     unit: str
-    median: float
+    median: float | Fraction
     mean: float
     p95: float | None = None
     mad: float | None = None
     cv_pct: float | None = None
     samples: tuple[float, ...] = ()
+
+    def exact_median(self) -> Fraction:
+        # Preserve decimal report values and any exact per-operation division.
+        return self.median if isinstance(self.median, Fraction) else Fraction(str(self.median))
+
+
+# A v1 row's identity is independent of how many other modes completed.
+SeriesKey = Union[str, tuple[str, str, str]]
+Report = dict[SeriesKey, BenchSeries]
 
 
 @dataclass(frozen=True)
@@ -130,16 +141,18 @@ def bootstrap_median_ratio_ci(
     return (deltas[lo_idx], deltas[hi_idx])
 
 
-def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
+def _extract_series(payload: dict[str, Any]) -> Report:
+    out: Report = {}
     # Format 1: guillotine-micro-bench --json
     if payload.get("kind") == "micro-bench" and isinstance(payload.get("results"), list):
-        out: dict[str, BenchSeries] = {}
         for row in payload["results"]:
             name = str(row["name"])
+            if name in out:
+                raise ValueError(f"duplicate micro-benchmark: {name}")
             ops = float(row.get("ops_per_iter") or 1.0)
             raw_samples = row.get("samples_ns") or []
             per_op_samples = tuple(float(s) / ops for s in raw_samples if float(s) > 0.0)
-            median = float(row["median_ns_per_op"])
+            median = Fraction(str(row["median_ns_per_op"]))
             mean = float(row.get("mean_ns_per_op", median))
             p95 = float(row["p95_ns_per_op"]) if row.get("p95_ns_per_op") is not None else None
             mad = float(row["mad_ns_per_op"]) if row.get("mad_ns_per_op") is not None else None
@@ -158,21 +171,16 @@ def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
 
     # Format 2: guillotine-bench (bench/report.zig schema v1)
     if isinstance(payload.get("results"), list):
-        rows = [r for r in payload["results"] if r.get("status") == "ok" and isinstance(r.get("statistics"), dict)]
-        name_counts: dict[str, int] = {}
-        for r in rows:
-            n = str(r["name"])
-            name_counts[n] = name_counts.get(n, 0) + 1
-        out = {}
-        for r in rows:
-            base_name = str(r["name"])
-            if name_counts[base_name] > 1:
-                key = f"{base_name} [{r.get('mode', '?')}/{r.get('hardfork', '?')}]"
-            else:
-                key = base_name
+        for r in payload["results"]:
+            if r.get("status") != "ok" or not isinstance(r.get("statistics"), dict):
+                continue
+            name = str(r["name"])
+            key = (name, r.get("mode", "?"), r.get("hardfork", "?"))
+            if key in out:
+                raise ValueError(f"duplicate benchmark: {name} [{key[1]}/{key[2]}]")
             st = r["statistics"]
             ops = float(r.get("operations_per_call") or 1.0)
-            med = float(st["median_ns"]) / ops
+            med = Fraction(str(st["median_ns"])) / Fraction(str(ops))
             mean = float(st.get("mean_ns", st["median_ns"])) / ops
             p95 = float(st["p95_ns"]) / ops if st.get("p95_ns") is not None else None
             mad = float(st["mad_ns"]) / ops if st.get("mad_ns") is not None else None
@@ -180,7 +188,7 @@ def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
             raw_samples = r.get("samples_ns") or []
             per_op_samples = tuple(float(s) / ops for s in raw_samples if float(s) > 0.0)
             out[key] = BenchSeries(
-                name=key,
+                name=name,
                 unit="ns/op",
                 median=med,
                 mean=mean,
@@ -193,7 +201,6 @@ def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
 
     # Format 3: guillotine-bench-blocks JSON summary
     if "warm_median_ms" in payload and "blocks" in payload:
-        out = {}
         for field, label in (
             ("warm_median_ms", "blocks/warm_median"),
             ("warm_mean_ms", "blocks/warm_mean"),
@@ -206,7 +213,7 @@ def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
                 out[label] = BenchSeries(
                     name=label,
                     unit="ms",
-                    median=float(val),
+                    median=Fraction(str(val)),
                     mean=float(val),
                 )
         return out
@@ -214,7 +221,7 @@ def _extract_series(payload: dict[str, Any]) -> dict[str, BenchSeries]:
     raise ValueError("Unrecognized benchmark JSON schema")
 
 
-def load_report(path: Path) -> dict[str, BenchSeries]:
+def load_report(path: Path) -> Report:
     text = path.read_text(encoding="utf-8").strip()
     # Support single JSON doc or JSONL (take the last JSON object, e.g. blocks_bench output).
     try:
@@ -230,8 +237,8 @@ def load_report(path: Path) -> dict[str, BenchSeries]:
 
 
 def compare_series(
-    baseline: dict[str, BenchSeries],
-    candidate: dict[str, BenchSeries],
+    baseline: Report,
+    candidate: Report,
     *,
     max_regression_pct: float = 5.0,
     min_improvement_pct: float = 3.0,
@@ -240,22 +247,29 @@ def compare_series(
     max_cv_pct: float = 15.0,
     name_filter: str = "",
 ) -> tuple[list[CompareRow], float]:
-    matched_names = sorted(
-        name
-        for name in baseline.keys() & candidate.keys()
-        if not name_filter or name_filter.lower() in name.lower()
-    )
+    # Qualify display names when either side has multiple variants. Filtering
+    # uses that same label, while matching always uses the full identity.
+    variants = Counter(key[0] for key in baseline.keys() | candidate.keys() if isinstance(key, tuple))
+    matches = []
+    for key in baseline.keys() & candidate.keys():
+        name = baseline[key].name
+        if isinstance(key, tuple) and variants[name] > 1:
+            name = f"{name} [{key[1]}/{key[2]}]"
+        if not name_filter or name_filter.lower() in name.lower():
+            matches.append((name, key))
     rows: list[CompareRow] = []
     log_speedups: list[float] = []
 
-    for name in matched_names:
-        b = baseline[name]
-        c = candidate[name]
+    for name, key in sorted(matches):
+        b = baseline[key]
+        c = candidate[key]
         if b.median <= 0.0 or c.median <= 0.0:
             continue
-        ratio = c.median / b.median
-        delta_pct = (ratio - 1.0) * 100.0
-        speedup = b.median / c.median
+        # Round only the final percentage. Binary subtraction after division
+        # would turn an exact 100 -> 105 into 5.000000000000004%.
+        ratio = c.exact_median() / b.exact_median()
+        delta_pct = float((ratio - 1) * 100)
+        speedup = float(1 / ratio)
         log_speedups.append(math.log(speedup))
 
         p_value: float | None = None
@@ -300,8 +314,8 @@ def compare_series(
             CompareRow(
                 name=name,
                 unit=b.unit,
-                base_median=b.median,
-                cand_median=c.median,
+                base_median=float(b.median),
+                cand_median=float(c.median),
                 delta_pct=delta_pct,
                 speedup=speedup,
                 p_value=p_value,
