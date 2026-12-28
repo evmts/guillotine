@@ -462,7 +462,8 @@ mod tests {
         let timing_only = MonadBenchOutcome { median_ns: 1.0, ..want };
         assert!(check_parity(&timing_only, &want).is_ok());
 
-        let mutations: [(&str, fn(&mut MonadBenchOutcome)); 10] = [
+        type Mutation = fn(&mut MonadBenchOutcome);
+        let mutations: [(&str, Mutation); 10] = [
             ("success", |o| o.success ^= 1),
             ("gas_used", |o| o.gas_used ^= 1),
             ("gas_billed", |o| o.gas_billed ^= 1),
