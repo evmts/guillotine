@@ -49,3 +49,15 @@ test('native JIT: the policy printed as "the default" is the default', async () 
 		defaults.filter((line) => line.startsWith('tier_policy.admission = ')),
 	)
 })
+
+test('multi-chain: the table lists every registered chain', async () => {
+	const page = await read('docs/src/pages/guides/multi-chain.mdx')
+	const registered = (await read('test/docs/chains.txt')).trimEnd().split('\n')
+	const section = page.split('\n## Registered chains\n')[1]?.split('\n## ')[0] ?? ''
+	const rows = section
+		.split('\n')
+		.filter((line) => line.startsWith('| `'))
+		.map((line) => line.slice(2, -2).split(' | ').map((cell) => cell.replaceAll('`', '')).join(' '))
+	expect(rows).toEqual(registered)
+	expect(page).not.toMatch(/registry currently contains \d+/)
+})

@@ -1,7 +1,8 @@
 //! Checks the documentation pages against the engine.
 //!
-//! Runs the getting-started examples and compares the options and defaults on
-//! the configuration page with `EvmConfig`. The Zig build caches test runs and
+//! Runs the getting-started examples, compares the options and defaults on the
+//! configuration page with `EvmConfig`, and compares the chains on the
+//! multi-chain page with the registry. The Zig build caches test runs and
 //! does not know about the pages, so these tests read copies in `test/docs`.
 //! `sdks/typescript/test/docs-pages.test.ts` fails when a page and its copy differ.
 const std = @import("std");
@@ -101,4 +102,22 @@ test "configuration: the page lists every option with its real default" {
     inline for (@typeInfo(evm.TierPolicy).@"struct".field_names) |name| {
         if (!documented.contains("tier_policy." ++ name)) return wrong("tier_policy." ++ name, "is missing");
     }
+}
+
+test "multi-chain: the page lists every registered chain with its real identity" {
+    var documented = std.mem.splitScalar(u8, @embedFile("docs/chains.txt"), '\n');
+    var drifted = false;
+    inline for (evm.chains.registry.ChainId.ALL) |id| {
+        const spec = comptime evm.chains.registry.specFor(id);
+        var buffer: [128]u8 = undefined;
+        const registered = try std.fmt.bufPrint(&buffer, "{s} {d} {s} {s} {s}", .{
+            spec.name, spec.chain_id, spec.native_symbol, @tagName(spec.family), @tagName(spec.hardfork),
+        });
+        if (!std.mem.eql(u8, registered, documented.next() orelse "")) {
+            std.debug.print("test/docs/chains.txt: expected `{s}`\n", .{registered});
+            drifted = true;
+        }
+    }
+    // The file ends with a newline, so one empty line remains.
+    if (drifted or documented.rest().len != 0) return error.DocsDrift;
 }
