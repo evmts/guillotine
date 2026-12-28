@@ -232,74 +232,31 @@ The report also carries `fixtures_dir`, `fork_filter`, `test_filter`,
 
 ## Legacy filler specs
 
-## Test Results
-
-Current status: **2124 pass / 1043 fail** (3167 expect() calls total)
-
-## Running the Specs
-
-### Quick Start
+Use a source checkout with the [build prerequisites](../README.md#compiling--developing).
+Initialize the `specs/execution-specs` submodule listed in
+[.gitmodules](../.gitmodules) at the revision pinned by Guillotine. From the
+repository root, check that the example fixture is readable.
 
 ```bash
-# Run all specs (default: first 100 files)
-zig build specs
-
-# Run with more files
-zig build specs -- -Dspec-max-files=500
-
-# Run all available spec files
-zig build specs -- -Dspec-max-files=10000
-
-# Run specs matching a specific pattern
-zig build specs -- -Dspec-pattern='add*.json'
-
-# Run in isolated mode (each test in separate process)
-zig build specs -- -Dspec-isolated=true
+test -r specs/execution-specs/tests/eest/static/state_tests/stSLoadTest/sloadGasCostFiller.json
 ```
 
-### Build Options
+The check exits silently with status 0 on success. If it fails, verify the
+working directory and update the submodule to the pinned revision. The
+download for `zig build state-tests` puts pre-filled fixtures in a separate cache.
 
-- `-Dspec-max-files=N` - Limit the number of spec files to run (default: 100)
-- `-Dspec-pattern='*.json'` - Pattern to match test files (default: '*.json')
-- `-Dspec-isolated=true` - Run each test in an isolated process (safer but slower)
-- `-Dspec-args` - Additional arguments to pass to the test runner
+Select a case by passing a substring of its Zig test name directly to the
+build, before any `--`. This example selects the `sloadGasCost` test.
 
-### Test Modes
-
-1. **Normal Mode** (`ethereum-specs.test.ts`) - Default mode, runs tests in the same process
-2. **Isolated Mode** (`ethereum-specs-safe.test.ts`) - Each test runs in a separate worker process to prevent crashes from affecting other tests
-
-### Directory Structure
-
-```
-specs/
-├── README.md                     # This file
-├── CLAUDE.md                     # AI assistant instructions
-├── test_report.md                # Detailed test results
-├── execution-specs/              # Git submodule with official Ethereum tests
-│   └── tests/                    # Test JSON files organized by category
-└── bun-runner/                   # Bun test runner implementation
-    ├── ethereum-specs.test.ts    # Main test runner
-    ├── ethereum-specs-safe.test.ts # Isolated test runner
-    ├── test-worker.js            # Worker script for isolated mode
-    ├── generate-specs.ts         # (unused) Test generator
-    └── package.json              # Bun dependencies
+```bash
+zig build specs -Dtest-filter=sloadGasCost
 ```
 
-## Implementation Details
+To run the full set of registered legacy tests, use `zig build specs`.
+[cases/root.zig](cases/root.zig) imports generated Zig tests. Each wrapper
+reads its filler JSON at runtime, looks up the named case and passes it to
+[runner.zig](runner.zig). The Bun runner has its own step, `zig build specs-bun`.
 
-The test runner:
-1. Recursively finds all JSON test files in `execution-specs/tests/`
-2. Groups tests by category (directory name)
-3. For each test case:
-   - Sets up the blockchain environment (block info)
-   - Initializes pre-state (accounts, balances, code)
-   - Executes transaction(s)
-   - Validates the result didn't crash
-   - (Post-state validation not yet implemented)
-
-## Known Limitations
-
-- Assembly code tests are skipped (not supported)
-- Post-state validation not yet implemented
-- Some edge cases may cause crashes in normal mode (use isolated mode for safety)
+Avoid using `-Dspec-max-files` or `-Dspec-skip-files` to bound a run. The build
+sets `MAX_SPEC_FILES` and `SKIP_SPEC_FILES`, but the Zig runner does not use
+them to select tests.
