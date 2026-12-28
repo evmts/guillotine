@@ -11,6 +11,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -49,55 +50,53 @@ function options() {
   return { selfCheck, agentCmd, caseFilter: cases[0], output };
 }
 
+// Both a confirmed regression and a broken profiler can exit 1. Use the
+// reported names so the checker can verify which probe and pair regressed.
+function compareFixture(workdir, candidate) {
+  const proc = spawnSync("python3", [
+    path.join(REPO_ROOT, "scripts/arch-profile.py"), "compare",
+    path.join(workdir, "fixtures/base_microarch.json"),
+    path.join(workdir, "fixtures", candidate),
+  ], { encoding: "utf8" });
+  if (proc.error) throw proc.error;
+  const stderr = proc.stderr;
+  const probe = /^  - (?!derived )([^:\s]+):/m.exec(stderr);
+  const pair = /^  - derived ([^:\s]+):/m.exec(stderr);
+  if (proc.status !== 1 || !stderr.includes("CONFIRMED MICROARCH REGRESSIONS") || !probe || !pair) {
+    throw new Error(`Expected a confirmed probe and pair regression (exit ${proc.status}): ${stderr.trim().slice(-400)}`);
+  }
+  return { regressed_probe: probe[1], regressed_pair: pair[1], exit_code: proc.status };
+}
+
 function runReferenceSolution(caseObj, workdir) {
   switch (caseObj.id) {
     case "microarch-cache-knee": {
-      const proc = spawnSync(
-        "python3",
-        [
-          path.join(REPO_ROOT, "scripts/arch-profile.py"),
-          "compare",
-          path.join(workdir, "fixtures/base_microarch.json"),
-          path.join(workdir, "fixtures/regressed_cache_microarch.json"),
-        ],
-        { encoding: "utf8" }
-      );
+      const comparison = compareFixture(workdir, "regressed_cache_microarch.json");
       const base = JSON.parse(fs.readFileSync(path.join(workdir, "fixtures/base_microarch.json"), "utf8"));
       const cand = JSON.parse(fs.readFileSync(path.join(workdir, "fixtures/regressed_cache_microarch.json"), "utf8"));
       fs.writeFileSync(
         path.join(workdir, "diagnosis.json"),
         JSON.stringify({
-          regressed_probe: "cache/slot_store_l3_65536",
-          regressed_pair: "knee/slot_store_l3_vs_l1",
-          base_ratio: base.derived_pairs[0].ratio,
-          cand_ratio: cand.derived_pairs[0].ratio,
-          exit_code: proc.status,
+          ...comparison,
+          base_ratio: base.derived_pairs.find((r) => r.name === comparison.regressed_pair).ratio,
+          cand_ratio: cand.derived_pairs.find((r) => r.name === comparison.regressed_pair).ratio,
         })
       );
       return;
     }
     case "microarch-branch-penalty": {
-      const proc = spawnSync(
-        "python3",
-        [
-          path.join(REPO_ROOT, "scripts/arch-profile.py"),
-          "compare",
-          path.join(workdir, "fixtures/base_microarch.json"),
-          path.join(workdir, "fixtures/regressed_branch_microarch.json"),
-        ],
-        { encoding: "utf8" }
-      );
+      const comparison = compareFixture(workdir, "regressed_branch_microarch.json");
       const base = JSON.parse(fs.readFileSync(path.join(workdir, "fixtures/base_microarch.json"), "utf8"));
       const cand = JSON.parse(fs.readFileSync(path.join(workdir, "fixtures/regressed_branch_microarch.json"), "utf8"));
-      const bVal = base.results.find((r) => r.name === "branch/verified_ops_chaotic").median_ns_per_op;
-      const cVal = cand.results.find((r) => r.name === "branch/verified_ops_chaotic").median_ns_per_op;
+      const bVal = base.results.find((r) => r.name === comparison.regressed_probe).median_ns_per_op;
+      const cVal = cand.results.find((r) => r.name === comparison.regressed_probe).median_ns_per_op;
       fs.writeFileSync(
         path.join(workdir, "diagnosis.json"),
         JSON.stringify({
-          regressed_probe: "branch/verified_ops_chaotic",
-          regressed_pair: "penalty/verified_ops_branchless_invariant",
+          regressed_probe: comparison.regressed_probe,
+          regressed_pair: comparison.regressed_pair,
           delta_pct: ((cVal - bVal) / bVal) * 100,
-          branchless_broken: proc.status === 1,
+          branchless_broken: comparison.regressed_pair === "penalty/verified_ops_branchless_invariant",
         })
       );
       return;
@@ -201,10 +200,26 @@ function runReferenceSolution(caseObj, workdir) {
   }
 }
 
+function testedSource(suiteText) {
+  const source = { revision: null, dirty: null, suite_sha256: createHash("sha256").update(suiteText).digest("hex") };
+  // A source archive nested in another checkout must not inherit the outer revision.
+  if (!fs.existsSync(path.join(REPO_ROOT, ".git"))) return source;
+  const git = (...args) => spawnSync("git", ["--git-dir=.git", "--work-tree=.", ...args], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  const head = git("rev-parse", "--verify", "HEAD");
+  if (head.status !== 0) return source;
+  source.revision = head.stdout.trim();
+  const status = git("status", "--porcelain");
+  if (status.status === 0) source.dirty = status.stdout.length > 0;
+  return source;
+}
+
 function main() {
   const opts = options();
-  const cases = fs
-    .readFileSync(path.join(EVALS_DIR, "suite.jsonl"), "utf8")
+  const suiteText = fs.readFileSync(path.join(EVALS_DIR, "suite.jsonl"), "utf8");
+  const cases = suiteText
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line));
@@ -214,6 +229,7 @@ function main() {
     usageError(`Unknown --case ${JSON.stringify(opts.caseFilter)}. Available IDs: ${cases.map((c) => c.id).join(", ")}`);
   }
 
+  const source = opts.output ? testedSource(suiteText) : undefined;
   const results = [];
   let passed = 0;
 
@@ -229,7 +245,8 @@ function main() {
       if (opts.selfCheck) {
         runReferenceSolution(c, workdir);
       } else {
-        const res = spawnSync("sh", ["-c", `${opts.agentCmd} ${JSON.stringify(c.prompt)}`], {
+        // The command is shell syntax. Keep the prompt (including Markdown backticks) literal.
+        const res = spawnSync("sh", ["-c", `${opts.agentCmd} "$1"`, "eval-agent", c.prompt], {
           cwd: workdir,
           env: { ...process.env, GUILLOTINE_REPO_ROOT: REPO_ROOT },
           encoding: "utf8",
@@ -252,6 +269,9 @@ function main() {
         results.push({ id: c.id, status: "FAIL", ms: Date.now() - t0, error: check.stderr.trim() });
         console.log(`FAIL ${c.id}: ${check.stderr.trim()}`);
       }
+    } catch (error) {
+      results.push({ id: c.id, status: "FAIL", ms: Date.now() - t0, error: error.message });
+      console.log(`FAIL ${c.id}: ${error.message}`);
     } finally {
       fs.rmSync(workdir, { recursive: true, force: true });
     }
@@ -260,6 +280,7 @@ function main() {
   const report = {
     schema_version: "agent-eval-report.v1",
     mode: opts.selfCheck ? "self-check" : "agent",
+    source,
     passed,
     total: suite.length,
     pass_rate: passed / suite.length,
