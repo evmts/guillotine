@@ -335,6 +335,9 @@ fn executeTxInternal(
     if (tx.gas_limit < @max(schedule.intrinsic, schedule.floor)) return error.GasBelowIntrinsic;
 
     vm.resetForTxKeepingTouches();
+    // The next entry point may be call or simulate on this same VM.
+    // Keep block-level dump touches but discard transaction-local state.
+    defer vm.resetForTxKeepingTouches();
     const db = vm.database;
     var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-3607: reject transactions from accounts with code. A delegated EOA
@@ -928,6 +931,9 @@ fn executeFrameTxInternal(
     if (intrinsic_wide + frame_gas_sum > @as(u128, tx.gas_limit)) return error.InvalidFrameTransaction;
 
     vm.resetForTxKeepingTouches();
+    // The next entry point may be call or simulate on this same VM.
+    // Keep block-level dump touches but discard transaction-local state.
+    defer vm.resetForTxKeepingTouches();
     const db = vm.database;
     const sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
     // EIP-8141 relaxes EIP-3607 for Type 0x06 so smart-contract PQ wallets originate directly.
@@ -2346,4 +2352,59 @@ test "stateful precompile effects follow simulation and system output ownership"
     defer real.deinit(allocator);
     try testing.expect(real.success);
     try testing.expectEqual(Counter{ .value = 1 }, state);
+}
+
+test "a call after a serial transaction starts with cold storage and empty transient state" {
+    const Vm = @import("evm.zig").Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    const Database = @import("storage/database.zig").Database;
+    const allocator = testing.allocator;
+    const sender = Address.fromU256(0x1111);
+    const target = Address.fromU256(0x2222);
+    const miner = Address.fromU256(0x3333);
+    const gas: u64 = 100_000;
+    const code = [_]u8{
+        0x5f, 0x54, 0x50, // read slot 0 and discard
+        0x5f, 0x5c, 0x5f, 0x52, // save TLOAD(0)
+        0x60, 0x01, 0x5f, 0x5d, // TSTORE(0, 1)
+        0x60, 0x20, 0x5f, 0xf3, // return the previous transient value
+    };
+    for ([_]bool{ false, true }) |simulate| {
+        var db = Database.init(allocator);
+        defer db.deinit();
+        var sender_account = Account.zero();
+        sender_account.balance = 1_000_000;
+        try db.set_account(sender.bytes, sender_account);
+        var contract = Account.zero();
+        contract.nonce = 1;
+        contract.code_hash = try db.set_code(&code);
+        try db.set_account(target.bytes, contract);
+        var vm = try Vm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1_800_000_000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = miner,
+            .base_fee = 0,
+            .prev_randao = @splat(0),
+        }, .{ .gas_limit = gas, .coinbase = miner, .chain_id = 1 }, 0, sender);
+        defer vm.deinit();
+        const params: Vm.CallParams = .{ .call = .{ .caller = sender, .to = target, .input = &.{}, .value = 0, .gas = gas } };
+        var fresh = vm.call(params);
+        defer fresh.deinit(allocator);
+        try testing.expect(fresh.success);
+        try testing.expectEqual(@as(u64, 23_324), gas - fresh.gas_left);
+        try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), fresh.output);
+
+        var tx = try executeTx(Vm, allocator, &vm, .{ .from = sender, .to = target, .gas_limit = gas });
+        defer tx.deinit(allocator);
+        try testing.expect(tx.success);
+        try testing.expectEqual(gas - fresh.gas_left, tx.gas_used);
+        try testing.expectEqualSlices(u8, fresh.output, tx.output);
+
+        var reused = if (simulate) vm.simulate(params) else vm.call(params);
+        defer reused.deinit(allocator);
+        try testing.expect(reused.success);
+        try testing.expectEqual(gas - fresh.gas_left, gas - reused.gas_left);
+        try testing.expectEqualSlices(u8, fresh.output, reused.output);
+    }
 }
