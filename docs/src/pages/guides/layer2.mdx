@@ -127,7 +127,10 @@ and EVM host covering:
 - **ArbOS precompiles (`0x64`–`0x6f`):** `ArbSys` (`0x64`), `ArbInfo` (`0x65`),
   `ArbAddressTable` (`0x66`), `ArbosTest` (`0x69`), `ArbGasInfo` (`0x6c`),
   `ArbAggregator` (`0x6d`), `ArbRetryableTx` (`0x6e`), and `ArbStatistics`
-  (`0x6f`), bridged via `RuntimePrecompileOverride`.
+  (`0x6f`), bridged via `RuntimePrecompileOverride`. A contract can call the
+  state-changing methods (`sendTxToL1`, `withdrawEth`, `register`, `redeem`,
+  `keepalive`, `cancel`) with `CALL`, and is then the caller. They fail under
+  `STATICCALL`.
 - **Six Arbitrum transaction types (`ArbTxType`):** `0x64` (unsigned), `0x65`
   (contract), `0x66` (deposit), `0x68` (retry), `0x69` (submit retryable), and
   `0x6a` (internal).
@@ -138,11 +141,6 @@ and EVM host covering:
 The Arbitrum module is experimental and Nitro fixture validation is still
 outstanding. Known limits (tracked in `src/layer2/README.md`):
 
-- **Nested state-changing precompile calls fail:** `RuntimePrecompileOverride`
-  receives `(context, allocator, input, gas_limit)` without the active frame, so
-  state-changing precompile methods (`sendTxToL1`, `withdrawEth`, `register`,
-  `redeem`, `keepalive`, `cancel`) work only when called directly by a
-  transaction, not from inside a contract. View methods work at every depth.
 - **L1 poster fees are estimates:** Guillotine applies an LZ77 size heuristic to
   the transaction envelope rather than Nitro's Brotli compression and message
   padding; estimation error has not been measured against Nitro.

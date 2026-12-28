@@ -77,12 +77,17 @@ contracts, the call stack, and the arena used for per-call scratch memory.
 Runs once per contract, then the result is cached. It validates the code,
 computes the jump-destination bitmap, splits the code into basic blocks with
 their static gas cost and stack-height requirements, and detects fusable opcode
-sequences. `src/preprocessor/dispatch.zig` then emits the dispatch schedule.
+sequences. `src/preprocessor/dispatch.zig` then emits the dispatch schedule:
+by default one basic block at a time, on a block's second counted visit, and for
+the whole contract when `enable_cold_tier0 = false`.
 
 ### `Frame`: the interpreter (`src/frame/`)
 
-Executes a schedule, not bytecode. It holds the stack, the memory, the gas
-counter, and a cursor into the schedule. There is **no program counter** in the
+By default, cold code starts in the Tier 0 baseline interpreter, without a
+published schedule. Repeated blocks move to Tier 1, which executes a schedule, not
+bytecode. With `enable_cold_tier0 = false`, the first call runs from a schedule
+too. The frame holds the stack, the memory, the gas counter, and a cursor into
+the schedule. There is **no program counter** in the
 frame. Handlers live in `src/instructions/handlers_*.zig`, grouped by category:
 
 | File | Opcodes |

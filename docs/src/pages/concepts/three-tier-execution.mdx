@@ -67,7 +67,7 @@ When a contract is seen for the first time and is not yet in `DispatchCache`, ea
 
 ## Tier 1 — Single-pass fused `preserve_none` tailcall engine
 
-Once a contract is called again (or promoted via OSR), Guillotine compiles it in a **single linear pass** into an 8-byte `Dispatch.Item` schedule cached in `DispatchCache`:
+Once a contract is called again (or a hot loop is promoted via OSR), Guillotine compiles each promoted basic block in a **single linear pass** into an 8-byte `Dispatch.Item` schedule cached in `DispatchCache`:
 
 - **Single-pass compilation with backpatched block headers:** Computes static basic-block `(gas, min_stack, max_stack)` on the fly and writes them back when the block ends — no second scan, no intermediate per-byte bitmap allocation, and no full-buffer `toOwnedSlice` copy.
 - **Register-passing tailcalls:** Every handler uses stock Zig `0.17.1` `preserve_none` with `@call(.always_tail, ...)`, keeping `frame`, `cursor`, `sp`, `gas`, and the top-of-stack `u256` (`t0..t3`) pinned in registers.
