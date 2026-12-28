@@ -1,6 +1,6 @@
 // Node-API addon check under Bun: `bun test ./test/napi-backend.parity.ts` (or
 // `bun run test:napi`) after `zig build napi`. It is not part of `bun test`, which
-// needs only `libguillotine_ffi`: one process loads one native backend, and this
+// runs the SDK on `libguillotine_ffi`: one process loads one native backend, and this
 // file makes that backend `guillotine.node`. The Node.js run of the addon is
 // `npm run test:node`.
 import { describe, expect, it } from 'bun:test'

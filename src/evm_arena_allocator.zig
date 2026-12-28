@@ -14,9 +14,11 @@ const verified_ops = @import("core/verified_ops.zig");
 ///   for the next call and how far the arena reserves ahead of demand. It is not
 ///   a limit on one call: a call may use more, and that memory is released at
 ///   the next reset.
-/// - `MAX_ABSOLUTE_CAPACITY`: the HARD limit on the bytes served between two
-///   resets. A request that would pass it, or whose size would overflow `usize`,
-///   fails with `error.OutOfMemory`.
+/// - `MAX_ABSOLUTE_CAPACITY`: the HARD limit on live bytes, those requested since
+///   the last reset and not freed. A request that would pass it, or whose size
+///   would overflow `usize`, fails with `error.OutOfMemory`. It does not bound
+///   reserved memory: the arena reclaims only its most recent allocation, so a
+///   block freed out of order stops counting but stays reserved until a reset.
 ///
 /// Growth between resets is `std.heap.ArenaAllocator`'s: a request that does not
 /// fit takes a new block half again as large as the last one plus the request.
@@ -25,7 +27,7 @@ const verified_ops = @import("core/verified_ops.zig");
 pub const GrowingArenaAllocator = struct {
     const Self = @This();
 
-    /// Hard limit on the bytes served between two resets: 16 GiB, or a quarter of
+    /// Hard limit on live bytes (not on reserved memory): 16 GiB, or a quarter of
     /// the address space on a target where 16 GiB is not a `usize`. Requests are
     /// checked against it before they reach `std.heap.ArenaAllocator`, whose node
     /// size arithmetic is unchecked.
@@ -642,6 +644,19 @@ test "W3-11: freed and shrunk blocks do not count against the hard limit" {
     try std.testing.expectEqual(@as(usize, 64), gaa.used);
     gaa.resetRetainCapacity();
     try std.testing.expectEqual(@as(usize, 0), gaa.used);
+}
+
+test "GrowingArenaAllocator: a block freed out of order stops counting as live but stays reserved" {
+    var gaa = try GrowingArenaAllocator.init(std.testing.allocator, 1024);
+    defer gaa.deinit();
+    for (0..8) |_| {
+        const block = try gaa.allocator().alloc(u8, 4096);
+        _ = try gaa.allocator().alloc(u8, 16);
+        gaa.allocator().free(block);
+    }
+    // Only the small blocks are live; none of the large ones was reclaimed.
+    try std.testing.expectEqual(@as(usize, 8 * 16), gaa.used);
+    try std.testing.expect(gaa.queryCapacity() >= 8 * 4096);
 }
 
 test "GrowingArenaAllocator: reset modes refresh the tracked capacity" {

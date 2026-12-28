@@ -9,6 +9,10 @@ const Leave = flow.Leave;
 const Options = flow.Options;
 const testing = std.testing;
 
+test {
+    _ = @import("build_test.zig");
+}
+
 fn graph(arena: Allocator, bytes: []const u8, options: Options) !Graph {
     const code = try arena.create(Code);
     code.* = try .init(arena, bytes);

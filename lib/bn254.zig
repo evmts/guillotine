@@ -31,12 +31,12 @@ pub fn createBn254Library(
         .use_llvm = true,
         .root_module = b.createModule(.{ .target = target, .optimize = optimize }),
     });
-    lib.root_module.addObjectFile(if (b.graph.environ_map.get("CARGO_TARGET_DIR") != null) .{ .cwd_relative = archive } else b.path(archive));
+    lib.root_module.addObjectFile(foundry.cargoArtifact(b, archive));
     lib.root_module.link_libc = true;
     if (target.result.os.tag == .linux) {
         lib.use_lld = false;
         lib.root_module.linkSystemLibrary("unwind", .{});
     }
-    lib.step.dependOn(workspace_build_step orelse foundry.createCargoBuildStep(b, triple, optimize, "bn254_wrapper"));
+    lib.step.dependOn(workspace_build_step orelse foundry.createCargoBuildStepForTarget(b, triple, optimize, "bn254_wrapper"));
     return lib;
 }

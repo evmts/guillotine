@@ -35,6 +35,8 @@ export type FromJson<J, T> = T extends string | number | boolean | null
   ? never
   : T extends bigint | Uint8Array | ArrayBuffer | Date | Map<infer _K, infer _V> | Set<infer _U>
   ? J extends string ? T : never
+  : T extends { toJSON(): infer R }
+  ? J extends R ? T : never
   : T extends Array<infer U>
   ? J extends Array<infer JU> ? FromJson<JU, U>[] : never
   : T extends object

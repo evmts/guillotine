@@ -9,6 +9,8 @@ pub fn createBlstLibrary(
     const blst_build_cmd = b.addSystemCommand(&.{
         "sh", "-c", "cd lib/c-kzg-4844/blst && ./build.sh",
     });
+    // The process cwd is not this package's root when Guillotine is a dependency.
+    blst_build_cmd.setCwd(b.path("."));
 
     // Build blst library
     const lib = b.addLibrary(.{
