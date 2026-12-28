@@ -119,6 +119,49 @@ class BenchCompareTests(unittest.TestCase):
             self.assertEqual(rows[0].status, "UNCHANGED")
             self.assertEqual(rows[0].delta_pct, expected)
 
+    def test_different_batch_sizes_preserve_percent_gates(self) -> None:
+        # 47c058ba: changing batch size must not turn a tie into a regression.
+        # Both times are per seven operations, with one tick on either side.
+        def report(batch: int, ticks: int):
+            row = {"name": "ADD", "status": "ok", "operations_per_call": 7 * batch,
+                   "statistics": {"median_ns": ticks}}
+            return bench_compare._extract_series({"results": [row]})
+
+        rng = random.Random(0x47C058BA)
+        for _ in range(100):
+            left, right = rng.sample(range(1, 32), 2)
+            base = report(left, 100 * left)
+            for rate, offset, expected in ((97, -1, "IMPROVED"), (97, 0, "UNCHANGED"),
+                                           (97, 1, "UNCHANGED"), (105, -1, "UNCHANGED"),
+                                           (105, 0, "UNCHANGED"), (105, 1, "REGRESSED")):
+                candidate = report(right, rate * right + offset)
+                rows, _ = bench_compare.compare_series(base, candidate)
+                self.assertEqual(rows[0].status, expected, (left, right, rate, offset))
+                if offset == 0:
+                    self.assertEqual(rows[0].delta_pct, rate - 100)
+
+    def test_cli_reports_only_strict_regressions_across_batch_sizes(self) -> None:
+        def write(path: Path, size: int, times: list[int]) -> None:
+            rows = [{"name": name, "status": "ok", "operations_per_call": size,
+                     "statistics": {"median_ns": ticks}}
+                    for name, ticks in zip(("ADD", "SUB", "MUL"), times, strict=True)]
+            path.write_text(json.dumps({"results": rows}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base, cand, out = (Path(tmp) / name for name in ("base.json", "cand.json", "report.json"))
+            write(base, 14, [200, 200, 200])
+            for extra in (0, 1):
+                write(cand, 21, [315, 291, 315 + extra])
+                result = subprocess.run([sys.executable, str(SCRIPT_PATH), str(base), str(cand),
+                                         "--json-out", str(out)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, extra, result.stdout + result.stderr)
+                payload = json.loads(out.read_text())
+                self.assertEqual(payload["matched"], 3)
+                self.assertEqual(payload["regressed"], extra)
+                self.assertEqual(payload["improved"], 0)
+                self.assertIn(f"unchanged={3 - extra}", result.stdout)
+                out.unlink()
+
     def test_block_percent_boundaries_exit_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base, cand = Path(tmp) / "base.json", Path(tmp) / "cand.json"
