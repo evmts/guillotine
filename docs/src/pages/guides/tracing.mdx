@@ -5,19 +5,20 @@ description: The differential tracer, JSON-RPC traces, and how to debug a diverg
 
 # Tracing and debugging
 
-Guillotine ships a tracer that does something unusual: it runs a second,
-independent EVM alongside the fast one and asserts after every instruction that
-they agree. That machine is `MinimalEvm`, a plain switch-loop interpreter in
-`src/tracer/minimal_evm.zig` (with `minimal_frame.zig` and `minimal_host.zig`).
+Guillotine can record the instructions it executes and check the fast
+interpreter against a second EVM. You can enable either feature independently.
 
-When the fast path and the reference disagree, you get told exactly which
-instruction diverged and how, instead of discovering a wrong state root ten
-thousand instructions later.
+- Use `guillotine trace --tracer struct` to inspect instructions at every call
+  depth. You can also [compare saved executions](/guides/cli-and-mcp#compare-saved-executions)
+  including logs and any post-state you supply.
+- Use `guillotine diff` to compare success, gas used and output against
+  `MinimalEvm` and see the first failed lockstep check. The reference
+  interpreter lives in `src/tracer/minimal_evm.zig`.
 
 ## Enabling the tracer
 
 The tracer is a comptime config, so a traced EVM is a different type with
-different generated code. The per-instruction hooks (`beforeInstruction`,
+different generated code. The handler hooks (`beforeInstruction`,
 `afterInstruction`, `afterComplete` in `src/frame/frame.zig`) run in Debug and
 ReleaseSafe builds and in any build whose `tracer_config.enabled` is true
 (`handler_abi.hooksEnabled`). An untraced ReleaseFast or ReleaseSmall build
@@ -44,8 +45,6 @@ const Stepper = Evm(.{
     .tracer_config = .{
         .enabled = true,
         .enable_step_capture = true,   // record every step for a JSON-RPC trace
-        .enable_pc_tracking = true,    // maintain the true bytecode PC
-        .enable_gas_tracking = true,   // per-step gas
         .enable_validation = false,    // skip lockstep MinimalEvm comparison
         .enable_debug_logging = false,
         .enable_advanced_trace = false,
@@ -56,10 +55,10 @@ const Stepper = Evm(.{
 | Flag | Default | What it costs, what it buys |
 | --- | --- | --- |
 | `enabled` | `false` | Master switch. Everything below is inert without it. |
-| `enable_validation` | `false` | Runs `MinimalEvm` in lockstep and compares state. The expensive one, and the one that finds bugs. |
-| `enable_step_capture` | `false` | Accumulates a step record per instruction; fills `CallResult.trace`. Allocates. |
-| `enable_pc_tracking` | `false` | Tracks the real bytecode PC alongside the cursor. |
-| `enable_gas_tracking` | `false` | Per-step gas remaining. |
+| `enable_validation` | `false` | Runs `MinimalEvm` alongside the top-level frame. Embedded C ABI builds skip this check. |
+| `enable_step_capture` | `false` | Allocates records for `CallResult.trace`, including the bytecode PC and gas for each instruction. |
+| `enable_pc_tracking` | `false` | Initialises the tracer's PC tracker. Step capture tracks each frame's PC independently. |
+| `enable_gas_tracking` | `false` | Step capture records gas regardless of this flag. |
 | `enable_debug_logging` | `false` | Verbose `log.debug` output per instruction. |
 | `enable_advanced_trace` | `false` | Extra structured trace detail. |
 | `max_steps` | `1_000_000` (`?usize`) | Cap on captured step records (`Tracer.steps` and `advanced_steps` each). Set `null` to remove the bound. |
@@ -93,7 +92,7 @@ const Testing = @import("evm").TestEvm;              // Cancun + PC and gas trac
 
 ## Reading a trace
 
-With the tracer enabled, `call` attaches the captured steps to the result as
+With step capture enabled, `call` attaches the captured steps to the result as
 `trace: ?ExecutionTrace` (`src/frame/call_result.zig`):
 
 ```zig
@@ -107,12 +106,23 @@ if (result.trace) |trace| {
 }
 ```
 
-The raw tracer records are on `evm.tracer.steps.items` (`Tracer.ExecutionStep`
-in `src/tracer/tracer.zig`). The C ABI serialises the trace for tracing handles
-as `{"structLogs":[...],"truncated":false,"truncationReason":"none"}` with
-`pc`, `op`, `gas`, `gasCost`, `depth`, `stack` (top first), and `memSize` per
-step (`writeTraceJson` in `src/evm_c_api.zig`), the shape
-`debug_traceTransaction` consumers read.
+Each row shows the bytecode `pc`, gas remaining and stack **before** the
+instruction, with the top word first. For example, in `0x602a600052` the
+`MSTORE` at `pc=4` sees `["0x0", "0x2a"]`. Its `gas_cost` includes the cost
+of expanding memory. The tracer expands fused handlers into separate rows
+and includes nested instructions in execution order, starting at depth 1.
+
+The raw records are on `evm.tracer.steps.items` (`Tracer.ExecutionStep` in
+`src/tracer/tracer.zig`). The CLI's `--tracer struct --json` output uses
+`struct_logs` and `gas_cost`. By default it shows up to 256 rows and the top
+eight stack words per row. Use `--stack-items 1024` for the full stack.
+The `truncated` flag reports omitted rows. If a displayed stack is missing
+words, the CLI marks the trace with `stack_truncated: true`.
+
+The C ABI uses `structLogs` with `pc`, `op`, `gas`, `gasCost`, `depth`,
+`stack` and `memSize` per row (`writeTraceJson` in `src/evm_c_api.zig`).
+`memSize` is the memory size before the instruction. Neither format
+includes memory contents or storage writes.
 
 For typed domain events (lifecycle, state mutations, gas/execution, ERC-20/721
 tokens, DeFi, proxy upgrades, and L2 events), `src/tracer/events/` also provides
@@ -164,13 +174,22 @@ pub fn some_opcode(self: *FrameType, cursor: [*]const Dispatch.Item, sp: [*]Word
 }
 ```
 
-`beforeInstruction` advances `MinimalEvm` by the correct number of steps for that
-opcode and compares stack, memory, gas, and storage.
+For each top-level handler, `beforeInstruction` advances `MinimalEvm` by
+the number of bytecode instructions the handler covers. For example,
+`PUSH_MSTORE_INLINE` advances it twice and `ISZERO_JUMPI` three times.
+`executeMinimalEvmForOpcode()` gets that count from `instructionsCovered()`
+in `src/tracer/minimal_evm_sync.zig`. The reference executes nested calls
+inside the parent call or creation step.
 
-For a real opcode that is one step. For a synthetic (fused) opcode it is however
-many real opcodes were fused: `PUSH_MSTORE_INLINE` steps the reference twice,
-`ISZERO_JUMPI` three times. The mapping lives in `getMaxStepsForOpcode()`,
-called by `executeMinimalEvmForOpcode()` in `src/tracer/minimal_evm_sync.zig`.
+When the handler continues, `afterInstruction` checks the top-level stack
+against the reference after the entire handler. It checks gas at `JUMP`
+and `JUMPI` boundaries because the fast interpreter prepays static gas
+for a block. At top-level exit, `onInterpretExit` checks the outcome and,
+on success or revert, the final stack and gas.
+
+The tracer logs memory size differences only when debug logging is enabled.
+Lockstep checks omit memory contents and storage values. To check a storage
+write, read the slot after each execution and compare those observations.
 
 :::warning[The number one cause of confusing test failures]
 A handler that forgets `N.before()` leaves `MinimalEvm` behind. Every
@@ -187,17 +206,16 @@ Use the tracer's `assert()`, never `std.debug.assert()`:
 (&self.getEvm().tracer).assert(self.stack.size() >= 2, "ADD requires 2 stack items");
 ```
 
-How it behaves:
+`Tracer.assert` is active in Debug, ReleaseSafe, test binaries and builds
+with `-Denable-tracing` (`assertions_enabled` in `src/tracer/tracer.zig`).
+On failure it logs the message, increments `failed_checks` and records the
+failure in `last_failure`. The first failure remains in `first_failure`.
+Execution continues.
 
-1. On failure, `Tracer.assert` (`src/tracer/tracer.zig`) logs the message and
-   the recent-opcode ring buffer (when the tracer is enabled) and increments
-   `Tracer.failed_checks`. Debug and ReleaseSafe builds then panic; ReleaseFast
-   and ReleaseSmall builds never abort (`aborts_on_failed_check`).
-2. The stack's `_unsafe` operations route their checks through it and skip them
-   entirely in ReleaseFast and ReleaseSmall (`src/stack/stack.zig`).
-3. Assertions are development aids, not validation. A crash on
-   attacker-supplied bytecode is a security bug, so the engine must return an
-   error for bad input before any assertion can fire.
+Validate input and return errors before relying on a stack invariant.
+The stack's `_unsafe` operations have their own assertions in
+`src/stack/stack.zig`. These can panic in non-embedded Debug and ReleaseSafe
+builds.
 
 ## Debugging a divergence
 
@@ -263,7 +281,7 @@ A passing Zig test prints nothing regardless of log level. Silence is success.
 
 ## The standalone tracer EVM
 
-`MinimalEvm` is small: `src/tracer/minimal_evm.zig` is about 27 KB, plus
-`minimal_frame.zig` and `minimal_host.zig`. It has no C API of its own. For a
+`MinimalEvm` uses `minimal_frame.zig` and `minimal_host.zig` in
+`src/tracer/`. It has no C API of its own. For a
 browser build, use the separate
 [`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini) repository.

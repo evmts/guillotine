@@ -77,7 +77,14 @@ fn traceOnMachine(ctx: *Context, req: exec.Request, vm: anytype) !Value {
     try value.put(arena, &out, "tracer", value.str("struct"));
     try value.put(arena, &out, "total_steps", try value.int(arena, steps.len));
     try value.put(arena, &out, "truncated", value.boolean(vm.tracer.isTruncated() or shown.len < steps.len));
-    try value.put(arena, &out, "struct_logs", try stepsValue(arena, shown, @intCast(@min(stack_items, 1024))));
+    const limit: usize = @intCast(@min(stack_items, 1024));
+    for (shown) |step| {
+        if (step.stack.len > limit) {
+            try value.put(arena, &out, "stack_truncated", value.boolean(true));
+            break;
+        }
+    }
+    try value.put(arena, &out, "struct_logs", try stepsValue(arena, shown, limit));
     return out;
 }
 
@@ -238,6 +245,27 @@ test "trace --tracer struct lists every instruction with pc, gas and stack" {
     try testing.expectEqualStrings("0x0", stack[0].string);
     try testing.expectEqualStrings("0x2a", stack[1].string);
     try testing.expectEqualStrings("RETURN", steps[5].object.get("op").?.string);
+}
+
+test "trace expands a fused shift before subtraction and flags only hidden stack words" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "0", "2", "3", "1024" }, 0..) |limit, i| {
+        var ctx = try exec.testContext(arena, &empty_cli, &.{
+            .{ "code", "0x6001600160081b0300" }, .{ "tracer", "struct" }, .{ "stack-items", limit },
+        });
+        const out = try trace(&ctx);
+        try testing.expect(!out.object.get("truncated").?.bool);
+        try testing.expectEqual(i < 2, out.object.get("stack_truncated") != null);
+        const rows = out.object.get("struct_logs").?.array.items;
+        try testing.expectEqual(@as(usize, 6), rows.len);
+        try testing.expectEqualStrings("SHL", rows[3].object.get("op").?.string);
+        if (i > 0) {
+            try testing.expectEqualStrings("0x100", rows[4].object.get("stack").?.array.items[0].string);
+            try testing.expectEqualStrings("0xff", rows[5].object.get("stack").?.array.items[0].string);
+        }
+    }
 }
 
 test "trace --max-steps truncates the struct log" {

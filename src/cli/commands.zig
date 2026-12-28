@@ -86,6 +86,7 @@ const trace = Command{
         },
         .{ .name = "total_steps", .kind = .integer, .description = "Steps captured before the --max-steps display limit" },
         .{ .name = "truncated", .kind = .boolean, .description = "True when capture or --max-steps omitted instructions" },
+        .{ .name = "stack_truncated", .kind = .boolean, .description = "Present and true if --stack-items hid words" },
     }),
     .examples = &.{
         .{

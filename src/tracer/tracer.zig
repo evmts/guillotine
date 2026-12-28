@@ -1144,7 +1144,7 @@ pub const Tracer = struct {
                 after[n] = before[0];
                 return after;
             },
-            0x01, 0x03, 0x10, 0x11, 0x14 => { // ADD, SUB, LT, GT, EQ: top (op) second
+            0x01, 0x03, 0x10, 0x11, 0x14, 0x1b, 0x1c => {
                 if (before.len < 2) return error.FusedStackUnderflow;
                 const after = try self.allocStepStack(before.len - 1);
                 after[0] = switch (op) {
@@ -1152,6 +1152,9 @@ pub const Tracer = struct {
                     0x03 => before[0] -% before[1],
                     0x10 => @intFromBool(before[0] < before[1]),
                     0x11 => @intFromBool(before[0] > before[1]),
+                    // CONST_FOLD5 shifts the second word by the top word before SUB.
+                    0x1b => if (before[0] >= 256) 0 else before[1] << @intCast(before[0]),
+                    0x1c => if (before[0] >= 256) 0 else before[1] >> @intCast(before[0]),
                     else => @intFromBool(before[0] == before[1]),
                 };
                 @memcpy(after[1..], before[2..]);

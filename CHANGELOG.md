@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Execution traces
+
+- The tracer reconstructs `SHL` and `SHR` before subtraction in constant-folded code. It previously lost instructions and could report an incorrect program counter after the shift.
+- The CLI emits `stack_truncated: true` when a displayed stack omits words. The comparison script rejects these captures. Recapture with `--stack-items 1024` for a complete comparison.
+
 ### Benchmark comparisons
 
 - The performance gate now returns `INCONCLUSIVE` if either run lacks the requested clean pairs or the control lacks a finite drift measurement. Reruns clear the previous aggregate before setup.

@@ -50,6 +50,14 @@ class TraceCompareTests(unittest.TestCase):
             return result.stderr
         return result.stdout if text else json.loads(result.stdout)
 
+    def test_hidden_stack_words_invalidate_either_side(self):
+        clipped = dict(sample(), stack_truncated=True)
+        clipped["struct_logs"][1]["stack"] = []
+        for left, right in [(clipped, clipped), (clipped, sample()), (sample(), clipped)]:
+            self.assertIn("--stack-items 1024", self.run_cli(left, right, code=2))
+        self.run_cli(sample(), dict(sample(), stack_truncated=0), code=2)
+        self.run_cli(sample(), dict(sample(), stack_truncated=False), code=0)
+
     def test_agreement_scope(self):
         self.assertIn("state not compared", self.run_cli(sample(), sample(), code=0, text=True))
         left = {ADDRESS: {"storage": {"0x1": "0x01"}, "nonce": "0x0"}}
@@ -255,12 +263,37 @@ class TraceCompareTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("GUILLOTINE_BIN"), "set GUILLOTINE_BIN for live traces")
     def test_live_storage_write_and_capture_limit(self):
-        def trace(code, limit=256):
+        def trace(code, limit=256, items=1024):
             return json.loads(subprocess.check_output([
                 os.environ["GUILLOTINE_BIN"], "trace", "--tracer", "struct", "--json",
-                "--code", code, "--stack-items", "1024", "--max-steps", str(limit),
+                "--code", code, "--stack-items", str(items), "--max-steps", str(limit),
             ]))
+        # Fused SHIFT/SUB must expose every original instruction and pre-stack.
+        rng = random.Random(0x51F7)
+        for shift in [0, 1, 8, 160, 255, 256, 257, 65535] + [rng.randrange(256) for _ in range(8)]:
+            value = rng.getrandbits(256)
+            for op, name in [(0x1b, "SHL"), (0x1c, "SHR")]:
+                data = trace(f"0x60017f{value:064x}61{shift:04x}{op:02x}0300")
+                steps = data["struct_logs"]
+                self.assertFalse(data["truncated"])
+                self.assertEqual([row["pc"] for row in steps], [0, 2, 35, 38, 39, 40])
+                self.assertEqual([row["op"] for row in steps], ["PUSH1", "PUSH32", "PUSH2", name, "SUB", "STOP"])
+                self.assertEqual([row["gas_cost"] for row in steps], [3, 3, 3, 3, 3, 0])
+                self.assertEqual(data["gas_used"], 21015)
+                shifted = (value << shift) % (1 << 256) if op == 0x1b else value >> shift
+                self.assertEqual(steps[3]["stack"], [hex(shift), hex(value), "0x1"])
+                self.assertEqual(steps[4]["stack"], [hex(shifted), "0x1"])
+                self.assertEqual(steps[5]["stack"], [hex((shifted - 1) % (1 << 256))])
+        mask = trace("0x602a6001600160a01b031600")["struct_logs"]
+        self.assertEqual(mask[-2]["op"], "AND")
+        self.assertEqual(mask[-2]["stack"], [hex((1 << 160) - 1), "0x2a"])
+        self.assertEqual(mask[-1]["stack"], ["0x2a"])
         a, b = trace("0x602a60005500"), trace("0x602b60005500")
+        for items in range(3):
+            clipped = trace("0x602a60005500", items=items)
+            self.assertFalse(clipped["truncated"])
+            self.assertEqual(clipped.get("stack_truncated", False), items < 2)
+            self.run_cli(a, clipped, code=2 if items < 2 else 0)
         self.assertEqual(a["gas_used"], b["gas_used"])
         diff = self.run_cli(a, b)
         self.assertEqual(diff["outcome"], {})

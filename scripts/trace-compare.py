@@ -53,7 +53,9 @@ def word(value, digits=64):
 def trace(obj):
     require(isinstance(obj, dict) and obj.get("tracer") == "struct",
             "capture a complete trace with guillotine trace --tracer struct --stack-items 1024 --json")
-    shape(obj, TRACE, OPTIONAL)
+    shape(obj, TRACE, OPTIONAL + ("stack_truncated",))
+    require(obj.get("stack_truncated", False) is False,
+            "incomplete stack. Capture again with --stack-items 1024")
     for field in ("chain", "hardfork"):
         require(isinstance(obj[field], str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", obj[field]),
                 f"invalid {field}")

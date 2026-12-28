@@ -137,6 +137,7 @@ if the steps, gas, output and logs all match.
 | Message | What to do |
 | --- | --- |
 | Capture a complete trace | Run both commands with `--tracer struct --stack-items 1024 --json`. Omit `--filter-output`. |
+| Incomplete stack | Recapture with `--stack-items 1024` so every displayed row includes the full stack. |
 | Only some recorded steps shown | Repeat the capture with the suggested `--max-steps` value. Check that `truncated` is now false. |
 | Trace reached the capture limit | Use a shorter example. Raising `--max-steps` cannot recover steps the tracer dropped. |
 | Missing account field or slot | Read the named field on both sides. Only supply `0x0` if you observed zero. |
@@ -161,8 +162,15 @@ if the steps, gas, output and logs all match.
 `total_steps` counts captured steps before the display limit. `truncated`
 is true if the tracer dropped steps or `--max-steps` hid any. Increasing
 `--max-steps` can only recover steps omitted for display. The script checks
-the declared counts and flags without re-executing the code. A complete
-zero-step trace still needs the full result, `struct_logs: []`,
+the declared counts and flags without re-executing the code.
+
+If any displayed row omits stack words, the CLI also emits
+`"stack_truncated": true`. The comparison rejects that capture even when
+all instructions are present. Older CLI versions omitted this flag, so
+recapture older runs with `--stack-items 1024` if you are unsure how many
+words were saved.
+
+A complete zero-step trace still needs the full result, `struct_logs: []`,
 `total_steps: 0` and `truncated: false`.
 
 The CLI counts the top frame as depth 1 and allows 1,024 nested calls
