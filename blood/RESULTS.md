@@ -1,4 +1,7 @@
-# Blood migration evidence
+# Blood migration evidence (FAILED · DEPRECATED)
+
+> [!CAUTION]
+> **Experiment failed and deprecated (2026-12-28).** On the evidence recorded below (4×–24× slower than Zig Guillotine with JIT disabled, 34% of Osaka state tests unsupported, pre-alpha compiler), the Blood migration experiment was marked failed and all Blood projects were discontinued on 2026-12-28. The measurements below are preserved as a historical record.
 
 ## Single frames
 
