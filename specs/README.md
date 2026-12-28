@@ -273,10 +273,11 @@ tests against a local shared library or a matching native prebuild.
 
 ```sh
 bun install --cwd=sdks/typescript --frozen-lockfile
-bun test ./specs/bun-runner/runner-validation.test.ts
+bun test ./specs/bun-runner/runner-validation.test.ts ./specs/bun-runner/post-state-validation.test.ts
 ```
 
-The regression suite creates its own fixtures. To run a selection of upstream
+The regression suite creates its own fixtures and checks balances, code and
+storage after native calls and simulation. To run a selection of upstream
 fillers too, initialize the pinned `specs/execution-specs` submodule and run
 
 ```sh

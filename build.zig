@@ -1305,7 +1305,9 @@ pub fn build(b: *std.Build) void {
     const bun_check = b.addSystemCommand(&[_][]const u8{ "which", "bun" });
     bun_check.addCheck(.{ .expect_stdout_match = "bun" });
 
-    const run_specs_bun = b.addSystemCommand(&[_][]const u8{ "bun", "test", "runner-validation.test.ts", "ethereum-specs.test.ts" });
+    const run_specs_bun = b.addSystemCommand(&[_][]const u8{
+        "bun", "test", "runner-validation.test.ts", "post-state-validation.test.ts", "ethereum-specs.test.ts",
+    });
     run_specs_bun.setCwd(b.path("specs/bun-runner"));
     run_specs_bun.step.dependOn(&bun_check.step);
 
