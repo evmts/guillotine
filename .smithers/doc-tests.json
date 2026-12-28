@@ -1,0 +1,6 @@
+{
+  "evals/README.md": [
+    "evals/runner.test.mjs",
+    ".smithers/tests/mcp-server.test.mjs"
+  ]
+}
