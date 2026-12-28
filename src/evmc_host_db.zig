@@ -32,6 +32,9 @@ pub inline fn u256ToBytes32(v: u256) EvmcBytes32 {
 pub const EvmcHostDb = struct {
     pub const Error = evm.Database.Error;
     pub const EvmcTypes = types;
+    // The host owns value transfers in nested calls. BALANCE and SELFBALANCE
+    // must query it directly, even if we cached the account to load its code.
+    pub const defer_code_on_balance = true;
 
     host: ?*const EvmcHostInterface,
     ctx: ?*EvmcHostContext,

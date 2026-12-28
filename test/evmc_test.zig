@@ -2595,3 +2595,80 @@ test "EVMC v12 E2E: Tier 2 direct EVMC trampolines match jit=0 on storage, logs,
     try testing.expectEqual(evmc.EvmcStatusCode.out_of_gas, r_sen_jit.status_code);
     try testing.expectEqual(@as(usize, 0), h_st.storage.count());
 }
+
+test "EVMC balance opcodes see the live host after nested value transfers" {
+    const Transfer = struct {
+        funds: u256,
+        rollback: bool,
+        calls: usize = 0,
+
+        fn get(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress) callconv(.c) evmc.EvmcBytes32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var result: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+            if (addr.bytes[19] == 0xc0) std.mem.writeInt(u256, &result.bytes, self.funds, .big);
+            return result;
+        }
+
+        fn call(ctx: ?*evmc.EvmcHostContext, msg: *const evmc.EvmcMessage) callconv(.c) evmc.EvmcResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            const value = std.mem.readInt(u256, &msg.value.bytes, .big);
+            if (!self.rollback) self.funds -= value;
+            return .{
+                .status_code = if (self.rollback) .revert else .success,
+                .gas_left = msg.gas,
+                .gas_refund = 0,
+                .output_data = null,
+                .output_size = 0,
+                .release = null,
+                .create_address = .{ .bytes = @splat(0) },
+            };
+        }
+    };
+    var interface = MockHost.vtable;
+    interface.get_balance = Transfer.get;
+    interface.call = Transfer.call;
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc0;
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+    const code = [_]u8{
+        0x47, 0x5f, 0x52, // save starting SELFBALANCE
+        0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x01, 0x60, 0xc1, 0x61, 0x40, 0x00, 0xf1, 0x50, // CALL with 1 wei
+        0x47, 0x60, 0x20, 0x52, // SELFBALANCE
+        0x30, 0x31, 0x60, 0x40, 0x52, // BALANCE(ADDRESS)
+        0x60, 0x60, 0x5f, 0xf3,
+    };
+    for ([_]u256{ 1000, 1, 0, 1 << 192 }) |initial| {
+        for ([_]bool{ false, true }) |rollback| {
+            var host = Transfer{ .funds = initial, .rollback = rollback };
+            const result = vm.execute(vm, &interface, @ptrCast(&host), .osaka, &msg, &code, code.len);
+            defer if (result.release) |rel| rel(&result);
+            try testing.expectEqual(evmc.EvmcStatusCode.success, result.status_code);
+            try testing.expectEqual(@as(usize, @intFromBool(initial != 0)), host.calls);
+            try testing.expectEqual(@as(usize, 96), result.output_size);
+            const out = result.output_data.?;
+            const expected = if (rollback or initial == 0) initial else initial - 1;
+            try testing.expectEqual(initial, std.mem.readInt(u256, out[0..32], .big));
+            try testing.expectEqual(expected, host.funds);
+            try testing.expectEqual(expected, std.mem.readInt(u256, out[32..64], .big));
+            try testing.expectEqual(expected, std.mem.readInt(u256, out[64..96], .big));
+        }
+    }
+}
