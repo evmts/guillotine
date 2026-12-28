@@ -5439,6 +5439,55 @@ produces next_excess >= classic `parent_excess + parent_used - target_blob_gas`
     )
 )
 
+def provider_error_category() -> Theorem:
+    """Translate the literal i32 cases. Reject syntax outside this small switch."""
+    refs = src("src/provider/provider.zig", "rpcErrorCategory", "request")
+    _, function = extract_fn(refs[0])
+    _, request = extract_fn(refs[1])
+    cases = re.fullmatch(
+        r"fn rpcErrorCategory\(code: i32\) RpcErrorCategory \{\s*"
+        r"return switch \(code\) \{(.*?)else => \.other,\s*\};\s*\}",
+        function.strip(), re.S,
+    )
+    if not cases:
+        raise ValueError("Review the provider RPC category switch before translating it")
+    labels = ("parse_error", "invalid_request", "method_not_found", "invalid_params",
+              "internal_error", "server_error", "other")
+    result = bv(labels.index("other"), 3)
+    for arm in reversed(cases.group(1).strip().removesuffix(",").split(",")):
+        match = re.fullmatch(r"(-?\d+)(?:\.\.\.(-?\d+))? => \.(\w+)", arm.strip())
+        if not match:
+            raise ValueError(f"Unexpected RPC category case: {arm}")
+        first, last, label = match.groups()
+        lo = bv(int(first), 32)
+        test = f"(= code {lo})" if last is None else (
+            f"(and (bvsge code {lo}) (bvsle code {bv(int(last), 32)}))"
+        )
+        result = f"(ite {test} {bv(labels.index(label), 3)} {result})"
+
+    # Independent specification. The unsigned distance from -32099 must be < 100.
+    rules = [f"(= code {bv(code, 32)})" for code in (-32700, -32600, -32601, -32602, -32603)]
+    rules.append(f"(bvult (bvsub code {bv(-32099, 32)}) {bv(100, 32)})")
+    rules.append("(not (or " + " ".join(rules) + "))")
+    warning = 'std.log.warn("JSON-RPC error category={t}", .{rpcErrorCategory(err.code)});'
+    return Theorem(
+        name="provider_rpc_error_category",
+        claim="Every signed i32 RPC error code selects exactly its specified public category.",
+        notes="""The model translates the pinned switch into a three-bit category index.
+The request warning must format only that category. The model assumes a decoded
+i32 and does not model HTTP framing, JSON decoding or the host log sink.""",
+        logic="QF_BV",
+        decls=f"(declare-const code (_ BitVec 32))\n(define-fun category () (_ BitVec 3) {result})",
+        hyps=[],
+        goal=conj([f"(= (= category {bv(i, 3)}) {rule})" for i, rule in enumerate(rules)]),
+        sources=refs,
+        structural_error="" if warning in request and request.count("std.log.warn") == 1
+        else "The RPC warning must emit only the public error category",
+    )
+
+
+theorem(provider_error_category())
+
 for _bits in (32, 64):
     theorem(
         Theorem(
