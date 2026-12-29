@@ -37,7 +37,7 @@ LIMITATIONS = [
     "`memory-expanding` touches 32 KiB at N and 160 KiB at 5N, so its added gas includes quadratic "
     "expansion gas and its ns/gas is not a cost per pass. `memory-steady` uses 8 KiB at both sizes.",
     "Every reference runs with the JIT off. The run stops before any timing if a handle reports it on.",
-    "`tier0-start-unfused` is not a Tier 0 measurement. A block runs in Tier 1 from its third visit, "
+    "`tier0-start-unfused` is not a Tier 0 measurement. A block runs in Tier 1 from its second counted visit, "
     "and the handle keeps its schedule between calls, so these loops run mostly in Tier 1.",
     "The effective tiers are the options the handle reports. The C ABI does not say which tier ran a block.",
     "The library ignores cold_tier0_osr_gas; the report lists it only because the options struct has it.",

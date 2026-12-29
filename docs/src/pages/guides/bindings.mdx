@@ -277,8 +277,9 @@ repository builds its own WASM module with its own C exports.
 The TypeScript SDK (`sdks/typescript/package.json`) runs natively in **Node.js ≥ 20**
 (via the zero-`node-gyp` Node-API addon `guillotine.node`) and **Bun ≥ 1.1**
 (via either `guillotine.node` or Bun FFI over `libguillotine_ffi`).
-Install with `npm install @tevm/guillotine`; the matching optional platform
-package supplies both native binaries without a compiler. For source development,
+Install with `npm install @tevm/guillotine`. Version `0.1.1` runs only
+in Bun; see [Installation](/installation#install-without-a-compiler).
+In later versions, the matching optional platform package supplies both native binaries without a compiler. For source development,
 `bun run build:native` builds both artifacts in ReleaseFast with `-Dstrip=true`
 and copies them into `prebuilds/<platform>-<arch>/`. For custom paths, set
 `GUILLOTINE_NAPI_PATH` (for `guillotine.node`) or `GUILLOTINE_LIB_PATH` (for

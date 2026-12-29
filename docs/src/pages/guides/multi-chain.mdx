@@ -25,8 +25,8 @@ exe.root_module.addImport("voltaire", guillotine.module("voltaire"));
 The C ABI exposes `registry.ChainId.ALL` through `guillotine_chain_count`,
 `guillotine_chain_info`, `guillotine_chain_info_at`, and
 `guillotine_chain_id_from_name`. Enumerate the loaded library instead of assuming
-a fixed count. The registry currently contains 35 mainnet and testnet entries.
-Robinhood (`4663`) is absent; lookup fails with an error until it is registered.
+a fixed count. [Registered chains](#registered-chains) lists every entry. Looking up
+any other name or ID fails with an error.
 
 Both TypeScript backends expose the same metadata:
 
@@ -66,12 +66,57 @@ creation, calls and simulation are supported. Nondefault tier combinations and
 Ethereum parallel block execution are rejected for chain handles. See
 [Bindings](/guides/bindings) for layouts, ownership and error handling.
 
+## Registered chains
+
+Every chain in the registry, in the order `listChains()` returns it. The hardfork is
+the Ethereum fork whose rules the chain's specification starts from.
+
+| Name | Chain ID | Gas token | Family | Hardfork |
+| --- | ---: | --- | --- | --- |
+| `ethereum` | `1` | ETH | `ethereum_l1` | `OSAKA` |
+| `base` | `8453` | ETH | `op_stack` | `OSAKA` |
+| `op-mainnet` | `10` | ETH | `op_stack` | `PRAGUE` |
+| `arbitrum-one` | `42161` | ETH | `arbitrum_orbit` | `PRAGUE` |
+| `arbitrum-nova` | `42170` | ETH | `arbitrum_orbit` | `PRAGUE` |
+| `polygon` | `137` | POL | `custom_l1` | `OSAKA` |
+| `polygon-amoy` | `80002` | POL | `custom_l1` | `OSAKA` |
+| `mantle` | `5000` | MNT | `op_stack` | `OSAKA` |
+| `mantle-sepolia` | `5003` | MNT | `op_stack` | `OSAKA` |
+| `hyperevm` | `999` | HYPE | `custom_l1` | `CANCUN` |
+| `hyperevm-testnet` | `998` | HYPE | `custom_l1` | `CANCUN` |
+| `avalanche-fuji` | `43113` | AVAX | `custom_l1` | `CANCUN` |
+| `avalanche` | `43114` | AVAX | `custom_l1` | `CANCUN` |
+| `flare` | `14` | FLR | `custom_l1` | `CANCUN` |
+| `bsc` | `56` | BNB | `custom_l1` | `OSAKA` |
+| `bsc-chapel` | `97` | BNB | `custom_l1` | `OSAKA` |
+| `gnosis` | `100` | xDAI | `custom_l1` | `OSAKA` |
+| `gnosis-chiado` | `10200` | xDAI | `custom_l1` | `OSAKA` |
+| `monad` | `143` | MON | `custom_l1` | `PRAGUE` |
+| `monad-testnet` | `10143` | MON | `custom_l1` | `PRAGUE` |
+| `cronos` | `25` | CRO | `custom_l1` | `PRAGUE` |
+| `cronos-testnet` | `338` | tCRO | `custom_l1` | `PRAGUE` |
+| `plasma` | `9745` | XPL | `custom_l1` | `PRAGUE` |
+| `plasma-testnet` | `9746` | XPL | `custom_l1` | `PRAGUE` |
+| `arc` | `5042` | USDC | `custom_l1` | `OSAKA` |
+| `arc-testnet` | `5042002` | USDC | `custom_l1` | `OSAKA` |
+| `tempo` | `4217` | USD | `custom_l1` | `OSAKA` |
+| `tempo-moderato` | `42431` | USD | `custom_l1` | `OSAKA` |
+| `ink` | `57073` | ETH | `op_stack` | `PRAGUE` |
+| `ink-sepolia` | `763373` | ETH | `op_stack` | `PRAGUE` |
+| `op-sepolia` | `11155420` | ETH | `op_stack` | `PRAGUE` |
+| `worldchain` | `480` | ETH | `op_stack` | `PRAGUE` |
+| `worldchain-sepolia` | `4801` | ETH | `op_stack` | `PRAGUE` |
+| `xlayer` | `196` | OKB | `op_stack` | `PRAGUE` |
+| `xlayer-testnet` | `1952` | OKB | `op_stack` | `PRAGUE` |
+| `robinhood` | `4663` | ETH | `arbitrum_orbit` | `OSAKA` |
+| `robinhood-testnet` | `46630` | ETH | `arbitrum_orbit` | `OSAKA` |
+
 ## Chain specifications and profiles
 
 | Component | File | Role |
 | --- | --- | --- |
 | **`ChainSpec` & `ChainId`** | `src/chains/chain_spec.zig`, `registry.zig` | Comptime chain descriptors (`ChainFamily`, `BaseFeeSink`, `GasAccountingModel`, EIP overrides, bytecode/initcode limits, disabled precompiles) and EIP-155 chain ID registry. |
-| **7 comptime `EvmProfiles`** | `src/chains/evm_profiles.zig` | `portable`, `optimized`, `keccak_cached`, `jit_balanced` (Ski-Rental), `jit_aggressive`, `tier1_only`, and `no_fusion`. |
+| **7 comptime `EvmProfiles`** | `src/chains/evm_profiles.zig` | `portable`, `optimized`, `keccak_cached`, `jit_balanced` (self-gas), `jit_aggressive`, `tier1_only`, and `no_fusion`. |
 | **`ChainHost`** | `src/chains/host_common.zig` | Reusable real-EVM transaction host with O(1) `Database` snapshots, `BaseFeeSink` (`.burn`, `.collector`, `.sponsored_zero`), EIP-2930/7702 intrinsic gas & authorization lists, EIP-7623 calldata floors, EIP-7825 gas caps, EIP-161 pruning, and zero-gas system calls. |
 | **Core EVM hooks** | `src/evm_config.zig`, `src/frame/frame_config.zig` | `EvmConfig.disabled_precompiles` (zero overhead when empty) and `FrameConfig.max_bytecode_size` ceiling raised to **256 KiB** (supporting Polygon 32 KiB and Monad 128 KiB), wired into EIP-170 and EIP-3860 enforcement. |
 

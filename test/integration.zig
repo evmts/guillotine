@@ -11,6 +11,7 @@ pub const std_options = std.Options{
 
 test {
     _ = @import("blob_gas_test.zig");
+    _ = @import("docs_test.zig");
     _ = @import("embedding_and_inspectors_test.zig");
     _ = @import("fixtures.zig");
     _ = @import("high_gas_limit_test.zig");

@@ -1,6 +1,9 @@
-# Blood migration plan
+# Blood migration plan (FAILED · DEPRECATED)
 
-Blood can replace the Zig engine only when it covers the same transactions, gives the same results, and is fast enough on real blocks. Today it meets none of these in full. This plan lists what must be built and the test that closes each milestone.
+> [!CAUTION]
+> **Decision closed (2026-12-28): Failed & Deprecated.** All Blood experiments have been killed. Blood will **not** replace Zig, and this package is frozen as a historical record of the failed experiment. See [RESULTS.md](RESULTS.md#final-paired-run) for the measured 4×–24× slowdown against Zig Guillotine (with JIT disabled).
+
+Blood could replace the Zig engine only when it covered the same transactions, gave the same results, and was fast enough on real blocks. It met none of these in full, and the experiment has been discontinued.
 
 Zig stays the default and the reference throughout. Numeric targets marked *proposed* are starting points; change them only before the measurement they judge.
 
@@ -140,9 +143,11 @@ Each step needs mutants that the proof refutes, a list of assumptions, and the l
 
 **Done when** the inventory has no missing entry. Until steps 3 to 5 close, describe the engine as having proved helper functions, not as formally verified. Compiler, linker and solver correctness remain assumptions.
 
-## 8. Decide whether Blood replaces Zig
+## 8. Decide whether Blood replaces Zig — **CLOSED: NO (2026-12-28)**
 
-Blood can be proposed as the default when all of these hold for one library:
+**Decision (2026-12-28):** Blood will **not** replace Zig, and will **not** be maintained as a second implementation. The experiment is marked **failed and deprecated**, and all Blood projects across the portfolio have been discontinued. Zig remains the default and sole production engine.
+
+Original acceptance criteria (none satisfied at closeout):
 
 - [ ] Official tests: 0 failed and 0 unsupported for every fork that Zig supports in production.
 - [ ] Mainnet replay: no difference in status, gas, logs or state root.

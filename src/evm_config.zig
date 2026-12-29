@@ -169,9 +169,10 @@ pub const EvmConfig = struct {
     /// Start code in the Tier 0 baseline interpreter
     /// (`frame/baseline_interpreter.zig`) and build its Tier 1 schedule one basic
     /// block at a time (`frame/block_schedule.zig`) instead of building the whole
-    /// schedule up front (default: true). A block is published on its second visit
-    /// and runs in Tier 1 from its third, also in the middle of a call. Builds with
-    /// the tracer or an inspector always build the whole schedule.
+    /// schedule up front (default: true). After a code's first calls, a block is
+    /// published and runs in Tier 1 on its second counted visit. A loop that keeps
+    /// repeating moves to Tier 1 in the middle of a call, its first block at once.
+    /// Builds with the tracer or an inspector always build the whole schedule.
     enable_cold_tier0: bool = true,
     /// Not read since Tier 1 is built block by block: a block is promoted by its
     /// visit count, not by the static gas its frame interpreted. Kept because the

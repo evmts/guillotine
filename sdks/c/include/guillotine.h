@@ -456,7 +456,7 @@ typedef struct GuillotineExecutionOptions {
     bool enable_fusion;
     /* Calls of one code hash before it compiles; 0 and 1 compile on first use. */
     uint32_t jit_hot_threshold;
-    /* Static gas a Tier 0 frame executes before a backward jump promotes it to
+    /* Kept for ABI compatibility and not read: visit counts promote a block to
      * Tier 1. A constant of the library build: with enable_cold_tier0 it must be
      * GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT, any other value fails creation. It
      * is ignored when enable_cold_tier0 is false. */

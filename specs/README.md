@@ -232,74 +232,68 @@ The report also carries `fixtures_dir`, `fork_filter`, `test_filter`,
 
 ## Legacy filler specs
 
-## Test Results
-
-Current status: **2124 pass / 1043 fail** (3167 expect() calls total)
-
-## Running the Specs
-
-### Quick Start
+Use a source checkout with the [build prerequisites](../README.md#compiling--developing).
+Initialize the `specs/execution-specs` submodule listed in
+[.gitmodules](../.gitmodules) at the revision pinned by Guillotine. From the
+repository root, check that the example fixture is readable.
 
 ```bash
-# Run all specs (default: first 100 files)
-zig build specs
-
-# Run with more files
-zig build specs -- -Dspec-max-files=500
-
-# Run all available spec files
-zig build specs -- -Dspec-max-files=10000
-
-# Run specs matching a specific pattern
-zig build specs -- -Dspec-pattern='add*.json'
-
-# Run in isolated mode (each test in separate process)
-zig build specs -- -Dspec-isolated=true
+test -r specs/execution-specs/tests/eest/static/state_tests/stSLoadTest/sloadGasCostFiller.json
 ```
 
-### Build Options
+The check exits silently with status 0 on success. If it fails, verify the
+working directory and update the submodule to the pinned revision. The
+download for `zig build state-tests` puts pre-filled fixtures in a separate cache.
 
-- `-Dspec-max-files=N` - Limit the number of spec files to run (default: 100)
-- `-Dspec-pattern='*.json'` - Pattern to match test files (default: '*.json')
-- `-Dspec-isolated=true` - Run each test in an isolated process (safer but slower)
-- `-Dspec-args` - Additional arguments to pass to the test runner
+Select a case by passing a substring of its Zig test name directly to the
+build, before any `--`. This example selects the `sloadGasCost` test.
 
-### Test Modes
-
-1. **Normal Mode** (`ethereum-specs.test.ts`) - Default mode, runs tests in the same process
-2. **Isolated Mode** (`ethereum-specs-safe.test.ts`) - Each test runs in a separate worker process to prevent crashes from affecting other tests
-
-### Directory Structure
-
-```
-specs/
-├── README.md                     # This file
-├── CLAUDE.md                     # AI assistant instructions
-├── test_report.md                # Detailed test results
-├── execution-specs/              # Git submodule with official Ethereum tests
-│   └── tests/                    # Test JSON files organized by category
-└── bun-runner/                   # Bun test runner implementation
-    ├── ethereum-specs.test.ts    # Main test runner
-    ├── ethereum-specs-safe.test.ts # Isolated test runner
-    ├── test-worker.js            # Worker script for isolated mode
-    ├── generate-specs.ts         # (unused) Test generator
-    └── package.json              # Bun dependencies
+```bash
+zig build specs -Dtest-filter=sloadGasCost
 ```
 
-## Implementation Details
+To run the full set of registered legacy tests, use `zig build specs`.
+[cases/root.zig](cases/root.zig) imports generated Zig tests. Each wrapper
+reads its filler JSON at runtime, looks up the named case and passes it to
+[runner.zig](runner.zig). The Bun runner has its own step, described in
+[Bun filler runner](#bun-filler-runner).
 
-The test runner:
-1. Recursively finds all JSON test files in `execution-specs/tests/`
-2. Groups tests by category (directory name)
-3. For each test case:
-   - Sets up the blockchain environment (block info)
-   - Initializes pre-state (accounts, balances, code)
-   - Executes transaction(s)
-   - Validates the result didn't crash
-   - (Post-state validation not yet implemented)
+Avoid using `-Dspec-max-files` or `-Dspec-skip-files` to bound a run. The build
+sets `MAX_SPEC_FILES` and `SKIP_SPEC_FILES`, but the Zig runner does not use
+them to select tests.
 
-## Known Limitations
+### Bun filler runner
 
-- Assembly code tests are skipped (not supported)
-- Post-state validation not yet implemented
-- Some edge cases may cause crashes in normal mode (use isolated mode for safety)
+The Bun runner executes a subset of legacy JSON fillers using the TypeScript
+SDK and a native Guillotine build. Use the official EEST runner above for
+the full state-test corpus.
+
+From the repository root, install the SDK dependencies and run the regression
+tests against a local shared library or a matching native prebuild.
+
+```sh
+bun install --cwd=sdks/typescript --frozen-lockfile
+bun test ./specs/bun-runner/runner-validation.test.ts ./specs/bun-runner/post-state-validation.test.ts
+```
+
+The regression suite creates its own fixtures and checks balances, code and
+storage after native calls and simulation. To run a selection of upstream
+fillers too, initialize the pinned `specs/execution-specs` submodule and run
+
+```sh
+SPEC_PATTERN='TransactionSendingToEmptyFiller.json' zig build specs-bun
+```
+
+The runner searches `specs/execution-specs/tests` recursively. Set `SPEC_DIR`
+to an absolute path to use a different fixture directory. `SPEC_PATTERN`
+matches JSON filenames. `TEST_FILTER` selects a substring of a fixture name
+or relative path. `-Dspec-max-files=N` limits the number of matching files.
+The Zig target runs the regression suite and searches all matching files by
+default. Running `ethereum-specs.test.ts` directly defaults to 100 files.
+
+Each expectation runs in a fresh EVM per selected fork. The runner checks
+the specified balances, nonces, bytecode and storage against committed state,
+including rollback after a revert. It supports single-variant transactions,
+raw bytecode, and Shanghai through Osaka. A missing network selector defaults
+to Osaka. Assembly, unsupported fields or selectors, missing state checks
+and empty selections fail explicitly.

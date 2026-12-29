@@ -1364,6 +1364,17 @@ pub fn Evm(config: EvmConfig) type {
         /// The serial transaction API accumulates diagnostic state until resetTouched.
         /// Consensus touches, access warmth and transient storage still reset every time.
         pub fn resetForTxKeepingTouches(self: *Self) void {
+            self.host_failure = null;
+            if (comptime @hasField(Db, "failure")) {
+                self.database.failure = null;
+            }
+            self.discardTransactionState();
+        }
+
+        /// Drop transaction-local state once a transaction ends. `host_failure` and
+        /// the database's `failure` stay set. The parallel scheduler reads `failure`
+        /// after execution to retry a transaction that read stale or pending state.
+        pub fn discardTransactionState(self: *Self) void {
             self.tracer.assert(self.frame_stacks.in_use == 0, "resetForTx: frame stacks still in use");
             self.depth = 0;
             self.clear_return_data();
@@ -1393,10 +1404,6 @@ pub fn Evm(config: EvmConfig) type {
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;
             self.frame_tx = null;
-            self.host_failure = null;
-            if (comptime @hasField(Db, "failure")) {
-                self.database.failure = null;
-            }
             self.frame_memory.trim();
             self.frame_stacks.trim();
             self.call_arena.resetRetainCapacity();

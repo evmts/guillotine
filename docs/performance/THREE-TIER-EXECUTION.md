@@ -37,8 +37,8 @@ No single execution tier is optimal for all three regimes. Guillotine therefore 
        • Hot contracts (calls ≥ N or OSR)              • ~3–8 µs cold start on Seaport
                  ▲                                     • Backward-jump OSR on long loops
                  │ promote (TierPolicy admission)                │
-                 │                                               │ promote on Call #2
-       [ Tier 1: Fused Tailcall Dispatch ]  ◄────────────────────┘ (or OSR at >50k gas)
+                 │                                               │ promote block by block
+       [ Tier 1: Fused Tailcall Dispatch ]  ◄────────────────────┘ (2nd counted visit)
        • Single-pass schedule compiler (no bitmap copy, no OpcodeData union, no toOwnedSlice copy)
        • 8-byte untagged Dispatch.Item, basic-block gas/stack batching
        • Stock Zig 0.17.1 `preserve_none` tailcalls + 4-limb TOS register cache
@@ -57,7 +57,7 @@ No single execution tier is optimal for all three regimes. Guillotine therefore 
 1. **Zero schedule allocation:** Executes raw `code: []const u8` directly via a `preserve_none` tailcall opcode table (`tco_tier0.zig`, falling back to `baseline_interpreter.zig` when tailcall ABI is unavailable) on pooled `FrameStackPool` stack and `FrameMemoryPool` memory.
 2. **Lazy JUMPDEST bitmap:** Nothing is scanned until the contract executes a `JUMP` or `JUMPI`. The first jump zeroes a 1-bit-per-byte bitmap (`code.len / 8 + 1` bytes, on the interpreter's stack for code up to 24,576 bytes, from the call arena for longer code). Each lookup then decodes only from the last scanned instruction boundary to the jump target (`JumpDests.scanThrough`), so code above the highest target is never read.
 3. **Exact consensus parity:** Uses the exact same fork gas tables (`fork_gas.zig`), `Eips`, `Memory`, `Stack`, `Database`, `Journal`, `AccessList`, and `Evm` host callbacks as Tier 1 (`Frame`).
-4. **Block-by-block Tier 1 promotion (`src/frame/block_schedule.zig`):** Instead of eagerly compiling the whole contract on Call #2, cold frames run Tier 0 and promote individual basic blocks (`BlockSchedule`) by visit count — published on visit #2 and executed in Tier 1 from visit #3+, including mid-call inside cold loops — so 1-shot and cold blocks pay zero full-contract compilation cost while hot loops transition straight into fused Tier 1 dispatch on the same frame (stack, memory, and gas unchanged). *(Note: `EvmConfig.cold_tier0_osr_gas` is kept only for C ABI v4 compatibility.)*
+4. **Block-by-block Tier 1 promotion (`src/frame/block_schedule.zig`):** Instead of eagerly compiling the whole contract on Call #2, cold frames run Tier 0 and promote individual basic blocks (`BlockSchedule`) by visit count. A contract's first calls stay in Tier 0 and count no visits, except that a loop that keeps repeating moves to Tier 1 in the middle of the call. After them, a block is published and runs in Tier 1 on its second counted visit, so 1-shot and cold blocks pay zero full-contract compilation cost while hot loops transition straight into fused Tier 1 dispatch on the same frame (stack, memory, and gas unchanged). *(Note: `EvmConfig.cold_tier0_osr_gas` is kept only for C ABI v4 compatibility.)*
 5. **Per-`Evm` `SlabPool` (`src/internal/slab_pool.zig`) & inline DB overlay:** Cold per-`Evm` initialization avoids heap churn via per-`Evm` slab allocation (destroyed on `Evm.deinit`) and compact inline frame/call-stack/access-list storage.
 6. **Tracer / Debug compatibility:** When `TracerConfig.enabled` is true (lockstep `MinimalEvm` validation or step capture), `Evm` bypasses Tier 0/Tier 2 and executes directly on Tier 1 so existing differential tracer invariants remain 100% unchanged.
 
@@ -87,7 +87,7 @@ Previously, cold schedule construction did 3.5 passes over bytecode:
 
 Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
 - **Zero external compiler dependencies (no LLVM):** Compiles directly from EVM bytecode to AArch64 and x86_64 machine code in **`5.5 µs – 1.1 ms`** (`1,000×–13,000×` faster compilation than LLVM 22/23), backed by a refcounted W^X `ExecPool` (macOS `MAP_JIT`, Linux dual RW/RX `memfd`).
-- **Online Ski-Rental admission & async background compilation (`src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`):** Separates a 4-way decaying hotness directory from the compiled cache (`tier_policy.cache_capacity = 2048`, TinyLFU eviction). Default `.ski_rental_ticks` measures exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames and promotes once decayed interpreted time reaches `3.0×` (`tier_policy.ski_mult_x10 = 30`) self-calibrated compile cost, skipping tiny forwarding stubs under `tier_policy.min_code_bytes = 256`. Deterministic `.self_gas` (`500k + 512 gas/B`), legacy `.call_count`, and optional off-thread compilation (`tier_policy.compile = .{ .background = 1..8 }`) are also supported, alongside `zig build bench-jit-audit` (`src/jit/audit.zig`) for measuring false hits, false negatives, and clairvoyant oracle regret.
+- **Online Ski-Rental admission & async background compilation (`src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`):** Separates a 4-way decaying hotness directory from the compiled cache (`tier_policy.cache_capacity = 2048`, TinyLFU eviction). Default `.self_gas` promotes on a deterministic budget (`500k + 512 gas/B`, a quarter of it in the background). Opt-in `.ski_rental_ticks` measures exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames and promotes once decayed interpreted time reaches `3.0×` (`tier_policy.ski_mult_x10 = 30`) self-calibrated compile cost. Both skip tiny forwarding stubs under `tier_policy.min_code_bytes = 256`. Legacy `.call_count` and optional off-thread compilation (`tier_policy.compile = .{ .background = 1..8 }`) are also supported, alongside `zig build bench-jit-audit` (`src/jit/audit.zig`) for measuring false hits, false negatives, and clairvoyant oracle regret.
 - **Full stateful EVM coverage:** All 10 environment opcodes inline from `JitContext`; direct C-ABI trampolines cover `EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`, direct `TLOAD`/`TSTORE`, Tier 1 warm-slot reuse for `SLOAD`/`SSTORE`, plus `CALL*`, `LOG*`, `CREATE*`, and `SELFDESTRUCT`.
 - **High-performance codegen:** Intra-block virtual register stack caching, loop/static-jump register-carry, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`/dynamic `BYTE`/`SIGNEXTEND`, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
 - **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`).
@@ -112,8 +112,8 @@ pub const EvmConfig = struct {
     // ... existing fields ...
 
     /// Start code in Tier 0 (`tco_tier0.zig` / `baseline_interpreter.zig`) and build
-    /// Tier 1 one basic block at a time (`block_schedule.zig`: published on visit #2,
-    /// executed in Tier 1 from visit #3). Default: true.
+    /// Tier 1 one basic block at a time (`block_schedule.zig`): after a code's
+    /// first calls, on a block's second counted visit. A hot loop moves sooner. Default: true.
     enable_cold_tier0: bool = true,
 
     /// Legacy compatibility field retained for C ABI v4 (`ExecutionOptionsFFI.cold_tier0_osr_gas`).
@@ -127,7 +127,7 @@ pub const EvmConfig = struct {
     enable_keccak_cache: bool = false,
 
     /// When code leaves Tier 0/1 for Tier 2 (and Tier 2 for Tier 3): admission mode
-    /// (`.ski_rental_ticks` default, `.self_gas`, `.call_count`), call threshold, bytecode
+    /// (`.self_gas` default, `.ski_rental_ticks`, `.call_count`), call threshold, bytecode
     /// size bounds, cache capacity, sync or background compilation, LLVM schedule.
     /// Presets: `.eager`, `.callCount(n)`. See `src/jit/tier_policy.zig`.
     tier_policy: TierPolicy = .{},

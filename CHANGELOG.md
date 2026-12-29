@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Several pages and header comments described tier promotion and the default JIT policy wrongly. `tier_policy.admission` defaults to `.self_gas`, not `.ski_rental_ticks`. A block runs in Tier 1 on its second counted visit, not its third. `cold_tier0_osr_gas` is kept for compatibility and no longer decides when code is promoted.
+- The install pages now say that `@tevm/guillotine` 0.1.1 runs only in Bun.
+- Tests now run the getting-started and README examples and compare every documented `EvmConfig` default with `src/evm_config.zig`.
+
 ### Execution traces
 
 - The tracer reconstructs `SHL` and `SHR` before subtraction in constant-folded code. It previously lost instructions and could report an incorrect program counter after the shift.
@@ -20,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Parallel block execution
 
 - A contract reading the beneficiary balance twice could observe two different tips in the same attempt if a lower transaction published its fee between the reads. Keep the first tip total until validation. A change from an earlier transaction forces a retry.
+- A transaction that read an account or slot still being written by an earlier transaction ended the block with `error.HostFailure` instead of retrying. The end-of-transaction reset cleared the reason before the scheduler could read it.
 
 ### JSON-RPC provider responses
 

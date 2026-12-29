@@ -1,6 +1,11 @@
-# Guillotine in Blood
+# Guillotine in Blood (FAILED · DEPRECATED)
 
-This experimental package executes EVM frames and whole transactions under Osaka rules. Callers supply its inputs and any initial state. Keep the existing Guillotine build as the reference for validation. [RESULTS.md](RESULTS.md#final-paired-run) records the latest timings. See the [migration plan](MIGRATION.md) for the remaining work.
+> [!CAUTION]
+> **Experiment failed and deprecated (2026-12-28).** Do not use, extend, or build on this package.
+>
+> Measured performance was **4×–24× slower than Zig Guillotine (with JIT disabled)** across every benchmarked loop and transaction (12×–20× slower on core opcode loops, ~23× slower on repeated calls, and 0.532 s vs. 0.0218 s on the 117,158-call probe; see [RESULTS.md](RESULTS.md#final-paired-run)), while 34% of Osaka state tests remained unsupported and the Blood `v0.0.19` compiler remained pre-alpha with documented ownership-check gaps. All Blood experiments across the portfolio were discontinued on 2026-12-28. Zig remains the sole engine for Guillotine.
+
+This archived experimental package executes EVM frames and whole transactions under Osaka rules. Callers supply its inputs and any initial state. Keep the existing Guillotine build as the reference for validation. [RESULTS.md](RESULTS.md#final-paired-run) records the latest timings. See the [migration plan](MIGRATION.md) for the closed decision record.
 
 Do not use this package for live transactions. The [compiler release](https://github.com/anomalyco/blood/blob/v0.0.19/README.md) is pre-alpha and documents gaps in its ownership checks.
 

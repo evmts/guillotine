@@ -2,9 +2,9 @@
 //!
 //! `ColdVm` (the default configuration) starts every code in the Tier 0 baseline
 //! interpreter and moves it to Tier 1 one basic block at a time: a block is
-//! published on its second visit and runs in Tier 1 from its third, in the middle
-//! of a call when a loop reaches it again. `WarmVm` has Tier 0 disabled: every call
-//! runs the whole Tier 1 dispatch schedule.
+//! published and runs in Tier 1 on its second counted visit, and a loop that
+//! keeps repeating moves to Tier 1 in the middle of a call. `WarmVm` has Tier 0
+//! disabled: every call runs the whole Tier 1 dispatch schedule.
 //!
 //! Every scenario runs the same call twice on both machines from the same state and
 //! requires the same success flag, gas left, output, logs, storage, balances and

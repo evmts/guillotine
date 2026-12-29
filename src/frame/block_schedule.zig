@@ -6,8 +6,7 @@
 //!
 //! 1. The first visit of a block marks it seen. Tier 0 interprets it.
 //! 2. The second visit derives the block's Tier 1 items from its opcodes
-//!    (`Dispatch.emitBlock`) and publishes them. Tier 0 interprets the block this one
-//!    more time; no effect is replayed.
+//!    (`Dispatch.emitBlock`), publishes them and runs them. No effect is replayed.
 //! 3. Every later visit runs the published items.
 //!
 //! Visits count wherever they come from: a loop reaches its blocks again inside one
@@ -354,8 +353,8 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
         /// Count a visit of the block entered at `pc`, which is below the code
         /// length and starts an instruction. Returns the block's head when it is
-        /// ready to run in Tier 1. Null means Tier 0 interprets this visit: it is
-        /// the first, or the second (the block was published just now), or the
+        /// ready to run in Tier 1, which includes the second visit: it publishes the
+        /// block. Null means Tier 0 interprets this visit: it is the first, or the
         /// block has no head of its own.
         pub inline fn visit(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
             if (self.seen.len == 0) try self.ensureSeen();

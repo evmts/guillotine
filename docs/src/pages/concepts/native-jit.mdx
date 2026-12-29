@@ -18,7 +18,7 @@ const NativeEvm = Evm(.{
     .enable_jit = true,
     // Every field shown is the default. Each chain tunes its own at comptime.
     .tier_policy = .{
-        .admission = .ski_rental_ticks, // online Ski-Rental admission
+        .admission = .self_gas, // deterministic gas budget
         .call_threshold = 2,
         .cache_capacity = 2048,
         .max_code_bytes = 0, // longest bytecode that may compile; 0 = backend limit
@@ -27,7 +27,7 @@ const NativeEvm = Evm(.{
     },
 });
 
-// Spare core per Evm: one background compile thread, 0.2x threshold, clone templates.
+// Spare core per Evm: one background compile thread and clone templates.
 const SpareCoreEvm = Evm(.{ .enable_jit = true, .tier_policy = .background });
 
 // Presets for the legacy call-count behavior.
@@ -37,8 +37,8 @@ const Thr256Evm = Evm(.{ .enable_jit = true, .tier_policy = .callCount(256) });
 
 Tier 2 supports three promotion policies on `EvmConfig.tier_policy.admission` (`TierPolicy`, `src/jit/tier_policy.zig`):
 
-- **`.ski_rental_ticks` (default):** Accumulates decayed exclusive interpreter hardware ticks (`rdtsc` on x86-64, `cntvct_el0` on AArch64) on uncompiled frames and calibrates `ticks_per_byte` from real compilation timings on the host CPU. Compiles once accumulated ticks reach `(ski_mult_x10 / 10)` times the estimated compile cost (default `3.0×`), skipping tiny proxies under `min_code_bytes` (default `256`).
-- **`.self_gas`:** Deterministic exclusive self-gas budget (`gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`, defaults `500_000` and `512`).
+- **`.ski_rental_ticks`:** Accumulates decayed exclusive interpreter hardware ticks (`rdtsc` on x86-64, `cntvct_el0` on AArch64) on uncompiled frames and calibrates `ticks_per_byte` from real compilation timings on the host CPU. Compiles once accumulated ticks reach `(ski_mult_x10 / 10)` times the estimated compile cost (default `3.0×`), skipping tiny proxies under `min_code_bytes` (default `256`).
+- **`.self_gas` (default):** Deterministic exclusive self-gas budget, so every host compiles the same contracts (`gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`, defaults `500_000` and `512`). Background compilation uses a quarter of the budget.
 - **`.call_count`:** Legacy invocation-count policy (`call_threshold`, default `2`; setting `0` or `1` forces eager first-use compilation with no minimum code size).
 
 Under `.call_count` with `call_threshold = 2` on an empty cache:

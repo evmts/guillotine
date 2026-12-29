@@ -13,9 +13,14 @@ build it from a checkout, download the C FFI libraries from a
 
 ## Install without a compiler
 
-Run **npm install @tevm/guillotine**. npm selects the matching optional platform
-package for macOS arm64/x64 or Linux glibc arm64/x64. No Zig, Rust, or node-gyp
-installation is needed. Keep optional dependencies enabled; use
+Run **npm install @tevm/guillotine**. Version `0.1.1` runs only in Bun, on
+macOS arm64 and Linux x64. It has no Node-API addon, so it fails to load in
+Node.js. If npm installs `0.1.1` and you need Node.js or another platform,
+build from a checkout with **zig build shared napi**.
+
+In later versions, npm selects the matching optional platform package for
+macOS arm64/x64 or Linux glibc arm64/x64. No Zig, Rust, or node-gyp installation
+is needed. Keep optional dependencies enabled; use
 'npm install --include=optional' if your package manager omitted them.
 
 Linux release binaries require glibc 2.28 or newer. Alpine/musl and Windows

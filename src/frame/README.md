@@ -17,7 +17,7 @@ The Frame is designed with clear separation of concerns:
 - **`frame.zig`** - Main Frame implementation with opcode dispatch, dispatch cache, and execution context
 - **`tco_tier0.zig`** - `preserve_none` tail-call Tier 0 cold baseline interpreter (zero schedule allocation, lazy JUMPDEST bitmap)
 - **`baseline_interpreter.zig`** - Portable fallback Tier 0 baseline interpreter
-- **`block_schedule.zig`** - Incremental block-by-block Tier 1 schedule builder (published on visit #2, executed in Tier 1 from visit #3+)
+- **`block_schedule.zig`** - Incremental block-by-block Tier 1 schedule builder (a block is published and runs in Tier 1 on its second counted visit, a hot loop's first block at once)
 - **`frame_config.zig`** - Configuration options for stack size, memory limits, gas tracking, and platform optimizations
 - **`frame_handlers.zig`** - Handler registration, opcode dispatch management, and tracing support
 - **`call_params.zig`** - Parameter structures for EVM calls (CALL, CALLCODE, DELEGATECALL, STATICCALL, CREATE, CREATE2)

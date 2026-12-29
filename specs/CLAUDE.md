@@ -41,11 +41,12 @@ listed alternatives and the untouched pre-state must hash to the fixture's root.
 
 ## Legacy `specs` step
 
+Follow the [legacy fixture setup](README.md#legacy-filler-specs) first.
+Run from the repository root and use the Zig test name to narrow the run.
+The file limit and skip options do not constrain this runner.
+
 ```bash
-zig build specs
-zig build specs -Dspec-max-files=100
-zig build specs -Dspec-skip-files=50
-zig build specs -Dtest-filter='add'
+zig build specs -Dtest-filter=sloadGasCost
 ```
 
 ## Debugging a failing case

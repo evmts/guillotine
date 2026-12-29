@@ -38,8 +38,9 @@ codebase:
   allocation in a `preserve_none` tail-call Tier 0 interpreter, hot basic blocks
   compile incrementally into a fused Tier 1 dispatch schedule, and opt-in Tier 2
   compiles hot contracts directly to AArch64 or x86_64 machine code in
-  microseconds (zero LLVM dependency) using self-calibrating Ski-Rental admission
-  and optional async background workers. See
+  microseconds (zero LLVM dependency) using a deterministic self-gas budget by
+  default, or self-calibrating Ski-Rental admission, with optional async
+  background workers. See
   [Three-tier adaptive execution](/concepts/three-tier-execution) and
   [How the native JIT works](/concepts/native-jit).
 - **Gas batched per basic block.** Analysis computes the static gas cost of a
@@ -54,7 +55,8 @@ codebase:
   bit-exact serial consensus parity; `layer2` ships **Base** mainnet tip
   (Bedrock through Azul/Beryl/Cobalt/Denim stateful native precompiles & 200 ms `BaseTime`),
   **OP Stack** (Bedrock–Jovian), and experimental **Arbitrum Nitro**; `chains` provides
-  a comptime multi-chain framework with 7 `EvmProfiles` and **Polygon PoS** (`137`/`80002`);
+  a comptime multi-chain framework with 7 `EvmProfiles` and hosts for Polygon PoS,
+  BNB Smart Chain, Avalanche and [other chains](/guides/multi-chain#registered-chains);
   and `BOGOTA` implements **EIP-8141 Frame Transactions** plus opt-in PQ precompiles. See
   [Parallel block execution](/guides/parallel-execution),
   [Layer 2 chains](/guides/layer2),
