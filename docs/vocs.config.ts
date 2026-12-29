@@ -12,8 +12,19 @@ export default defineConfig({
     dark: '/logo-dark.svg',
   },
   iconUrl: '/favicon.svg',
-  ogImageUrl:
-    'https://og.tevm.sh/api/og?logo=%logo&title=%title&description=%description',
+  ogImageUrl: 'https://guillotine.tevm.sh/social.png',
+  head: (path, { frontmatter }) => ({
+    meta: {
+      ...(path === '/404' ? { robots: 'noindex' } : {}),
+      ...(frontmatter?.title && !frontmatter.title.includes('Guillotine') ? {
+        ogTitle: `${frontmatter.title} · Guillotine`,
+        twitterTitle: `${frontmatter.title} · Guillotine`,
+      } : {}),
+      ogImageWidth: '1200',
+      ogImageHeight: '630',
+      ogImageAlt: 'Guillotine — An embeddable EVM in Zig',
+    },
+  }),
   font: {
     default: {
       google: 'Inter',
