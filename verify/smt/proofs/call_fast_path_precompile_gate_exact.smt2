@@ -26,20 +26,20 @@
 ;;   |             }
 ;;   |             return precompiles.isPrecompile(addr, hardfork);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1700 (isZeroHighAddressBytes)
+;; --- src/jit/evm_bridge.zig:2300 (isZeroHighAddressBytes)
 ;;   |         inline fn isZeroHighAddressBytes(addr: primitives.Address) bool {
 ;;   |             const hi = std.mem.readInt(u128, addr.bytes[0..16], .big) |
 ;;   |                 @as(u128, std.mem.readInt(u16, addr.bytes[16..18], .big));
 ;;   |             return hi == 0;
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1706 (isActiveBuiltinPrecompile)
+;; --- src/jit/evm_bridge.zig:2306 (isActiveBuiltinPrecompile)
 ;;   |         inline fn isActiveBuiltinPrecompile(addr: primitives.Address) bool {
 ;;   |             if (comptime @hasDecl(EvmType, "isBuiltinPrecompileActive")) {
 ;;   |                 return EvmType.isBuiltinPrecompileActive(addr);
 ;;   |             }
 ;;   |             return precompiles.isPrecompile(addr, hardfork);
 ;;   |         }
-;; --- src/evm.zig:841 (isBuiltinPrecompileActive)
+;; --- src/evm.zig:873 (isBuiltinPrecompileActive)
 ;;   |         pub inline fn isBuiltinPrecompileActive(address: primitives.Address) bool {
 ;;   |             if (isDisabledPrecompile(address)) return false;
 ;;   |             const hi = std.mem.readInt(u128, address.bytes[0..16], .big) |
@@ -50,7 +50,7 @@
 ;;   |             if (lo >= 0x01 and lo <= last) return true;
 ;;   |             return (comptime config.eips.hardfork.isAtLeast(.OSAKA)) and lo == 0x0100;
 ;;   |         }
-;; --- src/evm.zig:2000 (isWarmPrecompile)
+;; --- src/evm.zig:2201 (isWarmPrecompile)
 ;;   |         inline fn isWarmPrecompile(address: primitives.Address) bool {
 ;;   |             if (comptime !config.eips.is_eip_active(2929)) return false;
 ;;   |             const hi = std.mem.readInt(u128, address.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, address.bytes[16..18], .big));

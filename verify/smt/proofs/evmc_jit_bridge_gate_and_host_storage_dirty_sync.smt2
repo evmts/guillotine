@@ -20,13 +20,13 @@
 ;;   |     if (!enabled or !supported) return null;
 ;;   |     return bridge;
 ;;   | }
-;; --- src/evmc_host_db.zig:553 (evmc_set_storage)
+;; --- src/evmc_host_db.zig:556 (evmc_set_storage)
 ;;   |     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
 ;;   |         const c_addr = EvmcAddress{ .bytes = address };
 ;;   |         const c_key = u256ToBytes32(key);
 ;;   |         return self.evmc_set_storage_bytes32(&c_addr, &c_key, key, value);
 ;;   |     }
-;; --- src/evmc_host_db.zig:512 (evmc_set_storage_bytes32)
+;; --- src/evmc_host_db.zig:515 (evmc_set_storage_bytes32)
 ;;   |     pub fn evmc_set_storage_bytes32(
 ;;   |         self: *EvmcHostDb,
 ;;   |         addr: *const EvmcAddress,

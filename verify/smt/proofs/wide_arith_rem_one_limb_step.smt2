@@ -51,7 +51,7 @@
 ;;   |             if (comptime need_r) r[0] = carry;
 ;;   |             return r;
 ;;   |         }
-;; --- src/core/wide_arith.zig:423 (remOneLimbPreinv)
+;; --- src/core/wide_arith.zig:435 (remOneLimbPreinv)
 ;;   | inline fn remOneLimbPreinv(u: [4]u64, d: u64) u64 {
 ;;   |     const shift: u6 = @intCast(@clz(d));
 ;;   |     const normalized = d << shift;

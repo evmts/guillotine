@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/x86_64_codegen.zig:1355 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1428 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;
@@ -75,7 +75,7 @@
 ;;   |         try e.testRR32(.rax, .rax); // ZF = 0 (fallback)
 ;;   |         try e.ret();
 ;;   |     }
-;; --- src/jit/x86_64_codegen.zig:1417 (emitMemSlowStubs)
+;; --- src/jit/x86_64_codegen.zig:1490 (emitMemSlowStubs)
 ;;   |     fn emitMemSlowStubs(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         for (self.mem_stubs.items) |stub| {

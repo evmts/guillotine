@@ -116,7 +116,7 @@
 ;;   |                 .{ self, cursor, sp, gas, t0, t1, t2, t3 },
 ;;   |             );
 ;;   |         }
-;; --- src/frame/tco_tier0.zig:2007 (opSstore)
+;; --- src/frame/tco_tier0.zig:2121 (opSstore)
 ;;   |         fn opSstore(
 ;;   |             ctx: *Context,
 ;;   |             pc: [*]const u8,
@@ -193,7 +193,7 @@
 ;;   |             }
 ;;   |             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:805 (sstoreDirect)
+;; --- src/jit/evm_bridge.zig:807 (sstoreDirect)
 ;;   |         fn sstoreDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !(hashed_storage and fork_gas.sstoreHasSentry(hardfork))) return runOp(ctx, 0x55, true);

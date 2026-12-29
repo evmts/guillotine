@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/evm.zig:7637 (isFastBuiltinPrecompile)
+;; --- src/evm.zig:7645 (isFastBuiltinPrecompile)
 ;;   |         pub inline fn isFastBuiltinPrecompile(self: *const Self, address: primitives.Address) bool {
 ;;   |             if (comptime !config.enable_precompiles or !fast_access_list or
 ;;   |                 config.precompile_overrides.len != 0 or config.InspectorType != void or
@@ -40,7 +40,7 @@
 ;;   |             }
 ;;   |             return false;
 ;;   |         }
-;; --- src/evm.zig:7667 (executeFastBuiltinPrecompile)
+;; --- src/evm.zig:7675 (executeFastBuiltinPrecompile)
 ;;   |         pub fn executeFastBuiltinPrecompile(
 ;;   |             self: *Self,
 ;;   |             address: primitives.Address,

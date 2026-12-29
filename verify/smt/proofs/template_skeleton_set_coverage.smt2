@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:504 (makeHotTag)
+;; --- src/jit/jit_cache.zig:509 (makeHotTag)
 ;;   |         fn makeHotTag(hash: *const [32]u8, options_bits: u64) u64 {
 ;;   |             const w0 = std.mem.readInt(u64, hash[0..8], .little);
 ;;   |             const w1 = std.mem.readInt(u64, hash[8..16], .little);

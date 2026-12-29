@@ -70,7 +70,7 @@
 ;;   |         const prev = free_masks[lane].fetchOr(bit, .release);
 ;;   |         evm.invariant.assert((prev & bit) == 0, "SmallOutputPool.release: double free");
 ;;   |     }
-;; --- src/evm.zig:1450 (configureForEvmcMessage)
+;; --- src/evm.zig:1471 (configureForEvmcMessage)
 ;;   |         pub fn configureForEvmcMessage(
 ;;   |             self: *Self,
 ;;   |             gas_limit: u64,
@@ -107,7 +107,7 @@
 ;;   |                 self.jit_uncompiled_ancestors = 0;
 ;;   |             }
 ;;   |         }
-;; --- src/evm.zig:1487 (ensureEvmcTxContext)
+;; --- src/evm.zig:1508 (ensureEvmcTxContext)
 ;;   |         inline fn ensureEvmcTxContext(self: *Self) void {
 ;;   |             if (comptime !has_lazy_evmc_tx_context) return;
 ;;   |             if (!self.evmc_tx_context_loaded) self.loadEvmcTxContextSlow();

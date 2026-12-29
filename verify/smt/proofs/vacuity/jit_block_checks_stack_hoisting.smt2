@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:760 (blockChecks)
+;; --- src/jit/codegen.zig:818 (blockChecks)
 ;;   |     fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
 ;;   |         if (self.count_budget) {
 ;;   |             try self.subsConst(R.budget, block.count);

@@ -15,7 +15,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:1981 (create_snapshot)
+;; --- src/storage/database.zig:2082 (create_snapshot)
 ;;   |     pub inline fn create_snapshot(self: *Database) Error!u64 {
 ;;   |         const prev_epoch = self.snapshot_epoch;
 ;;   |         self.bumpSnapshotEpoch();
@@ -29,7 +29,7 @@
 ;;   |         }
 ;;   |         return self.createSnapshotSlow(prev_epoch);
 ;;   |     }
-;; --- src/storage/database.zig:2040 (commit_to_depth)
+;; --- src/storage/database.zig:2141 (commit_to_depth)
 ;;   |     pub inline fn commit_to_depth(self: *Database, depth: usize) void {
 ;;   |         if (self.snapshots.items.len <= depth) return;
 ;;   |         const snap = self.snapshots.items[depth];
@@ -41,7 +41,7 @@
 ;;   |         self.snapshots.shrinkRetainingCapacity(depth);
 ;;   |         if (depth == 0 and self.undo_log.len() != 0) self.undo_log.clear();
 ;;   |     }
-;; --- src/storage/database.zig:2025 (revert_to_depth)
+;; --- src/storage/database.zig:2126 (revert_to_depth)
 ;;   |     pub fn revert_to_depth(self: *Database, depth: usize) void {
 ;;   |         if (self.snapshots.items.len <= depth) return;
 ;;   |         const undo_len = self.snapshots.items[depth].undo_len;
@@ -53,7 +53,7 @@
 ;;   |         }
 ;;   |         self.snapshots.shrinkRetainingCapacity(depth);
 ;;   |     }
-;; --- src/storage/database.zig:1403 (try_update_slot_fast)
+;; --- src/storage/database.zig:1504 (try_update_slot_fast)
 ;;   |     pub inline fn try_update_slot_fast(
 ;;   |         self: *Database,
 ;;   |         address: [20]u8,
@@ -160,7 +160,7 @@
 ;;   |             }
 ;;   |             return null;
 ;;   |         }
-;; --- src/storage/access_list.zig:450 (revert)
+;; --- src/storage/access_list.zig:476 (revert)
 ;;   |         pub fn revert(self: *Self, mark: Checkpoint) void {
 ;;   |             if (comptime inline_fast) {
 ;;   |                 if (!self.inline_state.spilled) {

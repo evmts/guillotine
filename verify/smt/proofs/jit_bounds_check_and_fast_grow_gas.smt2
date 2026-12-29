@@ -28,7 +28,7 @@
 ;;   |         },
 ;;   |     }
 ;;   | }
-;; --- src/jit/fast_paths.zig:1175 (emitMemFastGrow)
+;; --- src/jit/fast_paths.zig:1236 (emitMemFastGrow)
 ;;   | fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     const max_inline_off: u64 = 0x10_0000;
@@ -48,7 +48,7 @@
 ;;   |     try cg.cbz(T.a, rejoin);
 ;;   |     cg.bind(fallback);
 ;;   | }
-;; --- src/jit/fast_paths.zig:1113 (emitMemGrowRoutine)
+;; --- src/jit/fast_paths.zig:1174 (emitMemGrowRoutine)
 ;;   | fn emitMemGrowRoutine(cg: *Codegen) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     const max_inline_off: u64 = 0x10_0000;
@@ -107,7 +107,7 @@
 ;;   |     try e.movz(T.a, 1, 0);
 ;;   |     try e.ret();
 ;;   | }
-;; --- src/jit/x86_64_codegen.zig:1421 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1428 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;

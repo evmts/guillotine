@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:975 (emitReturn)
+;; --- src/jit/codegen.zig:1102 (emitReturn)
 ;;   |     fn emitReturn(self: *Codegen, revert: bool) Error!void {
 ;;   |         comptime {
 ;;   |             if (ctxOffset("output_len") != ctxOffset("output_offset") + 8) {
@@ -85,7 +85,7 @@
 ;;   |         self.bind(slow);
 ;;   |         return self.emitReturnSlow(revert, exit_code);
 ;;   |     }
-;; --- src/jit/x86_64_codegen.zig:1158 (emitReturn)
+;; --- src/jit/x86_64_codegen.zig:1231 (emitReturn)
 ;;   |     fn emitReturn(self: *Codegen, revert: bool) Error!void {
 ;;   |         const st = &self.st;
 ;;   |         const e = &self.e;

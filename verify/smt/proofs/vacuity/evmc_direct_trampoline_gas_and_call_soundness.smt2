@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/evm_bridge.zig:1218 (sloadEvmcDirect)
+;; --- src/jit/evm_bridge.zig:1368 (sloadEvmcDirect)
 ;;   |         fn sloadEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
@@ -39,7 +39,7 @@
 ;;   |             sp[0] = db.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
 ;;   |             return 0;
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1246 (sstoreEvmcDirect)
+;; --- src/jit/evm_bridge.zig:1396 (sstoreEvmcDirect)
 ;;   |         fn sstoreEvmcDirect(raw: *anyopaque) callconv(.c) u32 {
 ;;   |             const ctx: *JitContext = @ptrCast(@alignCast(raw));
 ;;   |             if (comptime !fork_gas.sstoreHasSentry(hardfork) or hardfork.isAtLeast(.AMSTERDAM)) {
@@ -96,7 +96,7 @@
 ;;   |             ctx.stack_ptr = sp + 2;
 ;;   |             return 0;
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1523 (evmcCallFamilyDirect)
+;; --- src/jit/evm_bridge.zig:1673 (evmcCallFamilyDirect)
 ;;   |         inline fn evmcCallFamilyDirect(ctx: *JitContext, comptime kind: EvmcCallKind) u32 {
 ;;   |             const op: u8 = switch (kind) {
 ;;   |                 .call => 0xF1,
@@ -177,7 +177,7 @@
 ;;   |             }
 ;;   |             return runOp(ctx, op, true);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1461 (finishEvmcCallDirect)
+;; --- src/jit/evm_bridge.zig:1611 (finishEvmcCallDirect)
 ;;   |         inline fn finishEvmcCallDirect(
 ;;   |             ctx: *JitContext,
 ;;   |             state: *State,
@@ -239,7 +239,7 @@
 ;;   |             ctx.stack_ptr = sp + pop_count;
 ;;   |             return 0;
 ;;   |         }
-;; --- src/frame/tco_tier0.zig:1490 (opSloadEvmc)
+;; --- src/frame/tco_tier0.zig:1769 (opSloadEvmc)
 ;;   |         fn opSloadEvmc(
 ;;   |             ctx: *Context,
 ;;   |             pc: [*]const u8,
@@ -275,7 +275,7 @@
 ;;   |             const value = db.evmc_get_storage_bytes32(&c_addr, &c_key, slot).?;
 ;;   |             return next(ctx, pc + 1, sp, gas, value);
 ;;   |         }
-;; --- src/frame/tco_tier0.zig:1700 (opSstoreEvmc)
+;; --- src/frame/tco_tier0.zig:2064 (opSstoreEvmc)
 ;;   |         fn opSstoreEvmc(
 ;;   |             ctx: *Context,
 ;;   |             pc: [*]const u8,
@@ -332,7 +332,7 @@
 ;;   |             db.evmc_add_refund(cost.refund);
 ;;   |             return nextAfterBlockOp(ctx, pc, new_sp, gas, new_sp[0]);
 ;;   |         }
-;; --- src/jit/jit_cache.zig:523 (hashEq32)
+;; --- src/jit/jit_cache.zig:528 (hashEq32)
 ;;   |         inline fn hashEq32(a: *const [32]u8, b: *const [32]u8) bool {
 ;;   |             const a0 = std.mem.readInt(u64, a[0..8], .little);
 ;;   |             const a1 = std.mem.readInt(u64, a[8..16], .little);
@@ -344,7 +344,7 @@
 ;;   |             const b3 = std.mem.readInt(u64, b[24..32], .little);
 ;;   |             return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
 ;;   |         }
-;; --- src/evmc_host_db.zig:155 (reset)
+;; --- src/evmc_host_db.zig:158 (reset)
 ;;   |     pub inline fn reset(self: *EvmcHostDb, host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext) void {
 ;;   |         self.host = host;
 ;;   |         self.ctx = ctx;
@@ -359,7 +359,7 @@
 ;;   |             evm.invariant.assert(!self.hasDirtyMaps(), "EvmcHostDb.reset: state mutated without has_dirty");
 ;;   |         }
 ;;   |     }
-;; --- src/evmc_host_db.zig:759 (flushToHost)
+;; --- src/evmc_host_db.zig:762 (flushToHost)
 ;;   |     pub inline fn flushToHost(self: *EvmcHostDb) void {
 ;;   |         if (!self.has_dirty) return;
 ;;   |         self.flushToHostSlow();

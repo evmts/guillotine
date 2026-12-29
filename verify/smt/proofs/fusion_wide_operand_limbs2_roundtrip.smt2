@@ -29,7 +29,7 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, getSyntheticOpcode(fusion_type, limbs));
 ;;   |             try appendLimbs(schedule_items, schedule_allocator, value, limbs);
 ;;   |         }
-;; --- src/preprocessor/handler_abi.zig:307 (inlineOperand)
+;; --- src/preprocessor/handler_abi.zig:321 (inlineOperand)
 ;;   |         pub inline fn inlineOperand(comptime limbs: u8, cursor: [*]const Item) Word {
 ;;   |             comptime if (limbs < 1 or limbs > tos_limb_count) {
 ;;   |                 @compileError("a fused operand occupies 1 to 4 inline limbs");

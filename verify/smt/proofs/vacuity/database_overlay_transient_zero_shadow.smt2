@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:890 (writeTransientSlot)
+;; --- src/storage/database.zig:967 (writeTransientSlot)
 ;;   |     fn writeTransientSlot(
 ;;   |         self: *Database,
 ;;   |         map: *TransientMap,
@@ -53,7 +53,7 @@
 ;;   |         slot.value_ptr.* = .{ .value = value, .undo_epoch = snap };
 ;;   |         return .{ .ptr = &slot.value_ptr.value, .undo_epoch = snap };
 ;;   |     }
-;; --- src/storage/database.zig:1381 (getTransientSlow)
+;; --- src/storage/database.zig:1683 (getTransientSlow)
 ;;   |     noinline fn getTransientSlow(self: *Database, address: [20]u8, key: u256, entry: *TransientCacheEntry) u256 {
 ;;   |         const storage_key = StorageKey{ .address = address, .key = key };
 ;;   |         const tag = transientTag(address, key);
@@ -127,7 +127,7 @@
 ;;   |         entry.* = TransientCacheEntry.make(self.transient_epoch, 0, key, address, false, null);
 ;;   |         return 0;
 ;;   |     }
-;; --- src/storage/database.zig:1475 (setTransientSlow)
+;; --- src/storage/database.zig:1777 (setTransientSlow)
 ;;   |     noinline fn setTransientSlow(
 ;;   |         self: *Database,
 ;;   |         address: [20]u8,

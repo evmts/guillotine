@@ -40,13 +40,13 @@
 ;;   |     }
 ;;   |     return body;
 ;;   | }
-;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1237 (feMulLimbs)
+;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1256 (feMulLimbs)
 ;;   | pub inline fn feMulLimbs(a: *const [4]u64, b: *const [4]u64) [4]u64 {
 ;;   |     var out: [4]u64 = undefined;
 ;;   |     voltaire_secp256k1_arm64_fe_mul_limbs(&out, a, b);
 ;;   |     return out;
 ;;   | }
-;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1251 (feSqrLimbs)
+;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1270 (feSqrLimbs)
 ;;   | pub inline fn feSqrLimbs(a: *const [4]u64) [4]u64 {
 ;;   |     var out: [4]u64 = undefined;
 ;;   |     voltaire_secp256k1_arm64_fe_sqr_limbs(&out, a);

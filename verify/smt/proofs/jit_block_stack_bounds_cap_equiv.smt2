@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:553 (close)
+;; --- src/jit/analysis.zig:560 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
 ;;   |         const min_stack: u16 = @intCast(@min(-self.lowest, cap));
@@ -29,7 +29,7 @@
 ;;   |             .carry = if (self.loop) carryOf(min_stack) else 0,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:545 (add)
+;; --- src/jit/analysis.zig:552 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -37,7 +37,7 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:741 (emitBlock)
+;; --- src/jit/codegen.zig:879 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
 ;;   |         const blocks = self.an.blocks.items;
 ;;   |         const block = blocks[index];

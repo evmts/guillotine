@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:609 (recordWork)
+;; --- src/jit/jit_cache.zig:626 (recordWork)
 ;;   |         pub fn recordWork(
 ;;   |             self: *Self,
 ;;   |             hash: *const [32]u8,
@@ -82,7 +82,7 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1734 (lookupMiss)
+;; --- src/jit/jit_cache.zig:1784 (lookupMiss)
 ;;   |         noinline fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,
@@ -102,7 +102,7 @@
 ;;   |                     }
 ;;   |                     if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
 ;;   |                         self.promoteRecencyOnly(hit.entry_idx);
-;;   |                         self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+;;   |                         self.recent[recentIndex(hash)] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
 ;;   |                         const entry = &self.entries[hit.entry_idx];
 ;;   |                         entry.hits +|= entry.work_per_hit;
 ;;   |                         return &entry.program;

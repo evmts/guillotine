@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/tx_runner.zig:1012 (applyWithdrawals)
+;; --- src/tx_runner.zig:1114 (applyWithdrawals)
 ;;   | pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
 ;;   |     if (withdrawals.len == 0) return;
 ;;   |     const DbT = @TypeOf(database.*);
@@ -35,7 +35,7 @@
 ;;   |     try creditWithdrawals(database, withdrawals);
 ;;   |     database.commit_snapshot(id) catch return error.HostFailure;
 ;;   | }
-;; --- src/tx_runner.zig:1038 (creditWithdrawals)
+;; --- src/tx_runner.zig:1140 (creditWithdrawals)
 ;;   | fn creditWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxError!void {
 ;;   |     for (withdrawals) |w| {
 ;;   |         if (w.amount_wei == 0) continue;

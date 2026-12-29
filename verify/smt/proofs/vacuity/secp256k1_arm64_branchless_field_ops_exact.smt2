@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1281 (buildOddMultiples)
+;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1300 (buildOddMultiples)
 ;;   | pub inline fn buildOddMultiples(
 ;;   |     x0: *const [4]u64,
 ;;   |     y0: *const [4]u64,
@@ -22,7 +22,7 @@
 ;;   | ) bool {
 ;;   |     return voltaire_secp256k1_arm64_build_odd_multiples(x0, y0, table, endo_x, gz_out, beta);
 ;;   | }
-;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1293 (ecGlvLoop)
+;; --- lib/voltaire/src/crypto/secp256k1_arm64.zig:1312 (ecGlvLoop)
 ;;   | pub inline fn ecGlvLoop(
 ;;   |     pt: *[3][4]u64,
 ;;   |     gz: *const [4]u64,

@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/evm.zig:1020 (trim)
+;; --- src/evm.zig:1021 (trim)
 ;;   |             inline fn trim(self: *FrameStackPool) void {
 ;;   |                 if (self.in_use == 0 and self.stacks.items.len <= max_retained and
 ;;   |                     self.chunks.items.len <= (self.stacks.items.len + chunk_len - 1) / chunk_len)
@@ -20,7 +20,7 @@
 ;;   |                 }
 ;;   |                 self.trimSlow();
 ;;   |             }
-;; --- src/evm.zig:4902 (hintIndex)
+;; --- src/evm.zig:4911 (hintIndex)
 ;;   |             inline fn hintIndex(hash: [32]u8) usize {
 ;;   |                 return std.mem.readInt(u16, hash[0..2], .little) & (hint_len - 1);
 ;;   |             }

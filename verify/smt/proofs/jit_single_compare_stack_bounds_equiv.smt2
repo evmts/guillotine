@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:723 (emitStackChecks)
+;; --- src/jit/codegen.zig:781 (emitStackChecks)
 ;;   |     fn emitStackChecks(self: *Codegen, items: u64, growth: i64) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const g: u64 = if (growth > 0) @intCast(growth) else 0;
@@ -46,7 +46,7 @@
 ;;   |         try self.cmpConst(T.a, (root.stack_capacity - g) * 32);
 ;;   |         try self.bcond(.hi, exit_overflow);
 ;;   |     }
-;; --- src/jit/codegen.zig:760 (blockChecks)
+;; --- src/jit/codegen.zig:818 (blockChecks)
 ;;   |     fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
 ;;   |         if (self.count_budget) {
 ;;   |             try self.subsConst(R.budget, block.count);
@@ -57,7 +57,7 @@
 ;;   |         self.seg_remaining_gas = seg;
 ;;   |         try self.emitStackChecks(items, growth);
 ;;   |     }
-;; --- src/jit/x86_64_codegen.zig:685 (emitStackChecks)
+;; --- src/jit/x86_64_codegen.zig:692 (emitStackChecks)
 ;;   |     fn emitStackChecks(self: *Codegen, items: u64, growth: i64) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const g: u64 = if (growth > 0) @intCast(growth) else 0;
