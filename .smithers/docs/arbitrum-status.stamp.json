@@ -3,7 +3,7 @@
   "producer": "maintainer review gated by .smithers/docs/arbitrum-networks.mjs",
   "output": {
     "path": "docs/src/pages/status.mdx",
-    "digest": "0fdf528d275d310ad3b9ae5303846868cbcff301e80074ee7813a50e7c7e1998"
+    "digest": "b82071e533ed7f1e46ebee6027c3e1a4aa3bdc7a69002eec3aa4bd8cc916c28f"
   },
   "closure": "45bbf86c12db58fc73137c73a5f70cd272419050e7466ecd7002cbc1e6a49b78",
   "inputs": [
