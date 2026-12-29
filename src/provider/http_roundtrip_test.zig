@@ -130,6 +130,33 @@ test "Provider reads blocks, calls, codes and reverts from an HTTP node" {
         "\"gas\":\"0x5208\",\"gasPrice\":\"0x7\",\"value\":\"0x9\",\"data\":\"0xabcd\"},\"latest\"],\"id\":1}", server.body(2));
 }
 
+test "Provider reports a node error with multiline details and recovers on the next request" {
+    const io = clock.io();
+    const responses = [_][]const u8{
+        plain(
+            \\{"jsonrpc":"2.0","id":1,"error":{"code":-32042,
+            \\ "message":"node-marker\r\nsecond-line","data":"detail-marker"}}
+        ),
+        plain(
+            \\{"jsonrpc":"2.0","id":1,"result":"0x2a"}
+        ),
+    };
+    const loopback = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = Server{ .listener = try loopback.listen(io, .{}), .responses = &responses };
+    defer server.listener.deinit(io);
+    var url: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
+    var provider = try Provider.init(std.testing.allocator, endpoint);
+    defer provider.deinit();
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    const first = provider.getBlockNumber();
+    const second = provider.getBlockNumber();
+    thread.join();
+    try std.testing.expectEqual(@as(?anyerror, null), server.failure);
+    try std.testing.expectError(error.JsonRpcError, first);
+    try std.testing.expectEqual(@as(u64, 42), try second);
+}
+
 const code_len = 24_576;
 /// Too large to arrive in the client's 8 KiB socket buffer together with the response head.
 const code_hex = "0x" ++ @as([2 * code_len]u8, @splat('5'));

@@ -451,6 +451,8 @@
   "src/preprocessor/handler_abi.zig::push_unsafe": "0191a6351fc53ed1",
   "src/preprocessor/handler_abi.zig::spill": "c6490707cec1de98",
   "src/preprocessor/handler_abi.zig::swap_n_unsafe": "1eda7a3ad0a41b2f",
+  "src/provider/provider.zig::request": "bf5bbc924cd73033",
+  "src/provider/provider.zig::rpcErrorCategory": "fccf5c64d80cc761",
   "src/provider/transport/http_simple.zig::appendBounded": "b6af1e5abfc6f6c8",
   "src/provider/transport/http_simple.zig::computeBackoffMs": "e57894bdc6a88cc3",
   "src/stack/stack.zig::dup_n": "23578ee5662b4f2a",

@@ -21,6 +21,29 @@ Neither client batches requests, caches results or supports subscriptions.
 - `eth_call` → `call(from, to, gas, gas_price, value, data, block_tag) ![]u8`, where `from`, `gas`, `gas_price` and `value` may be null
 - any other method → `request(method, params) ![]const u8`
 
+### Interpreting an RPC failure
+
+An HTTP 200 can contain a JSON-RPC error. In that case `Provider.request` returns
+`error.JsonRpcError` and writes one warning such as
+`JSON-RPC error category=invalid_params`. The warning omits the method, URL,
+parameters, numeric error code and server message. Filter alerts by category.
+
+| Category | Code | Where to start |
+|---|---|---|
+| `parse_error` | -32700 | Check request encoding. |
+| `invalid_request` | -32600 | Check the JSON-RPC envelope. |
+| `method_not_found` | -32601 | Confirm the selected node supports this method. |
+| `invalid_params` | -32602 | Check argument types and order. |
+| `internal_error` | -32603 | Inspect node health at the same time. |
+| `server_error` | -32099 through -32000 | Check the provider’s documented limits and service status. |
+| `other` | All remaining signed 32-bit codes | Check the application’s error mapping. |
+
+A transport error can also return `error.JsonRpcError`. Look for the debug
+entry `JSON-RPC transport error` to distinguish it. This client performs no
+retries. Count attempts at the call site if the application retries.
+
+### Using a provider
+
 `Block` holds only `hash`, `number` and `timestamp`. The caller frees returned slices with the provider's allocator, and calls `deinit(allocator)` on a `Block`.
 
 ```zig

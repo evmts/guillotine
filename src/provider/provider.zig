@@ -110,7 +110,8 @@ pub const Provider = struct {
         defer parsed.deinit();
 
         if (parsed.value.@"error") |err| {
-            std.log.warn("JSON-RPC error {d}: {s}", .{ err.code, err.message });
+            // Nodes can echo request data in messages and supply arbitrary error codes.
+            std.log.warn("JSON-RPC error category={t}", .{rpcErrorCategory(err.code)});
             return error.JsonRpcError;
         }
 
@@ -452,6 +453,28 @@ const JsonRpcError = struct {
     message: []const u8,
 };
 
+const RpcErrorCategory = enum {
+    parse_error,
+    invalid_request,
+    method_not_found,
+    invalid_params,
+    internal_error,
+    server_error,
+    other,
+};
+
+fn rpcErrorCategory(code: i32) RpcErrorCategory {
+    return switch (code) {
+        -32700 => .parse_error,
+        -32600 => .invalid_request,
+        -32601 => .method_not_found,
+        -32602 => .invalid_params,
+        -32603 => .internal_error,
+        -32099...-32000 => .server_error,
+        else => .other,
+    };
+}
+
 const BlockJson = struct {
     hash: []const u8,
     number: []const u8,
@@ -470,6 +493,45 @@ pub const Block = struct {
 };
 
 const primitives = @import("voltaire");
+
+test "JSON-RPC warning categories cover standard codes and server range boundaries" {
+    const cases = [_]struct { i32, []const u8 }{
+        .{ -32700, "parse_error" },
+        .{ -32600, "invalid_request" },
+        .{ -32601, "method_not_found" },
+        .{ -32602, "invalid_params" },
+        .{ -32603, "internal_error" },
+        .{ -32100, "other" },
+        .{ -32099, "server_error" },
+        .{ -32000, "server_error" },
+        .{ -31999, "other" },
+        .{ 3, "other" },
+        .{ std.math.minInt(i32), "other" },
+        .{ std.math.maxInt(i32), "other" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case[1], @tagName(rpcErrorCategory(case[0])));
+    }
+}
+
+test "fuzz JSON-RPC warning categories against the standard table and decimal server prefix" {
+    const codes = [_]i32{ -32700, -32600, -32601, -32602, -32603 };
+    const labels = [_]RpcErrorCategory{
+        .parse_error, .invalid_request, .method_not_found, .invalid_params, .internal_error,
+    };
+    var prng = std.Random.DefaultPrng.init(0x5250_4301);
+    const random = prng.random();
+    for (0..8192) |i| {
+        const code = if (i % 2 == 0) random.int(i32) else random.intRangeAtMost(i32, -32800, -31900);
+        const expected: RpcErrorCategory = if (std.mem.indexOfScalar(i32, &codes, code)) |index|
+            labels[index]
+        else if (@divTrunc(code, 100) == -320)
+            .server_error
+        else
+            .other;
+        try std.testing.expectEqual(expected, rpcErrorCategory(code));
+    }
+}
 
 test "Block deinit frees owned hash slice" {
     const allocator = std.testing.allocator;
