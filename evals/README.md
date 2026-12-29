@@ -40,6 +40,9 @@ With `--output`, the report records the starting Git commit in
 suite file in `source.suite_sha256`. A `null` Git field means the information
 was unavailable. Use a clean checkout when reporting a score for a commit.
 
+The [runner tests](runner.test.mjs) check the exit codes, prompt delivery, seed
+comparison and report fields described above.
+
 Check that each deterministic reference solution passes its checker.
 
 ```bash
@@ -52,11 +55,14 @@ Five native `smthrs eval` suites verify the VibeLang factory, review gates, Baze
 
 | Suite | File | Baseline | What It Verifies |
 | --- | --- | --- | --- |
-| `factory-workflows` | `evals/factory-workflows.eval.ts` | `evals/factory-workflows.baseline.json` | 13 `.vibe` workflows (zero legacy `.ts`), VibeLang compiler + zero `compiled/` drift, `factory-check`, person-only policy, `home.json` hygiene |
+| `factory-workflows` | `evals/factory-workflows.eval.ts` | `evals/factory-workflows.baseline.json` | At least 13 `.vibe` workflows (zero legacy `.ts`), VibeLang compiler + zero `compiled/` drift, `factory-check`, person-only policy, `home.json` hygiene |
 | `review-gates` | `evals/review-gates.eval.ts` | `evals/review-gates.baseline.json` | All 6 deterministic review gates (`scripts/check-review-gates.py`) + negative-proof unit suite (`scripts/test_check_review_gates.py`) |
 | `incremental-graph` | `evals/incremental-graph.eval.ts` | `evals/incremental-graph.baseline.json` | `cacheable: true` without macOS `SDKROOT` poisoning, `rdeps` blast-radius decoupling, 5-way opcode shards, high-value targets, warm cache hits |
 | `agent-mcp` | `evals/agent-mcp.eval.ts` | `evals/agent-mcp.baseline.json` | Live `scripts/guillotine-mcp` JSON-RPC 2.0 handshake, 14 tools, 6 resources, 5 prompts, bytecode disassembly, preflight gates, and self-improve tool |
 | `self-improve` | `evals/self-improve.eval.ts` | `evals/self-improve.baseline.json` | VibeLang `self-improve-cli.js` deterministic JSON output, factory health score >= 95, clean telemetry, and secret-free output |
+
+The [MCP server tests](../.smithers/tests/mcp-server.test.mjs) check the tool,
+resource and prompt counts.
 
 Run or refresh all 5 Smithers eval suites:
 

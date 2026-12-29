@@ -1,0 +1,29 @@
+name: Documentation examples
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "26.15.1"
+      - name: Install Smithers factory dependencies
+        run: npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
+      - name: Test the documented eval runner and MCP server
+        run: node --test evals/runner.test.mjs .smithers/tests/mcp-server.test.mjs
+      - uses: smithersai/action/docs/native@9ffe28243c293febcd2731bfdc5abe06d56b2dc0
+        with:
+          base: ${{ github.event.pull_request.base.sha || github.event.before }}
