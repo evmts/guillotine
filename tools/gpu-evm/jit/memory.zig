@@ -94,7 +94,10 @@ pub fn open(m: *Machine) !void {
         while (word < known and !covered(m.s, 32 * word, 32)) word += 1;
         _ = try m.effect(.{ .tag = .zero, .block = 0, .a = try m.int(first), .b = try m.int(word) });
     }
-    if (m.v.constant(m.s.words) != null) return;
+    // Every piece is dirty here, so clearing words that a piece covers loses nothing.
+    if (m.v.constant(m.s.words)) |words| {
+        if (words == known) return;
+    }
     _ = try m.effect(.{ .tag = .zero, .block = 0, .a = try m.int(known), .b = m.s.words });
 }
 

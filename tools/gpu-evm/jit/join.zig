@@ -300,17 +300,37 @@ fn check(self: *Builder, b: u32, in: In, place: Place, have: Id) !bool {
         if (old.min <= r.min and r.max <= old.max) return true;
         const start = self.blocks[b].params.items[node.imm].start;
         if (climbs(self, id, have)) |step| {
-            // Every round of a loop costs gas, so there are fewer than 2^31 rounds.
-            const high = start.max +| (step << 31);
-            if (high <= old.max and old.min <= start.min) return true;
+            // Every round of a loop costs gas, so there are fewer than 2^31 rounds. The climb starts
+            // again wherever another way back sets the parameter.
+            const base = try resets(self, b, place, have, start);
+            const high = base.max +| (step << 31);
             if (high < ranges.max256) {
-                try plan.params.put(self.lasting, place, old.join(.{ .min = start.min, .max = high }));
+                if (high <= old.max and old.min <= base.min) return true;
+                const need = old.join(.{ .min = base.min, .max = high });
+                const fixed = base.min == start.min and base.max == start.max;
+                try plan.params.put(self.lasting, place, if (fixed) need else widen(self, need));
                 return false;
             }
         }
     }
     try plan.params.put(self.lasting, place, widen(self, old.join(r)));
     return false;
+}
+
+/// The values that a loop parameter climbs from: `start`, and what the ways back give it that do not
+/// climb themselves.
+fn resets(self: *Builder, b: u32, place: Place, param: Id, start: Range) !Range {
+    var base = start;
+    for (self.order.preds[b]) |p| {
+        if (p == self.order.root or self.position[p] < self.position[b]) continue;
+        const facts = self.blocks[p].way(b) orelse continue;
+        const in: In = .{ .from = p, .state = &self.blocks[p].out, .facts = facts };
+        // Bytes that are unknown on this way are dropped when it is checked.
+        const id = try incoming(self, in, place) orelse continue;
+        if (id == param or climbs(self, id, param) != null) continue;
+        base = base.join(self.v.range(id));
+    }
+    return base;
 }
 
 /// The small amount that a loop adds to its parameter, or null.

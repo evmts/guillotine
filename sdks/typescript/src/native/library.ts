@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GuillotineError } from '../errors.js'
 import type { NativeBackend } from './backend.js'
@@ -46,7 +46,20 @@ export function resolveNapiPath(explicit?: string): string {
 	return explicit ?? resolvePath(true)
 }
 
+/**
+ * Absolute path of the binary to load. Node.js cannot load `libguillotine_ffi.*`, so there a
+ * shared-library path selects the `guillotine.node` next to it when one exists.
+ */
+function selectBinary(path: string): string {
+	const absolute = resolve(path)
+	if (isBunRuntime() || absolute.endsWith('.node')) return absolute
+	const sibling = join(dirname(absolute), NAPI_FILE)
+	return existsSync(sibling) ? sibling : absolute
+}
+
 let loaded: NativeBackend | null = null
+/** The asynchronous load in progress; other callers wait for it to settle. */
+let loading: Promise<NativeBackend> | null = null
 
 /**
  * Load the Guillotine native engine once per process.
@@ -54,10 +67,15 @@ let loaded: NativeBackend | null = null
  * - On Bun with a shared library (`.dylib`/`.so`/`.dll`): loads `libguillotine_ffi` via `bun:ffi`.
  */
 export async function loadNativeBackend(libraryPath?: string): Promise<NativeBackend> {
-	if (loaded !== null && libraryPath === undefined) return loaded
-	let path = resolveLibraryPath(libraryPath)
+	// Resolve before waiting so that a relative path uses the caller's working directory.
+	const explicit = libraryPath === undefined ? undefined : resolve(libraryPath)
+	while (loading !== null) {
+		await loading.catch(() => undefined)
+	}
+	if (loaded !== null && explicit === undefined) return loaded
+	const path = selectBinary(resolveLibraryPath(explicit))
 	if (loaded !== null) {
-		if (libraryPath !== undefined && loaded.path !== path) {
+		if (loaded.path !== path) {
 			throw GuillotineError.initializationFailed(
 				`Guillotine native library is already loaded from ${loaded.path}; cannot load a second copy from ${path}`,
 			)
@@ -68,17 +86,10 @@ export async function loadNativeBackend(libraryPath?: string): Promise<NativeBac
 		throw GuillotineError.initializationFailed('Guillotine FFI requires a little-endian host')
 	}
 
-	// If running on Node.js and caller pointed GUILLOTINE_LIB_PATH at libguillotine_ffi.*,
-	// look for sibling guillotine.node in the same directory before failing.
 	if (!isBunRuntime() && !path.endsWith('.node')) {
-		const sibling = join(dirname(path), NAPI_FILE)
-		if (existsSync(sibling)) {
-			path = sibling
-		} else {
-			throw GuillotineError.initializationFailed(
-				`Node.js requires the Node-API addon (${NAPI_FILE}), not ${path}. Build it with \`zig build napi\` and set ${NAPI_ENV}.`,
-			)
-		}
+		throw GuillotineError.initializationFailed(
+			`Node.js requires the Node-API addon (${NAPI_FILE}), not ${path}. Build it with \`zig build napi\` and set ${NAPI_ENV}.`,
+		)
 	}
 
 	if (!existsSync(path)) {
@@ -86,11 +97,19 @@ export async function loadNativeBackend(libraryPath?: string): Promise<NativeBac
 			? `Build it with \`zig build napi\` and set ${NAPI_ENV}`
 			: `Build it with \`zig build shared\` and set ${LIBRARY_ENV}`
 		throw GuillotineError.initializationFailed(
-			`Native library not found at ${path}. ${buildHint}, or install a package with prebuilds for ${process.platform}-${process.arch}.`,
+			`Native library not found at ${libraryPath ?? path}. ${buildHint}, or install a package with prebuilds for ${process.platform}-${process.arch}.`,
 		)
 	}
 
-	const backend = path.endsWith('.node') ? loadNapiBackend(path) : await loadBunBackend(path)
-	loaded = backend
-	return backend
+	if (path.endsWith('.node')) {
+		loaded = loadNapiBackend(path)
+		return loaded
+	}
+	loading = loadBunBackend(path)
+	try {
+		loaded = await loading
+		return loaded
+	} finally {
+		loading = null
+	}
 }

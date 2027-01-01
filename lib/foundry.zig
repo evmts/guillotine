@@ -37,8 +37,7 @@ pub fn createFoundryLibrary(
         .fast => "release-fast",
     };
     // Cargo writes to CARGO_TARGET_DIR when set, so link from the same place.
-    const cargo_target_dir = b.graph.environ_map.get("CARGO_TARGET_DIR");
-    const target_root = cargo_target_dir orelse "target";
+    const target_root = b.graph.environ_map.get("CARGO_TARGET_DIR") orelse "target";
     const rust_target_dir = if (rust_target) |target_triple|
         b.fmt("{s}/{s}/{s}", .{ target_root, target_triple, profile_dir })
     else
@@ -47,7 +46,7 @@ pub fn createFoundryLibrary(
     // Add the Rust static library
     const name = if (target.result.os.tag == .windows and target.result.abi == .msvc) "foundry_wrapper.lib" else "libfoundry_wrapper.a";
     const archive = b.fmt("{s}/{s}", .{ rust_target_dir, name });
-    foundry_lib.root_module.addObjectFile(if (cargo_target_dir != null) .{ .cwd_relative = archive } else b.path(archive));
+    foundry_lib.root_module.addObjectFile(cargoArtifact(b, archive));
     foundry_lib.root_module.addIncludePath(b.path("lib/foundry-compilers"));
 
     // Link necessary system libraries
@@ -71,16 +70,27 @@ pub fn createFoundryLibrary(
     if (rust_build_step) |step| {
         foundry_lib.step.dependOn(step);
     } else {
-        foundry_lib.step.dependOn(createCargoBuildStep(b, rust_target, optimize, null));
+        foundry_lib.step.dependOn(createCargoBuildStepForTarget(b, rust_target, optimize, null));
     }
 
     return foundry_lib;
 }
 
+/// Build for the target selected by this package's `-Dtarget`/`-Dcpu` options.
+/// `requested` is ignored; use `createCargoBuildStepForTarget` for a specific target.
 pub fn createCargoBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.builtin.OptimizeMode, package: ?[]const u8) *std.Build.Step {
     _ = requested;
-    const rust_target = rustTarget(b, selectedTarget(b));
+    return createCargoBuildStepForTarget(b, rustTarget(b, selectedTarget(b)), optimize, package);
+}
 
+/// Build for exactly `rust_target`, a Rust triple as returned by `rustTarget`.
+/// Null means a native Cargo build.
+pub fn createCargoBuildStepForTarget(
+    b: *std.Build,
+    rust_target: ?[]const u8,
+    optimize: std.builtin.OptimizeMode,
+    package: ?[]const u8,
+) *std.Build.Step {
     const cargo_build = b.addSystemCommand(&.{
         "cargo",
         "build",
@@ -186,15 +196,31 @@ pub fn rustTarget(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
     };
 }
 
-fn selectedTarget(b: *std.Build) std.Build.ResolvedTarget {
-    const triple = if (b.user_input_options.get("target")) |option| switch (option) {
+// Cargo resolves a relative CARGO_TARGET_DIR against its cwd, which is this package's root.
+pub fn cargoArtifact(b: *std.Build, archive: []const u8) std.Build.LazyPath {
+    return if (std.fs.path.isAbsolute(archive)) .{ .cwd_relative = archive } else b.path(archive);
+}
+
+fn scalarOption(b: *std.Build, name: []const u8) ?[]const u8 {
+    const option = b.user_input_options.get(name) orelse return null;
+    return switch (option) {
         .scalar => |value| value,
         else => {
-            std.log.err("target must be a single target triple", .{});
+            std.log.err("{s} must be a single value", .{name});
             std.process.exit(1);
         },
-    } else "native";
-    const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch |err| {
+    };
+}
+
+fn selectedTarget(b: *std.Build) std.Build.ResolvedTarget {
+    // Include every option that can make `standardTargetOptions` non-native, so Cargo's
+    // output directory matches the archive path derived from the resolved target.
+    const triple = scalarOption(b, "target") orelse "native";
+    const query = std.Target.Query.parse(.{
+        .arch_os_abi = triple,
+        .cpu_features = scalarOption(b, "cpu"),
+        .dynamic_linker = scalarOption(b, "dynamic-linker"),
+    }) catch |err| {
         std.log.err("invalid target {s}: {s}", .{ triple, @errorName(err) });
         std.process.exit(1);
     };

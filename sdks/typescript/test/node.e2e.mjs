@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Address, Bytes, CallType, GuillotineEvm, U256 } from '../dist/index.js'
@@ -14,6 +16,37 @@ process.env.GUILLOTINE_NAPI_PATH = addonPath
 const alice = Address.fromHex('0x1000000000000000000000000000000000000001')
 const target = Address.fromHex('0x2000000000000000000000000000000000000002')
 const coinbase = Address.fromHex('0x3000000000000000000000000000000000000003')
+
+test('Node.js accepts equivalent libraryPath values on every create', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'guillotine-library-path-'))
+	try {
+		const addon = join(dir, 'guillotine.node')
+		copyFileSync(addonPath, addon)
+		const shared = join(dir, 'libguillotine_ffi.so')
+		// One process loads one native backend, so each case runs in a fresh process.
+		const script = `
+			const { sdk, paths } = JSON.parse(process.env.GUILLOTINE_TEST_CASE)
+			const { GuillotineEvm } = await import(sdk)
+			for (const libraryPath of paths) {
+				const evm = await GuillotineEvm.create({}, { libraryPath })
+				if (evm.runtime !== 'napi') throw new Error('unexpected runtime ' + evm.runtime)
+				evm.dispose()
+			}
+		`
+		const sdk = new URL('../dist/index.js', import.meta.url).href
+		for (const paths of [
+			[shared, shared],
+			[relative(process.cwd(), addon), addon],
+		]) {
+			execFileSync(process.execPath, ['--input-type=module', '--eval', script], {
+				env: { ...process.env, GUILLOTINE_TEST_CASE: JSON.stringify({ sdk, paths }) },
+				stdio: 'pipe',
+			})
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
 
 test('Node.js native Node-API addon executes bytecode, state, and simulate', async () => {
 	assert.equal(typeof globalThis.Bun, 'undefined', 'expected to run under Node.js, not Bun')

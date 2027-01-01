@@ -82,7 +82,9 @@ pub const CallbackHostDb = struct {
         raw: ?GuillotineHostAccount = null,
         complete: bool = false,
         cleared: bool = false,
-        absent: bool = false,
+        // Whether the host lacks the account; null until the host was asked.
+        // A local edit sets complete without answering this.
+        absent: ?bool = null,
     };
     const Change = struct { address: [20]u8, prior: ?State };
     const SnapMark = struct { id: ?u64, acc_len: usize, stor_len: usize };
@@ -237,6 +239,21 @@ pub const CallbackHostDb = struct {
         self.publishAccount(address, state);
     }
 
+    // True when the host certified that it has no such account. Asks the host
+    // when a local edit came first, and leaves that local account in place.
+    fn hostAbsent(self: *CallbackHostDb, address: [20]u8) Error!bool {
+        try self.loadAccount(address, true);
+        var state = self.loaded_accounts.get(address) orelse State{};
+        if (state.absent) |absent| return absent;
+        const get_acc = self.vtable.get_account orelse return false;
+        try self.reserveAccount(address);
+        var raw = GuillotineHostAccount{ .balance = @splat(0), .nonce = 0, .exists = false };
+        if (!get_acc(self.user_ctx, &address, &raw)) return self.noteFailure(error.DatabaseCorrupted);
+        state.absent = !raw.exists;
+        self.publishAccount(address, state);
+        return !raw.exists;
+    }
+
     fn loadCode(self: *CallbackHostDb, address: [20]u8) Error![32]u8 {
         const get = self.vtable.get_code orelse return @splat(0);
         const len = get(self.user_ctx, &address, null, 0);
@@ -346,10 +363,7 @@ pub const CallbackHostDb = struct {
             // Legacy hosts certify absence through get_account. Point reads alone
             // cannot rule out unseen slots for an existing account.
             if (self.vtable.get_storage == null) return false;
-            if (!state.complete) try self.loadAccount(address, true);
-            if (self.loaded_accounts.get(address)) |loaded| {
-                if (loaded.absent) return false;
-            }
+            if (try self.hostAbsent(address)) return false;
             return self.noteFailure(error.DatabaseCorrupted);
         };
         // Every visible local slot is zero here. Pass only this address's keys,
@@ -857,6 +871,76 @@ test "CallbackHostDb storage decision agrees with overlay precedence for every k
                 }
             }
         }
+    }
+}
+
+test "CallbackHostDb legacy host certifies absence for an account set locally before any read" {
+    const Host = struct {
+        exists: bool = false,
+        fail: bool = false,
+        calls: usize = 0,
+        fn account(ctx: ?*anyopaque, _: *const [20]u8, out: *GuillotineHostAccount) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (self.fail) return false;
+            out.exists = self.exists;
+            return true;
+        }
+        fn slot(_: ?*anyopaque, _: *const [20]u8, _: *const [32]u8, out: *[32]u8) callconv(.c) bool {
+            out.* = @splat(0);
+            return true;
+        }
+    };
+    const vt = GuillotineHostVTable{ .get_account = Host.account, .get_storage = Host.slot };
+    const addr: [20]u8 = @splat(3);
+    var local = Account.zero();
+    local.nonce = 3;
+    {
+        // The host is asked once and the local account stays in place.
+        var host = Host{};
+        var db = CallbackHostDb.init(std.testing.allocator, vt, &host);
+        defer db.deinit();
+        try db.set_account(addr, local);
+        for (0..2) |_| try std.testing.expect(!try db.has_storage(addr));
+        try std.testing.expectEqual(@as(usize, 1), host.calls);
+        try std.testing.expectEqual(@as(?CallbackHostDb.Error, null), db.failure);
+        try std.testing.expectEqual(@as(u64, 3), (try db.get_account(addr)).?.nonce);
+    }
+    {
+        // A revert drops the cached answer together with the local account.
+        var host = Host{};
+        var db = CallbackHostDb.init(std.testing.allocator, vt, &host);
+        defer db.deinit();
+        const snap = try db.create_snapshot();
+        try db.set_account(addr, local);
+        try std.testing.expect(!try db.has_storage(addr));
+        try db.revert_to_snapshot(snap);
+        try std.testing.expect(!db.loaded_accounts.contains(addr));
+        try std.testing.expectEqual(@as(?Account, null), try db.get_account(addr));
+        try std.testing.expect(!try db.has_storage(addr));
+        try std.testing.expectEqual(@as(?CallbackHostDb.Error, null), db.failure);
+    }
+    {
+        // An account the host holds may still have unseen slots.
+        var host = Host{ .exists = true };
+        var db = CallbackHostDb.init(std.testing.allocator, vt, &host);
+        defer db.deinit();
+        try db.set_account(addr, local);
+        try std.testing.expectError(error.DatabaseCorrupted, db.has_storage(addr));
+        try std.testing.expectEqual(error.DatabaseCorrupted, db.failure.?);
+        try std.testing.expectEqual(@as(u64, 3), (try db.get_account(addr)).?.nonce);
+    }
+    {
+        // A failed query is reported and not cached.
+        var host = Host{ .fail = true };
+        var db = CallbackHostDb.init(std.testing.allocator, vt, &host);
+        defer db.deinit();
+        try db.set_account(addr, local);
+        try std.testing.expectError(error.DatabaseCorrupted, db.has_storage(addr));
+        try std.testing.expectEqual(error.DatabaseCorrupted, db.failure.?);
+        host.fail = false;
+        db.failure = null;
+        try std.testing.expect(!try db.has_storage(addr));
     }
 }
 

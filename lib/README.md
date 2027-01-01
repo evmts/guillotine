@@ -109,7 +109,10 @@ defer result.deinit();
 // Strongly typed ABI access
 for (result.contracts[0].abi) |item| {
     switch (item) {
-        .abiFunction => |func| // Type-safe function metadata
+        .abiFunction => |func| {
+            _ = func; // Type-safe function metadata
+        },
+        else => {}, // Other ABI entries (events, errors, constructor, ...)
     }
 }
 ```
@@ -156,6 +159,9 @@ zig build test-opcodes
 
 # Build individual components
 zig build test-foundry  # Test Solidity compilation
+
+# Test the lib/ build helpers (uses a stub Cargo; needs Zig and a POSIX sh)
+sh lib/build_helpers_test.sh
 ```
 
 ## Memory Management
