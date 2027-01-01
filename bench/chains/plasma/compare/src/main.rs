@@ -1,6 +1,9 @@
 //! Head-to-head in-process Plasma (`9745`, Reth `prague`) benchmark:
 //! Guillotine (4 profiles: portable, optimized, keccak-cached, jit-aggressive)
-//! vs `revm` (2 Plasma-tuned configs: default fresh-EVM vs persistent pre-analyzed CacheDB + asm-keccak).
+//! vs `revm` (2 configs: default builds a fresh EVM per iteration, tuned reuses one EVM).
+//! Both revm configs share the crate-wide `asm-keccak` feature, build their bytecode
+//! before the timer starts, and clone and drop a `CacheDB` inside the timed region,
+//! so neither revm column is execution-only time.
 //!
 //! Plasma mainnet executes with `revm` inside Reth, so `revm` at `SpecId::PRAGUE`
 //! is the reference engine. The sponsored zero-fee lane and the USDT0 gas-token
@@ -8,9 +11,10 @@
 //! account balances and USDT0 moves to token storage directly, without running
 //! the token contract for the paymaster's pull and refund.
 //!
-//! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`, sender,
-//! paymaster and beneficiary XPL, sender, recipient and paymaster USDT0, and
-//! `slot0` across EVERY engine & config.
+//! Enforces 0-tolerance parity on `success`, `gas_used`, sender, paymaster and
+//! beneficiary XPL, sender, recipient and paymaster USDT0, and `slot0` across EVERY
+//! engine & config. The bridge ABI carries only the low 64 bits of balances and
+//! storage values, so differences that are a multiple of 2^64 are not detected.
 
 use revm::{
     Context, ExecuteCommitEvm, MainBuilder, MainContext,
@@ -22,7 +26,7 @@ use revm::{
     primitives::{Address, B256, Bytes, TxKind, U256, address, hardfork::SpecId, keccak256},
     state::AccountInfo,
 };
-use std::{env, ffi::CString, path::Path, time::Instant};
+use std::{env, ffi::{CStr, CString}, path::Path, time::Instant};
 
 #[repr(C)]
 struct PlasmaTxInput {
@@ -100,10 +104,12 @@ const COMPUTE_LOOP_CODE: &[u8] = &[
     0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+/// XORs `keccak256(n, 2)` for `n` in `1..=64` into slot 0. The preimage must vary:
+/// an even number of identical digests would cancel to zero.
 const KECCAK_MAPPING_CODE: &[u8] = &[
-    0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
-    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
-    0x50, 0x60, 0x00, 0x55, 0x00,
+    0x60, 0x00, 0x60, 0x40, 0x5b, 0x80, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60, 0x40,
+    0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x50,
+    0x60, 0x00, 0x55, 0x00,
 ];
 
 const AMM_QUOTE_CODE: &[u8] = &[
@@ -125,6 +131,22 @@ struct WorkloadDef {
     iters: u32,
 }
 
+/// `dlopen` the bridge, reporting the path and the loader's reason on failure.
+fn open_library(lib_path: &str) -> Result<*mut libc::c_void, String> {
+    let c_path = CString::new(lib_path).unwrap();
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
+    if !handle.is_null() {
+        return Ok(handle);
+    }
+    let err = unsafe { libc::dlerror() };
+    let reason = if err.is_null() {
+        "unknown error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(err).to_string_lossy().into_owned() }
+    };
+    Err(format!("dlopen failed for {lib_path}: {reason}"))
+}
+
 fn load_bridge() -> BenchFn {
     let default_lib = if cfg!(target_os = "macos") {
         "zig-out/lib/libguillotine_plasma_bench.dylib"
@@ -136,10 +158,8 @@ fn load_bridge() -> BenchFn {
         Path::new(&lib_path).exists(),
         "Missing Guillotine Plasma bridge at {lib_path}; run `zig build bench-chain-plasma-bridge -Dcpu=native`"
     );
-    let c_path = CString::new(lib_path).unwrap();
+    let handle = open_library(&lib_path).unwrap_or_else(|err| panic!("{err}"));
     unsafe {
-        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW);
-        assert!(!handle.is_null(), "dlopen failed");
         let sym = CString::new("gplasma_bench_tx").unwrap();
         let ptr = libc::dlsym(handle, sym.as_ptr());
         assert!(!ptr.is_null(), "dlsym gplasma_bench_tx failed");
@@ -403,6 +423,9 @@ fn workloads() -> Vec<WorkloadDef> {
     ]
 }
 
+#[cfg(test)]
+mod tests;
+
 fn main() {
     let bridge = load_bridge();
 
@@ -454,5 +477,5 @@ fn main() {
             speedup,
         );
     }
-    println!("\n0-tolerance parity: {}/{} workloads x 2 revm configs x 4 Guillotine profiles exact match.", all.len(), all.len());
+    println!("\n0-tolerance parity: {}/{} workloads x 2 revm configs x 4 Guillotine profiles match (balances and slot0 compared on their low 64 bits).", all.len(), all.len());
 }

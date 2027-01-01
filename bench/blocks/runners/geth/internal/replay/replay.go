@@ -337,10 +337,19 @@ type stats struct {
 	TotalGas     uint64  `json:"total_gas_used"`
 }
 
+// medianDuration returns the median of a nonempty, ascending slice.
+func medianDuration(sorted []time.Duration) time.Duration {
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 0 {
+		return sorted[mid-1] + (sorted[mid]-sorted[mid-1])/2
+	}
+	return sorted[mid]
+}
+
 func Run(name string, prepare func(*Bundle) (Build, error)) error {
 	path := flag.String("bundle", BundlePath, "path to replay bundle")
 	iterations := flag.Int("iterations", 5, "number of measured replays")
-	warmup := flag.Int("warmup", 1, "number of warmup replays")
+	warmup := flag.Int("warmup", 1, "number of warmup replays; 0 includes the cold replay in the warm figures")
 	out := flag.String("json", "", "write JSON stats to this path")
 	flag.Parse()
 	if flag.NArg() != 0 || *iterations <= 0 || *warmup < 0 {
@@ -387,7 +396,7 @@ func Run(name string, prepare func(*Bundle) (Build, error)) error {
 		}
 	}
 	slices.Sort(samples)
-	median := samples[len(samples)/2]
+	median := medianDuration(samples)
 	report := stats{
 		Engine: name, ColdTotalMS: float64(cold) / float64(time.Millisecond),
 		WarmMedianMS: float64(median) / float64(time.Millisecond),

@@ -620,7 +620,14 @@ const testFactoryFast = S.Shell.Test({
   tools: [S.Host.bin("python3")],
   sandbox: "none",
   timeout: "4m",
-  data: [factorySources, wikiSources, docsSources, factoryToolSources]
+  data: [
+    factorySources,
+    wikiSources,
+    docsSources,
+    factoryToolSources,
+    S.file("//.smithers/reports/audit.mjs"),
+    S.file("//.github/workflows/ci.yml")
+  ]
 })
 
 const testOpcodesCore = opcodeShard("core")
@@ -843,7 +850,15 @@ export const Package = S.Package({
       env,
       sandbox: "none",
       timeout: "10m",
-      data: [factorySources, wikiSources, docsSources, uphillSources]
+      data: [
+        factorySources,
+        wikiSources,
+        docsSources,
+        uphillSources,
+        foundryLinkSources,
+        S.file("//.smithers/reports/audit.mjs"),
+        S.file("//.github/workflows/ci.yml")
+      ]
     }),
     "wiki-check": wikiCheck,
     "uphill-check": S.Shell.Test({
@@ -862,7 +877,7 @@ export const Package = S.Package({
       env,
       sandbox: "none",
       timeout: "10m",
-      data: [uphillSources, wikiSources, factorySources]
+      data: [uphillSources, wikiSources, factorySources, S.file("//.smithers/reports/audit.mjs")]
     }),
 
     // Docs site build check (exclusive: runs Vocs)

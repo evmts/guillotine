@@ -9,6 +9,10 @@
 //! Enforces 0-tolerance wei-for-wei parity on `success`, `gas_used`, the sender balance,
 //! the four fee vaults (`SequencerFeeVault`, `BaseFeeVault`, `L1FeeVault`,
 //! `OperatorFeeVault`) and storage slot 0 across EVERY engine and config.
+//!
+//! The bridge outcome does not carry a call's output, the recipient's balance or the
+//! created account, so those are not compared. `p256_verify_stored_result` covers the
+//! precompile's result by storing the returned word in slot 0.
 
 use op_revm::{
     DefaultOp, L1BlockInfo, OpBuilder, OpSpecId, OpTransaction,
@@ -25,6 +29,9 @@ use op_revm::{
     },
 };
 use std::{env, ffi::CString, path::Path, time::Instant};
+
+#[cfg(test)]
+mod tests;
 
 #[repr(C)]
 struct XLayerTxInput {
@@ -147,9 +154,11 @@ const COMPUTE_LOOP_CODE: &[u8] = &[
     0x57, 0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
+/// Accumulates with `ADD`: every iteration hashes the same preimage, so `XOR` over an even
+/// number of iterations would store zero whatever the digest is.
 const KECCAK_MAPPING_CODE: &[u8] = &[
     0x60, 0x00, 0x60, 0x40, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x02, 0x60, 0x20, 0x52, 0x60,
-    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x18, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
+    0x40, 0x60, 0x00, 0x20, 0x90, 0x91, 0x01, 0x90, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57,
     0x50, 0x60, 0x00, 0x55, 0x00,
 ];
 
@@ -163,6 +172,12 @@ const AMM_QUOTE_CODE: &[u8] = &[
 const STORE_WORD_CODE: &[u8] = &[0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00];
 const STORE_VALUE_CODE: &[u8] = &[0x34, 0x60, 0x00, 0x55, 0x00];
 const INIT_1K: &[u8] = &[0x61, 0x04, 0x00, 0x60, 0x00, 0xf3];
+/// Forwards calldata to the P-256 precompile and stores the returned word in slot 0
+/// (zero if the precompile returns nothing).
+const P256_STORE_CODE: &[u8] = &[
+    0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x60, 0x20, 0x60, 0xa0, 0x36, 0x60, 0x00, 0x61, 0x01, 0x00,
+    0x5a, 0xfa, 0x50, 0x60, 0xa0, 0x51, 0x60, 0x00, 0x55, 0x00,
+];
 
 const P256_VECTOR_HEX: &str = concat!(
     "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d",
@@ -387,12 +402,13 @@ fn bench_op_revm(wl: &WorkloadDef, tuned: bool) -> (Parity, f64) {
     let mut last = None;
     for i in 0..(WARMUP + ITERS) {
         let tx = tx.clone();
-        let t0;
-        let parity = if tuned {
+        // Stop the clock before reading parity or dropping the EVM.
+        let (parity, dt) = if tuned {
             persistent.0.ctx.journaled_state.database = base_db.clone();
-            t0 = Instant::now();
+            let t0 = Instant::now();
             let res = persistent.transact_commit(tx).expect("op-revm transact");
-            read_parity(&persistent.0.ctx.journaled_state.database, wl, &res)
+            let dt = t0.elapsed().as_nanos() as u64;
+            (read_parity(&persistent.0.ctx.journaled_state.database, wl, &res), dt)
         } else {
             let mut evm = Context::op()
                 .with_db(base_db.clone())
@@ -400,11 +416,11 @@ fn bench_op_revm(wl: &WorkloadDef, tuned: bool) -> (Parity, f64) {
                 .with_block(block.clone())
                 .with_chain(l1_info.clone())
                 .build_op();
-            t0 = Instant::now();
+            let t0 = Instant::now();
             let res = evm.transact_commit(tx).expect("op-revm transact");
-            read_parity(&evm.0.ctx.journaled_state.database, wl, &res)
+            let dt = t0.elapsed().as_nanos() as u64;
+            (read_parity(&evm.0.ctx.journaled_state.database, wl, &res), dt)
         };
-        let dt = t0.elapsed().as_nanos() as u64;
         if let Some(prev) = last {
             assert_eq!(prev, parity, "op-revm result changed between iterations on {}", wl.name);
         }
@@ -485,7 +501,8 @@ fn workloads() -> Vec<WorkloadDef> {
         call("compute_loop_200", 1, OBSERVED, CONTRACT, COMPUTE_LOOP_CODE, vec![], 0),
         call("keccak_mapping_slot_64", 1, OBSERVED, CONTRACT, KECCAK_MAPPING_CODE, vec![], 0),
         call("amm_constant_product_64", 1, OBSERVED, CONTRACT, AMM_QUOTE_CODE, vec![], 0),
-        call("p256_verify_rip7212", 1, OBSERVED, P256_ADDR, &[], p256_vec, 0),
+        call("p256_verify_rip7212", 1, OBSERVED, P256_ADDR, &[], p256_vec.clone(), 0),
+        call("p256_verify_stored_result", 1, OBSERVED, CONTRACT, P256_STORE_CODE, p256_vec, 0),
         WorkloadDef {
             name: "okb_deposit_mint_0x7e",
             spec_id: 1,

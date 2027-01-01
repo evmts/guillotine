@@ -27,27 +27,55 @@ fn parse_u128(s: &str) -> u128 { let h = trim_hex(s); if h.is_empty() { 0 } else
 fn parse_u256(s: &str) -> U256 { let h = trim_hex(s); if h.is_empty() { U256::ZERO } else { U256::from_str_radix(h, 16).unwrap() } }
 fn parse_bytes(s: &str) -> Bytes { let h = trim_hex(s); if h.is_empty() { Bytes::new() } else { Bytes::from(hex::decode(h).unwrap()) } }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mut workload = String::new();
-    let mut internal_runs: usize = 1;
-    let mut measure_startup = false;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--measure-startup" => { measure_startup = true; i += 1; }
-            "--workload" => { workload = args[i + 1].clone(); i += 2; }
-            "--internal-runs" => { internal_runs = args[i + 1].parse().unwrap(); i += 2; }
-            _ => { i += 1; }
+struct Args {
+    workload: String,
+    internal_runs: usize,
+    measure_startup: bool,
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut parsed = Args { workload: String::new(), internal_runs: 1, measure_startup: false };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--measure-startup" => parsed.measure_startup = true,
+            "--workload" => parsed.workload = args.next().ok_or("missing value for --workload")?,
+            "--internal-runs" => {
+                let value = args.next().ok_or("missing value for --internal-runs")?;
+                parsed.internal_runs = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|runs| *runs > 0)
+                    .ok_or_else(|| format!("--internal-runs must be a positive integer, got {value:?}"))?;
+            }
+            _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
+    Ok(parsed)
+}
+
+fn parse_spec(hardfork: &str) -> Result<SpecId, String> {
+    match hardfork {
+        "CANCUN" => Ok(SpecId::CANCUN),
+        "OSAKA" => Ok(SpecId::OSAKA),
+        _ => Err(format!("unsupported hardfork {hardfork:?}; expected CANCUN or OSAKA")),
+    }
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2);
+}
+
+fn main() {
+    let Args { workload, internal_runs, measure_startup } =
+        parse_args(env::args().skip(1)).unwrap_or_else(|e| fail(&e));
     if measure_startup {
         println!("{{\"engine\":\"revm-v43\",\"startup_only\":true}}");
         return;
     }
 
     let w: Workload = serde_json::from_str(&fs::read_to_string(&workload).unwrap()).unwrap();
-    let spec = if w.hardfork == "CANCUN" { SpecId::CANCUN } else { SpecId::OSAKA };
+    let spec = parse_spec(&w.hardfork).unwrap_or_else(|e| fail(&e));
     let mut cfg = CfgEnv::new();
     cfg.set_spec_and_mainnet_gas_params(spec);
     cfg = cfg.disable_tx_chain_id_check();
@@ -121,7 +149,7 @@ fn main() {
         }
     }
     println!(
-        "{{\"engine\":\"revm-v43\",\"workload\":\"{}\",\"internal_runs\":{},\"success\":{},\"gas_used\":{},\"output_sha256\":\"{}\",\"exec_total_ns\":{},\"exec_per_run_ns\":{:.2}}}",
-        w.name, internal_runs, ref_ok, ref_gas, ref_sha, total_ns, total_ns as f64 / internal_runs as f64
+        "{{\"engine\":\"revm-v43\",\"workload\":{},\"internal_runs\":{},\"success\":{},\"gas_used\":{},\"output_sha256\":\"{}\",\"exec_total_ns\":{},\"exec_per_run_ns\":{:.2}}}",
+        serde_json::to_string(&w.name).unwrap(), internal_runs, ref_ok, ref_gas, ref_sha, total_ns, total_ns as f64 / internal_runs as f64
     );
 }

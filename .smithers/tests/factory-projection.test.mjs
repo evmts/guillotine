@@ -62,6 +62,24 @@ test("WORKSPACE.ts configures shared Smithers Cloud object store with split read
   assert.match(ws, /SMITHERS_CACHE_WRITE_TOKEN/);
 });
 
+test("factory targets declare the files their tests read outside factorySources", () => {
+  const source = readFileSync(resolve(ROOT, ".smithers/PACKAGE.ts"), "utf8");
+  const audit = 'S.file("//.smithers/reports/audit.mjs")';
+  const ci = 'S.file("//.github/workflows/ci.yml")';
+  const targets = [
+    ["test-factory-fast", /const testFactoryFast = S\.Shell\.Test\(\{[\s\S]*?\n\}\)/, [audit, ci]],
+    ["test-factory", /\n {4}"test-factory": S\.Shell\.Test\(\{[\s\S]*?\n {4}\}\)/, [audit, ci, "foundryLinkSources"]],
+    ["audit-report", /\n {4}"audit-report": S\.Shell\.Test\(\{[\s\S]*?\n {4}\}\)/, [audit]],
+  ];
+  for (const [name, pattern, inputs] of targets) {
+    const data = source.match(pattern)?.[0].match(/\bdata: \[([^\]]*)\]/)?.[1];
+    assert.ok(data, `${name} data not found in .smithers/PACKAGE.ts`);
+    for (const input of inputs) {
+      assert.ok(data.includes(input), `${name} does not declare ${input}`);
+    }
+  }
+});
+
 test("ci.yml never exposes SMITHERS_CACHE_WRITE_TOKEN to pull_request jobs", () => {
   const ci = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
   const writeLines = ci

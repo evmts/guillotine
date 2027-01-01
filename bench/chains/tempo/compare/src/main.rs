@@ -366,8 +366,8 @@ impl<'a> Layer<'a> {
         Ok(())
     }
 
-    /// `collect_fee_post_tx`; returns the validator credit.
-    fn collect_fee_post(&mut self, payer: Address, token: Address, spent: U256, refund: U256) -> Result<U256, Failed> {
+    /// `collect_fee_post_tx`; the validator credit is written to the collected-fees slot.
+    fn collect_fee_post(&mut self, payer: Address, token: Address, spent: U256, refund: U256) -> Result<(), Failed> {
         self.log(3, 32)?;
         if !refund.is_zero() {
             self.update_rewards(token, payer)?;
@@ -394,7 +394,7 @@ impl<'a> Layer<'a> {
             let current = self.sload(FM, slot)?;
             self.sstore(FM, slot, current + credit)?;
         }
-        Ok(credit)
+        Ok(())
     }
 }
 
@@ -510,6 +510,13 @@ fn plan(wl: Workload, passkey: Address) -> Plan {
     }
 }
 
+/// What the timed section produces; state is read back later by `collect_outcome`.
+struct TxExecution {
+    success: bool,
+    gas_used: u64,
+    spent: U256,
+}
+
 /// One Tempo transaction on `db`. `run_evm` executes the contract call on revm and
 /// returns (success, gas_used) for contract workloads.
 fn run_tx(
@@ -518,7 +525,7 @@ fn run_tx(
     p: &Plan,
     fx: &TempoP256Fixture,
     run_evm: &mut dyn FnMut(&mut CacheDB<EmptyDB>) -> (bool, u64),
-) -> TempoBenchOutcome {
+) -> TxExecution {
     if wl == Workload::TempoP256 {
         assert_eq!(verify_passkey(fx), p.sender);
     }
@@ -553,14 +560,22 @@ fn run_tx(
     };
 
     let spent = fee_amount(gas_used, PRICE);
-    let credit = layer.collect_fee_post(p.sender, token, spent, collected - spent).ok().unwrap();
+    layer.collect_fee_post(p.sender, token, spent, collected - spent).ok().unwrap();
+    TxExecution { success, gas_used, spent }
+}
+
+/// Reads the parity fields back from `db`. Call this after the timer has stopped.
+fn collect_outcome(db: &mut CacheDB<EmptyDB>, sender: Address, tx: &TxExecution) -> TempoBenchOutcome {
+    let validator_token = db.storage(FM, map_slot(word(VALIDATOR), U256::from(SLOT_VALIDATOR_TOKENS))).unwrap();
+    let credit_token = if validator_token.is_zero() { word(PATH_USD) } else { validator_token };
+    let credit_slot = map_slot(credit_token, map_slot(word(VALIDATOR), U256::from(SLOT_COLLECTED_FEES)));
     let pool = db.storage(FM, pool_slot()).unwrap();
     TempoBenchOutcome {
-        success: u8::from(success),
-        gas_used,
-        fee_spent_lo: spent.to::<u64>(),
-        validator_credit_lo: credit.to::<u64>(),
-        sender_balance_lo: db.storage(PATH_USD, balance_slot(p.sender)).unwrap().to::<u64>(),
+        success: u8::from(tx.success),
+        gas_used: tx.gas_used,
+        fee_spent_lo: tx.spent.to::<u64>(),
+        validator_credit_lo: db.storage(FM, credit_slot).unwrap().to::<u64>(),
+        sender_balance_lo: db.storage(PATH_USD, balance_slot(sender)).unwrap().to::<u64>(),
         recipient_balance_lo: db.storage(PATH_USD, balance_slot(RECIPIENT)).unwrap().to::<u64>(),
         fee_manager_balance_lo: db.storage(PATH_USD, balance_slot(FM)).unwrap().to::<u64>(),
         pool_user_lo: pool.as_limbs()[0],
@@ -622,11 +637,12 @@ fn bench_revm_tempo(wl: Workload, fx: &TempoP256Fixture, persistent_vm: bool, wa
                 (matches!(res, ExecutionResult::Success { .. }), res.tx_gas_used())
             }
         };
-        last = run_tx(&mut db, wl, &p, fx, &mut run_evm);
+        let tx = run_tx(&mut db, wl, &p, fx, &mut run_evm);
         let dt = t0.elapsed().as_nanos() as u64;
         if i >= warmup {
             samples.push(dt);
         }
+        last = collect_outcome(&mut db, p.sender, &tx);
     }
     samples.sort_unstable();
     let n = samples.len();
@@ -664,6 +680,27 @@ fn parity_view(o: &TempoBenchOutcome) -> TempoBenchOutcome {
     TempoBenchOutcome { median_ns: 0.0, ..*o }
 }
 
+const TABLE_HEADER: &str = "| Workload | Gas | Fee (token units) | revm-default (ns) | revm-tuned (ns) | guillotine-portable (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs revm-tuned |";
+const TABLE_ALIGN: &str = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |";
+
+/// One results row; `g_outs` is indexed by Guillotine profile id.
+fn render_row(name: &str, revm_def: &TempoBenchOutcome, revm_opt: &TempoBenchOutcome, g_outs: &[TempoBenchOutcome; 4]) -> String {
+    let best_g = g_outs.iter().map(|o| o.median_ns).fold(f64::INFINITY, f64::min);
+    format!(
+        "| `{}` | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | **{:.2}x** |",
+        name,
+        revm_opt.gas_used,
+        revm_opt.fee_spent_lo,
+        revm_def.median_ns,
+        revm_opt.median_ns,
+        g_outs[0].median_ns,
+        g_outs[1].median_ns,
+        g_outs[2].median_ns,
+        g_outs[3].median_ns,
+        revm_opt.median_ns / best_g,
+    )
+}
+
 fn main() {
     let (bridge, fixture_fn) = load_bridge();
     let mut fx = TempoP256Fixture { hash: [0; 32], r: [0; 32], s: [0; 32], x: [0; 32], y: [0; 32], signer: [0; 20] };
@@ -671,8 +708,8 @@ fn main() {
     let (warmup, iters) = (24u32, 80u32);
 
     println!("# Cross-EVM Tempo (`4217`, `t0`) Benchmark: Guillotine vs revm\n");
-    println!("| Workload | Gas | Fee (token units) | revm-default (ns) | revm-tuned (ns) | guillotine-opt (ns) | guillotine-keccak (ns) | guillotine-jit (ns) | Best Guillotine vs revm-tuned |");
-    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("{TABLE_HEADER}");
+    println!("{TABLE_ALIGN}");
 
     for wl in Workload::ALL {
         let revm_def = bench_revm_tempo(wl, &fx, false, warmup, iters);
@@ -689,19 +726,57 @@ fn main() {
             assert_eq!(parity_view(out), parity_view(&revm_opt), "parity mismatch on {} pid={pid}", wl.name());
         }
 
-        let best_g = g_outs[1].median_ns.min(g_outs[2].median_ns).min(g_outs[3].median_ns);
-        println!(
-            "| `{}` | {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | **{:.2}x** |",
-            wl.name(),
-            revm_opt.gas_used,
-            revm_opt.fee_spent_lo,
-            revm_def.median_ns,
-            revm_opt.median_ns,
-            g_outs[1].median_ns,
-            g_outs[2].median_ns,
-            g_outs[3].median_ns,
-            revm_opt.median_ns / best_g,
-        );
+        println!("{}", render_row(wl.name(), &revm_def, &revm_opt, &g_outs));
     }
     println!("\n0-tolerance parity: 6/6 workloads x (2 revm configs + 4 Guillotine profiles) exact match.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn execute(wl: Workload) -> (CacheDB<EmptyDB>, Plan, TxExecution) {
+        let fx = TempoP256Fixture { hash: [0; 32], r: [0; 32], s: [0; 32], x: [0; 32], y: [0; 32], signer: [0x11; 20] };
+        let passkey = Address::from(fx.signer);
+        let mut db = build_db(wl, passkey, false);
+        let p = plan(wl, passkey);
+        let mut no_evm = |_: &mut CacheDB<EmptyDB>| -> (bool, u64) { unreachable!("transfer workloads never run the EVM") };
+        let tx = run_tx(&mut db, wl, &p, &fx, &mut no_evm);
+        (db, p, tx)
+    }
+
+    #[test]
+    fn validator_credit_is_read_from_storage() {
+        for (wl, token) in [(Workload::Tip20Transfer, PATH_USD), (Workload::FeeAmmSettlement, USD_B)] {
+            let (mut db, p, tx) = execute(wl);
+            let spent = tx.spent.to::<u64>();
+            let expected = if token == PATH_USD { spent } else { spent * 9_970 / 10_000 };
+            assert_eq!(collect_outcome(&mut db, p.sender, &tx).validator_credit_lo, expected);
+
+            let slot = map_slot(word(token), map_slot(word(VALIDATOR), U256::from(SLOT_COLLECTED_FEES)));
+            db.insert_account_storage(FM, slot, U256::from(expected + 1)).unwrap();
+            assert_eq!(collect_outcome(&mut db, p.sender, &tx).validator_credit_lo, expected + 1);
+        }
+    }
+
+    #[test]
+    fn batch_credits_both_recipients_and_consumes_nonce() {
+        let (mut db, p, tx) = execute(Workload::TempoBatch3);
+        assert!(tx.success);
+        assert_eq!(db.storage(PATH_USD, balance_slot(RECIPIENT)).unwrap(), U256::from(4_000_000));
+        assert_eq!(db.storage(PATH_USD, balance_slot(RECIPIENT_2)).unwrap(), U256::from(2_000_000));
+        let nonce_slot = map_slot(U256::from(BATCH_NONCE_KEY), map_slot(word(p.sender), U256::ZERO));
+        assert_eq!(db.storage(NONCE_MANAGER, nonce_slot).unwrap(), U256::from(1));
+    }
+
+    #[test]
+    fn table_reports_every_guillotine_profile() {
+        let timed = |median_ns| TempoBenchOutcome { median_ns, ..Default::default() };
+        let row = render_row("w", &timed(2_000.0), &timed(1_000.0), &[timed(100.0), timed(200.0), timed(300.0), timed(400.0)]);
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        assert_eq!(cells, ["", "`w`", "0", "0", "2000", "1000", "100", "200", "300", "400", "**10.00x**", ""]);
+        assert_eq!(TABLE_HEADER.split('|').count(), cells.len());
+        assert_eq!(TABLE_ALIGN.split('|').count(), cells.len());
+        assert!(TABLE_HEADER.contains("guillotine-portable (ns)"));
+    }
 }

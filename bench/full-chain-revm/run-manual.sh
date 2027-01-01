@@ -12,5 +12,5 @@ if [ "${CONFIRM_FULL_CHAIN_REPLAY:-}" != "1" ]; then
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path "$ROOT/Cargo.toml"
-exec "$ROOT/target/release/full-chain-revm-replay" --i-know-full-chain-is-expensive "$@"
+export RUSTFLAGS="-C target-cpu=native"
+exec cargo run --release --manifest-path "$ROOT/Cargo.toml" -- --i-know-full-chain-is-expensive "$@"

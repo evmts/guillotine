@@ -37,6 +37,18 @@ confirm that the saved range and input match the earlier run. The loader
 accepts a readable checkpoint without comparing its range with the arguments
 and starts fresh if it cannot read or decode the file.
 
+A checkpoint saves counters, not EVM state. On resume, the harness re-executes
+the completed blocks in the file to rebuild state without counting them again,
+so a restart repeats that execution time. Keep the original `--start-block` and
+leave the completed blocks in the file.
+
+Blocks accept an optional `difficulty` hex string. Transactions accept an
+optional `access_list` of objects with `address` and `storage_keys`. Malformed
+hex values stop the run with an error. The stream format does not support blob
+hashes or fees, authorization lists, priority fees, ancestor block hashes or
+excess blob gas. Blocks that depend on them can report mismatches, or diverge
+silently when expected results are absent.
+
 ## Manual Invocation (When Ready)
 
 ```bash

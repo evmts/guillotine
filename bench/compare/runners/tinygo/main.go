@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -19,13 +21,22 @@ func fail(msg string) { fmt.Fprintln(os.Stderr, msg); os.Exit(1) }
 // Inputs are runtime arguments in both modes, including the transaction gas.
 func main() {
 	if len(os.Args) != 6 {
-		fail("usage: runner interp|aot CODE_HEX DATA_HEX GAS SAMPLES")
+		fail("usage: runner interp|aot CODE_HEX DATA_HEX|- GAS SAMPLES")
 	}
 	code, err := hex.DecodeString(os.Args[2])
 	if err != nil {
 		fail(err.Error())
 	}
-	input, err := hex.DecodeString(os.Args[3])
+	// A dash reads calldata hex from stdin, avoiding the OS argument size limit.
+	dataHex := os.Args[3]
+	if dataHex == "-" {
+		data, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fail(err.Error())
+		}
+		dataHex = strings.TrimSpace(string(data))
+	}
+	input, err := hex.DecodeString(dataHex)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -71,6 +82,8 @@ func main() {
 	}
 	s := run(p, input, gas-intrinsic)
 	if s == Unsupported {
+		// Let compare.py tell a matching rejection from a crash.
+		fmt.Printf("{\"unsupported_opcode\":%d,\"unsupported_pc\":%d}\n", code[f.unsupportedPC], f.unsupportedPC)
 		fail(fmt.Sprintf("unsupported opcode 0x%02x at bytecode PC %d", code[f.unsupportedPC], f.unsupportedPC))
 	}
 	output := append([]byte(nil), f.output...)

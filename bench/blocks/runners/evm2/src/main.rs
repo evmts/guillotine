@@ -51,6 +51,21 @@ struct PreparedBlock {
     transactions: Vec<RecoveredTxEnvelope>,
 }
 
+/// Mainnet activation times of the blob-parameter-only forks (EIP-7892) that follow Osaka.
+const BPO1_TIMESTAMP: u64 = 1_765_290_071;
+const BPO2_TIMESTAMP: u64 = 1_767_747_671;
+
+/// Blob schedule in force at `timestamp`. `Bundle::load` only accepts Osaka mainnet bundles.
+fn blob_params(timestamp: u64) -> BlobParams {
+    if timestamp >= BPO2_TIMESTAMP {
+        BlobParams::bpo2()
+    } else if timestamp >= BPO1_TIMESTAMP {
+        BlobParams::bpo1()
+    } else {
+        BlobParams::osaka()
+    }
+}
+
 fn prepare_block(block: &Block) -> Result<PreparedBlock> {
     let env = BlockEnvExt {
         number: U256::from(block.number),
@@ -59,7 +74,7 @@ fn prepare_block(block: &Block) -> Result<PreparedBlock> {
         gas_limit: U256::from(block.gas_limit),
         basefee: block.base_fee,
         prevrandao: U256::from_be_bytes(block.prev_randao.0),
-        blob_basefee: U256::from(BlobParams::bpo2().calc_blob_fee(block.excess_blob_gas)),
+        blob_basefee: U256::from(blob_params(block.timestamp).calc_blob_fee(block.excess_blob_gas)),
         ..Default::default()
     };
     let transactions = block
@@ -256,14 +271,14 @@ impl InterpreterRunner<BaseEvmTypes> for AotJitRunner {
 }
 
 #[cfg(feature = "jit")]
-fn parse_jit_opt(s: &str) -> OptimizationLevel {
-    match s {
+fn parse_jit_opt(s: &str) -> Result<OptimizationLevel> {
+    Ok(match s {
         "none" | "0" => OptimizationLevel::None,
         "less" | "1" => OptimizationLevel::Less,
         "default" | "2" => OptimizationLevel::Default,
         "aggressive" | "3" => OptimizationLevel::Aggressive,
-        other => panic!("unknown --jit-opt: {other}"),
-    }
+        other => return Err(format!("unknown --jit-opt: {other}").into()),
+    })
 }
 
 struct Engine {
@@ -408,7 +423,7 @@ fn prepare(
         let mut tuning = RuntimeTuning::default();
         tuning.jit_hot_threshold = opts.jit_threshold;
         tuning.jit_worker_count = opts.jit_workers;
-        tuning.jit_opt_level = parse_jit_opt(&opts.jit_opt);
+        tuning.jit_opt_level = parse_jit_opt(&opts.jit_opt)?;
         if let Some(max_bytes) = opts.jit_max_bytes {
             tuning.jit_max_bytecode_len = max_bytes;
         }
@@ -438,7 +453,7 @@ fn prepare(
             }
         }
         let mut compiler = EvmCompiler::new_llvm(false)?;
-        compiler.set_opt_level(parse_jit_opt(&opts.jit_opt));
+        compiler.set_opt_level(parse_jit_opt(&opts.jit_opt)?);
         let mut funcs = B256Map::default();
         let t0 = std::time::Instant::now();
         for code_id in target_code_ids {
@@ -537,4 +552,50 @@ fn main() -> Result<()> {
     }
     let mut persistent = Persistent::default();
     replay::run("evm2", |bundle, opts, stream| prepare(bundle, opts, &mut persistent, stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blob_base_fee(timestamp: u64) -> U256 {
+        let block = Block {
+            number: 1,
+            hash: B256::ZERO,
+            parent_hash: B256::ZERO,
+            timestamp,
+            coinbase: Address::ZERO,
+            gas_limit: 0,
+            gas_used: 0,
+            base_fee: U256::ZERO,
+            prev_randao: B256::ZERO,
+            excess_blob_gas: 23_369_342,
+            blob_gas_used: 0,
+            parent_beacon_block_root: B256::ZERO,
+            withdrawals: Vec::new(),
+            transactions: Vec::new(),
+        };
+        prepare_block(&block).unwrap().env.blob_basefee
+    }
+
+    #[test]
+    fn blob_base_fee_follows_the_mainnet_bpo_schedule() {
+        // floor(e^(excess / update_fraction)) for fractions 5007716, 8346193 and 11684671.
+        for (timestamp, fee) in [
+            (1_764_798_551, 106u64),
+            (1_765_290_070, 106),
+            (1_765_290_071, 16),
+            (1_767_747_670, 16),
+            (1_767_747_671, 7),
+        ] {
+            assert_eq!(blob_base_fee(timestamp), U256::from(fee), "timestamp {timestamp}");
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn unknown_jit_opt_is_an_error() {
+        assert!(matches!(parse_jit_opt("2"), Ok(OptimizationLevel::Default)));
+        assert!(parse_jit_opt("fast").is_err());
+    }
 }

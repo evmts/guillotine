@@ -195,6 +195,27 @@ const SECTION_HTML = `<!-- DEBUG_LAB_SECTION_START -->
     </section>
 <!-- DEBUG_LAB_SECTION_END -->`;
 
+// 0. Check the anchors the lab cannot work without before writing anything
+const SECTION_RE = /<!-- DEBUG_LAB_SECTION_START -->[\s\S]*?<!-- DEBUG_LAB_SECTION_END -->/;
+const htmlPath = path.join(publicDir, "index.html");
+let html = fs.readFileSync(htmlPath, "utf8");
+const problems = [];
+if (!SECTION_RE.test(html)) {
+  if (html.includes('id="debug-lab"')) {
+    problems.push("existing #debug-lab section has no DEBUG_LAB_SECTION markers; remove it and retry");
+  } else if (!html.includes('<section id="live-runner"')) {
+    problems.push('missing <section id="live-runner"> anchor');
+  }
+}
+if (!html.includes("/js/debug-lab.js") && !/<script src="\/app\.js[^"]*"><\/script>/.test(html)) {
+  problems.push('missing <script src="/app.js"></script> anchor');
+}
+if (problems.length > 0) {
+  console.error(`Cannot apply #debug-lab to ${htmlPath}:`);
+  for (const problem of problems) console.error(`- ${problem}`);
+  process.exit(1);
+}
+
 // 1. Copy JS modules
 fs.mkdirSync(path.join(publicDir, "js"), { recursive: true });
 fs.copyFileSync(path.join(COMPARE_DIR, "lib/debug_core.mjs"), path.join(publicDir, "js/debug-core.mjs"));
@@ -211,8 +232,6 @@ if (!css.includes(".debug-lab-chapter .dl-toolbar")) {
 }
 
 // 3. Patch index.html idempotently
-const htmlPath = path.join(publicDir, "index.html");
-let html = fs.readFileSync(htmlPath, "utf8");
 html = html.replace(/href="\/styles\.css(?:\?v=[^"]*)?"/, `href="/styles.css?v=${versionTag}"`);
 if (!html.includes('data-section="debug-lab"')) {
   html = html.replace(
@@ -226,7 +245,9 @@ if (!html.includes('href="#debug-lab" class="hero-btn')) {
     `$1\n        <a href="#debug-lab" class="hero-btn hero-btn-ghost">Bytecode, Diff &amp; AI Why &darr;</a>`,
   );
 }
-if (!html.includes('id="debug-lab"')) {
+if (SECTION_RE.test(html)) {
+  html = html.replace(SECTION_RE, () => SECTION_HTML);
+} else {
   html = html.replace(
     /(<section id="live-runner")/,
     `${SECTION_HTML}\n\n    $1`,
@@ -244,7 +265,7 @@ if (!html.includes('id="live-debug-panel"')) {
     `$1\n      <div id="live-debug-panel" class="hidden" style="margin-top:12px"></div>`,
   );
 }
-if (!html.includes('/artifacts/llms.txt')) {
+if (!html.includes('>Agent Artifacts (llms.txt)</a>')) {
   html = html.replace(
     /(<a href="https:\/\/github\.com\/ziyadedher\/evm-bench[^"]*"[^>]*>evm-bench<\/a>)/,
     `$1 &middot;\n        <a href="/artifacts/llms.txt" target="_blank" rel="noopener">Agent Artifacts (llms.txt)</a> &middot;\n        <a href="/artifacts/index.json" target="_blank" rel="noopener">Debug JSON</a>`,
@@ -303,7 +324,10 @@ const chEntry = {
     "Machine-readable Agent Artifacts published at /artifacts/llms.txt, /artifacts/index.json, /artifacts/issues.json, /artifacts/workloads/<name>.json, and /artifacts/diffs/<pair>.json",
   ],
 };
-sd.changelog = [chEntry, ...(sd.changelog || []).filter((c) => c.id !== chEntry.id)];
+const changelog = sd.changelog || [];
+sd.changelog = changelog.some((c) => c.id === chEntry.id)
+  ? changelog.map((c) => (c.id === chEntry.id ? chEntry : c))
+  : [chEntry, ...changelog];
 fs.writeFileSync(sdPath, JSON.stringify(sd, null, 2));
 
 // 6. Regenerate /artifacts/ with grounded AI explanations
@@ -315,6 +339,22 @@ const artOut = generateDebugArtifacts({
   baseUrl: "https://benchmarks.tevm.sh",
 });
 
+const skipped = [
+  ["nav link", html.includes('data-section="debug-lab"')],
+  ["hero button", html.includes('href="#debug-lab" class="hero-btn')],
+  ["BYOB fingerprint", html.includes('id="byob-live-fingerprint"')],
+  ["live debug panel", html.includes('id="live-debug-panel"')],
+  ["footer artifact links", html.includes(">Agent Artifacts (llms.txt)</a>")],
+  ["app.js state export", app.includes("window.__benchState = state;")],
+  ["app.js Why button", app.includes("data-debug-wl=")],
+  ["app.js live-results event", app.includes("bench:live-results")],
+  ["app.js drawer event", app.includes("bench:drawer-opened")],
+]
+  .filter(([, present]) => !present)
+  .map(([name]) => name);
+if (skipped.length > 0) {
+  console.warn(`Warning: anchors not found, skipped: ${skipped.join(", ")}`);
+}
 console.log(
   `Applied #debug-lab (v=${versionTag}) to ${publicDir}: ${artOut.workloadSummaries.length} workloads, ${artOut.diffSummaries.length} diffs, ${artOut.issues.length} issues`,
 );

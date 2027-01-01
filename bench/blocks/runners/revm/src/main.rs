@@ -6,7 +6,7 @@ use revm::{
         result::ExecutionResult,
         transaction::{AccessList, AccessListItem, Authorization, SignedAuthorization},
     },
-    database::InMemoryDB,
+    database::{AccountState, InMemoryDB},
     handler::{MainnetContext, MainnetEvm},
     primitives::{Address, AddressMap, B256, Bytes, TxKind, U256, address, hardfork::SpecId},
     state::{Account, AccountInfo, Bytecode},
@@ -18,6 +18,9 @@ use std::{
     hint::black_box,
     time::Instant,
 };
+
+#[cfg(test)]
+mod tests;
 
 const BEACON_ROOTS_ADDRESS: Address = address!("000f3df6d732807ef1319fb7b8bb8522d0beac02");
 const HISTORY_STORAGE_ADDRESS: Address = address!("0000f90827f1c53a10cb7a02335b175320002935");
@@ -200,8 +203,12 @@ struct CliOpts {
     verbose_mismatches: usize,
 }
 
-fn parse_args() -> CliOpts {
-    let args: Vec<String> = env::args().collect();
+/// Parses the value of a numeric option, naming the option when the value is invalid.
+fn parse_number<T: std::str::FromStr>(flag: &str, value: String) -> Result<T, String> {
+    value.parse::<T>().map_err(|_| format!("{flag}: invalid number {value:?}"))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CliOpts, String> {
     let mut opts = CliOpts {
         bundle_path: ".cache/mainnet-blocks/26498000-26498099.json".into(),
         bundle_paths: Vec::new(),
@@ -212,24 +219,27 @@ fn parse_args() -> CliOpts {
         json_out: None,
         verbose_mismatches: 15,
     };
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--bundle" => { i += 1; opts.bundle_paths.push(args[i].clone()); }
-            "--realistic-warm-after" => { i += 1; opts.realistic_warm_after = Some(args[i].parse().unwrap()); }
-            "--iterations" => { i += 1; opts.iterations = args[i].parse().unwrap(); }
-            "--warmup" => { i += 1; opts.warmup = args[i].parse().unwrap(); }
-            "--blob-fraction" => { i += 1; opts.blob_update_fraction = args[i].parse().unwrap(); }
-            "--json" => { i += 1; opts.json_out = Some(args[i].clone()); }
-            "--verbose-mismatches" => { i += 1; opts.verbose_mismatches = args[i].parse().unwrap(); }
-            other => panic!("unknown argument: {other}"),
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{flag} requires a value"));
+        match flag.as_str() {
+            "--bundle" => opts.bundle_paths.push(value()?),
+            "--realistic-warm-after" => opts.realistic_warm_after = Some(parse_number(&flag, value()?)?),
+            "--iterations" => opts.iterations = parse_number(&flag, value()?)?,
+            "--warmup" => opts.warmup = parse_number(&flag, value()?)?,
+            "--blob-fraction" => opts.blob_update_fraction = parse_number(&flag, value()?)?,
+            "--json" => opts.json_out = Some(value()?),
+            "--verbose-mismatches" => opts.verbose_mismatches = parse_number(&flag, value()?)?,
+            other => return Err(format!("unknown argument: {other}")),
         }
-        i += 1;
     }
     if let Some(first) = opts.bundle_paths.first() {
         opts.bundle_path = first.clone();
     }
-    opts
+    // Stream mode ignores --iterations, so only single-bundle mode needs at least one.
+    if opts.iterations == 0 && opts.bundle_paths.len() <= 1 {
+        return Err("--iterations must be at least 1".into());
+    }
+    Ok(opts)
 }
 
 fn trim_hex(s: &str) -> &str {
@@ -541,6 +551,23 @@ fn insert_pre_account(db: &mut InMemoryDB, codes: &[(B256, Bytecode)], acc: &Pre
     db.insert_account_info(acc.address, info);
 }
 
+/// Credits beacon-chain withdrawals directly to the cached state.
+///
+/// `load_account` caches an absent address as `NotExisting`, which `basic` keeps reporting as
+/// absent whatever its balance, so a credited account must also leave that state.
+fn apply_withdrawals(db: &mut InMemoryDB, withdrawals: &[ParsedWithdrawal]) {
+    for w in withdrawals {
+        if w.amount_wei.is_zero() {
+            continue;
+        }
+        let acc = db.load_account(w.address).unwrap();
+        acc.info.balance = acc.info.balance.saturating_add(w.amount_wei);
+        if matches!(acc.account_state, AccountState::NotExisting) {
+            acc.account_state = AccountState::None;
+        }
+    }
+}
+
 fn make_cfg(chain_id: u64) -> CfgEnv {
     let mut cfg = CfgEnv::new();
     cfg.set_spec_and_mainnet_gas_params(SpecId::OSAKA);
@@ -638,13 +665,7 @@ fn discover_true_prestate(bundle: &Bundle) -> TruePrestate {
         let _ = evm.system_call_commit(WITHDRAWAL_REQUEST_ADDRESS, Bytes::new());
         let _ = evm.system_call_commit(CONSOLIDATION_REQUEST_ADDRESS, Bytes::new());
 
-        for w in &blk.withdrawals {
-            if w.amount_wei.is_zero() {
-                continue;
-            }
-            let acc = evm.ctx.db_mut().load_account(w.address).unwrap();
-            acc.info.balance = acc.info.balance.saturating_add(w.amount_wei);
-        }
+        apply_withdrawals(evm.ctx.db_mut(), &blk.withdrawals);
         evm.ctx.db_mut().cache.block_hashes.insert(U256::from(blk.number), blk.hash);
     }
 
@@ -754,13 +775,7 @@ fn replay_blocks(evm: &mut Evm, bundle: &Bundle, log_mismatches: usize) -> Repla
         let _ = evm.system_call_commit(WITHDRAWAL_REQUEST_ADDRESS, Bytes::new());
         let _ = evm.system_call_commit(CONSOLIDATION_REQUEST_ADDRESS, Bytes::new());
 
-        for w in &blk.withdrawals {
-            if w.amount_wei.is_zero() {
-                continue;
-            }
-            let acc = evm.ctx.db_mut().load_account(w.address).unwrap();
-            acc.info.balance = acc.info.balance.saturating_add(w.amount_wei);
-        }
+        apply_withdrawals(evm.ctx.db_mut(), &blk.withdrawals);
         evm.ctx.db_mut().cache.block_hashes.insert(U256::from(blk.number), blk.hash);
     }
 
@@ -776,8 +791,44 @@ fn replay_blocks(evm: &mut Evm, bundle: &Bundle, log_mismatches: usize) -> Repla
     }
 }
 
+/// Checks a replay against the bundle's per-transaction results and declared totals.
+fn validate_replay(bundle: &Bundle, st: &ReplayStats) -> Result<(), String> {
+    if st.exact_matches != st.tx_count {
+        return Err(format!(
+            "{} of {} transactions differ (status {}/{}, gas {}/{}); mismatches above",
+            st.tx_count - st.exact_matches,
+            st.tx_count,
+            st.status_matches,
+            st.tx_count,
+            st.gas_matches,
+            st.tx_count
+        ));
+    }
+    if st.actual_gas_total != st.expected_gas_total
+        || bundle.total_transactions.is_some_and(|n| n != st.tx_count)
+        || bundle.total_gas_used.is_some_and(|g| g != st.actual_gas_total)
+    {
+        return Err(format!(
+            "totals differ: {} txs / {} gas replayed, bundle says {:?} txs / {:?} gas",
+            st.tx_count, st.actual_gas_total, bundle.total_transactions, bundle.total_gas_used
+        ));
+    }
+    Ok(())
+}
+
+/// The first replay in run order: the first warmup run, or the first timed run without warmup.
+fn cold_elapsed_ns(first_warmup_ns: Option<u64>, timed_ns: &[u64]) -> u64 {
+    first_warmup_ns.unwrap_or(timed_ns[0])
+}
+
 fn main() {
-    let opts = parse_args();
+    let opts = match parse_args(env::args().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(1);
+        }
+    };
     if opts.bundle_paths.len() > 1 {
         if let Err(err) = run_stream(&opts) {
             eprintln!("Error: {err}");
@@ -811,6 +862,7 @@ fn main() {
     }
 
     let last = last_stats.unwrap();
+    let cold_ns = cold_elapsed_ns(cold_stats.as_ref().map(|c| c.elapsed_ns), &times_ns);
     times_ns.sort_unstable();
     let median_ns = times_ns[times_ns.len() / 2];
     let sum_ns: u128 = times_ns.iter().map(|&t| t as u128).sum();
@@ -818,7 +870,6 @@ fn main() {
     let median_ms = median_ns as f64 / 1_000_000.0;
     let mean_ms = mean_ns / 1_000_000.0;
     let min_ms = times_ns[0] as f64 / 1_000_000.0;
-    let cold_ns = cold_stats.as_ref().map(|c| c.elapsed_ns).unwrap_or(median_ns);
     let cold_ms = cold_ns as f64 / 1_000_000.0;
     let ms_per_block = median_ms / bundle.blocks.len() as f64;
     let mgas_per_sec = (last.actual_gas_total as f64 * 1_000.0) / median_ns as f64;
@@ -877,6 +928,12 @@ fn main() {
         );
         fs::write(path, json).expect("write json");
     }
+
+    // Report first, so a failed replay still leaves its mismatch counts for diagnosis.
+    if let Err(err) = validate_replay(&bundle, &last) {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
 }
 
 /// Stream mode: bytecode objects (and the analysis cached inside them) persist across bundles,
@@ -896,8 +953,8 @@ fn cached_bytecodes(raw_codes: &[Bytes], cache: &mut HashMap<B256, Bytecode>) ->
         .collect()
 }
 
-/// Process CPU time (all threads) in milliseconds.
-fn process_cpu_ms() -> f64 {
+/// Process CPU time (all threads) in milliseconds, or `None` where it is not measured.
+fn process_cpu_ms() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         #[repr(C)]
@@ -911,13 +968,14 @@ fn process_cpu_ms() -> f64 {
         const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
         let mut ts = Timespec { sec: 0, nsec: 0 };
         if unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
-            return ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6;
+            return Some(ts.sec as f64 * 1000.0 + ts.nsec as f64 / 1e6);
         }
     }
-    0.0
+    None
 }
 
-fn peak_rss_mib() -> f64 {
+/// Peak resident memory, or `None` where it is not measured.
+fn peak_rss_mib() -> Option<f64> {
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
@@ -925,7 +983,12 @@ fn peak_rss_mib() -> f64 {
                 .find(|l| l.starts_with("VmHWM:"))
                 .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
         })
-        .map_or(0.0, |kb| kb / 1024.0)
+        .map(|kb| kb / 1024.0)
+}
+
+/// Formats a measurement for the console, or says that it is unavailable.
+fn metric(value: Option<f64>, decimals: usize, unit: &str) -> String {
+    value.map_or_else(|| "unavailable".into(), |v| format!("{v:.decimals$} {unit}"))
 }
 
 /// One bundle's timed replay in stream mode.
@@ -938,7 +1001,7 @@ struct Chunk {
     exact_matches: usize,
     gas: u64,
     ms: f64,
-    cpu_ms: f64,
+    cpu_ms: Option<f64>,
     /// Load + discovery + state build before the clock starts.
     untimed_ms: f64,
 }
@@ -997,29 +1060,10 @@ fn run_stream(opts: &CliOpts) -> Result<(), String> {
         let untimed_ms = untimed.elapsed().as_secs_f64() * 1000.0;
         let cpu_start = process_cpu_ms();
         let st = replay_blocks(evm, &bundle, opts.verbose_mismatches);
-        let cpu_ms = process_cpu_ms() - cpu_start;
+        let cpu_ms = process_cpu_ms().zip(cpu_start).map(|(end, start)| end - start);
         let ms = st.elapsed_ns as f64 / 1_000_000.0;
         let label = format!("chunk {}/{count} {}..{}", index + 1, bundle.start_block, bundle.end_block);
-        if st.exact_matches != st.tx_count {
-            return Err(format!(
-                "{label}: {} of {} transactions differ (status {}/{}, gas {}/{}); mismatches above",
-                st.tx_count - st.exact_matches,
-                st.tx_count,
-                st.status_matches,
-                st.tx_count,
-                st.gas_matches,
-                st.tx_count
-            ));
-        }
-        if st.actual_gas_total != st.expected_gas_total
-            || bundle.total_transactions.is_some_and(|n| n != st.tx_count)
-            || bundle.total_gas_used.is_some_and(|g| g != st.actual_gas_total)
-        {
-            return Err(format!(
-                "{label}: totals differ: {} txs / {} gas replayed, bundle says {:?} txs / {:?} gas",
-                st.tx_count, st.actual_gas_total, bundle.total_transactions, bundle.total_gas_used
-            ));
-        }
+        validate_replay(&bundle, &st).map_err(|err| format!("{label}: {err}"))?;
         let chunk = Chunk {
             start_block: bundle.start_block,
             end_block: bundle.end_block,
@@ -1034,8 +1078,9 @@ fn run_stream(opts: &CliOpts) -> Result<(), String> {
         done_blocks += chunk.blocks;
         done_ms += ms;
         done_gas += chunk.gas;
+        let cpu = metric(cpu_ms, 2, "ms");
         println!(
-            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu_ms:.2} ms | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s)",
+            "Chunk {:>width$}/{count} {}..{}: {} blocks, {} txs, {} gas, {ms:.2} ms ({:.1} MGas/s), cpu {cpu} | cumulative {done_blocks} blocks, {done_ms:.2} ms ({:.1} MGas/s)",
             index + 1,
             chunk.start_block,
             chunk.end_block,
@@ -1074,7 +1119,7 @@ fn stream_report(opts: &CliOpts, chunks: &[Chunk]) -> Result<(), String> {
     let txs: usize = chunks.iter().map(|c| c.transactions).sum();
     let gas: u64 = chunks.iter().map(|c| c.gas).sum();
     let cold_ms: f64 = chunks.iter().map(|c| c.ms).sum();
-    let cold_cpu_ms: f64 = chunks.iter().map(|c| c.cpu_ms).sum();
+    let cold_cpu_ms: Option<f64> = chunks.iter().map(|c| c.cpu_ms).sum();
     let untimed_ms: f64 = chunks.iter().map(|c| c.untimed_ms).sum();
     let cold_mgas = gas as f64 / cold_ms / 1000.0;
     let warm_mgas = warm_gas as f64 / warm_ms / 1000.0;
@@ -1085,10 +1130,10 @@ fn stream_report(opts: &CliOpts, chunks: &[Chunk]) -> Result<(), String> {
     println!("Transactions: {txs} (exact status+gas match: {txs}/{txs})");
     println!("Total gas:    {gas}");
     println!("Cold run:     {cold_ms:.2} ms ({cold_mgas:.2} MGas/s)");
-    println!("CPU time:     cold {cold_cpu_ms:.2} ms");
+    println!("CPU time:     cold {}", metric(cold_cpu_ms, 2, "ms"));
     println!("Realistic Warm: {warm_ms:.2} ms ({warm_mgas:.2} MGas/s), {warm_blocks} blocks after the first {after}");
     println!("Untimed:      {untimed_ms:.2} ms (load, discovery, state build)");
-    println!("Peak RSS:     {peak:.1} MiB");
+    println!("Peak RSS:     {}", metric(peak, 1, "MiB"));
     if let Some(path) = &opts.json_out {
         let stats = serde_json::json!({
             "engine": "revm",

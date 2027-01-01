@@ -9,7 +9,12 @@ use revm::{
     primitives::{Address, Bytes, TxKind, U256, address, hardfork::SpecId, keccak256},
     state::AccountInfo,
 };
-use std::{ffi::CStr, time::Instant};
+use std::{
+    ffi::{CStr, CString},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 const SENDER: Address = address!("7e5f4552091a69125d5dfcb7b8c2659029395bdf");
 const TARGET: Address = address!("000000000000000000000000000000000000c0de");
@@ -42,18 +47,39 @@ struct Sample {
 }
 type Bridge = unsafe extern "C" fn(u8, usize, *mut Sample) -> i32;
 
-fn bridge() -> Bridge {
-    let path = if cfg!(target_os = "macos") {
-        c"zig-out/lib/libguillotine_mantle_bench.dylib"
+const SUMMARY: &str =
+    "Exact peer parity on status, gas, sender nonce, six MNT balances, target storage slot 0 and output hash.";
+
+/// Prefer a library under the working directory, then fall back to the
+/// repository root so the package can be run from any directory.
+fn library_path(cwd: &Path) -> PathBuf {
+    let relative = Path::new("zig-out/lib").join(if cfg!(target_os = "macos") {
+        "libguillotine_mantle_bench.dylib"
     } else {
-        c"zig-out/lib/libguillotine_mantle_bench.so"
-    };
+        "libguillotine_mantle_bench.so"
+    });
+    let local = cwd.join(&relative);
+    if local.exists() {
+        return local;
+    }
+    // compare -> mantle -> chains -> bench -> repository root
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(4)
+        .unwrap();
+    root.join(relative)
+}
+
+fn bridge() -> Bridge {
+    let path = library_path(&std::env::current_dir().unwrap());
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
     // Keep the library loaded for the full process lifetime.
     unsafe {
-        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW);
+        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW);
         assert!(
             !handle.is_null(),
-            "{}",
+            "failed to load Mantle bench bridge at {}: {}",
+            path.display(),
             CStr::from_ptr(libc::dlerror()).to_string_lossy()
         );
         let symbol = libc::dlsym(handle, c"mantle_bench".as_ptr());
@@ -241,7 +267,40 @@ fn main() {
             times[2]
         );
     }
-    println!(
-        "Exact peer parity on status, gas, sender nonce, six MNT balances, storage and output hash."
-    );
+    println!("{SUMMARY}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_limits_storage_claim_to_slot_zero() {
+        assert!(SUMMARY.contains("target storage slot 0"));
+    }
+
+    #[test]
+    fn library_path_falls_back_to_repository_root() {
+        let path = library_path(Path::new("/nonexistent-mantle-compare"));
+        let root = path.ancestors().nth(3).unwrap();
+        assert_eq!(
+            root.join("bench/chains/mantle/compare"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+        );
+    }
+
+    #[test]
+    fn library_path_prefers_working_directory() {
+        let dir = std::env::temp_dir().join(format!("mantle-compare-{}", std::process::id()));
+        let lib = dir.join("zig-out/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let name = library_path(Path::new("/nonexistent-mantle-compare"))
+            .file_name()
+            .unwrap()
+            .to_owned();
+        std::fs::write(lib.join(&name), b"").unwrap();
+        let found = library_path(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, lib.join(name));
+    }
 }

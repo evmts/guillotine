@@ -13,7 +13,7 @@ example below was compiled and run. See [Running it](#running-it).
 
 In your own project, add Guillotine as a Zig package and import
 `guillotine.module("evm")` (see [Use it from a Zig project](/installation#use-it-from-a-zig-project)).
-The package also exports `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains`. For custom databases, dynamic precompiles, transaction runners, EVMC v12, or Node.js/Bun embedding, see [Embedding Guillotine](/guides/embedding).
+The package also exports `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains`; `chains` is on `main` only and is not in `v0.1.1`. For custom databases, dynamic precompiles, transaction runners, EVMC v12, or Node.js/Bun embedding, see [Embedding Guillotine](/guides/embedding).
 
 Inside a checkout of the repository, `zig build test-integration` compiles `test/root.zig` with
 the `evm` and `voltaire` imports already wired (`build.zig`). Put the examples
@@ -51,7 +51,7 @@ const TransactionContext = @import("evm").TransactionContext;
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;
 
-test "deploy runtime code and call it" {
+test "getting started: deploy runtime code and call it" {
     const allocator = std.testing.allocator;
 
     // Runtime code: PUSH1 0x2a, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
@@ -130,7 +130,7 @@ attempted at all.
 ## Handling reverts
 
 ```zig
-test "revert is reported as failure, not a Zig error" {
+test "getting started: revert is reported as failure, not a Zig error" {
     const allocator = std.testing.allocator;
 
     // PUSH1 0x00, PUSH1 0x00, REVERT
@@ -187,7 +187,7 @@ The hardfork is a comptime parameter, so a Berlin EVM and an Osaka EVM are
 different types. `Evm(.{})` uses `Hardfork.DEFAULT`, which is `OSAKA`:
 
 ```zig
-test "hardfork is a comptime config knob" {
+test "getting started: hardfork is a comptime config knob" {
     const allocator = std.testing.allocator;
     const eips = @import("evm").Eips;
 
@@ -224,7 +224,7 @@ test "hardfork is a comptime config knob" {
 jump-destination validation, statistics, pretty-printing a dispatch schedule:
 
 ```zig
-test "bytecode analysis" {
+test "getting started: bytecode analysis" {
     const allocator = std.testing.allocator;
     const Bytecode = @import("evm").Bytecode;
 
@@ -252,7 +252,7 @@ under `test/`, import it from `test/root.zig`, and run the filtered integration
 suite:
 
 ```bash
-zig build test-integration -Dtest-filter='deploy runtime code'
+zig build test-integration -Dtest-filter='getting started: '
 ```
 
 Zig's standard test runner produces no output when every selected test passes;

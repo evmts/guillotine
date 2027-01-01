@@ -10,7 +10,7 @@ use revm::{
     primitives::{Address, B256, Bytes, TxKind, U256, address, hardfork::SpecId, keccak256},
     state::AccountInfo,
 };
-use std::{ffi::CStr, time::Instant};
+use std::{ffi::{CStr, CString}, time::Instant};
 
 const SENDER: Address = address!("00000000000000000000000000000000000a11ce");
 const TARGET: Address = address!("000000000000000000000000000000000000c0de");
@@ -38,12 +38,21 @@ struct Sample {
 }
 type Bridge = unsafe extern "C" fn(u8, usize, *mut Sample) -> i32;
 
-fn bridge() -> Bridge {
-    let path = if cfg!(target_os = "macos") {
-        c"zig-out/lib/libguillotine_gnosis_bench.dylib"
+/// The bridge library in this checkout's `zig-out/lib`, independent of the working directory.
+fn library_path() -> String {
+    let extension = if cfg!(target_os = "macos") {
+        "dylib"
     } else {
-        c"zig-out/lib/libguillotine_gnosis_bench.so"
+        "so"
     };
+    format!(
+        "{}/../../../../zig-out/lib/libguillotine_gnosis_bench.{extension}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn bridge() -> Bridge {
+    let path = CString::new(library_path()).unwrap();
     // Keep the library loaded for the full process lifetime.
     unsafe {
         let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW);
@@ -177,6 +186,17 @@ fn peer(blob: bool, value: u64, success: bool, code: &[u8]) -> Sample {
     }
 }
 
+/// Measure one workload on one Guillotine profile.
+fn measure(run: Bridge, profile: u8, id: usize, workload: &str) -> Sample {
+    let mut sample = Sample::default();
+    let code = unsafe { run(profile, id, &mut sample) };
+    assert!(
+        code == 0,
+        "{workload} profile {profile}: gnosis_bench returned {code}"
+    );
+    sample
+}
+
 fn main() {
     let run = bridge();
     println!(
@@ -193,8 +213,7 @@ fn main() {
         );
         let mut times = [0; 3];
         for (profile, ns) in times.iter_mut().enumerate() {
-            let mut sample = Sample::default();
-            assert_eq!(unsafe { run(profile as u8, id, &mut sample) }, 0);
+            let sample = measure(run, profile as u8, id, fields[0]);
             assert_eq!(
                 reference.state, sample.state,
                 "{} profile {}",
@@ -210,4 +229,29 @@ fn main() {
     println!(
         "Exact peer parity on status, gas, sender nonce, four balances, storage and output hash."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn library_path_is_anchored_to_the_repository_root() {
+        let path = library_path();
+        let path = Path::new(&path);
+        assert!(path.is_absolute());
+        let root = path.ancestors().nth(3).unwrap();
+        assert!(root.join("bench/chains/gnosis/compare/Cargo.toml").is_file());
+    }
+
+    unsafe extern "C" fn failing_bridge(_: u8, _: usize, _: *mut Sample) -> i32 {
+        7
+    }
+
+    #[test]
+    #[should_panic(expected = "transfer profile 2: gnosis_bench returned 7")]
+    fn bridge_failure_names_workload_profile_and_code() {
+        measure(failing_bridge, 2, 0, "transfer");
+    }
 }

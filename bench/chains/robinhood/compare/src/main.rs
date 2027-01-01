@@ -14,7 +14,11 @@ use revm::{
     state::AccountInfo,
 };
 use serde_json::Value;
-use std::{cell::Cell, ffi::CString, time::Instant};
+use std::{
+    cell::Cell,
+    ffi::{CStr, CString},
+    time::Instant,
+};
 
 type Db = CacheDB<EmptyDB>;
 const SYSTEM: Address = address!("a4b05fffffffffffffffffffffffffffffffffff");
@@ -262,15 +266,17 @@ fn bench(f: &Value, persistent: bool, precompiles: &'static Precompiles) -> (u64
     let minimum = slot(&base, L2, 3);
     let unit = slot(&base, L1, 7);
     let level = slot(&base, ROOT, 7).to();
-    let price = n(&request["gasPrice"]);
+    let fee_cap = n(&request["gasPrice"]);
     let base_fee = n(&header["baseFeePerGas"]);
+    // Tips are not collected, so charges use the base fee. Zero-price estimates stay free.
+    let price = fee_cap.min(base_fee);
     let estimate = f.get("envelope").is_none();
     let envelope = bytes(f.get("envelope").unwrap_or(&f["estimationEnvelope"]));
     let mut cfg = CfgEnv::new_with_spec(SpecId::OSAKA);
     cfg.chain_id = chain;
     cfg.limit_contract_code_size = Some(98_304);
     cfg.limit_contract_initcode_size = Some(196_608);
-    cfg.disable_base_fee = estimate && price == U256::ZERO;
+    cfg.disable_base_fee = estimate && fee_cap == U256::ZERO;
     cfg.disable_eip7623 = !slot(&base, FEATURES, 0).bit(0);
     let block = BlockEnv {
         number: n(&header["l1BlockNumber"]),
@@ -300,10 +306,13 @@ fn bench(f: &Value, persistent: bool, precompiles: &'static Precompiles) -> (u64
     for i in 0..65 {
         let initial = base.clone();
         let start = Instant::now();
+        // Hold replaced state until the iteration ends so its teardown is not timed.
+        let _retired_db;
+        let _retired_vm;
         if persistent {
-            vm.ctx.journaled_state.database = initial;
+            _retired_db = std::mem::replace(&mut vm.ctx.journaled_state.database, initial);
         } else {
-            vm = make(initial);
+            _retired_vm = std::mem::replace(&mut vm, make(initial));
         }
         let units = poster_units(&envelope, level, estimate);
         let poster: u64 = if price.is_zero() {
@@ -333,7 +342,7 @@ fn bench(f: &Value, persistent: bool, precompiles: &'static Precompiles) -> (u64
             .kind(TxKind::Call(address(&request["to"])))
             .nonce(base.cache.accounts[&sender].info.nonce)
             .gas_limit(limit - poster)
-            .gas_price(price.to())
+            .gas_price(fee_cap.to())
             .gas_priority_fee(Some(0))
             .value(n(&request["value"]))
             .data(input.clone())
@@ -394,22 +403,46 @@ struct Stats {
     median_ns: u64,
 }
 
-fn main() {
+fn osaka_with_arbsys() -> &'static Precompiles {
     let mut set = Precompiles::osaka().clone();
     set.extend([Precompile::new(
         PrecompileId::custom("ArbSys"),
         u64_to_address(100),
         identity,
     )]);
-    let precompiles = Box::leak(Box::new(set));
+    Box::leak(Box::new(set))
+}
+
+/// Zig's default install location in this checkout, independent of the working directory.
+fn library_path() -> String {
     let name = if cfg!(target_os = "macos") {
         "libguillotine_robinhood_bench.dylib"
     } else {
         "libguillotine_robinhood_bench.so"
     };
-    let path = CString::new(format!("zig-out/lib/{name}")).unwrap();
-    let lib = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
-    assert!(!lib.is_null(), "failed to open {}", path.to_string_lossy());
+    format!("{}/../../../../zig-out/lib/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn open_library(path: &str) -> Result<*mut libc::c_void, String> {
+    let c_path = CString::new(path).unwrap();
+    let lib = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
+    if !lib.is_null() {
+        return Ok(lib);
+    }
+    let error = unsafe { libc::dlerror() };
+    let reason = if error.is_null() {
+        "unknown error".to_owned()
+    } else {
+        unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Err(format!("failed to open {path}: {reason}"))
+}
+
+fn main() {
+    let precompiles = osaka_with_arbsys();
+    let lib = open_library(&library_path()).unwrap_or_else(|error| panic!("{error}"));
     let sym = unsafe { libc::dlsym(lib, c"grobinhood_replay".as_ptr()) };
     assert!(!sym.is_null(), "missing grobinhood_replay");
     let replay: unsafe extern "C" fn(u8, *mut Stats) -> i32 = unsafe { std::mem::transmute(sym) };
@@ -428,4 +461,50 @@ fn main() {
         );
     }
     assert_eq!(unsafe { libc::dlclose(lib) }, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Raising only the fee cap must not change gas, fees or state when tips are dropped.
+    #[test]
+    fn fee_cap_above_base_fee_does_not_change_charges() {
+        let precompiles = osaka_with_arbsys();
+        let mut exercised = 0;
+        for (_, json) in WORKLOADS {
+            let mut fixture: Value = serde_json::from_str(json).unwrap();
+            let pays_poster = fixture["call"]["afterEVMTransfers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r["purpose"] == "feeCollection"
+                        && address(&r["to"]) == POOL
+                        && n(&r["value"]) != U256::ZERO
+                });
+            if !pays_poster {
+                continue;
+            }
+            let raised = n(&fixture["header"]["baseFeePerGas"]) + U256::from(1);
+            fixture["request"]["gasPrice"] = raised.to_string().into();
+            bench(&fixture, false, precompiles);
+            exercised += 1;
+        }
+        assert!(exercised > 0, "no fixture pays a poster fee");
+    }
+
+    #[test]
+    fn library_path_does_not_depend_on_the_working_directory() {
+        assert!(std::path::Path::new(&library_path()).is_absolute());
+    }
+
+    #[test]
+    fn missing_library_reports_the_loader_error() {
+        let path = "/nonexistent/libguillotine_robinhood_bench";
+        let message = open_library(path).unwrap_err();
+        let prefix = format!("failed to open {path}: ");
+        let reason = message.strip_prefix(prefix.as_str()).unwrap();
+        assert!(!reason.is_empty() && reason != "unknown error", "{message}");
+    }
 }

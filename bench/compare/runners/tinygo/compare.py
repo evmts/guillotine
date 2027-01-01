@@ -15,8 +15,8 @@ DEFAULT = ["loop_arithmetic", "loop_memory", "loop_transient_storage",
            "loop_keccak_unique", "fibonacci", "factorial", "bswap64", "bswap64_opt"]
 
 
-def run(args, cwd=None):
-    result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, text=True)
+def run(args, cwd=None, stdin=None):
+    result = subprocess.run(args, cwd=cwd, input=stdin, stdout=subprocess.PIPE, text=True)
     if result.returncode:
         raise RuntimeError(f"{Path(args[0]).name} exited with status {result.returncode}")
     return result.stdout
@@ -37,21 +37,36 @@ def workload(path):
     return w["name"], account["code"][2:], tx["input"][2:], tx["gas_limit"]
 
 
+def calldata_floor(data):
+    return 21000 + 10 * sum(1 if b == 0 else 4 for b in bytes.fromhex(data))
+
+
+def run_frame(binary, mode, code, calldata, gas):
+    # The runner exits 1 with a JSON description when it meets an unsupported
+    # opcode. Any other failure is an error.
+    result = subprocess.run([binary, mode, code, "-", gas, "1"], input=calldata,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode == 0 or (result.returncode == 1 and result.stdout):
+        return json.loads(result.stdout)
+    raise RuntimeError(f"{mode} exited with status {result.returncode}: {result.stderr.strip()}")
+
+
 def check_runtime_inputs(binary, fixtures):
     # Reuse each compiled contract with different runtime inputs. Compare frame
     # gas too, since the transaction calldata floor can hide an opcode gas error.
-    keys = ("status_code", "frame_gas_used", "gas_used", "output_hex")
+    keys = ("status_code", "frame_gas_used", "gas_used", "output_hex",
+            "unsupported_opcode", "unsupported_pc")
     for name, code, data, limit in fixtures:
-        tokens = sum(1 if b == 0 else 4 for b in bytes.fromhex(data))
-        floor = 21000 + 10 * tokens
-        for calldata, gas in [(data, str(floor)), ("", limit), ("00" * 31 + "11", limit)]:
-            args = [code, calldata, gas, "1"]
+        for calldata, gas in [(data, str(calldata_floor(data))), ("", limit), ("00" * 31 + "11", limit)]:
+            # The fixture's gas limit need not cover a synthetic input's floor.
+            if calldata_floor(calldata) > int(gas, 0):
+                continue
             try:
-                interp = json.loads(run([binary, "interp", *args]))
-                aot = json.loads(run([binary, "aot", *args]))
-            except RuntimeError as err:
-                raise ValueError(f"{name}: alternate-input check failed") from err
-            if any(interp[k] != aot[k] for k in keys):
+                interp = run_frame(binary, "interp", code, calldata, gas)
+                aot = run_frame(binary, "aot", code, calldata, gas)
+            except (RuntimeError, json.JSONDecodeError) as err:
+                raise ValueError(f"{name}: alternate-input check failed: {err}") from err
+            if any(interp.get(k) != aot.get(k) for k in keys):
                 raise ValueError(f"{name}: alternate-input frame mismatch at gas limit {gas}")
 
 
@@ -70,6 +85,11 @@ def main():
              for s in args.workloads]
     fixtures = [workload(p) for p in paths]
     zig = str(args.zig.resolve(strict=True))
+    tinygo = shutil.which(args.tinygo)
+    if tinygo is None:
+        parser.error(f"TinyGo executable not found: {args.tinygo}")
+    # Builds run in a temporary directory, so the path must not be relative.
+    tinygo = str(Path(tinygo).absolute())
     with tempfile.TemporaryDirectory(prefix="tinygo-evm-") as directory:
         tmp = Path(directory)
         for src in [*HERE.glob("*.go"), HERE / "go.mod", HERE / "go.sum"]:
@@ -79,7 +99,7 @@ def main():
         (tmp / "contracts.go").write_text(run(["go", "run", "-tags", "generator",
                                               "vm.go", "generate.go", *codes], tmp))
         print(f"code generation (including Go tool): {time.monotonic()-start:.2f} s", flush=True)
-        for name, cmd in [("tinygo", [args.tinygo, "build", "-tags=purego", "-opt=2", "-scheduler=none"]),
+        for name, cmd in [("tinygo", [tinygo, "build", "-tags=purego", "-opt=2", "-scheduler=none"]),
                           ("go", ["go", "build"])]:
             start = time.monotonic()
             run([*cmd, "-o", str(tmp / name), "."], tmp)
@@ -90,7 +110,7 @@ def main():
         for path, (name, code, data, gas) in zip(paths, fixtures):
             engines = [[zig, "--workload", str(path), "--engine", e, "--mode", "warm",
                         "--iterations", str(args.samples)] for e in ("guillotine", "guillotine-jit")]
-            engines += [[str(tmp / compiler), mode, code, data, gas, str(args.samples)]
+            engines += [[str(tmp / compiler), mode, code, "-", gas, str(args.samples)]
                         for compiler in ("tinygo", "go") for mode in ("interp", "aot")]
             medians = [[] for _ in engines]
             expected = None
@@ -100,7 +120,8 @@ def main():
                 if r % 2:
                     order.reverse()
                 for i in order:
-                    result = json.loads(run(engines[i]))
+                    # Calldata uses stdin because Linux limits the size of one argument.
+                    result = json.loads(run(engines[i], stdin=data if i > 1 else None))
                     if not result["success"]:
                         raise ValueError(f"{name} engine {i} failed: {result}")
                     actual = tuple(result[k] for k in ("success", "gas_used", "output_hex"))

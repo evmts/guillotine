@@ -8,13 +8,13 @@
 //!   1. CLI flag `--i-know-full-chain-is-expensive`
 //!   2. Environment variable `CONFIRM_FULL_CHAIN_REPLAY=1`
 //!
-//! Use `--dry-run` to validate the hardfork schedule, data source, and
-//! checkpoint resume logic without executing the chain.
+//! Use `--dry-run` to print the hardfork schedule without executing the chain.
+//! It does not open the data source or load a checkpoint.
 
 use revm::{
     ExecuteCommitEvm, MainBuilder, MainContext,
     context::{BlockEnv, CfgEnv, Context, TxEnv},
-    context_interface::result::ExecutionResult,
+    context_interface::{result::ExecutionResult, transaction::{AccessList, AccessListItem}},
     database::InMemoryDB,
     primitives::{Address, B256, Bytes, TxKind, U256, hardfork::SpecId},
     state::{AccountInfo, Bytecode},
@@ -112,6 +112,13 @@ struct StreamAccount {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct StreamAccessListItem {
+    address: String,
+    #[serde(default, alias = "storageKeys")]
+    storage_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct StreamTx {
     caller: String,
     to: Option<String>,
@@ -120,6 +127,8 @@ struct StreamTx {
     gas_limit: u64,
     gas_price: String,
     nonce: u64,
+    #[serde(default, alias = "accessList")]
+    access_list: Option<Vec<StreamAccessListItem>>,
     expected_gas_used: Option<u64>,
     expected_success: Option<bool>,
 }
@@ -131,6 +140,8 @@ struct StreamBlock {
     coinbase: String,
     gas_limit: u64,
     basefee: u64,
+    #[serde(default)]
+    difficulty: Option<String>,
     #[serde(default)]
     prevrandao: Option<String>,
     #[serde(default)]
@@ -175,6 +186,25 @@ struct Cli {
 
 fn parse_cli() -> Cli {
     let args: Vec<String> = env::args().collect();
+    parse_args(&args).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(2);
+    })
+}
+
+fn option_value<'a>(args: &'a [String], i: &mut usize) -> Result<&'a str, String> {
+    let option = &args[*i];
+    *i += 1;
+    args.get(*i).map(String::as_str).ok_or_else(|| format!("Missing value for {option}"))
+}
+
+fn option_u64(args: &[String], i: &mut usize) -> Result<u64, String> {
+    let option = &args[*i];
+    let value = option_value(args, i)?;
+    value.parse().map_err(|_| format!("Invalid value for {option}: {value} (expected u64)"))
+}
+
+fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
         start_block: 0,
         end_block: 26_600_000,
@@ -188,12 +218,12 @@ fn parse_cli() -> Cli {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--start-block" => { i += 1; cli.start_block = args[i].parse().expect("u64"); }
-            "--end-block" => { i += 1; cli.end_block = args[i].parse().expect("u64"); }
-            "--blocks-jsonl" => { i += 1; cli.blocks_jsonl = Some(PathBuf::from(&args[i])); }
-            "--checkpoint" => { i += 1; cli.checkpoint_path = PathBuf::from(&args[i]); }
-            "--amsterdam-time" => { i += 1; cli.amsterdam_time = Some(args[i].parse().expect("u64")); }
-            "--checkpoint-every" => { i += 1; cli.checkpoint_every = args[i].parse().expect("u64"); }
+            "--start-block" => { cli.start_block = option_u64(args, &mut i)?; }
+            "--end-block" => { cli.end_block = option_u64(args, &mut i)?; }
+            "--blocks-jsonl" => { cli.blocks_jsonl = Some(PathBuf::from(option_value(args, &mut i)?)); }
+            "--checkpoint" => { cli.checkpoint_path = PathBuf::from(option_value(args, &mut i)?); }
+            "--amsterdam-time" => { cli.amsterdam_time = Some(option_u64(args, &mut i)?); }
+            "--checkpoint-every" => { cli.checkpoint_every = option_u64(args, &mut i)?; }
             "--dry-run" => { cli.dry_run = true; }
             "--i-know-full-chain-is-expensive" => { cli.explicit_ack = true; }
             "--help" | "-h" => {
@@ -208,31 +238,32 @@ fn parse_cli() -> Cli {
                 );
                 process::exit(0);
             }
-            other => {
-                eprintln!("Unknown argument: {other}");
-                process::exit(2);
-            }
+            other => return Err(format!("Unknown argument: {other}")),
         }
         i += 1;
     }
-    cli
+    Ok(cli)
 }
 
 fn trim_hex(s: &str) -> &str {
     s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim())
 }
-fn parse_u256(s: &str) -> U256 {
+fn parse_u256(field: &str, s: &str) -> Result<U256, String> {
     let h = trim_hex(s);
-    if h.is_empty() { U256::ZERO } else { U256::from_str_radix(h, 16).unwrap_or(U256::ZERO) }
+    if h.is_empty() { return Ok(U256::ZERO); }
+    U256::from_str_radix(h, 16).map_err(|e| format!("invalid {field}: {e}"))
 }
-fn parse_u128(s: &str) -> u128 {
+fn parse_u128(field: &str, s: &str) -> Result<u128, String> {
     let h = trim_hex(s);
-    if h.is_empty() { 0 } else { u128::from_str_radix(h, 16).unwrap_or(0) }
+    if h.is_empty() { return Ok(0); }
+    u128::from_str_radix(h, 16).map_err(|e| format!("invalid {field}: {e}"))
 }
-fn parse_addr(s: &str) -> Address { s.parse().unwrap_or(Address::ZERO) }
-fn parse_bytes(s: &str) -> Bytes {
+fn parse_addr(field: &str, s: &str) -> Result<Address, String> {
+    s.parse::<Address>().map_err(|e| format!("invalid {field}: {e}"))
+}
+fn parse_bytes(field: &str, s: &str) -> Result<Bytes, String> {
     let h = trim_hex(s);
-    if h.is_empty() { Bytes::new() } else { Bytes::from(hex::decode(h).unwrap_or_default()) }
+    hex::decode(h).map(Bytes::from).map_err(|e| format!("invalid {field}: {e}"))
 }
 
 fn load_or_init_checkpoint(path: &Path, start: u64, end: u64) -> Checkpoint {
@@ -266,15 +297,41 @@ fn save_checkpoint(path: &Path, cp: &Checkpoint) {
     fs::rename(&tmp, path).expect("atomic rename checkpoint");
 }
 
-fn execute_block(db: &mut InMemoryDB, blk: &StreamBlock, spec: SpecId) -> (u64, u128, u128, u64) {
+fn decode_tx(tx: &StreamTx) -> Result<TxEnv, String> {
+    let kind = match &tx.to {
+        Some(to) => TxKind::Call(parse_addr("to", to)?),
+        None => TxKind::Create,
+    };
+    let mut access_list = Vec::new();
+    for item in tx.access_list.iter().flatten() {
+        let mut storage_keys = Vec::new();
+        for key in &item.storage_keys {
+            storage_keys.push(B256::from(parse_u256("access_list storage key", key)?));
+        }
+        access_list.push(AccessListItem { address: parse_addr("access_list address", &item.address)?, storage_keys });
+    }
+    TxEnv::builder()
+        .caller(parse_addr("caller", &tx.caller)?)
+        .gas_limit(tx.gas_limit)
+        .gas_price(parse_u128("gas_price", &tx.gas_price)?)
+        .kind(kind)
+        .value(parse_u256("value", &tx.value)?)
+        .data(parse_bytes("input", &tx.input)?)
+        .nonce(tx.nonce)
+        .access_list(AccessList(access_list))
+        .build()
+        .map_err(|e| format!("invalid transaction: {e:?}"))
+}
+
+fn execute_block(db: &mut InMemoryDB, blk: &StreamBlock, spec: SpecId) -> Result<(u64, u128, u128, u64), String> {
     for acc in &blk.prestate {
-        let addr = parse_addr(&acc.address);
-        let code = parse_bytes(&acc.code);
+        let addr = parse_addr("prestate address", &acc.address)?;
+        let code = parse_bytes("prestate code", &acc.code)?;
         let bytecode = if code.is_empty() { Bytecode::default() } else { Bytecode::new_raw(code) };
-        let info = AccountInfo::new(parse_u256(&acc.balance), acc.nonce, bytecode.hash_slow(), bytecode);
+        let info = AccountInfo::new(parse_u256("prestate balance", &acc.balance)?, acc.nonce, bytecode.hash_slow(), bytecode);
         db.insert_account_info(addr, info);
         for [k, v] in &acc.storage {
-            let _ = db.insert_account_storage(addr, parse_u256(k), parse_u256(v));
+            let _ = db.insert_account_storage(addr, parse_u256("prestate storage key", k)?, parse_u256("prestate storage value", v)?);
         }
     }
 
@@ -283,19 +340,25 @@ fn execute_block(db: &mut InMemoryDB, blk: &StreamBlock, spec: SpecId) -> (u64, 
     cfg = cfg.disable_tx_chain_id_check();
     cfg.chain_id = 1;
 
-    let prevrandao = blk
-        .prevrandao
-        .as_deref()
-        .and_then(|s| s.parse::<B256>().ok())
-        .unwrap_or(B256::ZERO);
+    let prevrandao = match blk.prevrandao.as_deref() {
+        Some(s) => s.parse::<B256>().map_err(|e| format!("invalid prevrandao: {e}"))?,
+        None => B256::ZERO,
+    };
+    let difficulty = parse_u256("difficulty", blk.difficulty.as_deref().unwrap_or_default())?;
+    let tx_envs = blk
+        .transactions
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| decode_tx(tx).map_err(|e| format!("transaction {i}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let block_env = BlockEnv {
         number: U256::from(blk.number),
-        beneficiary: parse_addr(&blk.coinbase),
+        beneficiary: parse_addr("coinbase", &blk.coinbase)?,
         timestamp: U256::from(blk.timestamp),
         gas_limit: blk.gas_limit,
         basefee: blk.basefee,
-        difficulty: U256::ZERO,
+        difficulty,
         prevrandao: Some(prevrandao),
         ..BlockEnv::default()
     };
@@ -309,22 +372,7 @@ fn execute_block(db: &mut InMemoryDB, blk: &StreamBlock, spec: SpecId) -> (u64, 
     let t0 = Instant::now();
     let mut blk_gas: u128 = 0;
     let mut mismatches: u64 = 0;
-    for tx in &blk.transactions {
-        let kind = match &tx.to {
-            Some(to_str) => TxKind::Call(parse_addr(to_str)),
-            None => TxKind::Create,
-        };
-        let tx_env = TxEnv::builder()
-            .caller(parse_addr(&tx.caller))
-            .gas_limit(tx.gas_limit)
-            .gas_price(parse_u128(&tx.gas_price))
-            .kind(kind)
-            .value(parse_u256(&tx.value))
-            .data(parse_bytes(&tx.input))
-            .nonce(tx.nonce)
-            .build()
-            .expect("tx_env");
-
+    for (tx, tx_env) in blk.transactions.iter().zip(tx_envs) {
         match evm.transact_commit(tx_env) {
             Ok(res) => {
                 let (ok, gas_used) = match res {
@@ -346,7 +394,7 @@ fn execute_block(db: &mut InMemoryDB, blk: &StreamBlock, spec: SpecId) -> (u64, 
         }
     }
     let dt_ns = t0.elapsed().as_nanos();
-    (blk.transactions.len() as u64, blk_gas, dt_ns, mismatches)
+    Ok((blk.transactions.len() as u64, blk_gas, dt_ns, mismatches))
 }
 
 fn main() {
@@ -403,9 +451,19 @@ fn main() {
     });
 
     let mut cp = load_or_init_checkpoint(&cli.checkpoint_path, cli.start_block, cli.end_block);
-    let resume_after = cp.last_completed_block;
     let file = File::open(jsonl_path).expect("open blocks jsonl");
     let reader = BufReader::new(file);
+    if let Err(e) = replay_blocks(reader, &cli, &mut cp) {
+        eprintln!("Replay failed: {e}");
+        process::exit(1);
+    }
+
+    save_checkpoint(&cli.checkpoint_path, &cp);
+    println!("{}", serde_json::to_string_pretty(&cp).expect("serialize final"));
+}
+
+fn replay_blocks<R: BufRead>(reader: R, cli: &Cli, cp: &mut Checkpoint) -> Result<(), String> {
+    let resume_after = cp.last_completed_block;
     let mut db = InMemoryDB::default();
     let mut processed_since_cp: u64 = 0;
 
@@ -414,11 +472,12 @@ fn main() {
         if line.trim().is_empty() { continue; }
         let blk: StreamBlock = serde_json::from_str(&line).expect("parse block json");
         if blk.number < cli.start_block || blk.number > cli.end_block { continue; }
-        if let Some(last) = resume_after {
-            if blk.number <= last { continue; }
-        }
         let spec = mainnet_spec_for_block(blk.number, blk.timestamp, cli.amsterdam_time);
-        let (txs, gas, dt_ns, mm) = execute_block(&mut db, &blk, spec);
+        let (txs, gas, dt_ns, mm) = execute_block(&mut db, &blk, spec)
+            .map_err(|e| format!("block {}: {e}", blk.number))?;
+        // Checkpoints hold counters, not EVM state: re-execute completed blocks to
+        // rebuild the state later blocks depend on, without counting them twice.
+        if resume_after.is_some_and(|last| blk.number <= last) { continue; }
 
         let entry = cp.per_fork.entry(spec_name(spec).to_string()).or_default();
         entry.blocks += 1;
@@ -441,8 +500,7 @@ fn main() {
         }
     }
 
-    save_checkpoint(&cli.checkpoint_path, &cp);
-    println!("{}", serde_json::to_string_pretty(&cp).expect("serialize final"));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -488,6 +546,7 @@ mod tests {
             coinbase: "0x0000000000000000000000000000000000000000".into(),
             gas_limit: 30_000_000,
             basefee: 0,
+            difficulty: None,
             prevrandao: None,
             prestate: vec![
                 StreamAccount {
@@ -513,13 +572,133 @@ mod tests {
                 gas_limit: 100_000,
                 gas_price: "0x0".into(),
                 nonce: 0,
+                access_list: None,
                 expected_gas_used: Some(21016),
                 expected_success: Some(true),
             }],
         };
-        let (txs, gas, _ns, mm) = execute_block(&mut db, &blk, SpecId::OSAKA);
+        let (txs, gas, _ns, mm) = execute_block(&mut db, &blk, SpecId::OSAKA).unwrap();
         assert_eq!(txs, 1);
         assert_eq!(gas, 21016);
         assert_eq!(mm, 0);
+    }
+
+    fn call_block() -> serde_json::Value {
+        serde_json::json!({
+            "number": 23_935_694,
+            "timestamp": 1_764_798_551,
+            "coinbase": "0x0000000000000000000000000000000000000000",
+            "gas_limit": 30_000_000,
+            "basefee": 0,
+            "prestate": [{
+                "address": "0x1111111111111111111111111111111111111111",
+                "balance": "0x1000",
+                "nonce": 0
+            }],
+            "transactions": [{
+                "caller": "0x1111111111111111111111111111111111111111",
+                "to": "0x2222222222222222222222222222222222222222",
+                "value": "0x0",
+                "input": "0x",
+                "gas_limit": 100_000,
+                "gas_price": "0x0",
+                "nonce": 0
+            }]
+        })
+    }
+
+    fn execute_json(block: serde_json::Value, spec: SpecId) -> Result<(u64, u128, u128, u64), String> {
+        let blk: StreamBlock = serde_json::from_value(block).expect("decode block");
+        execute_block(&mut InMemoryDB::default(), &blk, spec)
+    }
+
+    #[test]
+    fn access_list_gas_is_charged() {
+        let address = "0x3333333333333333333333333333333333333333";
+        let mut block = call_block();
+        block["transactions"][0]["access_list"] = serde_json::json!([{ "address": address, "storage_keys": ["0x1"] }]);
+        assert_eq!(execute_json(block, SpecId::OSAKA).unwrap().1, 25_300);
+
+        let mut block = call_block();
+        block["transactions"][0]["accessList"] = serde_json::json!([{ "address": address, "storageKeys": [] }]);
+        assert_eq!(execute_json(block, SpecId::OSAKA).unwrap().1, 23_400);
+    }
+
+    #[test]
+    fn difficulty_opcode_reads_the_block_value() {
+        // Stores (DIFFICULTY == 2000) in slot 0: storing 1 costs 22,100 gas, storing 0 costs 2,200.
+        let mut block = call_block();
+        block["number"] = serde_json::json!(13_000_000);
+        block["timestamp"] = serde_json::json!(1_628_700_000);
+        block["difficulty"] = "0x7d0".into();
+        block["prestate"].as_array_mut().unwrap().push(serde_json::json!({
+            "address": "0x2222222222222222222222222222222222222222",
+            "balance": "0x0",
+            "nonce": 1,
+            "code": "0x446107d01460005500"
+        }));
+        assert_eq!(execute_json(block, SpecId::LONDON).unwrap().1, 43_111);
+    }
+
+    #[test]
+    fn malformed_fields_are_rejected_and_empty_values_are_allowed() {
+        for (path, bad, field) in [
+            ("/coinbase", "0x1234", "coinbase"),
+            ("/prestate/0/balance", "0xzz", "prestate balance"),
+            ("/transactions/0/to", "0x1234", "transaction 0: invalid to"),
+            ("/transactions/0/value", "0xzz", "transaction 0: invalid value"),
+            ("/transactions/0/input", "0x123", "transaction 0: invalid input"),
+        ] {
+            let mut block = call_block();
+            *block.pointer_mut(path).unwrap() = bad.into();
+            let err = execute_json(block, SpecId::OSAKA).unwrap_err();
+            assert!(err.contains(field), "{path}: {err}");
+        }
+
+        let mut block = call_block();
+        block["transactions"][0]["value"] = "".into();
+        block["transactions"][0]["input"] = "".into();
+        assert_eq!(execute_json(block, SpecId::OSAKA).unwrap().1, 21_000);
+    }
+
+    #[test]
+    fn resumed_run_matches_uninterrupted_run() {
+        let mut first = call_block();
+        first["number"] = serde_json::json!(1);
+        first["timestamp"] = serde_json::json!(1_438_270_000);
+        first["transactions"][0]["value"] = "0x100".into();
+        let mut second = first.clone();
+        second["number"] = serde_json::json!(2);
+        second["prestate"] = serde_json::json!([]);
+        second["transactions"][0]["caller"] = "0x2222222222222222222222222222222222222222".into();
+        second["transactions"][0]["to"] = "0x3333333333333333333333333333333333333333".into();
+        let stream = format!("{first}\n{second}\n");
+
+        let cli = parse_args(&["replay".to_string()]).unwrap();
+        let new_checkpoint = || load_or_init_checkpoint(Path::new("/nonexistent/checkpoint.json"), 0, 2);
+        let mut full = new_checkpoint();
+        replay_blocks(stream.as_bytes(), &cli, &mut full).unwrap();
+        let mut resumed = new_checkpoint();
+        replay_blocks(first.to_string().as_bytes(), &cli, &mut resumed).unwrap();
+        replay_blocks(stream.as_bytes(), &cli, &mut resumed).unwrap();
+
+        for cp in [&full, &resumed] {
+            assert_eq!((cp.total_blocks, cp.total_transactions, cp.total_gas, cp.parity_mismatches), (2, 2, 42_000, 0));
+        }
+    }
+
+    #[test]
+    fn missing_option_values_are_usage_errors() {
+        for option in [
+            "--start-block",
+            "--end-block",
+            "--blocks-jsonl",
+            "--checkpoint",
+            "--amsterdam-time",
+            "--checkpoint-every",
+        ] {
+            let args = ["replay", "--dry-run", option].map(String::from);
+            assert_eq!(parse_args(&args).err(), Some(format!("Missing value for {option}")));
+        }
     }
 }

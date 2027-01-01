@@ -43,6 +43,10 @@ The root `build.zig` wires `bench`, `bench-build`, `bench-micro`, `bench-micro-b
 import graph into ReleaseFast modules without changing modules shared with tests
 or bindings and reuses the root build's generated Voltaire crypto archive.
 
+`bench-chains` compiles every chain runner before timing starts, then runs the
+chains one at a time. A failing chain stops the chains after it; use
+`bench-chain-<slug>` to run one chain on its own.
+
 `--compare` compares tailcall+fusions vs tailcall-no-fusions; the loop-dispatch
 row reports `unavailable` because Guillotine's dispatch engine unconditionally
 uses register-passing tailcalls.

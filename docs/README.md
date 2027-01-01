@@ -232,7 +232,7 @@ docs/
 | `zig build state-tests -Doptimize=ReleaseSafe` | Run official EEST state tests (`66,652 / 66,652` Frontier → Osaka) |
 | `zig build verify` | Run formal verification (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
 | `zig build verify-zean` | Run Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`24` kernels / `55` audited theorems) |
-| `zig build verify-lean` | Run hand-authored Lean `4.35.0` proofs (`9` modules / `129` theorems) & executable spec |
+| `zig build verify-lean` | Run hand-authored Lean `4.35.0` proofs & executable spec (current totals: [Project status](./src/pages/status.mdx)) |
 | `zig build test-lean-diff -Doptimize=ReleaseSafe` | Run Zig↔Lean `4.35.0` differential fuzzer (`116,384 / 116,384`) |
 | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` | Run multi-threaded structure-aware + havoc fuzzer |
 | `zig build bench` | Run in-repo ReleaseFast benchmarks |

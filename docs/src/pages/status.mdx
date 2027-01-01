@@ -25,8 +25,8 @@ tag and SHA-256 in `scripts/fetch-eest-fixtures.sh`.
 | Fusion off (`-Devm-enable-fusion=false`) | 66,652 | 66,652 | 0 |
 
 - Forks: all 14 mainnet hardforks, Frontier through Osaka, every fork at 100.00%.
-- 16,907 Amsterdam cases are skipped because Guillotine does not support that
-  fork yet.
+- 16,907 Amsterdam cases are skipped. Amsterdam support is a preview: selectable
+  at comptime, but not yet validated against EEST.
 - Crashes: 0.
 
 | Fork | Cases | Fork | Cases |
@@ -172,7 +172,7 @@ when a `v*` tag is pushed. See [Publishing and releases](/guides/publishing).
 | Precompiles | `0x01`–`0x11` and `P256VERIFY` (`0x100`, Osaka) in `lib/voltaire/src/precompiles/`, plus opt-in PQ pack (`0x0200`–`0x0204`) |
 | Memory safety audit | CI-enforced `MEMORY.md` covering `724 / 724` production Zig scopes (`1,956` ops across `266` scanned files) and `30 / 30` Rust FFI exports (`zig build check-memory-audit`) |
 | Zig package | Six public modules: `evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains` (`dep.module("evm")`) |
-| C ABI | Beta (`sdks/c/`, `src/evm_c_api.zig`, `66` exported symbols, C ABI v4: external host callbacks, `execute_tx`, v3 setters, execution tiers, Block-STM parallel blocks). Releases ship `libguillotine_ffi.so` (x86_64, glibc >= 2.28), `libguillotine_ffi.dylib` (arm64), `guillotine.h` and `SHA256SUMS.txt`. |
+| C ABI | Beta (`sdks/c/`, `src/evm_c_api.zig`, `73` exported symbols, C ABI v5: external host callbacks, `execute_tx`, v3 setters, execution tiers, Block-STM parallel blocks, multi-chain registry and execution). Releases ship `libguillotine_ffi.so` (x86_64, glibc >= 2.28), `libguillotine_ffi.dylib` (arm64), `guillotine.h` and `SHA256SUMS.txt`. |
 | EVMC v12 | Beta (`src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h`, `zig build evmc`, `zig build test-evmc`). |
 | TypeScript (`@tevm/guillotine`) | Beta; Node.js ≥ 20 (zero-`node-gyp` Node-API `guillotine.node`) & Bun ≥ 1.1 (Node-API & Bun FFI); 353 Bun tests + Node.js E2E + N-API parity tests pass. |
 | WASM | No root build step for the `src/` engine. The separate [`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini) repository has a WASM build. |
