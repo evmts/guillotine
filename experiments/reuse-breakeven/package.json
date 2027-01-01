@@ -1,0 +1,17 @@
+{
+  "name": "reuse-breakeven",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "test": "node --test test/flow.test.ts && python3 -m unittest discover -s test -p 'test_*.py'",
+    "measure": "node flow/run.ts"
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.1.1",
+    "@smthrs/engine": "1.0.0-rc.23",
+    "@smthrs/flow": "1.0.0-rc.23",
+    "@smthrs/plan": "1.0.0-rc.23",
+    "effect": "4.1.1"
+  }
+}

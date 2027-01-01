@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "lane-evm2"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Same evm2 revision, features and profile as bench/compare/runners/rust-evm2.
+[dependencies]
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", default-features = false, features = [
+    "std", "map-foldhash", "parse", "asm-keccak", "gmp", "secp256k1", "blst", "bn254-mcl", "p256-aws-lc-rs",
+] }
+alloy-consensus = { version = "2", default-features = false }
+alloy-primitives = { version = "1.6", features = ["map-foldhash", "asm-keccak"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,29 @@
+[package]
+name = "prooflane"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "PORT-4128 experiment: exact EIP-197 pairing checks with a shared fixed-G2 line cache"
+
+[workspace]
+
+[features]
+# x86-64 field assembly shipped by ark-ff. Also needs
+# RUSTFLAGS="-C target-feature=+bmi2,+adx". Cargo unifies features, so this
+# speeds up the linked original too: build the baseline without it.
+ark-asm = ["ark-ff/asm"]
+
+[dependencies]
+bn254_wrapper = { path = "../../lib/ark" }
+ark-bn254 = "=0.6.0"
+ark-ec = "=0.6.0"
+ark-ff = "=0.6.0"
+ark-poly = { version = "=0.6.0", default-features = false, features = ["std"] }
+ark-poly-commit = { version = "=0.6.0", default-features = false, features = ["std"] }
+ark-std = { version = "=0.6.0", features = ["getrandom"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

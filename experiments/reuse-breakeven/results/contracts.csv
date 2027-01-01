@@ -1,0 +1,101 @@
+contract,code_bytes,call,interp_us_1,jit_us_1,interp_us_1024,jit_us_1024,break_even_run1,break_even_run2,flip_all_sessions_run1,flip_all_sessions_run2
+fibonacci,36,fixture calldata,19.5,32.27,9318.87,1924.91,2.0,2.0,1,1
+factorial,37,fixture calldata,18.96,34.39,9955.54,1942.2,1.9,2.5,1,1
+bswap64,536,fixture calldata,7.49,87.61,653.48,597.42,571.0,575.3,0,0
+counter,367,fixture calldata,5.63,54.77,626.81,684.01,,,0,0
+weth,3124,fixture calldata,12.96,270.12,1575.04,1726.4,,,0,0
+usdc_proxy,2186,fixture calldata,8.66,142.36,555.47,768.95,,,0,0
+fiat_token,23464,fixture calldata,5.34,1281.88,476.87,1720.24,,,0,0
+uniswap_v2_pair,11293,fixture calldata,6.63,754.13,625.37,1296.01,,,0,0
+uniswap_v3_pool,22142,fixture calldata,31.89,2045.71,6415.61,6041.24,1018.9,,0,0
+seaport,24367,fixture calldata,6.76,2310.62,849.05,3254.85,,,0,0
+push0_proxy,44,fixture calldata,4.85,27.41,466.92,507.83,,,0,0
+aggregation_router_v6,24294,fixture calldata,293.25,11249.35,122334.53,62326.35,164.9,172.0,1,1
+universal_router,19499,fixture calldata,115.25,3716.03,32091.4,15857.21,175.2,167.5,1,1
+entry_point_v0_7,16035,fixture calldata,266.42,5278.9,123869.01,94361.71,138.3,119.4,1,1
+curve_tricrypto2,24427,fixture calldata,119.65,2645.25,18270.04,15780.62,481.2,520.4,0,0
+balancer_vault,24512,fixture calldata,97.77,3918.71,30370.08,13511.76,198.5,197.6,1,1
+succinct_staking,24542,fixture calldata,42.78,3777.07,3097.25,6674.88,,,0,0
+uniswap_v4_pool_manager,24009,fixture calldata,30.53,2125.76,6844.68,5708.52,781.9,731.0,0,0
+curve_3pool,21199,fixture calldata,30.27,1649.54,6816.13,7690.34,,,0,0
+usdt,11075,fixture calldata,17.89,610.12,2579.37,3144.16,,,0,0
+univ2_router,21943,fixture calldata,8.56,1421.78,736.81,2113.49,,,0,0
+airdrop,5221,fixture calldata,5.32,498.75,526.59,983.85,,,0,0
+bswap64_opt,455,fixture calldata,7.4,76.57,614.81,589.09,371.7,431.0,0,0
+loop_arithmetic,66,fixture calldata,58.01,69.35,51118.5,42821.11,2.7,2.4,0,0
+loop_memory,65,fixture calldata,40.98,44.26,33931.39,18784.36,1.3,1.3,0,0
+loop_storage,52,fixture calldata,48.67,65.39,22602.82,13619.74,3.1,2.4,0,1
+loop_staticcall,57,fixture calldata,33.78,49.42,17967.33,12688.46,3.2,3.6,1,1
+cold_large_contract,20425,fixture calldata,2.35,38.88,384.78,417.5,,,0,0
+loop_keccak_unique,62,fixture calldata,513.33,528.05,526985.15,525785.25,,1.5,0,0
+loop_transient_storage,68,fixture calldata,37.33,52.75,28323.13,11383.86,1.8,1.7,1,1
+deep_call_revert,73,fixture calldata,75.02,91.52,10766.76,10905.49,,,0,0
+loop_create2_deploy,85,fixture calldata,100.62,346.07,50852.78,51704.47,,,0,0
+contracts-4.9.6-ERC1155,5000,uri,8.16,471.8,609.78,1024.02,,,0,0
+contracts-5.1.0-AccessManager,10270,getNonce,7.63,917.06,737.91,1566.17,,,0,0
+v2-core-1.0.1-ERC20,2715,DOMAIN_SEPARATOR,4.74,266.97,477.35,688.75,,,0,0
+v2-periphery-1.1.0-beta.0-DeflatingERC20,2950,DOMAIN_SEPARATOR,4.73,279.15,460.91,694.45,,,0,0
+v3-core-1.0.1-UniswapV3Factory,24535,feeAmountTickSpacing,6.43,2136.27,751.57,2835.27,,,0,0
+v3-periphery-1.4.4-NonfungiblePositionManager,24384,totalSupply,6.61,2077.43,511.0,2526.83,,,0,0
+swap-router-contracts-1.3.1-SwapRouter02,24497,callPositionManager,15.43,1802.7,835.7,2463.0,,,0,0
+merkle-distributor-1.0.1-ERC20,2576,symbol,5.79,266.79,555.19,738.87,,,0,0
+governance-1.0.2-FeeTo,4091,feeRecipient,4.55,319.01,469.05,757.03,,,0,0
+safe-contracts-1.4.1-MockContract,14769,givenMethodRunOutOfGas,17.41,1146.19,2372.16,3218.45,,,0,0
+ens-contracts-1.2.5-ERC20,2382,balanceOf,7.12,236.82,756.24,915.27,,,0,0
+core-v3-1.19.3-ERC20,2670,name,7.46,222.12,596.86,730.48,,,0,0
+contracts-4.9.6-ERC1155Holder,965,onERC1155Received,8.38,122.12,609.76,632.34,,,0,0
+contracts-5.1.0-ERC2771Forwarder,3862,nonces,6.87,405.76,755.06,1132.06,,,0,0
+v2-core-1.0.1-UniswapV2Factory,13859,feeToSetter,4.77,901.26,500.13,1344.42,,,0,0
+v2-periphery-1.1.0-beta.0-ERC20,2716,DOMAIN_SEPARATOR,4.65,245.32,464.1,657.42,,,0,0
+v3-core-1.0.1-UniswapV3Pool,22142,feeGrowthGlobal1X128,5.12,2044.89,477.35,2557.0,,,0,0
+v3-periphery-1.4.4-SwapRouter,12070,WETH9,4.73,895.36,443.9,1315.85,,,0,0
+swap-router-contracts-1.3.1-MixedRouteQuoterV1,8526,factory,3.97,681.91,538.78,1215.72,,,0,0
+merkle-distributor-1.0.1-MerkleDistributor,1425,token,4.03,179.15,443.74,580.13,,,0,0
+governance-1.0.2-FeeToSetter,1582,feeTo,4.89,137.7,476.58,574.51,,,0,0
+safe-contracts-1.4.1-ERC20,4318,symbol,6.26,310.32,569.95,798.53,,,0,0
+ens-contracts-1.2.5-ERC721,4801,name,8.18,416.86,720.17,1016.28,,,0,0
+core-v3-1.19.3-Ownable,936,owner,4.13,86.17,459.95,521.27,,,0,0
+contracts-4.9.6-ERC1155PresetMinterPauser,10578,getRoleMemberCount,6.85,908.23,838.88,1611.18,,,0,0
+contracts-5.1.0-ProxyAdmin,1031,UPGRADE_INTERFACE_VERSION,5.82,145.15,560.2,615.78,,,0,0
+v2-periphery-1.1.0-beta.0-ExampleOracleSimple,3374,price0CumulativeLast,4.54,291.41,499.14,701.63,,,0,0
+v3-periphery-1.4.4-V3Migrator,7700,WETH9,4.21,569.14,463.31,1065.63,,,0,0
+swap-router-contracts-1.3.1-TokenValidator,4124,positionManager,4.47,378.54,453.18,785.77,,,0,0
+merkle-distributor-1.0.1-TestERC20,3340,balanceOf,5.6,332.89,716.83,999.16,,,0,0
+governance-1.0.2-GovernorAlpha,14528,name,7.69,1064.52,758.11,1700.85,,,0,0
+safe-contracts-1.4.1-Safe,23579,isOwner,7.16,1256.89,761.62,1951.57,,,0,0
+ens-contracts-1.2.5-DNSRegistrar,8902,ens,4.45,773.66,441.72,1227.25,,,0,0
+core-v3-1.19.3-AdminUpgradeabilityProxy,2149,upgradeTo,12.13,167.69,629.01,862.49,,,0,0
+contracts-4.9.6-ERC1820Implementer,276,canImplementInterfaceForAddress,6.71,59.53,1007.43,1004.68,,,0,0
+contracts-5.1.0-TimelockController,6536,isOperationReady,7.39,561.65,798.73,1257.44,,,0,0
+v2-periphery-1.1.0-beta.0-ExampleSlidingWindowOracle,3788,granularity,3.97,282.84,451.01,693.74,,,0,0
+v3-periphery-1.4.4-PairFlash,6490,swapRouter,4.6,493.67,468.33,883.6,,,0,0
+governance-1.0.2-Timelock,6856,delay,4.71,499.26,478.8,954.75,,,0,0
+safe-contracts-1.4.1-SafeL2,24421,isOwner,7.45,1298.92,812.47,2013.04,,,0,0
+ens-contracts-1.2.5-OffchainDNSResolver,8217,ens,4.14,735.35,460.64,1259.91,,,0,0
+core-v3-1.19.3-BaseAdminUpgradeabilityProxy,2135,upgradeTo,11.69,181.66,743.84,848.4,,,0,0
+contracts-4.9.6-ERC20,2140,balanceOf,6.73,228.27,767.5,1046.14,,,0,0
+contracts-5.1.0-UpgradeableBeacon,644,implementation,3.99,94.05,462.68,552.99,,,0,0
+v2-periphery-1.1.0-beta.0-ExampleSwapToPrice,3934,router,3.96,340.03,495.82,768.2,,,0,0
+v3-periphery-1.4.4-Quoter,4631,factory,4.13,366.4,460.58,771.52,,,0,0
+governance-1.0.2-TreasuryVester,1645,lastUpdate,4.8,180.63,476.44,667.95,,,0,0
+safe-contracts-1.4.1-SimulateTxAccessor,850,simulate,13.33,126.04,783.95,747.22,502.2,744.5,0,0
+ens-contracts-1.2.5-SimplePublicSuffixList,1426,isOwner,5.15,194.3,588.13,653.74,,,0,0
+core-v3-1.19.3-InitializableAdminUpgradeabilityProxy,3274,changeAdmin,12.25,226.79,602.96,806.23,,,0,0
+contracts-4.9.6-ERC20PresetFixedSupply,2580,symbol,8.0,259.79,617.71,751.02,,,0,0
+contracts-5.1.0-VestingWallet,2370,owner,4.88,247.02,499.56,690.09,,,0,0
+v2-periphery-1.1.0-beta.0-UniswapV2Router01,16363,quote,6.94,1071.12,532.14,1460.74,,,0,0
+v3-periphery-1.4.4-QuoterV2,8273,factory,4.24,648.3,447.42,1125.47,,,0,0
+governance-1.0.2-Uni,12567,mintingAllowedAfter,6.55,690.8,507.44,1163.89,,,0,0
+safe-contracts-1.4.1-DebugTransactionGuard,2345,supportsInterface,4.68,249.13,480.69,672.02,,,0,0
+ens-contracts-1.2.5-DummyDNSSEC,1373,setData,24.45,201.38,1950.85,1821.66,490.8,751.6,0,0
+core-v3-1.19.3-WETH9,2283,name,7.27,219.43,575.95,739.67,,,0,0
+contracts-4.9.6-ERC20PresetMinterPauser,6309,balanceOf,7.54,514.57,802.61,1209.77,,,0,0
+v2-periphery-1.1.0-beta.0-UniswapV2Router02,21943,WETH,4.81,1295.99,450.08,1762.23,,,0,0
+v3-periphery-1.4.4-UniswapInterfaceMulticall,1383,getEthBalance,6.7,193.6,566.34,772.08,,,0,0
+safe-contracts-1.4.1-DelegateCallTransactionGuard,1355,supportsInterface,4.45,123.89,498.7,602.33,,,0,0
+ens-contracts-1.2.5-DummyExtendedDNSSECResolver,769,supportsInterface,4.55,105.73,462.2,530.11,,,0,0
+core-v3-1.19.3-ReservesSetupHelper,3134,owner,4.16,239.36,481.75,696.59,,,0,0
+contracts-4.9.6-ERC721,4347,name,8.06,405.05,602.93,922.08,,,0,0
+v2-periphery-1.1.0-beta.0-WETH9,2227,symbol,6.17,225.64,675.89,836.82,,,0,0
+safe-contracts-1.4.1-OnlyOwnersGuard,1634,checkAfterExecution,3.61,173.08,429.02,545.21,,,0,0
+ens-contracts-1.2.5-DummyLegacyTextResolver,591,supportsInterface,4.32,98.8,483.2,568.09,,,0,0

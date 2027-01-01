@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "port-4320"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"], optional = true }
+hex = "0.4"
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+# Builds the end-to-end comparator on the same pinned revm as bench/chains/arbitrum/compare.
+evm = ["dep:revm"]
+
+[[bin]]
+name = "compare"
+required-features = ["evm"]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1

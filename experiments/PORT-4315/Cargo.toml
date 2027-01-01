@@ -1,0 +1,24 @@
+[workspace]
+exclude = ["oracle"]
+
+[package]
+name = "ethrex-ledger"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Same engine revision as bench/blocks/runners/ethrex; demo.sh copies that runner's lock file.
+[dependencies]
+ethrex-levm = { git = "https://github.com/lambdaclass/ethrex", rev = "fc7d69250d1a" }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex", rev = "fc7d69250d1a" }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex", rev = "fc7d69250d1a" }
+ethrex-vm = { git = "https://github.com/lambdaclass/ethrex", rev = "fc7d69250d1a", default-features = false }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1

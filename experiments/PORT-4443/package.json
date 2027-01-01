@@ -1,0 +1,34 @@
+{
+  "name": "port-4443-ckzg-anywhere",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Experiment: c-kzg for every JavaScript runtime, without a compiler and without blocking",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "dist/*.wasm",
+    "dist/*.bin",
+    "dist/*.img.gz",
+    "dist/images.json",
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@crate-crypto/node-eth-kzg": "0.10.0",
+    "esbuild": "0.28.2",
+    "js-yaml": "4.1.0",
+    "kzg-wasm": "1.0.0",
+    "node-addon-api": "8.3.1"
+  },
+  "browser": {
+    "./src/node.mjs": "./src/node.browser.mjs"
+  }
+}

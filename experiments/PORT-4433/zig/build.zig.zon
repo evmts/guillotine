@@ -1,0 +1,11 @@
+.{
+    .name = .guillotine_portable,
+    .version = "0.0.0",
+    .fingerprint = 0x77e4b2d86994ff03,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Written by scripts/stage.mjs; `scripts/build.sh` links it to ./stage.
+        .Guillotine = .{ .path = "stage/guillotine" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "portable.zig" },
+}

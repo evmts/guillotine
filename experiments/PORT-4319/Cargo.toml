@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "port-4319-whatif"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "whatif"
+path = "src/lib.rs"
+
+[[bin]]
+name = "whatif"
+path = "src/main.rs"
+
+[dependencies]
+# Same revision and features as bench/blocks/runners/revm, so timings compare algorithms.
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"] }
+serde_json = "1"
+hex = "0.4"
+# Signs EIP-7702 authorizations for generated workloads only.
+k256 = { version = "0.13", features = ["ecdsa"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

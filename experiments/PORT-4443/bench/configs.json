@@ -1,0 +1,12 @@
+[
+  { "backend": "baseline", "rounds": 2 },
+  { "backend": "baseline", "precompute": 8, "rounds": 2 },
+  { "backend": "baseline-yield", "rounds": 2 },
+  { "backend": "baseline-threads", "rounds": 2 },
+  { "backend": "async", "rounds": 2 },
+  { "backend": "async", "precompute": 8, "rounds": 2 },
+  { "backend": "pool", "rounds": 2 },
+  { "backend": "pool", "precompute": 4, "rounds": 2 },
+  { "backend": "kzg-wasm", "rounds": 1 },
+  { "backend": "eth-kzg", "rounds": 2 }
+]

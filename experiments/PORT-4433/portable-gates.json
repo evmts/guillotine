@@ -1,0 +1,176 @@
+{
+	"comment": "Build-time edits applied by scripts/stage.mjs to a copy of the sources. kzg, bls-signature and bls12-381 replace fail-closed stubs with the code the native build uses; voltaire already compiles blst and c-kzg for wasm32 from their portable C sources. The *-thread edits keep thread creation out of a single-threaded build. The rest are 32-bit fixes: usize casts, one alignment cast, one comptime quota and 64-bit atomics.",
+	"edits": [
+		{
+			"id": "kzg",
+			"file": "lib/voltaire/src/crypto/root.zig",
+			"find": "pub const kzg_setup = if (builtin.target.cpu.arch != .wasm32)",
+			"replace": "pub const kzg_setup = if (true)",
+			"count": 1
+		},
+		{
+			"id": "kzg",
+			"file": "lib/voltaire/src/crypto/root.zig",
+			"find": "pub const c_kzg = if (builtin.target.cpu.arch != .wasm32)",
+			"replace": "pub const c_kzg = if (true)",
+			"count": 1
+		},
+		{
+			"id": "kzg",
+			"file": "src/evm.zig",
+			"find": "            builtin.target.cpu.arch != .wasm32;",
+			"replace": "            true;",
+			"count": 1
+		},
+		{
+			"id": "bls-signature",
+			"file": "lib/voltaire/src/crypto/root.zig",
+			"find": "pub const bls_signature = if (builtin.target.cpu.arch != .wasm32)",
+			"replace": "pub const bls_signature = if (true)",
+			"count": 1
+		},
+		{
+			"id": "bls12-381",
+			"file": "lib/voltaire/src/crypto/crypto.zig",
+			"find": "const backend = if (@import(\"builtin\").target.cpu.arch != .wasm32) @import",
+			"replace": "const backend = if (true) @import",
+			"count": 1
+		},
+		{
+			"id": "chain-thread",
+			"file": "src/evm_c_api_chains.zig",
+			"find": "    const thread = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Job.work, .{&job}) catch |err| {",
+			"replace": "    if (comptime @import(\"builtin\").single_threaded) {\n        Job.work(&job);\n        const box = job.result catch |err| {\n            api.setError(\"Chain creation failed: {s}\", .{@errorName(err)});\n            return null;\n        };\n        return api.registerBox(box);\n    }\n    const thread = std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Job.work, .{&job}) catch |err| {",
+			"count": 1
+		},
+		{
+			"id": "pool-thread",
+			"file": "src/block/worker_pool.zig",
+			"find": "            thread.* = try std.Thread.spawn(.{ .stack_size = stack_size }, loop, .{ self, index + 1 });",
+			"replace": "            if (comptime @import(\"builtin\").single_threaded) return error.ThreadsUnavailable;\n            thread.* = try std.Thread.spawn(.{ .stack_size = stack_size }, loop, .{ self, index + 1 });",
+			"count": 1
+		},
+		{
+			"id": "recovery-thread",
+			"file": "src/block/parallel_executor.zig",
+			"find": "        thread.* = try std.Thread.spawn(.{}, Recovery.entry, .{ @as(*anyopaque, job), index });",
+			"replace": "        if (comptime @import(\"builtin\").single_threaded) return error.ThreadsUnavailable;\n        thread.* = try std.Thread.spawn(.{}, Recovery.entry, .{ @as(*anyopaque, job), index });",
+			"count": 1
+		},
+		{
+			"id": "usize",
+			"file": "src/layer2/base/native/abi.zig",
+			"find": "    try writer.splatBytesAll(\"00\", padding);",
+			"replace": "    try writer.splatBytesAll(\"00\", @intCast(padding));",
+			"count": 1
+		},
+		{
+			"id": "usize",
+			"file": "src/layer2/base/native/storage.zig",
+			"find": "@memcpy(word[0..take], bytes[offset..][0..take]);\n        try context.sstore(start +% index",
+			"replace": "@memcpy(word[0..take], bytes[@intCast(offset)..][0..take]);\n        try context.sstore(start +% index",
+			"count": 1
+		},
+		{
+			"id": "usize",
+			"file": "src/tracer/minimal_frame.zig",
+			"find": "const byte = if (idx < self.calldata.len) self.calldata[idx] else 0;",
+			"replace": "const byte = if (idx < self.calldata.len) self.calldata[@intCast(idx)] else 0;",
+			"count": 1
+		},
+		{
+			"id": "align",
+			"file": "src/jit/jit_cache.zig",
+			"find": "const entry: *Entry = @fieldParentPtr(\"program\", @constCast(program));",
+			"replace": "const entry: *Entry = @alignCast(@fieldParentPtr(\"program\", @constCast(program)));",
+			"count": 3
+		},
+		{
+			"id": "quota",
+			"file": "lib/voltaire/src/crypto/bn254/FpMont.zig",
+			"find": "inline fn redcWideBody(wide: u512) u256 {\n",
+			"replace": "inline fn redcWideBody(wide: u512) u256 {\n    @setEvalBranchQuota(20_000);\n",
+			"count": 1
+		},
+		{
+			"id": "atomic64",
+			"file": "src/block/read_set.zig",
+			"find": "std.atomic.Value(u64)",
+			"replace": "@import(\"portable_atomic.zig\").Value(u64)",
+			"count": 1
+		},
+		{
+			"id": "atomic64",
+			"file": "src/block/worker_pool.zig",
+			"find": "const Atomic = std.atomic.Value;",
+			"replace": "const Atomic = @import(\"portable_atomic.zig\").Value;",
+			"count": 1
+		},
+		{
+			"id": "atomic64",
+			"file": "src/block/mv_memory.zig",
+			"find": "std.atomic.Value(u64)",
+			"replace": "@import(\"portable_atomic.zig\").Value(u64)",
+			"count": 5
+		},
+		{
+			"id": "atomic64",
+			"file": "src/block/speculative_db.zig",
+			"find": "std.atomic.Value(u64)",
+			"replace": "@import(\"portable_atomic.zig\").Value(u64)",
+			"count": 2
+		},
+		{
+			"id": "atomic64",
+			"file": "src/block/scheduler.zig",
+			"find": "const Atomic = std.atomic.Value;",
+			"replace": "const Atomic = @import(\"portable_atomic.zig\").Value;",
+			"count": 1
+		},
+		{
+			"id": "atomic64",
+			"file": "lib/voltaire/src/crypto/kzg_setup.zig",
+			"find": "std.atomic.Value(u64)",
+			"replace": "@import(\"portable_atomic.zig\").Value(u64)",
+			"count": 2
+		},
+		{
+			"id": "usize",
+			"file": "src/block/mv_memory.zig",
+			"find": "&self.readers[(hash % reader_columns) * self.stride + reader / 64]",
+			"replace": "&self.readers[@as(usize, @intCast(hash % reader_columns)) * self.stride + reader / 64]",
+			"count": 1
+		},
+		{
+			"id": "usize",
+			"file": "src/block/mv_memory.zig",
+			"find": "&self.shards[(hash >> 40) % shard_count]",
+			"replace": "&self.shards[@intCast((hash >> 40) % shard_count)]",
+			"count": 1
+		},
+		{
+			"id": "usize",
+			"file": "src/block/mv_memory.zig",
+			"find": "self.filter[bit / 64]",
+			"replace": "self.filter[@intCast(bit / 64)]",
+			"count": 2
+		},
+		{
+			"id": "usize",
+			"file": "src/block/mv_memory.zig",
+			"find": "self.readers[(hash % reader_columns) * self.stride ..]",
+			"replace": "self.readers[@as(usize, @intCast(hash % reader_columns)) * self.stride ..]",
+			"count": 1
+		}
+	],
+	"add": [
+		{
+			"from": "zig/portable_atomic.zig",
+			"to": "src/block/portable_atomic.zig"
+		},
+		{
+			"from": "zig/portable_atomic.zig",
+			"to": "lib/voltaire/src/crypto/portable_atomic.zig"
+		}
+	]
+}
