@@ -1,0 +1,19 @@
+{
+  "name": "payments",
+  "about": "synthetic: two stablecoins take 44% of 2500 calls, the rest thins out; no fixture over 1M gas",
+  "seed": 1,
+  "counts": {
+    "bswap64": 20,
+    "cold_large_contract": 5,
+    "counter": 100,
+    "fiat_token": 60,
+    "push0_proxy": 75,
+    "seaport": 50,
+    "uniswap_v2_pair": 300,
+    "uniswap_v3_pool": 170,
+    "univ2_router": 170,
+    "usdc_proxy": 500,
+    "usdt": 600,
+    "weth": 450
+  }
+}

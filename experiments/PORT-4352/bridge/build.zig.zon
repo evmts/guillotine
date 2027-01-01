@@ -1,0 +1,10 @@
+.{
+    .name = .port4352_first_seen,
+    .version = "0.0.0",
+    .fingerprint = 0x20e90289ecc948f9,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .Guillotine = .{ .path = "../../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "first_seen.zig" },
+}

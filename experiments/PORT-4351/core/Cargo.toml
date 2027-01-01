@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "frontier"
+version = "0.0.1"
+edition = "2024"
+description = "PORT-4351: turns per-call timings of EVM tiers into a break-even decision"
+
+[lib]
+name = "frontier"
+path = "src/lib.rs"
+
+[[bin]]
+name = "frontier"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

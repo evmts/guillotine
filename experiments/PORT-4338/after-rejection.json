@@ -1,0 +1,47 @@
+{
+  "accounts": {
+    "0xa100000000000000000000000000000000000003": {
+      "balance": "0x21e19e0c9bab2400000",
+      "nonce": 1
+    },
+    "0xc000000000000000000000000000000000000002": {
+      "balance": "0x2",
+      "code": "0x73a100000000000000000000000000000000000001ff",
+      "nonce": 1
+    }
+  },
+  "baseFeePerGas": 7824365,
+  "gasLimit": 280000000,
+  "number": 38610629,
+  "timestamp": 1777593601,
+  "transactions": [
+    {
+      "accessList": [],
+      "envelope": null,
+      "from": "0xa100000000000000000000000000000000000001",
+      "gas": 74856,
+      "input": "0x",
+      "maxFeePerGas": 7824365,
+      "maxPriorityFeePerGas": 0,
+      "mint": "0x0",
+      "nonce": 2,
+      "to": "0xa100000000000000000000000000000000000003",
+      "type": 0,
+      "value": "0x0"
+    },
+    {
+      "accessList": [],
+      "envelope": null,
+      "from": "0xa100000000000000000000000000000000000003",
+      "gas": 2070040,
+      "input": "0x",
+      "maxFeePerGas": 7824365,
+      "maxPriorityFeePerGas": 0,
+      "mint": "0x0",
+      "nonce": 1,
+      "to": "0xc000000000000000000000000000000000000002",
+      "type": 0,
+      "value": "0x0"
+    }
+  ]
+}

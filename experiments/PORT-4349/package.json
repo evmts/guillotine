@@ -1,0 +1,12 @@
+{
+  "name": "evm2wasm-experiment",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/evm2wasm.test.mjs"
+  },
+  "devDependencies": {
+    "@tevm/guillotine-mini": "0.2.1",
+    "hash-wasm": "4.13.0"
+  }
+}
