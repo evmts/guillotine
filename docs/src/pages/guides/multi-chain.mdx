@@ -26,7 +26,8 @@ The C ABI exposes `registry.ChainId.ALL` through `guillotine_chain_count`,
 `guillotine_chain_info`, `guillotine_chain_info_at`, and
 `guillotine_chain_id_from_name`. Enumerate the loaded library instead of assuming
 a fixed count. [Registered chains](#registered-chains) lists every entry. Looking up
-any other name or ID fails with an error.
+a name that is neither listed there nor an alias described below, or an ID that is
+not listed, fails with an error.
 
 Both TypeScript backends expose the same metadata:
 

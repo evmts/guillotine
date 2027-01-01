@@ -138,14 +138,17 @@ original bytecode.
 Fused handlers use the exact same inline representation: values that fit in a
 `u64` emit a `*_INLINE` handler followed by one `push_inline` item, while wider
 9–32 byte constants emit `*_LIMBS2`, `*_LIMBS3`, or `*_LIMBS4` followed by 2–4
-inline 64-bit limbs — zero heap pointers and zero secondary indirections. See
+inline 64-bit limbs, except that `AND` with the 160-bit address mask emits
+`AND_MASK160` and a memory offset wider than 64 bits emits
+`PUSH_MEMORY_OUT_OF_BOUNDS`, both without metadata — zero heap pointers and zero
+secondary indirections. See
 [Synthetic opcodes](/concepts/synthetic-opcodes) and
 [Three-tier adaptive execution](/concepts/three-tier-execution) for how Tier 0
 eliminates cold schedule-build overhead on single-call contracts.
 
 ## Cursor ≠ PC
 
-**The cursor is an index into the schedule. It is not a program counter.**
+**The cursor is a pointer to an item in the schedule. It is not a program counter.**
 
 ```
 Bytecode PC:      0   1   2   3   4   5
@@ -160,7 +163,7 @@ Consequences you must internalise:
    index 1.
 2. A single synthetic item can stand for several bytecode operations, so schedule
    indices drift further from PCs as you go.
-3. Jump targets stored in `jump_static` are **schedule indices**, resolved at
+3. Jump targets stored in `jump_static` are **pointers to schedule items**, resolved at
    analysis time, so a static `JUMP` costs no lookup at runtime.
 4. `PC` is still implementable because analysis stores the true bytecode offset in
    a `pc` metadata item for exactly the opcodes that need it.
@@ -169,7 +172,9 @@ Consequences you must internalise:
 
 Analysis splits code at every `JUMPDEST` and every terminating or branching
 instruction. Each block gets a `FirstBlockMetadata` / `JumpDestMetadata` header
-carrying the block's total static gas cost and its stack-height requirements.
+carrying the block's total static gas cost and its stack-height requirements,
+except a first block that charges no static gas and has no stack requirements,
+which gets none.
 
 The interpreter charges the whole block's gas and validates stack height **once,
 on entry to the block**. Inside the block, handlers use `_unsafe` stack
@@ -183,7 +188,7 @@ This is the single biggest reason handlers look so short.
 
 ```
 JUMP where the destination came from a PUSH the analyser can see
-    → resolved to a schedule index at analysis time (jump_static)
+    → resolved to a schedule item pointer at analysis time (jump_static)
     → runtime cost: set cursor, tail call
 
 JUMP where the destination is computed at runtime

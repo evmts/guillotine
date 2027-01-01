@@ -73,16 +73,20 @@ source:
 
 | Synthetic | Value | Purpose |
 | --- | --- | --- |
-| `BLOCK_BEGIN` | `0xCE` | Basic block entered by falling through a non-taken `JUMPI`; charges the block's gas |
+| `BLOCK_BEGIN` | `0xCE` | Basic block entered by falling through a non-taken `JUMPI`, except after a fused compare-and-branch such as `EQ_JUMPI`, which carries that block's gas in its own metadata; charges the block's gas |
 | `INVALID_JUMP_TARGET` | `0xCF` | Target of a static jump whose destination is not a `JUMPDEST` |
 
-All fusion patterns are active for `PUSH0` through `PUSH32` (so Solidity's
-`PUSH0` offsets and shifts fuse identically to `PUSH1 0x00`).
+Fusion patterns are active for `PUSH1` through `PUSH32`, and for `PUSH0` from
+Shanghai on (so Solidity's `PUSH0` offsets and shifts fuse identically to
+`PUSH1 0x00`). Shifts are the exception: they fuse only from Constantinople on,
+and only with `PUSH0`/`PUSH1`.
 
 ## Inline multi-limb operands (zero heap pointers)
 
-Every fused operand lives directly inside the schedule array as 1 to 4 inline
-64-bit `push_inline` limbs, least significant first — identical to plain
+Except for jump targets, which are stored as a resolved `jump_static` item, and
+`PUSH_MEMORY_OUT_OF_BOUNDS` offsets, which are not stored at all, every fused
+operand lives directly inside the schedule array as 1 to 4 inline 64-bit
+`push_inline` limbs, least significant first — identical to plain
 `PUSH1`–`PUSH32` handlers:
 
 - Values fitting in `u64` emit `*_INLINE` + 1 inline limb.
