@@ -1,0 +1,71 @@
+[
+ {
+  "name": "guillotine@0.1.1",
+  "interpreter": "guillotine",
+  "source": "npm @tevm/guillotine 0.1.1",
+  "runtime": "bun",
+  "adapter": "engines/guillotine-sdk.mjs",
+  "env": {
+   "GUILLOTINE_SDK": "${ENGINES}/node_modules/@tevm/guillotine"
+  }
+ },
+ {
+  "name": "guillotine@main",
+  "interpreter": "guillotine",
+  "source": "evmts/guillotine main b3ceefa7 CLI, built from source",
+  "adapter": "engines/guillotine.mjs",
+  "env": {
+   "GUILLOTINE_BIN": "${GUILLOTINE_BIN}"
+  }
+ },
+ {
+  "name": "guillotine-mini@main",
+  "interpreter": "guillotine-mini",
+  "source": "evmts/guillotine-mini main cf9f2960, built from source, before wasm-opt",
+  "adapter": "engines/guillotine-mini.mjs",
+  "env": {
+   "GM_SDK": "${ENGINES}/node_modules/@tevm/guillotine-mini",
+   "GM_WASM": "${GUILLOTINE_MINI_WASM}"
+  }
+ },
+ {
+  "name": "zevm@0.2.0",
+  "interpreter": "guillotine-mini",
+  "source": "npm @evmts/zevm 0.2.0 (debug_traceCall uses guillotine-mini)",
+  "adapter": "engines/zevm.mjs",
+  "env": {
+   "ZEVM_MODULE": "${ENGINES}/node_modules/@evmts/zevm/src/index.js"
+  }
+ },
+ {
+  "name": "tevm@next.149",
+  "interpreter": "EthereumJS",
+  "source": "npm tevm 1.0.0-next.149 (latest)",
+  "adapter": "engines/tevm-ethereumjs.mjs",
+  "env": {
+   "TEVM_DIR": "${ENGINES}"
+  }
+ },
+ {
+  "name": "tevm@main-host",
+  "interpreter": "guillotine-mini",
+  "source": "evmts/tevm main 68ee3387 packages/node over npm @evmts/zevm 0.2.0",
+  "adapter": "engines/zevm.mjs",
+  "env": {
+   "ZEVM_MODULE": "${ENGINES}/node_modules/@evmts/zevm/src/index.js",
+   "TEVM_NODE": "${TEVM_MAIN_ENGINE}"
+  }
+ },
+ {
+  "name": "zevm@main",
+  "interpreter": "guillotine-mini",
+  "source": "evmts/zevm main c65784dd (0.3.0)",
+  "unavailable": "needs libwally-core and its secp256k1 submodule, which this pilot was told not to fetch"
+ },
+ {
+  "name": "tevm@main-native",
+  "interpreter": "guillotine-mini",
+  "source": "evmts/tevm main 68ee3387 over its pinned zevm 8b41d33f",
+  "unavailable": "depends on building zevm from source"
+ }
+]

@@ -1,0 +1,22 @@
+{
+ "add_sub": 2,
+ "mul_div_mod": 22,
+ "addmod_mulmod": 26,
+ "exp": 402,
+ "bitwise": 4,
+ "shift": 11,
+ "compare": 4,
+ "keccak": 42,
+ "memory": 5,
+ "copy": 532,
+ "sload": 39,
+ "sstore": 149,
+ "jump": 2,
+ "call": 129,
+ "create": 82706,
+ "log": 775,
+ "account_read": 1110,
+ "transient": 833864,
+ "ecrecover": 20035,
+ "other_precompile": 35563
+}

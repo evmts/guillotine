@@ -1,0 +1,16 @@
+{
+ "chaotic-jumpi-2026-000": 15000282,
+ "polymorphic-dispatch-2026-001": 15000361,
+ "cache-thrash-memory-2026-002": 15002257,
+ "zipf-storage-2026-003": 15009220,
+ "icache-bloat-blocks-2026-004": 15001013,
+ "crypto-mix-2026-005": 15001411,
+ "chaotic-jumpi-2026-006": 15001509,
+ "polymorphic-dispatch-2026-007": 15000199,
+ "cache-thrash-memory-2026-008": 15001447,
+ "zipf-storage-2026-009": 15011220,
+ "icache-bloat-blocks-2026-010": 15001013,
+ "crypto-mix-2026-011": 15000975,
+ "chaotic-jumpi-2026-012": 15000282,
+ "polymorphic-dispatch-2026-013": 15000063
+}

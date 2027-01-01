@@ -1,0 +1,627 @@
+{
+ "blocks": 100,
+ "train": [
+  "copy",
+  "bitwise",
+  "compare",
+  "sload",
+  "add_sub",
+  "addmod_mulmod",
+  "account_read",
+  "create",
+  "transient",
+  "exp",
+  "call",
+  "ecrecover"
+ ],
+ "holdout": [
+  "mul_div_mod",
+  "shift",
+  "jump",
+  "other_precompile",
+  "keccak",
+  "sstore",
+  "memory",
+  "log"
+ ],
+ "full_set_vm_ms": 284.4,
+ "effect_pct": {
+  "null": 0.01,
+  "add_sub": 2.38,
+  "mul_div_mod": 2.14,
+  "addmod_mulmod": 1.14,
+  "exp": 2.32,
+  "bitwise": 2.25,
+  "shift": 2.44,
+  "compare": 2.09,
+  "keccak": 1.53,
+  "memory": 2.08,
+  "copy": 2.11,
+  "sload": 2.25,
+  "sstore": 1.91,
+  "jump": 1.96,
+  "call": 1.91,
+  "create": 1.99,
+  "log": 2.33,
+  "account_read": 1.99,
+  "transient": 2.07,
+  "ecrecover": 2.07,
+  "other_precompile": 2.1
+ },
+ "blocks_that_fire": {
+  "null": 0,
+  "add_sub": 34,
+  "mul_div_mod": 31,
+  "addmod_mulmod": 2,
+  "exp": 47,
+  "bitwise": 11,
+  "shift": 11,
+  "compare": 38,
+  "keccak": 29,
+  "memory": 30,
+  "copy": 40,
+  "sload": 36,
+  "sstore": 30,
+  "jump": 29,
+  "call": 23,
+  "create": 19,
+  "log": 54,
+  "account_read": 47,
+  "transient": 5,
+  "ecrecover": 39,
+  "other_precompile": 26
+ },
+ "primary": {
+  "k": 1,
+  "loo_recall": 7,
+  "blocks": [
+   "1150000",
+   "2674998",
+   "12300570",
+   "19933612",
+   "900000005"
+  ],
+  "cost_pct": 12.281,
+  "cost_pct_session_b": 12.254,
+  "holdout_caught": [
+   "mul_div_mod",
+   "shift",
+   "jump",
+   "other_precompile",
+   "keccak",
+   "log"
+  ],
+  "holdout_missed": [
+   "sstore",
+   "memory"
+  ],
+  "null_fires": false,
+  "random": {
+   "draws": 1000,
+   "blocks": {
+    "min": 9,
+    "p05": 17,
+    "median": 24.0,
+    "p95": 31,
+    "max": 38
+   },
+   "cost_pct": {
+    "min": 12.225,
+    "p05": 12.268,
+    "median": 12.276,
+    "p95": 12.28,
+    "max": 12.281
+   },
+   "holdout_caught": {
+    "min": 2,
+    "p05": 7,
+    "median": 8.0,
+    "p95": 8,
+    "max": 8
+   },
+   "share_at_least_selected": 0.993,
+   "null_fire_share": 0.0
+  },
+  "aggregate": {
+   "holdout_caught": [
+    "other_precompile",
+    "keccak"
+   ],
+   "random": {
+    "min": 1,
+    "p05": 4,
+    "median": 7.0,
+    "p95": 8,
+    "max": 8
+   },
+   "full_set": [
+    "mul_div_mod",
+    "shift",
+    "jump",
+    "other_precompile",
+    "keccak",
+    "sstore",
+    "memory",
+    "log"
+   ],
+   "null_fires": false
+  },
+  "verdict": "KILL",
+  "aggregate_verdict": "KILL"
+ },
+ "random_curve": [
+  {
+   "budget_pct": 0.5,
+   "min": 0,
+   "p05": 2,
+   "median": 4.0,
+   "p95": 6,
+   "max": 8
+  },
+  {
+   "budget_pct": 1,
+   "min": 1,
+   "p05": 2,
+   "median": 5.0,
+   "p95": 7,
+   "max": 8
+  },
+  {
+   "budget_pct": 2,
+   "min": 1,
+   "p05": 4,
+   "median": 6.0,
+   "p95": 8,
+   "max": 8
+  },
+  {
+   "budget_pct": 5,
+   "min": 2,
+   "p05": 5,
+   "median": 7.0,
+   "p95": 8,
+   "max": 8
+  },
+  {
+   "budget_pct": 10,
+   "min": 4,
+   "p05": 7,
+   "median": 8.0,
+   "p95": 8,
+   "max": 8
+  },
+  {
+   "budget_pct": 25,
+   "min": 5,
+   "p05": 8,
+   "median": 8.0,
+   "p95": 8,
+   "max": 8
+  }
+ ],
+ "sensitivity": {
+  "real_blocks_only": {
+   "k": 5,
+   "loo_recall": 9,
+   "blocks": [
+    "1150000",
+    "1796867",
+    "2462997",
+    "5283152",
+    "12047794",
+    "12243999",
+    "12244000",
+    "12300570",
+    "12522062",
+    "19606599",
+    "19716145",
+    "19860366",
+    "19932810",
+    "19933122",
+    "19933612"
+   ],
+   "cost_pct": 19.361,
+   "cost_pct_session_b": 19.409,
+   "holdout_caught": [
+    "mul_div_mod",
+    "shift",
+    "jump",
+    "other_precompile",
+    "keccak",
+    "sstore",
+    "memory",
+    "log"
+   ],
+   "holdout_missed": [],
+   "null_fires": false,
+   "random": {
+    "draws": 1000,
+    "blocks": {
+     "min": 12,
+     "p05": 19,
+     "median": 25.0,
+     "p95": 32,
+     "max": 37
+    },
+    "cost_pct": {
+     "min": 19.279,
+     "p05": 19.338,
+     "median": 19.354,
+     "p95": 19.36,
+     "max": 19.361
+    },
+    "holdout_caught": {
+     "min": 6,
+     "p05": 7,
+     "median": 8.0,
+     "p95": 8,
+     "max": 8
+    },
+    "share_at_least_selected": 0.834,
+    "null_fire_share": 0.0
+   },
+   "aggregate": {
+    "holdout_caught": [
+     "mul_div_mod",
+     "jump",
+     "other_precompile",
+     "keccak",
+     "sstore",
+     "memory",
+     "log"
+    ],
+    "random": {
+     "min": 2,
+     "p05": 5,
+     "median": 7.0,
+     "p95": 8,
+     "max": 8
+    },
+    "full_set": [
+     "mul_div_mod",
+     "jump",
+     "other_precompile",
+     "keccak",
+     "sstore",
+     "memory",
+     "log"
+    ],
+    "null_fires": false
+   },
+   "verdict": "KILL",
+   "aggregate_verdict": "KILL"
+  },
+  "cell_min_0.5pct": {
+   "k": 1,
+   "loo_recall": 7,
+   "blocks": [
+    "1150000",
+    "2674998",
+    "12300570",
+    "19933612",
+    "900000005"
+   ],
+   "cost_pct": 12.281,
+   "cost_pct_session_b": 12.254,
+   "holdout_caught": [
+    "mul_div_mod",
+    "shift",
+    "jump",
+    "other_precompile",
+    "keccak",
+    "log"
+   ],
+   "holdout_missed": [
+    "sstore",
+    "memory"
+   ],
+   "null_fires": false,
+   "random": {
+    "draws": 1000,
+    "blocks": {
+     "min": 9,
+     "p05": 17,
+     "median": 24.0,
+     "p95": 31,
+     "max": 38
+    },
+    "cost_pct": {
+     "min": 12.225,
+     "p05": 12.268,
+     "median": 12.276,
+     "p95": 12.28,
+     "max": 12.281
+    },
+    "holdout_caught": {
+     "min": 2,
+     "p05": 7,
+     "median": 8.0,
+     "p95": 8,
+     "max": 8
+    },
+    "share_at_least_selected": 0.993,
+    "null_fire_share": 0.0
+   },
+   "aggregate": {
+    "holdout_caught": [
+     "other_precompile",
+     "keccak"
+    ],
+    "random": {
+     "min": 1,
+     "p05": 4,
+     "median": 7.0,
+     "p95": 8,
+     "max": 8
+    },
+    "full_set": [
+     "mul_div_mod",
+     "shift",
+     "jump",
+     "other_precompile",
+     "keccak",
+     "sstore",
+     "memory",
+     "log"
+    ],
+    "null_fires": false
+   },
+   "verdict": "KILL",
+   "aggregate_verdict": "KILL"
+  },
+  "cell_min_2.0pct": {
+   "k": 1,
+   "loo_recall": 6,
+   "blocks": [
+    "1150000",
+    "2674998",
+    "12300570",
+    "19923400",
+    "19933612",
+    "900000005"
+   ],
+   "cost_pct": 12.372,
+   "cost_pct_session_b": 12.344,
+   "holdout_caught": [
+    "jump",
+    "other_precompile",
+    "keccak"
+   ],
+   "holdout_missed": [
+    "mul_div_mod",
+    "shift",
+    "sstore",
+    "memory",
+    "log"
+   ],
+   "null_fires": false,
+   "random": {
+    "draws": 1000,
+    "blocks": {
+     "min": 6,
+     "p05": 17,
+     "median": 24.0,
+     "p95": 31,
+     "max": 36
+    },
+    "cost_pct": {
+     "min": 12.328,
+     "p05": 12.36,
+     "median": 12.368,
+     "p95": 12.372,
+     "max": 12.372
+    },
+    "holdout_caught": {
+     "min": 3,
+     "p05": 5,
+     "median": 7.0,
+     "p95": 8,
+     "max": 8
+    },
+    "share_at_least_selected": 1.0,
+    "null_fire_share": 0.0
+   },
+   "aggregate": {
+    "holdout_caught": [
+     "other_precompile",
+     "keccak"
+    ],
+    "random": {
+     "min": 1,
+     "p05": 4,
+     "median": 7.0,
+     "p95": 8,
+     "max": 8
+    },
+    "full_set": [
+     "mul_div_mod",
+     "shift",
+     "jump",
+     "other_precompile",
+     "keccak",
+     "sstore",
+     "memory",
+     "log"
+    ],
+    "null_fires": false
+   },
+   "verdict": "KILL",
+   "aggregate_verdict": "KILL"
+  }
+ },
+ "exploratory": {
+  "budgets": [
+   {
+    "budget_pct": 0.5,
+    "blocks": 10,
+    "densest_caught": 6,
+    "random_median": 4.0,
+    "needed_for_go": 7,
+    "go_possible": true
+   },
+   {
+    "budget_pct": 1,
+    "blocks": 13,
+    "densest_caught": 7,
+    "random_median": 5.0,
+    "needed_for_go": 7,
+    "go_possible": true
+   },
+   {
+    "budget_pct": 2,
+    "blocks": 15,
+    "densest_caught": 7,
+    "random_median": 6.0,
+    "needed_for_go": 8.0,
+    "go_possible": true
+   },
+   {
+    "budget_pct": 5,
+    "blocks": 23,
+    "densest_caught": 8,
+    "random_median": 7.0,
+    "needed_for_go": 9.0,
+    "go_possible": false
+   },
+   {
+    "budget_pct": 10,
+    "blocks": 32,
+    "densest_caught": 8,
+    "random_median": 8.0,
+    "needed_for_go": 10.0,
+    "go_possible": false
+   },
+   {
+    "budget_pct": 25,
+    "blocks": 50,
+    "densest_caught": 8,
+    "random_median": 8.0,
+    "needed_for_go": 10.0,
+    "go_possible": false
+   }
+  ],
+  "densest_resplits": [
+   {
+    "budget_pct": 0.5,
+    "splits": 200,
+    "meets_go": 32,
+    "caught": {
+     "min": 3,
+     "p05": 4,
+     "median": 6.0,
+     "p95": 7,
+     "max": 8
+    },
+    "margin_over_random_median": {
+     "min": 0.0,
+     "p05": 0.0,
+     "median": 2.0,
+     "p95": 4.0,
+     "max": 5.0
+    }
+   },
+   {
+    "budget_pct": 1,
+    "splits": 200,
+    "meets_go": 61,
+    "caught": {
+     "min": 4,
+     "p05": 5,
+     "median": 6.0,
+     "p95": 8,
+     "max": 8
+    },
+    "margin_over_random_median": {
+     "min": 0.0,
+     "p05": 0.0,
+     "median": 1.25,
+     "p95": 2.5,
+     "max": 3.0
+    }
+   },
+   {
+    "budget_pct": 2,
+    "splits": 200,
+    "meets_go": 30,
+    "caught": {
+     "min": 5,
+     "p05": 6,
+     "median": 7.0,
+     "p95": 8,
+     "max": 8
+    },
+    "margin_over_random_median": {
+     "min": -1.0,
+     "p05": 0.0,
+     "median": 1.0,
+     "p95": 2.0,
+     "max": 2.0
+    }
+   }
+  ],
+  "oracle_cover_of_holdout": {
+   "blocks": [
+    "1796867",
+    "2675000",
+    "15752489"
+   ],
+   "cost_pct": 0.443
+  },
+  "cell_agreement": {
+   "both": 466,
+   "one": 254,
+   "neither": 1280
+  },
+  "sessions_swapped": {
+   "blocks": [
+    "1150000",
+    "4369999",
+    "4370000",
+    "19932810",
+    "900000005"
+   ],
+   "cost_pct": 12.453,
+   "holdout_caught": [
+    "mul_div_mod",
+    "shift",
+    "jump",
+    "other_precompile",
+    "keccak",
+    "sstore",
+    "memory",
+    "log"
+   ],
+   "verdict": "KILL",
+   "random_median": 8.0
+  }
+ },
+ "resplits": {
+  "count": 200,
+  "selected": {
+   "min": 2,
+   "p05": 3,
+   "median": 5.0,
+   "p95": 7,
+   "max": 7
+  },
+  "random_median": {
+   "min": 3.0,
+   "p05": 5.0,
+   "median": 7.0,
+   "p95": 8.0,
+   "max": 8.0
+  },
+  "cost_pct": {
+   "min": 0.858,
+   "p05": 2.47,
+   "median": 12.154,
+   "p95": 24.685,
+   "max": 24.983
+  },
+  "verdicts": {
+   "GO": 0,
+   "NO-GO": 27,
+   "KILL": 173
+  }
+ }
+}
