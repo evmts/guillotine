@@ -1,0 +1,65 @@
+// EVM 256-bit words on bigint. Every function takes and returns a value in [0, 2^256).
+
+const MASK = (1n << 256n) - 1n
+const SIGN = 1n << 255n
+
+function signed(x: bigint): bigint { return BigInt.asIntN(256, x) }
+function wrap(x: bigint): bigint { return BigInt.asUintN(256, x) }
+function flag(x: boolean): bigint { return x ? 1n : 0n }
+
+export function add(a: bigint, b: bigint): bigint { return wrap(a + b) }
+export function sub(a: bigint, b: bigint): bigint { return wrap(a - b) }
+export function mul(a: bigint, b: bigint): bigint { return wrap(a * b) }
+export function div(a: bigint, b: bigint): bigint { return b === 0n ? 0n : a / b }
+export function rem(a: bigint, b: bigint): bigint { return b === 0n ? 0n : a % b }
+export function sdiv(a: bigint, b: bigint): bigint { return b === 0n ? 0n : wrap(signed(a) / signed(b)) }
+export function smod(a: bigint, b: bigint): bigint { return b === 0n ? 0n : wrap(signed(a) % signed(b)) }
+export function addmod(a: bigint, b: bigint, n: bigint): bigint { return n === 0n ? 0n : (a + b) % n }
+export function mulmod(a: bigint, b: bigint, n: bigint): bigint { return n === 0n ? 0n : (a * b) % n }
+
+export function exp(base: bigint, power: bigint): bigint {
+  let result = 1n
+  let square = base
+  let left = power
+  while (left > 0n) {
+    if ((left & 1n) === 1n) result = wrap(result * square)
+    left = left >> 1n
+    if (left > 0n) square = wrap(square * square)
+  }
+  return result
+}
+
+export function signextend(k: bigint, x: bigint): bigint {
+  if (k > 30n) return x
+  return wrap(BigInt.asIntN(8 * (Number(k) + 1), x))
+}
+
+export function lt(a: bigint, b: bigint): bigint { return flag(a < b) }
+export function gt(a: bigint, b: bigint): bigint { return flag(a > b) }
+export function slt(a: bigint, b: bigint): bigint { return flag(signed(a) < signed(b)) }
+export function sgt(a: bigint, b: bigint): bigint { return flag(signed(a) > signed(b)) }
+export function eq(a: bigint, b: bigint): bigint { return flag(a === b) }
+export function iszero(a: bigint): bigint { return flag(a === 0n) }
+export function and(a: bigint, b: bigint): bigint { return a & b }
+export function or(a: bigint, b: bigint): bigint { return a | b }
+export function xor(a: bigint, b: bigint): bigint { return a ^ b }
+export function not(a: bigint): bigint { return MASK - a }
+export function byteAt(i: bigint, x: bigint): bigint { return i > 31n ? 0n : (x >> (8n * (31n - i))) & 255n }
+export function shl(s: bigint, x: bigint): bigint { return s > 255n ? 0n : wrap(x << s) }
+export function shr(s: bigint, x: bigint): bigint { return s > 255n ? 0n : x >> s }
+
+export function sar(s: bigint, x: bigint): bigint {
+  if (s > 255n) return x >= SIGN ? MASK : 0n
+  return wrap(signed(x) >> s)
+}
+
+export function clz(a: bigint): bigint {
+  let n = 256n
+  let x = a
+  let step = 128n
+  while (step > 0n) {
+    if (x >> step !== 0n) { x = x >> step; n = n - step }
+    step = step >> 1n
+  }
+  return x === 0n ? n : n - 1n
+}

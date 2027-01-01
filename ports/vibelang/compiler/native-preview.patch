@@ -1,0 +1,1340 @@
+diff --git a/typescript/tsc/internal/vibelangaot/cli/command.go b/typescript/tsc/internal/vibelangaot/cli/command.go
+--- a/typescript/tsc/internal/vibelangaot/cli/command.go
++++ b/typescript/tsc/internal/vibelangaot/cli/command.go
+@@ -277,6 +277,10 @@
+ 	// The native backend lowers a subset of what the Bun backend lowers, so a
+ 	// program the Bun checks reject is rejected here too.
+ 	bun := bunemit.Emit(prog, bunemit.Options{Threads: opts.Threads, WorkerBaseName: "main.aot.worker.ts"})
++	libs := nativeemit.Libraries(prog)
++	if len(libs) > 0 {
++		bun.MainTS += "\ndeclare function $foreign(...args: unknown[]): never;\n"
++	}
+ 	if err := reportDiagnostics(stderr, aotcheck.CheckGenerated(prog, bun.MainTS, bun.WorkerTS)); err != nil {
+ 		return err
+ 	}
+@@ -304,7 +308,12 @@
+ 	if err := os.Mkdir(filepath.Dir(staged.tmp), 0o700); err != nil {
+ 		return err
+ 	}
+-	cmd := exec.CommandContext(ctx, cCompiler(), "-O3", "-std=c17", "-pthread", "-Wno-parentheses-equality", "-o", staged.tmp, cPath)
++	archives, err := nativeArchives(libs)
++	if err != nil {
++		return err
++	}
++	args := []string{"-O3", "-std=c17", "-pthread", "-Wno-parentheses-equality", "-o", staged.tmp, cPath}
++	cmd := exec.CommandContext(ctx, cCompiler(), append(args, archives...)...)
+ 	cmd.Stdout = stdout
+ 	cmd.Stderr = stderr
+ 	if err := cmd.Run(); err != nil {
+diff --git a/typescript/tsc/internal/vibelangaot/cli/foreign.go b/typescript/tsc/internal/vibelangaot/cli/foreign.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/cli/foreign.go
+@@ -0,0 +1,38 @@
++package cli
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"runtime"
++)
++
++// Only a caller-specified directory can supply archives. Never search the
++// source tree, the current directory or system libraries by an input name.
++func nativeArchives(names []string) ([]string, error) {
++	if len(names) == 0 {
++		return nil, nil
++	}
++	root := os.Getenv("VIBE_FFI_LIBRARY_PATH")
++	if !filepath.IsAbs(root) {
++		return nil, fmt.Errorf("native foreign calls require an absolute VIBE_FFI_LIBRARY_PATH")
++	}
++	var args []string
++	for _, name := range names {
++		path := filepath.Join(root, name+".a")
++		info, err := os.Lstat(path)
++		if err != nil {
++			return nil, err
++		}
++		if !info.Mode().IsRegular() {
++			return nil, fmt.Errorf("expected regular static archive %s", path)
++		}
++		args = append(args, path)
++	}
++	if runtime.GOOS == "darwin" {
++		args = append(args, "-framework", "Security", "-framework", "CoreFoundation", "-liconv")
++	} else if runtime.GOOS == "linux" {
++		args = append(args, "-ldl", "-lm")
++	}
++	return args, nil
++}
+diff --git a/typescript/tsc/internal/vibelangaot/cli/foreign_test.go b/typescript/tsc/internal/vibelangaot/cli/foreign_test.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/cli/foreign_test.go
+@@ -0,0 +1,77 @@
++package cli
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++const ffiProgram = `foreign "c" from "libdemo" {
++  pure fn fill(dst: mut slice<u8>, value: u32): i32
++}
++export effect function main(): void {
++  const b = new Uint8Array(4)
++  console.log(fill(b.subarray(1,3), 257), b[0], b[1], b[2], b[3])
++}
++runSync(main())`
++
++func TestNativeForeignSlice(t *testing.T) {
++	d := t.TempDir()
++	entry := filepath.Join(d, "main.vibe")
++	out := filepath.Join(d, "app")
++	if err := os.WriteFile(entry, []byte(ffiProgram), 0600); err != nil {
++		t.Fatal(err)
++	}
++	opts := Options{EntryFile: entry, Target: "native", PreviewNative: true, OutFile: out, Threads: 1}
++	var log bytes.Buffer
++	run := func() error { return runAOT(context.Background(), &log, &log, opts) }
++	t.Setenv("VIBE_FFI_LIBRARY_PATH", "")
++	if err := run(); err == nil || !strings.Contains(err.Error(), "VIBE_FFI_LIBRARY_PATH") {
++		t.Fatalf("unconfigured FFI: %v %s", err, log.String())
++	}
++	if _, err := os.Stat(out); !os.IsNotExist(err) {
++		t.Fatalf("refused program wrote an output")
++	}
++	t.Setenv("VIBE_FFI_LIBRARY_PATH", d)
++	c := filepath.Join(d, "fill.c")
++	src := `#include <stdint.h>
++#include <stddef.h>
++int32_t fill(uint8_t *p,size_t len,uint32_t value){
++ for(size_t i=0;i<len;i++)p[i]=(uint8_t)value;
++ return (int32_t)len;
++}`
++	if err := os.WriteFile(c, []byte(src), 0600); err != nil {
++		t.Fatal(err)
++	}
++	obj := filepath.Join(d, "fill.o")
++	for _, cmd := range []*exec.Cmd{exec.Command(cCompiler(), "-c", c, "-o", obj), exec.Command("ar", "rcs", filepath.Join(d, "libdemo.a"), obj)} {
++		if b, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("build fixture: %v %s", err, b)
++		}
++	}
++	if err := run(); err != nil {
++		t.Fatalf("native foreign: %v %s", err, log.String())
++	}
++	if got, err := exec.Command(out).CombinedOutput(); err != nil || string(got) != "2 0 1 1 0\n" {
++		t.Fatalf("output %q %v", got, err)
++	}
++}
++
++func TestNativeForeignRejectsPaths(t *testing.T) {
++	d := t.TempDir()
++	t.Setenv("VIBE_FFI_LIBRARY_PATH", d)
++	entry := filepath.Join(d, "main.vibe")
++	src := strings.Replace(ffiProgram, "libdemo", "../libdemo", 1)
++	if err := os.WriteFile(entry, []byte(src), 0600); err != nil {
++		t.Fatal(err)
++	}
++	var log bytes.Buffer
++	opts := Options{EntryFile: entry, Target: "native", PreviewNative: true, OutFile: filepath.Join(d, "app.c"), Threads: 1, EmitOnly: true}
++	if err := runAOT(context.Background(), &log, &log, opts); err == nil || !strings.Contains(log.String(), "AOT00") {
++		t.Fatalf("expected rejection: %v %s", err, log.String())
++	}
++}
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/arrays_test.go b/typescript/tsc/internal/vibelangaot/nativeemit/arrays_test.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/arrays_test.go
+@@ -0,0 +1,67 @@
++package nativeemit
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestNativeTypedViews(t *testing.T) {
++	src := `let index = 0
++let bytes = new Uint8Array([1,2,3,4,5])
++const original = bytes
++function replace(): number {
++  bytes = new Uint8Array(1)
++  return 511
++}
++function id(a: Uint8Array): Uint8Array<ArrayBuffer> { return a }
++export effect function main(): void {
++  bytes[index++] = replace()
++  console.log(index, original[0], bytes[0])
++  const v = id(original).subarray(-4, -1)
++  v.fill(260, 0, 1)
++  original.set(v, 2)
++  original.copyWithin(0, 1, 4)
++  console.log(original[0], original[1], original[2], original[3], original[4], v.length)
++  const w = new Uint32Array([0xffffffff, -2, 1])
++  w[2] = 4294967303
++  console.log(w[0], w[1], w[2], w[1] > -1)
++}`
++	if got := runNative(t, src); got != "1 255 0\n4 4 3 3 4 3\n4294967295 4294967294 7 true\n" {
++		t.Errorf("views: %q", got)
++	}
++}
++
++func TestNativeControlAndNumbers(t *testing.T) {
++	src := `const OPCODE=2
++let calls=0
++function count(n: number): number { calls++; return n }
++function hit(): boolean { return count(count(1)) === 1 }
++export effect function main(): void {
++  const n=1
++  switch (n) { case 1: console.log(n); case OPCODE: console.log(2); break; default: console.log(3) }
++  const skip = false && hit()
++  const yes = true || hit()
++  console.log(yes ? count(count(9)) : count(1), calls)
++  console.log(Math.floor(1), Math.floor(-7 / 3), Math.min(4,-1), Math.max(-1,0))
++  console.log(Math.clz32(0), Math.clz32(1), Math.imul(0xffffffff,2))
++  const str="a😀b"
++  console.log(str.charCodeAt(1), str.charCodeAt(2), str.charCodeAt(3))
++}`
++	if got := runNative(t, src); got != "1\n2\n9 2\n1 -3 -1 0\n32 31 -2\n55357 56832 98\n" {
++		t.Errorf("control: %q", got)
++	}
++}
++
++func TestNativeTypedViewBounds(t *testing.T) {
++	for name, body := range map[string]string{
++		"read": "console.log(a[2])", "write": "a[-1] = 3", "set": "a.set(a,1)",
++		"negative length": "const b = new Uint32Array(-1)",
++	} {
++		t.Run(name, func(t *testing.T) {
++			out, status := runNativeStatus(t, nativeMain("const a = new Uint8Array(2)\n"+body))
++			if status != 70 || !strings.Contains(out, "vibelang aot native") {
++				t.Fatalf("status %d: %s", status, out)
++			}
++		})
++	}
++}
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/bytes.go b/typescript/tsc/internal/vibelangaot/nativeemit/bytes.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/bytes.go
+@@ -0,0 +1,169 @@
++package nativeemit
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/vibelangaot"
++)
++
++// Each typed array value is a view. Assignment copies the view, not its data.
++// In particular a subarray passed to native code has its own pointer and length.
++func arrayType(ty string) bool {
++	return ty == "Uint8Array" || ty == "Uint32Array"
++}
++
++func (e *nativeEmitter) emitArrayNew(file *ast.SourceFile, node *ast.Node) string {
++	ne := node.AsNewExpression()
++	ty := vibelangaot.CalleeBaseName(ne.Expression)
++	if e.isUserBinding(ne.Expression) || ne.Arguments == nil || len(ne.Arguments.Nodes) != 1 {
++		return e.refuse(file, node, "expected a built-in typed array constructed with a length or an array literal")
++	}
++	arg := ast.SkipParentheses(ne.Arguments.Nodes[0])
++	if ast.IsArrayLiteralExpression(arg) {
++		nodes := arg.AsArrayLiteralExpression().Elements.Nodes
++		for _, n := range nodes {
++			if e.inferExprTSType(file, n) != "number" || n.Kind == ast.KindOmittedExpression {
++				return e.refuse(file, n, "expected an integer array element")
++			}
++		}
++		if len(nodes) == 0 {
++			return ty + "_new(0)"
++		}
++		vals := e.emitOrdered(file, nodes, false)
++		return fmt.Sprintf("%s_from((int64_t[]){%s}, %d)", ty, strings.Join(vals, ", "), len(vals))
++	}
++	if e.inferExprTSType(file, arg) != "number" {
++		return e.refuse(file, arg, "expected an integer typed array length")
++	}
++	return ty + "_new(" + e.emitExpr(file, arg) + ")"
++}
++
++// A pointer helper evaluates the receiver and index once and leaves an
++// assignable C lvalue. Loads are explicitly widened to avoid unsigned C
++// promotions in comparisons against negative JavaScript numbers.
++func (e *nativeEmitter) arrayPtr(file *ast.SourceFile, node *ast.Node) string {
++	recv := node.Expression()
++	index := node.AsElementAccessExpression().ArgumentExpression
++	if e.inferExprTSType(file, index) != "number" {
++		return e.refuse(file, node, "expected an integer array index")
++	}
++	vals := e.emitOrdered(file, []*ast.Node{recv, index}, false)
++	return fmt.Sprintf("%s_at(%s, %s)", e.inferExprTSType(file, recv), vals[0], vals[1])
++}
++
++func (e *nativeEmitter) typedIndex(file *ast.SourceFile, node *ast.Node) bool {
++	return node.Kind == ast.KindElementAccessExpression && arrayType(e.inferExprTSType(file, node.Expression()))
++}
++
++func (e *nativeEmitter) arrayStore(file *ast.SourceFile, node *ast.Node) string {
++	be := node.AsBinaryExpression()
++	target := ast.SkipParentheses(be.Left)
++	if be.OperatorToken.Kind != ast.KindEqualsToken || e.inferExprTSType(file, be.Right) != "number" {
++		return e.refuse(file, node, "native typed arrays require an integer store with =")
++	}
++	ptr := e.arrayPtr(file, target)
++	// Save the target before evaluating the RHS, which may replace the array.
++	p := e.fresh("addr")
++	ty := "uint8_t"
++	if e.inferExprTSType(file, target.Expression()) == "Uint32Array" {
++		ty = "uint32_t"
++	}
++	e.line(fmt.Sprintf("%s *%s = %s;", ty, p, ptr))
++	v := e.fresh("rhs")
++	e.line(fmt.Sprintf("int64_t %s = %s;", v, e.emitExpr(file, be.Right)))
++	e.line(fmt.Sprintf("*%s = (%s)%s;", p, ty, v))
++	return v
++}
++
++func (e *nativeEmitter) arrayCall(file *ast.SourceFile, call *ast.Node, ty string) string {
++	recv := call.Expression().Expression()
++	method := call.Expression().Name().Text()
++	args := call.Arguments()
++	min, max := 0, 0
++	switch method {
++	case "set":
++		min, max = 1, 2
++	case "subarray":
++		min, max = 0, 2
++	case "fill":
++		min, max = 1, 3
++	case "copyWithin":
++		min, max = 2, 3
++	default:
++		return e.refuse(file, call, "unsupported typed array method")
++	}
++	if len(args) < min || len(args) > max {
++		return e.refuse(file, call, "incorrect argument count for "+method)
++	}
++	for i, a := range args {
++		expected := "number"
++		if method == "set" && i == 0 {
++			expected = ty
++		}
++		if e.inferExprTSType(file, a) != expected {
++			return e.refuse(file, a, method+" expects "+expected)
++		}
++	}
++	vals := e.emitOrdered(file, append([]*ast.Node{recv}, args...), false)
++	for len(vals) <= max {
++		v := "0"
++		if len(vals) == max && method != "set" {
++			v = "INT64_MAX"
++		}
++		vals = append(vals, v)
++	}
++	return fmt.Sprintf("%s_%s(%s)", ty, method, strings.Join(vals, ", "))
++}
++
++// The native preview, like its existing template-string runtime, keeps
++// allocations alive until process exit. Zero-length views still have a valid
++// backing pointer for C and Rust APIs that require one.
++func (e *nativeEmitter) emitArrayHelpers() {
++	for _, ty := range []string{"Uint8Array", "Uint32Array"} {
++		word := "uint8_t"
++		if ty == "Uint32Array" {
++			word = "uint32_t"
++		}
++		e.line(strings.NewReplacer("@T", ty, "@W", word).Replace(arrayHelpers))
++	}
++}
++
++const arrayHelpers = `
++typedef struct { @W *data; int64_t length; } @T;
++static inline @T @T_new(int64_t n) {
++  if (n < 0 || (uint64_t)n > SIZE_MAX / sizeof(@W)) vibe_refuse("an invalid length for ", "@T");
++  @W *data = calloc(n ? (size_t)n : 1, sizeof(@W));
++  if (!data) vibe_out_of_memory();
++  return (@T){data, n};
++}
++static inline @T @T_from(const int64_t *values, int64_t n) {
++  @T a = @T_new(n);
++  for (int64_t i = 0; i < n; i++) a.data[i] = (@W)values[i];
++  return a;
++}
++static inline @W *@T_at(@T a, int64_t i) {
++  return &a.data[vibe_index(i, a.length)];
++}
++static inline @T @T_subarray(@T a, int64_t start, int64_t end) {
++  int64_t first = vibe_rel_index(start, a.length), last = vibe_rel_index(end, a.length);
++  return (@T){a.data + first, last > first ? last - first : 0};
++}
++static inline void @T_set(@T dst, @T src, int64_t offset) {
++  if (offset < 0 || offset > dst.length - src.length) vibe_refuse("a set outside ", "@T");
++  memmove(dst.data + offset, src.data, (size_t)src.length * sizeof(@W));
++}
++static inline @T @T_fill(@T a, int64_t value, int64_t start, int64_t end) {
++  @T dst = @T_subarray(a, start, end);
++  for (int64_t i = 0; i < dst.length; i++) dst.data[i] = (@W)value;
++  return a;
++}
++static inline @T @T_copyWithin(@T a, int64_t target, int64_t start, int64_t end) {
++  @T src = @T_subarray(a, start, end);
++  int64_t offset = vibe_rel_index(target, a.length);
++  if (src.length > a.length - offset) src.length = a.length - offset;
++  @T_set(a, src, offset);
++  return a;
++}
++`
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/calls.go b/typescript/tsc/internal/vibelangaot/nativeemit/calls.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/calls.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/calls.go
+@@ -15,6 +15,8 @@
+ 	args := call.Arguments()
+ 	host := !e.isUserBinding(call.Expression())
+ 	switch {
++	case host && strings.HasPrefix(q, "Math."):
++		return e.mathCall(file, call, q)
+ 	case !host && ast.IsIdentifier(ast.SkipParentheses(call.Expression())):
+ 		return e.emitUserCallC(file, call)
+ 	case host && q == "performance.now" && len(args) == 0:
+@@ -24,6 +26,9 @@
+ 	case host && q == "console.log":
+ 		return e.emitConsoleLog(file, args)
+ 	case ast.IsPropertyAccessExpression(call.Expression()):
++		if ty := e.inferExprTSType(file, call.Expression().Expression()); arrayType(ty) {
++			return e.arrayCall(file, call, ty)
++		}
+ 		return e.emitStringMethodC(file, call)
+ 	}
+ 	return e.emitUserCallC(file, call)
+@@ -50,6 +55,9 @@
+ // converted to its parameter's native kind.
+ func (e *nativeEmitter) emitUserCallC(file *ast.SourceFile, call *ast.Node) string {
+ 	name := vibelangaot.CalleeBaseName(call.Expression())
++	if fn, ok := e.foreign[name]; ok && ast.IsIdentifier(call.Expression()) {
++		return e.foreignCall(file, call, fn)
++	}
+ 	if e.prog.EffectFnByName[name] != nil {
+ 		return e.refuse(file, call, "the native preview runs an effect function only under try or catch")
+ 	}
+@@ -57,7 +65,7 @@
+ 	if pf == nil || !ast.IsIdentifier(ast.SkipParentheses(call.Expression())) {
+ 		return e.refuse(file, call, "the native preview calls only plain functions declared in the program")
+ 	}
+-	return fmt.Sprintf("%s(%s)", name, strings.Join(e.coercedArgs(file, call, pf.Params), ", "))
++	return fmt.Sprintf("%s(%s)", cFnName(name), strings.Join(e.coercedArgs(file, call, pf.Params), ", "))
+ }
+ 
+ // coercedArgs emits the arguments of call in source order, each converted
+@@ -107,12 +115,14 @@
+ 		return e.refuse(file, call, "the native preview calls methods only on strings")
+ 	}
+ 	for _, a := range args {
+-		if e.inferExprTSType(file, a) != map[string]string{"startsWith": "string", "slice": "number"}[method] {
++		if e.inferExprTSType(file, a) != map[string]string{"startsWith": "string", "slice": "number", "charCodeAt": "number"}[method] {
+ 			return e.refuse(file, call, "the native preview has no lowering for this string method call")
+ 		}
+ 	}
+ 	ops := e.emitOrdered(file, append([]*ast.Node{recv}, args...), false)
+ 	switch {
++	case method == "charCodeAt" && len(args) == 1:
++		return fmt.Sprintf("vibe_char_code_at(%s, %s)", ops[0], ops[1])
+ 	case method == "startsWith" && len(args) == 1:
+ 		return fmt.Sprintf("vibe_starts_with(%s, %s)", ops[0], ops[1])
+ 	case method == "slice" && len(args) == 1:
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/coerce.go b/typescript/tsc/internal/vibelangaot/nativeemit/coerce.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/coerce.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/coerce.go
+@@ -86,9 +86,9 @@
+ 		if _, err := fmt.Sscan(c, &k); err != nil || !isInt || k < 0 || k >= n {
+ 			return e.refuse(file, expr, refuseIndex)
+ 		}
+-		return fmt.Sprintf("%s[%d]", recv.Text(), k)
++		return fmt.Sprintf("%s[%d]", cVarName(recv.Text()), k)
+ 	case e.inferExprTSType(file, idx) == "number":
+-		return fmt.Sprintf("%s[vibe_index(%s, %d)]", recv.Text(), e.emitExpr(file, idx), n)
++		return fmt.Sprintf("%s[vibe_index(%s, %d)]", cVarName(recv.Text()), e.emitExpr(file, idx), n)
+ 	}
+ 	return e.refuse(file, expr, refuseIndex)
+ }
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/emit.go b/typescript/tsc/internal/vibelangaot/nativeemit/emit.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/emit.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/emit.go
+@@ -14,18 +14,22 @@
+ }
+ 
+ type nativeEmitter struct {
+-	prog        *vibelangaot.Program
+-	opts        Options
+-	buf         strings.Builder
+-	indent      int
+-	tmpSeq      int
+-	curFn       *vibelangaot.EffectFn
+-	curRetTy    string
+-	serviceVars map[string]string
+-	structTypes map[string][]vibelangaot.FieldDecl
+-	localTypes  map[string]string
+-	arrayLens   map[string]int
+-	unsupported []Unsupported
++	prog          *vibelangaot.Program
++	opts          Options
++	buf           strings.Builder
++	indent        int
++	tmpSeq        int
++	curFn         *vibelangaot.EffectFn
++	curRetTy      string
++	serviceVars   map[string]string
++	structTypes   map[string][]vibelangaot.FieldDecl
++	localTypes    map[string]string
++	arrayLens     map[string]int
++	unsupported   []Unsupported
++	globals       map[string]string
++	initializers  []*ast.Node
++	literalConsts map[string]string
++	foreign       map[string]foreignFn
+ }
+ 
+ // Emit compiles the analyzed VibeLang vibelangaot.Program IR directly to typed C23
+@@ -137,61 +141,6 @@
+ 	}
+ }
+ 
+-func (e *nativeEmitter) emitGlobals() {
+-	for _, stmt := range e.prog.TopLevelStmts {
+-		if stmt.Kind != ast.KindVariableStatement {
+-			continue
+-		}
+-		file := ast.GetSourceFileOfNode(stmt)
+-		dl := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList()
+-		for _, d := range dl.Declarations.Nodes {
+-			vd := d.AsVariableDeclaration()
+-			if vd.Name() == nil || vd.Initializer == nil {
+-				continue
+-			}
+-			name := vd.Name().Text()
+-			init := ast.SkipParentheses(vd.Initializer)
+-			if init.Kind == ast.KindNumericLiteral {
+-				e.line(fmt.Sprintf("static int64_t %s = %s;", name, vibelangaot.SourceSlice(file, init)))
+-			} else if init.Kind == ast.KindStringLiteral {
+-				e.line(fmt.Sprintf("static const char *%s = %s;", name, vibelangaot.SourceSlice(file, init)))
+-			}
+-		}
+-	}
+-	e.line("")
+-}
+-
+-func (e *nativeEmitter) emitPlainFunctions() {
+-	for _, pf := range e.prog.PlainFns {
+-		file := ast.GetSourceFileOfNode(pf.Node)
+-		retTy := cTypeFor(pf.ReturnType)
+-		if retTy == "void" {
+-			retTy = "int64_t"
+-		}
+-		var params []string
+-		for _, pr := range pf.Params {
+-			ty := pr.TypeText
+-			if ty == "" {
+-				ty = "number"
+-			}
+-			params = append(params, fmt.Sprintf("%s %s", cTypeFor(ty), pr.Name))
+-		}
+-		if len(params) == 0 {
+-			params = append(params, "void")
+-		}
+-		e.line(fmt.Sprintf("static %s %s(%s) {", retTy, pf.Name, strings.Join(params, ", ")))
+-		e.indent++
+-		if pf.Node.Body() != nil && pf.Node.Body().Kind == ast.KindBlock {
+-			for _, st := range pf.Node.Body().AsBlock().Statements.Nodes {
+-				e.emitStmt(file, st)
+-			}
+-		}
+-		e.indent--
+-		e.line("}")
+-		e.line("")
+-	}
+-}
+-
+ func (e *nativeEmitter) emitServiceStructsAndMethods() {
+ 	if len(e.prog.Services) == 0 {
+ 		e.line("typedef struct AppEnv { int32_t _empty; } AppEnv;")
+@@ -254,7 +203,7 @@
+ 			if ty == "" {
+ 				ty = "number"
+ 			}
+-			params = append(params, fmt.Sprintf("%s %s", cTypeFor(ty), pr.Name))
++			params = append(params, fmt.Sprintf("%s %s", cTypeFor(ty), cVarName(pr.Name)))
+ 		}
+ 		e.line(fmt.Sprintf("static inline %s %s_%s(%s) {", cTypeFor(retTS), svc.Name, name, strings.Join(params, ", ")))
+ 		e.indent++
+@@ -322,12 +271,9 @@
+ 	e.line("")
+ }
+ 
+-func cFnName(name string) string {
+-	if name == "main" {
+-		return "vibe_main"
+-	}
+-	return name
+-}
++// Keep source identifiers out of the runtime and system header namespaces.
++func cFnName(name string) string  { return "vibe_fn_" + name }
++func cVarName(name string) string { return "vibe_var_" + name }
+ 
+ func (e *nativeEmitter) effectFnSignature(fn *vibelangaot.EffectFn) string {
+ 	file := ast.GetSourceFileOfNode(fn.Node)
+@@ -347,7 +293,7 @@
+ 		if ty == "" {
+ 			ty = "number"
+ 		}
+-		params = append(params, fmt.Sprintf("%s %s", cTypeFor(ty), pr.Name))
++		params = append(params, fmt.Sprintf("%s %s", cTypeFor(ty), cVarName(pr.Name)))
+ 	}
+ 	if len(params) == 0 {
+ 		params = append(params, "void")
+@@ -359,11 +305,7 @@
+ 	for _, fn := range e.prog.EffectFns {
+ 		file := ast.GetSourceFileOfNode(fn.Node)
+ 		e.curFn = fn
+-		e.serviceVars = map[string]string{}
+-		e.localTypes = map[string]string{}
+-		for _, pr := range fn.Params {
+-			e.localTypes[pr.Name] = pr.TypeText
+-		}
++		e.beginFunction(fn.Params)
+ 		retTS := fn.SuccessTy
+ 		if retTS == "" {
+ 			retTS = vibelangaot.InferReturnType(file, fn.Node)
+@@ -392,9 +334,9 @@
+ 	for _, k := range e.prog.ParallelKernels {
+ 		ef := e.prog.EffectFnByName[k.CalleeName]
+ 		if ef != nil && len(ef.Params) >= 2 {
+-			e.line(fmt.Sprintf("if (kernel_id == %d) return vibe_exact_i32(%s((int64_t)a0, (int64_t)a1));", k.ID, k.CalleeName))
++			e.line(fmt.Sprintf("if (kernel_id == %d) return vibe_exact_i32(%s((int64_t)a0, (int64_t)a1));", k.ID, cFnName(k.CalleeName)))
+ 		} else {
+-			e.line(fmt.Sprintf("if (kernel_id == %d) return vibe_exact_i32(%s((int64_t)a0));", k.ID, k.CalleeName))
++			e.line(fmt.Sprintf("if (kernel_id == %d) return vibe_exact_i32(%s((int64_t)a0));", k.ID, cFnName(k.CalleeName)))
+ 		}
+ 	}
+ 	e.line("return 0;")
+@@ -412,6 +354,7 @@
+ 	e.line("AppEnv *env = &g_env;")
+ 	e.line("vibe_rt_init(rt, &root_cancel);")
+ 	e.line("(void)env;")
++	e.initializeGlobals()
+ 	if mainFn := e.prog.EffectFnByName["main"]; mainFn != nil {
+ 		var args []string
+ 		if mainFn.UsesRT || mainFn.Tier != vibelangaot.TierPure {
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/expr.go b/typescript/tsc/internal/vibelangaot/nativeemit/expr.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/expr.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/expr.go
+@@ -28,6 +28,9 @@
+ 	case ast.KindTemplateExpression:
+ 		return e.emitTemplateC(file, expr.AsTemplateExpression())
+ 	case ast.KindNewExpression:
++		if arrayType(vibelangaot.CalleeBaseName(expr.AsNewExpression().Expression)) {
++			return e.emitArrayNew(file, expr)
++		}
+ 		return e.emitNewStructC(file, expr.AsNewExpression())
+ 	case ast.KindBinaryExpression:
+ 		return e.emitBinaryC(file, expr)
+@@ -40,6 +43,9 @@
+ 	case ast.KindPropertyAccessExpression:
+ 		return e.emitPropertyC(file, expr)
+ 	case ast.KindElementAccessExpression:
++		if e.typedIndex(file, expr) {
++			return "((int64_t)*" + e.arrayPtr(file, expr) + ")"
++		}
+ 		return e.emitIndexC(file, expr)
+ 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+ 		if hasNUL(expr.Text()) {
+@@ -49,7 +55,9 @@
+ 	case ast.KindNumericLiteral:
+ 		c, _ := numericLiteralC(expr.Text())
+ 		return c
+-	case ast.KindIdentifier, ast.KindTrueKeyword, ast.KindFalseKeyword:
++	case ast.KindIdentifier:
++		return cVarName(expr.Text())
++	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+ 		return vibelangaot.SourceSlice(file, expr)
+ 	}
+ 	return e.refuse(file, expr, "the native preview has no lowering for this expression; compile this program with --target=bun")
+@@ -59,6 +67,9 @@
+ // JavaScript counts it, and a field of a struct value.
+ func (e *nativeEmitter) emitPropertyC(file *ast.SourceFile, expr *ast.Node) string {
+ 	recvTy := e.inferExprTSType(file, expr.Expression())
++	if expr.Name().Text() == "length" && arrayType(recvTy) {
++		return "(" + e.emitExpr(file, expr.Expression()) + ").length"
++	}
+ 	if expr.Name().Text() == "length" && recvTy == "string" {
+ 		return fmt.Sprintf("vibe_utf16_len(%s)", e.emitExpr(file, expr.Expression()))
+ 	}
+@@ -176,7 +187,7 @@
+ 			args = append(args, "env")
+ 		}
+ 		args = append(args, e.coercedArgs(file, op, ef.Params)...)
+-		callStr := fmt.Sprintf("%s(%s)", ef.Name, strings.Join(args, ", "))
++		callStr := fmt.Sprintf("%s(%s)", cFnName(ef.Name), strings.Join(args, ", "))
+ 		if !ef.CanFail || insideCatch {
+ 			return callStr
+ 		}
+@@ -241,7 +252,12 @@
+ 	} else {
+ 		valExpr = e.emitExpr(file, left)
+ 	}
+-	e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(resTy), resVar, valExpr))
++	if resTy == "void" {
++		e.line(valExpr + ";")
++		resVar = ""
++	} else {
++		e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(resTy), resVar, valExpr))
++	}
+ 	e.line("if (__builtin_expect(rt->failed != 0, 0)) {")
+ 	e.indent++
+ 	e.line("VibeError _err = rt->err;")
+@@ -297,8 +313,8 @@
+ 		e.indent++
+ 		if errVar != "" {
+ 			e.localTypes[errVar] = ed.Name
+-			e.line(fmt.Sprintf("%s %s = _err.u.err_%s;", ed.Name, errVar, ed.Name))
+-			e.line(fmt.Sprintf("(void)%s;", errVar))
++			e.line(fmt.Sprintf("%s %s = _err.u.err_%s;", ed.Name, cVarName(errVar), ed.Name))
++			e.line(fmt.Sprintf("(void)%s;", cVarName(errVar)))
+ 		}
+ 		e.emitMatchArmBodyC(file, ifs.ThenStatement, ed, resVar, resTy)
+ 		e.indent--
+@@ -316,7 +332,12 @@
+ 				continue
+ 			}
+ 			if s.Kind == ast.KindReturnStatement && s.Expression() != nil {
+-				e.line(fmt.Sprintf("%s = %s;", resVar, e.emitTypedValueC(file, s.Expression(), resTy)))
++				val := e.emitTypedValueC(file, s.Expression(), resTy)
++				if resTy == "void" {
++					e.line(val + ";")
++				} else {
++					e.line(fmt.Sprintf("%s = %s;", resVar, val))
++				}
+ 			}
+ 		}
+ 	}
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/foreign.go b/typescript/tsc/internal/vibelangaot/nativeemit/foreign.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/foreign.go
+@@ -0,0 +1,129 @@
++package nativeemit
++
++import (
++	"fmt"
++	"regexp"
++	"slices"
++	"strings"
++
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/vibelangaot"
++)
++
++type foreignFn struct {
++	library, symbol, result string
++	args                    []string
++}
++
++var ffiName = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$")
++var scalarC = map[string]string{"i32": "int32_t", "u32": "uint32_t", "f64": "double", "void": "void"}
++
++func (fn foreignFn) returnType() string {
++	switch fn.result {
++	case "void":
++		return "void"
++	case "f64":
++		return "double"
++	default:
++		return "number"
++	}
++}
++
++// foreignBinding recognizes only the parser's VIP-81 expansion. A user-
++// written $foreign call or an arbitrary library path is never a link request.
++func foreignBinding(v *ast.VariableDeclaration) (foreignFn, bool) {
++	var fn foreignFn
++	call := v.Initializer
++	if call == nil || call.Flags&ast.NodeFlagsReparsed == 0 || !vibelangaot.IsNamedCall(call, "$foreign") {
++		return fn, false
++	}
++	args := call.Arguments()
++	if len(args) != 5 || !ast.IsArrayLiteralExpression(args[2]) || args[4].Text() != "pure" {
++		return fn, false
++	}
++	fn.library, fn.symbol, fn.result = args[0].Text(), args[1].Text(), args[3].Text()
++	if !ffiName.MatchString(fn.library) || !ffiName.MatchString(fn.symbol) || fn.symbol != v.Name().Text() || scalarC[fn.result] == "" {
++		return fn, false
++	}
++	for _, a := range args[2].AsArrayLiteralExpression().Elements.Nodes {
++		k := a.Text()
++		if k == "void" || (scalarC[k] == "" && k != "slice<u8>" && k != "mut slice<u8>") {
++			return fn, false
++		}
++		fn.args = append(fn.args, k)
++	}
++	return fn, true
++}
++
++// Libraries returns the static archive basenames requested by foreign blocks.
++// The driver accepts them only from an explicit VIBE_FFI_LIBRARY_PATH.
++func Libraries(p *vibelangaot.Program) []string {
++	var out []string
++	for _, s := range p.TopLevelStmts {
++		if s.Kind != ast.KindVariableStatement {
++			continue
++		}
++		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
++			if fn, ok := foreignBinding(d.AsVariableDeclaration()); ok && !slices.Contains(out, fn.library) {
++				out = append(out, fn.library)
++			}
++		}
++	}
++	return out
++}
++
++func (e *nativeEmitter) declareForeign(fn foreignFn) {
++	e.foreign[fn.symbol] = fn
++	var params []string
++	for _, a := range fn.args {
++		switch a {
++		case "slice<u8>":
++			params = append(params, "const uint8_t *", "size_t")
++		case "mut slice<u8>":
++			params = append(params, "uint8_t *", "size_t")
++		default:
++			params = append(params, scalarC[a])
++		}
++	}
++	if len(params) == 0 {
++		params = []string{"void"}
++	}
++	e.line(fmt.Sprintf("extern %s %s(%s);", scalarC[fn.result], fn.symbol, strings.Join(params, ", ")))
++}
++
++func (e *nativeEmitter) foreignCall(file *ast.SourceFile, call *ast.Node, fn foreignFn) string {
++	if len(fn.args) != len(call.Arguments()) {
++		return e.refuse(file, call, "wrong argument count for foreign call")
++	}
++	var params []string
++	for i, n := range call.Arguments() {
++		t := fn.args[i]
++		source := e.inferExprTSType(file, n)
++		tmp := e.fresh("ffi")
++		if t == "slice<u8>" || t == "mut slice<u8>" {
++			if source != "Uint8Array" {
++				return e.refuse(file, n, "expected a Uint8Array for a foreign byte slice")
++			}
++			e.line(fmt.Sprintf("Uint8Array %s = %s;", tmp, e.emitExpr(file, n)))
++			params = append(params, tmp+".data", "(size_t)"+tmp+".length")
++		} else {
++			if !isNumeric(source) {
++				return e.refuse(file, n, "expected a numeric foreign argument")
++			}
++			target := "number"
++			if t == "f64" {
++				target = "double"
++			}
++			val := e.coerceC(file, n, target)
++			if t == "i32" {
++				val = "vibe_exact_i32(" + val + ")"
++			}
++			if t == "u32" {
++				val = "vibe_index(" + val + ", 4294967296LL)"
++			}
++			e.line(fmt.Sprintf("%s %s = %s;", scalarC[t], tmp, val))
++			params = append(params, tmp)
++		}
++	}
++	return fmt.Sprintf("%s(%s)", fn.symbol, strings.Join(params, ", "))
++}
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/infer.go b/typescript/tsc/internal/vibelangaot/nativeemit/infer.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/infer.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/infer.go
+@@ -27,6 +27,11 @@
+ 		return e.inferExprTSType(file, left)
+ 	}
+ 	switch expr.Kind {
++	case ast.KindNewExpression:
++		ty := vibelangaot.CalleeBaseName(expr.AsNewExpression().Expression)
++		if arrayType(ty) {
++			return ty
++		}
+ 	case ast.KindConditionalExpression:
+ 		ce := expr.AsConditionalExpression()
+ 		lt, rt := e.inferExprTSType(file, ce.WhenTrue), e.inferExprTSType(file, ce.WhenFalse)
+@@ -110,8 +115,22 @@
+ 
+ func (e *nativeEmitter) inferCallType(file *ast.SourceFile, expr *ast.Node) string {
+ 	q := vibelangaot.QualifiedCallee(expr.Expression())
++	if f, ok := e.foreign[q]; ok {
++		return f.returnType()
++	}
++	if c := expr.Expression(); ast.IsPropertyAccessExpression(c) {
++		ty := e.inferExprTSType(file, c.Expression())
++		if arrayType(ty) {
++			switch c.Name().Text() {
++			case "set":
++				return "void"
++			case "subarray", "fill", "copyWithin":
++				return ty
++			}
++		}
++	}
+ 	if pf := e.prog.PlainFnByName[q]; pf != nil && pf.ReturnType != "" {
+-		return pf.ReturnType
++		return normalizeArrayType(pf.ReturnType)
+ 	}
+ 	switch {
+ 	case q == "performance.now" && !e.isUserBinding(expr.Expression()):
+@@ -139,7 +158,7 @@
+ 	}
+ 	for _, pf := range e.prog.PlainFns {
+ 		if pf.Name == name && pf.ReturnType != "" {
+-			return pf.ReturnType
++			return normalizeArrayType(pf.ReturnType)
+ 		}
+ 	}
+ 	if ast.IsPropertyAccessExpression(expr.Expression()) {
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/math.go b/typescript/tsc/internal/vibelangaot/nativeemit/math.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/math.go
+@@ -0,0 +1,76 @@
++package nativeemit
++
++import (
++	"fmt"
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++)
++
++func (e *nativeEmitter) mathCall(file *ast.SourceFile, call *ast.Node, name string) string {
++	args := call.Arguments()
++	if name == "Math.floor" && len(args) == 1 {
++		n := ast.SkipParentheses(args[0])
++		if !isNumeric(e.inferExprTSType(file, n)) {
++			return e.refuse(file, n, "Math.floor expects a number")
++		}
++		// Division here is JavaScript floating point division, not exact div.
++		if n.Kind == ast.KindBinaryExpression && n.AsBinaryExpression().OperatorToken.Kind == ast.KindSlashToken {
++			b := n.AsBinaryExpression()
++			vals := e.emitOrdered(file, []*ast.Node{b.Left, b.Right}, false)
++			return fmt.Sprintf("vibe_floor((double)(%s) / (double)(%s))", vals[0], vals[1])
++		}
++		if e.inferExprTSType(file, n) == "number" {
++			return e.emitExpr(file, n)
++		}
++		return fmt.Sprintf("vibe_floor(%s)", e.emitExpr(file, n))
++	}
++	for _, a := range args {
++		if e.inferExprTSType(file, a) != "number" {
++			return e.refuse(file, a, "expected an integer Math argument")
++		}
++	}
++	vals := e.emitOrdered(file, args, false)
++	if name == "Math.clz32" && len(vals) == 1 {
++		return fmt.Sprintf("vibe_clz32(%s)", vals[0])
++	}
++	if len(vals) == 2 {
++		switch name {
++		case "Math.min":
++			return fmt.Sprintf("vibe_min(%s, %s)", vals[0], vals[1])
++		case "Math.max":
++			return fmt.Sprintf("vibe_max(%s, %s)", vals[0], vals[1])
++		case "Math.imul":
++			return fmt.Sprintf("((int64_t)(int32_t)((uint32_t)(%s) * (uint32_t)(%s)))", vals[0], vals[1])
++		}
++	}
++	return e.refuse(file, call, "unsupported Math method or argument count")
++}
++
++const mathHelpers = `
++static inline int64_t vibe_floor(double x) {
++  if (!(x >= -9007199254740992.0 && x <= 9007199254740992.0)) vibe_refuse("invalid argument to ", "floor");
++  int64_t i = (int64_t)x;
++  return i - (x < (double)i);
++}
++static inline int64_t vibe_clz32(uint32_t v) { return v ? __builtin_clz(v) : 32; }
++static inline int64_t vibe_min(int64_t x, int64_t y) { return x < y ? x : y; }
++static inline int64_t vibe_max(int64_t x, int64_t y) { return x > y ? x : y; }
++
++static int64_t vibe_char_code_at(const char *s, int64_t index) {
++  const unsigned char *p = (const unsigned char *)s;
++  while (*p && index >= 0) {
++    uint32_t v = *p++;
++    if (v >= 128) {
++      v &= v < 224 ? 31 : (v < 240 ? 15 : 7);
++      while ((*p & 192) == 128) v = (v << 6) | (*p++ & 63);
++    }
++    if (v > 65535) {
++      v -= 65536;
++      if (index-- == 0) return 0xd800 | (v >> 10);
++      v = 0xdc00 | (v & 1023);
++    }
++    if (index-- == 0) return v;
++  }
++  vibe_refuse("charCodeAt outside ", "the string");
++  return 0;
++}
++`
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/module.go b/typescript/tsc/internal/vibelangaot/nativeemit/module.go
+new file mode 100644
+--- /dev/null
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/module.go
+@@ -0,0 +1,139 @@
++package nativeemit
++
++import (
++	"fmt"
++	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/vibelangaot"
++	"maps"
++	"strings"
++)
++
++// Declare all globals before functions, then evaluate initializers once in
++// dependency order after the runtime is ready. No value is shared across
++// compiler invocations.
++func (e *nativeEmitter) emitGlobals() {
++	e.foreign = map[string]foreignFn{}
++	e.literalConsts = map[string]string{}
++	for _, stmt := range e.prog.TopLevelStmts {
++		if stmt.Kind != ast.KindVariableStatement {
++			continue
++		}
++		file := ast.GetSourceFileOfNode(stmt)
++		list := stmt.AsVariableStatement().DeclarationList
++		for _, d := range list.AsVariableDeclarationList().Declarations.Nodes {
++			v := d.AsVariableDeclaration()
++			if v.Name() == nil || !ast.IsIdentifier(v.Name()) || v.Initializer == nil {
++				e.refuse(file, d, "expected a named module variable with an initializer")
++				continue
++			}
++			if fn, ok := foreignBinding(v); ok {
++				e.declareForeign(fn)
++				continue
++			}
++			init := ast.SkipParentheses(v.Initializer)
++			ty := e.inferExprTSType(file, init)
++			if v.Type != nil {
++				ty = vibelangaot.CleanTypeText(file, v.Type)
++			}
++			name := v.Name().Text()
++			if list.Flags&ast.NodeFlagsConst != 0 && init.Kind == ast.KindNumericLiteral {
++				if literal, ok := numericLiteralC(init.Text()); ok {
++					e.literalConsts[name] = literal
++				}
++			}
++			e.localTypes[name] = ty
++			e.line(fmt.Sprintf("static %s %s;", cTypeFor(ty), cVarName(name)))
++			e.initializers = append(e.initializers, d)
++		}
++	}
++	e.globals = maps.Clone(e.localTypes)
++	e.line("")
++}
++
++func (e *nativeEmitter) initializeGlobals() {
++	e.beginFunction(nil)
++	for _, d := range e.initializers {
++		file := ast.GetSourceFileOfNode(d)
++		v := d.AsVariableDeclaration()
++		name := v.Name().Text()
++		val := e.coerceC(file, v.Initializer, e.globals[name])
++		e.line(fmt.Sprintf("%s = %s;", cVarName(name), val))
++	}
++}
++
++func (e *nativeEmitter) beginFunction(params []vibelangaot.ParamDecl) {
++	e.localTypes = maps.Clone(e.globals)
++	e.serviceVars = map[string]string{}
++	e.arrayLens = map[string]int{}
++	for _, pr := range params {
++		e.localTypes[pr.Name] = orNumber(pr.TypeText)
++	}
++}
++
++func plainSignature(pf *vibelangaot.PlainFn) string {
++	var params []string
++	for _, pr := range pf.Params {
++		params = append(params, fmt.Sprintf("%s %s", cTypeFor(orNumber(pr.TypeText)), cVarName(pr.Name)))
++	}
++	if len(params) == 0 {
++		params = append(params, "void")
++	}
++	return fmt.Sprintf("static %s %s(%s)", cTypeFor(orNumber(pf.ReturnType)), cFnName(pf.Name), strings.Join(params, ", "))
++}
++
++func (e *nativeEmitter) emitPlainFunctions() {
++	for _, pf := range e.prog.PlainFns {
++		e.line(plainSignature(pf) + ";")
++	}
++	for _, pf := range e.prog.PlainFns {
++		file := ast.GetSourceFileOfNode(pf.Node)
++		e.curRetTy = pf.ReturnType
++		e.beginFunction(pf.Params)
++		e.line(plainSignature(pf) + " {")
++		e.indent++
++		if pf.Node.Body() != nil && pf.Node.Body().Kind == ast.KindBlock {
++			for _, st := range pf.Node.Body().Statements() {
++				e.emitStmt(file, st)
++			}
++		}
++		e.indent--
++		e.line("}")
++		e.line("")
++	}
++}
++
++func (e *nativeEmitter) emitSwitch(file *ast.SourceFile, st *ast.Node) {
++	sw := st.AsSwitchStatement()
++	if e.inferExprTSType(file, sw.Expression) != "number" {
++		e.refuse(file, st, "expected an integer switch value")
++		return
++	}
++	e.line(fmt.Sprintf("switch (%s) {", e.emitExpr(file, sw.Expression)))
++	e.indent++
++	for _, cl := range sw.CaseBlock.AsCaseBlock().Clauses.Nodes {
++		expr := cl.AsCaseOrDefaultClause().Expression
++		if expr == nil {
++			e.line("default:;")
++		} else {
++			val := ""
++			if expr.Kind == ast.KindNumericLiteral {
++				if c, ok := numericLiteralC(expr.Text()); ok {
++					val = c
++				}
++			}
++			if ast.IsIdentifier(expr) {
++				val = e.literalConsts[expr.Text()]
++			}
++			if val == "" {
++				e.refuse(file, expr, "expected a constant integer switch label")
++				continue
++			}
++			e.line("case " + val + ":;")
++		}
++		for _, s := range cl.Statements() {
++			e.emitStmt(file, s)
++		}
++	}
++	e.indent--
++	e.line("}")
++}
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/operators.go b/typescript/tsc/internal/vibelangaot/nativeemit/operators.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/operators.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/operators.go
+@@ -100,6 +100,9 @@
+ func (e *nativeEmitter) emitAssignC(file *ast.SourceFile, node *ast.Node, be *ast.BinaryExpression, lt, rt string) string {
+ 	op := be.OperatorToken.Kind
+ 	target := ast.SkipParentheses(be.Left)
++	if e.typedIndex(file, target) {
++		return e.arrayStore(file, node)
++	}
+ 	if target.Kind != ast.KindIdentifier && hasSideEffects(be.Right) {
+ 		return e.refuse(file, node, "the native preview cannot assign a try or call result to an element or property; assign it to a variable first")
+ 	}
+@@ -209,7 +212,7 @@
+ 		return false
+ 	}
+ 	switch n.Kind {
+-	case ast.KindCallExpression:
++	case ast.KindNewExpression, ast.KindCallExpression:
+ 		return true
+ 	case ast.KindBinaryExpression:
+ 		if k := n.AsBinaryExpression().OperatorToken.Kind; k >= ast.KindFirstAssignment && k <= ast.KindLastAssignment {
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/refuse.go b/typescript/tsc/internal/vibelangaot/nativeemit/refuse.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/refuse.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/refuse.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"github.com/microsoft/TypeScript/tsc/internal/ast"
++	"github.com/microsoft/TypeScript/tsc/internal/vibelangaot"
+ )
+ 
+ // Unsupported is a form the native preview has no faithful lowering for.
+@@ -22,15 +23,17 @@
+ 	return "0"
+ }
+ 
+-// pureExpr emits expr where C evaluates it conditionally or repeatedly, such
+-// as a conditional branch, the right side of && or a loop condition. Lines
+-// written for it would run once, unconditionally, ahead of that place, so an
+-// expression that needs any is refused.
++// pureExpr keeps evaluation of arguments and index operands inside the
++// conditional arm or loop test that owns them. Both supported C compilers
++// implement GNU statement expressions. A suspending try is still refused.
+ func (e *nativeEmitter) pureExpr(file *ast.SourceFile, expr *ast.Node, where string) string {
+-	before := e.buf.Len()
+-	out := e.emitExpr(file, expr)
+-	if e.buf.Len() != before {
+-		return e.refuse(file, expr, "the native preview cannot lower an expression that needs setup code (a try, catch or template) in "+where)
++	var out string
++	setup := e.capture(func() { out = e.emitExpr(file, expr) })
++	if setup == "" {
++		return out
+ 	}
+-	return out
++	if vibelangaot.IsTryExpr(ast.SkipParentheses(expr)) || out == "" {
++		return e.refuse(file, expr, "the native preview cannot lower a try in "+where)
++	}
++	return "({ " + setup + "; " + out + "; })"
+ }
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/review2_test.go b/typescript/tsc/internal/vibelangaot/nativeemit/review2_test.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/review2_test.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/review2_test.go
+@@ -79,14 +79,14 @@
+ // the native preview has no lowering for are reported instead of dropped.
+ func TestNativeRefusesUnloweredForms(t *testing.T) {
+ 	for name, body := range map[string]string{
+-		"do-while":      "let i = 0\n  do { i++ } while (i < 3)\n  console.log(i)",
+-		"for-of":        "for (const c of \"ab\") { console.log(c) }",
+-		"switch":        "const n = 1\n  switch (n) { case 1: console.log(n) }",
+-		"string-order":  "console.log(\"a\" < \"b\")",
+-		"loose-mixed":   "console.log(1 === true)",
+-		"ternary-try":   "const n = 1\n  const m = n > 0 ? (try half(n)) : 0",
+-		"array-literal": "const a = [1, 2]",
+-		"math":          "console.log(Math.floor(1))",
++		"do-while":       "let i = 0\n  do { i++ } while (i < 3)\n  console.log(i)",
++		"for-of":         "for (const c of \"ab\") { console.log(c) }",
++		"dynamic-switch": "const n = 1\n  switch (n) { case n + 1: console.log(n) }",
++		"string-order":   "console.log(\"a\" < \"b\")",
++		"loose-mixed":    "console.log(1 === true)",
++		"ternary-try":    "const n = 1\n  const m = n > 0 ? (try half(n)) : 0",
++		"array-literal":  "const a = [1, 2]",
++		"math":           "console.log(Math.floor(1, 2))",
+ 	} {
+ 		t.Run(name, func(t *testing.T) {
+ 			src := "error Odd { n: number }\neffect function half(n: number): number!Odd {\n  if (n % 2 === 1) throw new Odd({ n })\n  return n / 2\n}\n" + nativeMain(body)
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/runtime.go b/typescript/tsc/internal/vibelangaot/nativeemit/runtime.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/runtime.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/runtime.go
+@@ -17,7 +17,6 @@
+ 	e.line("#include <stdatomic.h>")
+ 	e.line("#include <pthread.h>")
+ 	e.line("#include <time.h>")
+-	e.line("#include <unistd.h>")
+ 	e.line("")
+ 	e.emitNativeHelpers()
+ 	e.emitNativeErrorUnion()
+@@ -41,6 +40,8 @@
+ 	e.line("}")
+ 	e.line("")
+ 	e.emitValueHelpers()
++	e.emitArrayHelpers()
++	e.line(mathHelpers)
+ 	e.line("typedef struct VibeAcquired { int64_t handle; bool active; } VibeAcquired;")
+ 	e.line("")
+ }
+@@ -234,7 +235,15 @@
+ 	e.line("")
+ }
+ 
++func normalizeArrayType(ty string) string {
++	ty = strings.TrimSpace(ty)
++	if base, ok := strings.CutSuffix(ty, "<ArrayBuffer>"); ok && arrayType(base) {
++		return base
++	}
++	return ty
++}
+ func cTypeFor(tsType string) string {
++	tsType = normalizeArrayType(tsType)
+ 	switch strings.TrimSpace(tsType) {
+ 	case "number", "int32":
+ 		return "int64_t"
+diff --git a/typescript/tsc/internal/vibelangaot/nativeemit/stmt.go b/typescript/tsc/internal/vibelangaot/nativeemit/stmt.go
+--- a/typescript/tsc/internal/vibelangaot/nativeemit/stmt.go
++++ b/typescript/tsc/internal/vibelangaot/nativeemit/stmt.go
+@@ -35,6 +35,8 @@
+ 		e.emitReturnStmtC(file, st)
+ 	case st.Kind == ast.KindIfStatement:
+ 		e.emitIfStmtC(file, st)
++	case st.Kind == ast.KindSwitchStatement:
++		e.emitSwitch(file, st)
+ 	case st.Kind == ast.KindForStatement:
+ 		e.emitForStmtC(file, st)
+ 	case st.Kind == ast.KindBlock:
+@@ -161,7 +163,7 @@
+ 			if vd.Type != nil {
+ 				ty = cTypeFor(vibelangaot.SourceSlice(file, vd.Type))
+ 			}
+-			e.line(fmt.Sprintf("%s %s = 0;", ty, name))
++			e.line(fmt.Sprintf("%s %s = 0;", ty, cVarName(name)))
+ 			continue
+ 		}
+ 		if vibelangaot.IsTryExpr(vd.Initializer) {
+@@ -182,7 +184,7 @@
+ 			e.arrayLens[name] = allCount(vd.Initializer)
+ 		}
+ 		val := e.coerceC(file, vd.Initializer, tsTy)
+-		e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(tsTy), name, val))
++		e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(tsTy), cVarName(name), val))
+ 	}
+ }
+ 
+@@ -261,7 +263,7 @@
+ 		if thunk.Kind == ast.KindArrowFunction && thunk.Body() != nil {
+ 			body := ast.SkipParentheses(thunk.Body())
+ 			if body.Kind == ast.KindObjectLiteralExpression {
+-				e.line(fmt.Sprintf("VibeAcquired %s = {0};", varName))
++				e.line(fmt.Sprintf("VibeAcquired %s = {0};", cVarName(varName)))
+ 				e.localTypes[varName] = "VibeAcquired"
+ 				for _, prop := range body.AsObjectLiteralExpression().Properties.Nodes {
+ 					k, v := vibelangaot.ExtractObjPropKV(file, prop)
+@@ -269,7 +271,7 @@
+ 						e.refuse(file, prop, "the native preview acquires only a { handle, active } object literal")
+ 						continue
+ 					}
+-					e.line(fmt.Sprintf("%s.%s = %s;", varName, k, e.emitExpr(file, v)))
++					e.line(fmt.Sprintf("%s.%s = %s;", cVarName(varName), k, e.emitExpr(file, v)))
+ 				}
+ 				return
+ 			}
+@@ -277,12 +279,12 @@
+ 				ne := body.AsNewExpression()
+ 				ty := vibelangaot.CalleeBaseName(ne.Expression)
+ 				e.localTypes[varName] = ty
+-				e.line(fmt.Sprintf("%s %s = %s;", ty, varName, e.emitNewStructC(file, ne)))
++				e.line(fmt.Sprintf("%s %s = %s;", ty, cVarName(varName), e.emitNewStructC(file, ne)))
+ 				return
+ 			}
+ 		}
+ 	}
+-	e.line(fmt.Sprintf("int64_t %s = %s;", varName, e.emitExpr(file, acq)))
++	e.line(fmt.Sprintf("int64_t %s = %s;", cVarName(varName), e.emitExpr(file, acq)))
+ }
+ 
+ // buildReleaseC returns the C statements of the release function relFn,
+@@ -314,7 +316,7 @@
+ 				e.refuse(file, name, "the native preview binds a release parameter only to a name")
+ 			} else if name.Text() != varName {
+ 				e.localTypes[name.Text()] = ty
+-				e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(ty), name.Text(), varName))
++				e.line(fmt.Sprintf("%s %s = %s;", cTypeFor(ty), cVarName(name.Text()), cVarName(varName)))
+ 			}
+ 		}
+ 		if inner.Body().Kind == ast.KindBlock {
+@@ -366,7 +368,7 @@
+ 				e.refuse(file, fs.Initializer, "the native preview lowers only a for loop that declares one integer counter")
+ 			} else {
+ 				name := vibelangaot.SourceSlice(file, d.Name())
+-				initStr = fmt.Sprintf("int64_t %s = %s", name, e.pureExpr(file, d.Initializer, "a for initializer"))
++				initStr = fmt.Sprintf("int64_t %s = %s", cVarName(name), e.pureExpr(file, d.Initializer, "a for initializer"))
+ 				e.localTypes[name] = "number"
+ 			}
+ 		} else {

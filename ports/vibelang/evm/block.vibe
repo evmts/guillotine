@@ -1,0 +1,382 @@
+// Sealing a block: what its transactions add up to. The receipts and their trie, the
+// logs bloom, the gas and blob limits that hold for a whole block, and the EIP-7685
+// requests. The state root is trie.vibe's.
+
+import { library } from "./backend.vibe"
+import { AMSTERDAM, BYZANTIUM, OSAKA, PRAGUE } from "./hardfork.vibe"
+import { CTX_GASLIMIT, context, memory, outSize, outStart } from "./interpreter.vibe"
+import { keccakWord } from "./keccak.vibe"
+import { account, acctAddr, addressBytes, logAcct, logCount, logData, logSize, logStart, logTopic, logTopics } from "./state.vibe"
+import { HostMemory, Rejected, runSystemCall, txBlobs, txGasLimit, txGasUsed, txType } from "./transaction.vibe"
+import { putHeader, stateRoot, trieAdd, trieReset, trieRoot } from "./trie.vibe"
+import { wordLtX, wordStore } from "./u256.vibe"
+
+const LIMB_SIZE = 4294967296
+const SHA256 = 2
+
+export let blockGasUsed = 0
+export const blockBloom = new Uint8Array(256)
+// The EIP-7685 hash of the block's requests, once endBlock has run them.
+export const requestsHash = new Uint8Array(32)
+export let blockBlobs = 0
+let receipts = 0
+// Receipt i is receiptBytes[receiptAt[i]..receiptAt[i + 1]).
+let receiptAt = new Uint32Array(1025)
+let receiptBytes = new Uint8Array(65536)
+
+export let deposits = new Uint8Array(1920)
+export let depositsSize = 0
+
+export function beginBlock(): void {
+  blockGasUsed = 0
+  blockBlobs = 0
+  receipts = 0
+  receiptAt[0] = 0
+  depositsSize = 0
+  blockBloom.fill(0)
+}
+
+// Why the described transaction does not fit in the block any more, or "".
+export function fitBlock(rules: number): string {
+  // Cut off at 2^53, which no gas used gets near and only gas limits out of range pass.
+  const high = Math.min(context[CTX_GASLIMIT + 1], 0x1fffff)
+  if (txGasLimit() > context[CTX_GASLIMIT] + high * LIMB_SIZE - blockGasUsed) return high === 0x1fffff ? "GasRange" : "GasLimitExceedsBlock"
+  if (blockBlobs + txBlobs() > maxBlobs(rules)) return "BlobGasExceedsBlock"
+  return ""
+}
+
+const hashWord = new Uint32Array(8)
+const topicBytes = new Uint8Array(32)
+
+// Sets the three bits whose 11-bit positions the hash of m[0..n) starts with.
+function addToBloom(m: Uint8Array, n: number): void {
+  keccakWord(m, 0, n, hashWord, 0)
+  const top = hashWord[7]
+  setBloomBit((top >>> 16) & 2047)
+  setBloomBit(top & 2047)
+  setBloomBit((hashWord[6] >>> 16) & 2047)
+}
+
+const ownBloom = new Uint8Array(256)
+
+function setBloomBit(bit: number): void {
+  const at = 255 - (bit >> 3)
+  ownBloom[at] = ownBloom[at] | (1 << (bit & 7))
+  blockBloom[at] = blockBloom[at] | (1 << (bit & 7))
+}
+
+// Bytes of the RLP header of a string or list of n bytes.
+function headerSize(n: number): number {
+  if (n < 56) return 1
+  let size = 2
+  for (let rest = Math.floor(n / 256); rest > 0; rest = Math.floor(rest / 256)) size++
+  return size
+}
+
+function dataSize(i: number): number {
+  const n = logSize[i]
+  return n === 1 && logData[logStart[i]] < 0x80 ? 1 : headerSize(n) + n
+}
+
+function logPayload(i: number): number {
+  const topics = 33 * logTopics[i]
+  return 21 + headerSize(topics) + topics + dataSize(i)
+}
+
+// Writes n as an RLP integer at m[at..], returns its end.
+export function putGas(m: Uint8Array, at: number, n: number): number {
+  if (n > 0 && n < 0x80) {
+    m[at] = n
+    return at + 1
+  }
+  let size = 0
+  for (let rest = n; rest > 0; rest = Math.floor(rest / 256)) size++
+  m[at] = 0x80 + size
+  let rest = n
+  for (let i = size; i > 0; i--) {
+    m[at + i] = rest % 256
+    rest = Math.floor(rest / 256)
+  }
+  return at + 1 + size
+}
+
+const integerBytes = new Uint8Array(16)
+
+// Adds the receipt of the transaction that just ran, whose message succeeded if `ok`.
+// Returns why the block is invalid, or "".
+export function sealTransaction(rules: number, ok: boolean): string {
+  blockGasUsed = blockGasUsed + txGasUsed
+  blockBlobs = blockBlobs + txBlobs()
+  ownBloom.fill(0)
+  // A failed transaction has none left.
+  const logs = logCount
+  let logsSize = 0
+  for (let i = 0; i < logs; i++) {
+    const n = logPayload(i)
+    logsSize = logsSize + headerSize(n) + n
+    addressBytes(logAcct[i], topicBytes, 0)
+    addToBloom(topicBytes, 20)
+    for (let k = 0; k < logTopics[i]; k++) {
+      wordStore(topicBytes, 0, logTopic, i * 32 + k * 8)
+      addToBloom(topicBytes, 32)
+    }
+  }
+  const gasSize = putGas(integerBytes, 0, blockGasUsed)
+  // Before EIP-658 a receipt has the state root in place of the status.
+  const rooted = rules < BYZANTIUM
+  const payload = (rooted ? 33 : 1) + gasSize + 259 + headerSize(logsSize) + logsSize
+  let p = receiptAt[receipts]
+  if (p + payload + 10 > receiptBytes.length) {
+    const next = new Uint8Array((p + payload + 10) * 2)
+    next.set(receiptBytes, 0)
+    receiptBytes = next
+  }
+  const m = receiptBytes
+  if (txType() > 0) {
+    m[p] = txType()
+    p++
+  }
+  p = putHeader(m, p, 0xc0, payload)
+  if (rooted) {
+    stateRoot(hashWord, 0)
+    m[p] = 0xa0
+    wordStore(m, p + 1, hashWord, 0)
+    p = p + 32
+  } else m[p] = ok ? 1 : 0x80
+  p = putGas(m, p + 1, blockGasUsed)
+  p = putHeader(m, p, 0x80, 256)
+  m.set(ownBloom, p)
+  p = putHeader(m, p + 256, 0xc0, logsSize)
+  for (let i = 0; i < logs; i++) {
+    p = putHeader(m, p, 0xc0, logPayload(i))
+    m[p] = 0x94
+    addressBytes(logAcct[i], m, p + 1)
+    p = putHeader(m, p + 21, 0xc0, 33 * logTopics[i])
+    for (let k = 0; k < logTopics[i]; k++) {
+      m[p] = 0xa0
+      wordStore(m, p + 1, logTopic, i * 32 + k * 8)
+      p = p + 33
+    }
+    if (logSize[i] !== 1 || logData[logStart[i]] >= 0x80) p = putHeader(m, p, 0x80, logSize[i])
+    m.set(logData.subarray(logStart[i], logStart[i] + logSize[i]), p)
+    p = p + logSize[i]
+  }
+  receipts++
+  if (receipts + 1 > receiptAt.length) {
+    const next = new Uint32Array(receipts * 2)
+    next.set(receiptAt, 0)
+    receiptAt = next
+  }
+  receiptAt[receipts] = p
+  let wrong = ""
+  for (let i = 0; rules >= PRAGUE && i < logs; i++) if (wrong === "" && isDeposit(i)) wrong = addDeposit(logStart[i], logSize[i])
+  return wrong
+}
+
+const receiptKey = new Uint8Array(16)
+
+// Sets out[d..d+8) to the root of the receipts trie, whose keys are the RLP of the
+// receipts' indices.
+export function receiptsRoot(out: Uint32Array, d: number): void {
+  trieReset()
+  for (let i = 0; i < receipts; i++) {
+    const n = putGas(receiptKey, 0, i)
+    trieAdd(receiptKey, n, receiptBytes, receiptAt[i], receiptAt[i + 1] - receiptAt[i])
+  }
+  trieRoot(out, d)
+}
+
+// ---- EIP-7685 requests ----
+
+const DEPOSIT_CONTRACT = new Uint32Array([0x3d7705fa, 0x9cbe0530, 0x356cbb83, 0x219ab540, 0, 0, 0, 0])
+const DEPOSIT_EVENT = new Uint32Array([0xe39038c5, 0xa790803b, 0x2fc0889a, 0xe7e1ee91, 0xd82d4049, 0xafea4e5c, 0xd0e31342, 0x649bbc62])
+
+function isDeposit(i: number): boolean {
+  if (logTopics[i] === 0) return false
+  for (let k = 0; k < 5; k++) if (acctAddr[logAcct[i] * 5 + k] !== DEPOSIT_CONTRACT[k]) return false
+  for (let k = 0; k < 8; k++) if (logTopic[i * 32 + k] !== DEPOSIT_EVENT[k]) return false
+  return true
+}
+
+// Whether the word at o of the event's data is n, which is below 2^16.
+function holds(o: number, n: number): boolean {
+  for (let i = 0; i < 30; i++) if (logData[o + i] !== 0) return false
+  return logData[o + 30] * 256 + logData[o + 31] === n
+}
+
+function copyDeposit(at: number, size: number): void {
+  deposits.set(logData.subarray(at, at + size), depositsSize)
+  depositsSize = depositsSize + size
+}
+
+// Appends the EIP-6110 deposit request of a deposit event whose data is
+// logData[o..o+n). Returns how its layout is wrong, or "".
+function addDeposit(o: number, n: number): string {
+  if (n !== 576) return "InvalidDepositEventLength"
+  if (!holds(o, 160)) return "InvalidPubkeyOffset"
+  if (!holds(o + 32, 256)) return "InvalidWithdrawalCredentialsOffset"
+  if (!holds(o + 64, 320)) return "InvalidAmountOffset"
+  if (!holds(o + 96, 384)) return "InvalidSignatureOffset"
+  if (!holds(o + 128, 512)) return "InvalidIndexOffset"
+  if (!holds(o + 160, 48)) return "InvalidPubkeySize"
+  if (!holds(o + 256, 32)) return "InvalidWithdrawalCredentialsSize"
+  if (!holds(o + 320, 8)) return "InvalidAmountSize"
+  if (!holds(o + 384, 96)) return "InvalidSignatureSize"
+  if (!holds(o + 512, 8)) return "InvalidIndexSize"
+  if (depositsSize + 192 > deposits.length) {
+    const next = new Uint8Array(deposits.length * 2)
+    next.set(deposits, 0)
+    deposits = next
+  }
+  copyDeposit(o + 192, 48)
+  copyDeposit(o + 288, 32)
+  copyDeposit(o + 352, 8)
+  copyDeposit(o + 416, 96)
+  copyDeposit(o + 544, 8)
+  return ""
+}
+
+// EIP-7002 and EIP-7251.
+const WITHDRAWAL_REQUESTS = new Uint32Array([0x4c007002, 0xd83579a6, 0x5e80d19a, 0xef480eb5, 0x961, 0, 0, 0])
+const CONSOLIDATION_REQUESTS = new Uint32Array([0x90007251, 0x8b00f3a5, 0x42fb579f, 0xc7ce4886, 0xbbdd, 0, 0, 0])
+
+const noInput = new Uint8Array(1)
+const digests = new Uint8Array(96)
+let digestCount = 0
+
+// Adds one kind of request to the list, unless there are none of it.
+function hashRequests(type: number, m: Uint8Array, at: number, n: number): void {
+  if (n === 0) return
+  const request = new Uint8Array(n + 1)
+  request[0] = type
+  request.set(m.subarray(at, at + n), 1)
+  library(SHA256, request, digests.subarray(digestCount * 32, digestCount * 32 + 32))
+  digestCount++
+}
+
+// Runs the system calls that end a Prague block and hashes its requests.
+export effect function sealRequests(rules: number): void!(Rejected | HostMemory) {
+  digestCount = 0
+  hashRequests(0, deposits, 0, depositsSize)
+  try runSystemCall(rules, account(WITHDRAWAL_REQUESTS, 0), noInput, 0)
+  hashRequests(1, memory, outStart, outSize)
+  try runSystemCall(rules, account(CONSOLIDATION_REQUESTS, 0), noInput, 0)
+  hashRequests(2, memory, outStart, outSize)
+  library(SHA256, digests.subarray(0, digestCount * 32), requestsHash)
+}
+
+// ---- blob gas ----
+
+export const GAS_PER_BLOB = 131072
+
+// EIP-7892: forks that change nothing but these three numbers, after Osaka.
+export const BPO1 = 1
+export const BPO2 = 2
+let blobFork = 0
+
+// Selects a blob parameter fork, or 0 for the numbers of the fork itself.
+export function setBlobFork(bpo: number): void { blobFork = bpo }
+
+// The blob parameter fork of Ethereum's mainnet at a time.
+export function mainnetBlobFork(time: number): number { return time >= 1767747671 ? BPO2 : time >= 1765290071 ? BPO1 : 0 }
+
+function pick(rules: number, cancun: number, prague: number, bpo1: number, bpo2: number): number {
+  if (blobFork === BPO1) return bpo1
+  return blobFork === BPO2 || rules >= AMSTERDAM ? bpo2 : rules >= PRAGUE ? prague : cancun
+}
+
+export function targetBlobs(rules: number): number { return pick(rules, 3, 6, 10, 14) }
+export function maxBlobs(rules: number): number { return pick(rules, 6, 9, 15, 21) }
+export function updateFraction(rules: number): number { return pick(rules, 3338477, 5007716, 8346193, 11684671) }
+
+// Digits of 16 bits: 22 hold 2^256 times a fraction below 2^24 times an excess
+// below 2^64.
+const DIGITS = 22
+const seriesTerm = new Uint32Array(DIGITS)
+const series = new Uint32Array(DIGITS)
+
+function timesSmall(m: Uint32Array, by: number): void {
+  let carry = 0
+  for (let i = 0; i < DIGITS; i++) {
+    const t = m[i] * by + carry
+    carry = Math.floor(t / 65536)
+    m[i] = t % 65536
+  }
+}
+
+// m := m / by, whether anything is left. `by` is below 2^37.
+function divideSmall(m: Uint32Array, by: number): boolean {
+  let rest = 0
+  let left = false
+  for (let i = DIGITS - 1; i >= 0; i--) {
+    const t = rest * 65536 + m[i]
+    const q = Math.floor(t / by)
+    rest = t - q * by
+    m[i] = q
+    if (q > 0) left = true
+  }
+  return left
+}
+
+const seriesNext = new Uint32Array(DIGITS)
+
+// Sets out[d..d+8) to EIP-4844's fake_exponential(1, excess, fraction): the blob base
+// fee, or 2^256 - 1 when it is higher. `excess` is an integer below 2^53.
+export function blobBaseFee(out: Uint32Array, d: number, rules: number, excess: number): void {
+  const fraction = updateFraction(rules)
+  seriesTerm.fill(0)
+  series.fill(0)
+  seriesTerm[0] = 1
+  timesSmall(seriesTerm, fraction % 65536)
+  seriesTerm[1] = seriesTerm[1] + Math.floor(fraction / 65536)
+  let more = true
+  for (let i = 1; more; i++) {
+    let carry = 0
+    for (let k = 0; k < DIGITS; k++) {
+      const t = series[k] + seriesTerm[k] + carry
+      carry = t > 65535 ? 1 : 0
+      series[k] = t % 65536
+    }
+    // Past 2^256 times the fraction: no fee is that high.
+    if (series[18] > 0 || series[17] * 65536 + series[16] >= fraction) {
+      out.fill(0xffffffff, d, d + 8)
+      return
+    }
+    seriesNext.fill(0)
+    let rest = excess
+    let scale = 0
+    while (rest > 0) {
+      const by = rest % 65536
+      rest = Math.floor(rest / 65536)
+      carry = 0
+      for (let k = scale; k < DIGITS; k++) {
+        const t = seriesNext[k] + seriesTerm[k - scale] * by + carry
+        carry = Math.floor(t / 65536)
+        seriesNext[k] = t % 65536
+      }
+      scale++
+    }
+    seriesTerm.set(seriesNext, 0)
+    more = divideSmall(seriesTerm, fraction * i)
+  }
+  divideSmall(series, fraction)
+  for (let k = 0; k < 8; k++) out[d + k] = series[2 * k] + series[2 * k + 1] * 65536
+}
+
+const feeWord = new Uint32Array(16)
+
+// The excess blob gas of the block after one with this excess, blob gas used and base
+// fee s[o..o+8). Exact while it is below 2^53.
+export function nextExcessBlobGas(rules: number, excess: number, used: number, s: Uint32Array, o: number): number {
+  const target = targetBlobs(rules) * GAS_PER_BLOB
+  if (excess + used < target) return 0
+  if (rules >= OSAKA) {
+    // EIP-7918: whether 2^13 * base fee > 2^17 * blob base fee.
+    blobBaseFee(feeWord, 0, rules, excess)
+    if (feeWord[7] < 268435456) {
+      for (let i = 7; i >= 0; i--) feeWord[i] = feeWord[i] * 16 + (i > 0 ? feeWord[i - 1] >>> 28 : 0)
+      if (wordLtX(feeWord, 0, s, o)) return excess + Math.floor((used * (maxBlobs(rules) - targetBlobs(rules))) / maxBlobs(rules))
+    }
+  }
+  return excess + used - target
+}

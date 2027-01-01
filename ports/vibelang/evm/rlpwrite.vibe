@@ -1,0 +1,58 @@
+// Writes RLP. Ports the encoder of lib/voltaire/src/primitives/rlp.zig: strings and nested
+// lists are appended in order, and a list gets its header when it is closed.
+
+import { putHeader } from "./trie.vibe"
+
+export let written = new Uint8Array(1024)
+export let writtenSize = 0
+
+// Where the payload of each open list starts.
+let openLists = new Uint32Array(64)
+let openCount = 0
+
+const LONGEST_HEADER = 9
+const headerBytes = new Uint8Array(LONGEST_HEADER)
+
+export function writeReset(): void {
+  writtenSize = 0
+  openCount = 0
+}
+
+function reserveWritten(more: number): void {
+  if (writtenSize + more <= written.length) return
+  const wider = new Uint8Array((writtenSize + more) * 2)
+  wider.set(written, 0)
+  written = wider
+}
+
+// Appends the string b[o..o+n).
+export function writeString(b: Uint8Array, o: number, n: number): void {
+  reserveWritten(n + LONGEST_HEADER)
+  if (n !== 1 || b[o] >= 0x80) writtenSize = putHeader(written, writtenSize, 0x80, n)
+  written.set(b.subarray(o, o + n), writtenSize)
+  writtenSize = writtenSize + n
+}
+
+export function openList(): void {
+  if (openCount === openLists.length) {
+    const wider = new Uint32Array(openCount * 2)
+    wider.set(openLists, 0)
+    openLists = wider
+  }
+  openLists[openCount] = writtenSize
+  openCount++
+}
+
+// Closes the list opened last. Returns false when none is open.
+export function closeList(): boolean {
+  if (openCount === 0) return false
+  openCount = openCount - 1
+  const at = openLists[openCount]
+  const size = writtenSize - at
+  const header = putHeader(headerBytes, 0, 0xc0, size)
+  reserveWritten(header)
+  written.copyWithin(at + header, at, writtenSize)
+  written.set(headerBytes.subarray(0, header), at)
+  writtenSize = writtenSize + header
+  return true
+}

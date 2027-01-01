@@ -1,0 +1,103 @@
+// Port of MinimalEvm's transaction entry (src/tracer/minimal_evm.zig): warming,
+// intrinsic gas, the refund cap and the outcome of the outermost frame.
+
+import { BERLIN, LONDON, OSAKA, SHANGHAI, lastPrecompile } from "./hardfork.vibe"
+import {
+  CTX_COINBASE, CTX_ORIGIN, OUT_OF_MEMORY, REVERTED, STOPPED, context, frameValue, memory, outGas, outSize, outStart,
+  reserveMemory, runFrame, setFork,
+} from "./interpreter.vibe"
+import {
+  account, accountNumber, codeOf, endTransaction, isZeroAddress, journalLen, refund, revertTo,
+  warmAccount,
+} from "./state.vibe"
+import { wordCopy } from "./u256.vibe"
+
+export const TX_GAS = 21000
+// Gas is an exact integer in a double. The baseline accepts any i64.
+// Twice this is the last exact one.
+export const MAX_GAS = 4503599627370496
+
+// The outermost frame stopped on an exceptional halt; `status` is the
+// interpreter's fault. All gas is consumed and every change is undone.
+export error Halt { status: number }
+// The gas limit does not cover the intrinsic gas of a transaction.
+export error IntrinsicGas { gas: number }
+// The host cannot hold the memory the execution paid for.
+export error OutOfMemory { gas: number }
+// The gas limit is outside what this port can count exactly.
+export error GasRange { gas: number }
+
+// Outcome of the last execution that returned: the gas left after refunds and the
+// output, memory[outputStart..outputStart+outputSize), valid until the next one.
+export let gasLeft = 0
+export let outputStart = 0
+export let outputSize = 0
+
+let activeFork = OSAKA
+
+export function configure(fork: number): void {
+  activeFork = fork
+  setFork(fork)
+}
+
+export function warmTransaction(target: number): void {
+  warmAccount(account(context, CTX_ORIGIN))
+  if (target >= 0 && !isZeroAddress(target)) warmAccount(target)
+  if (activeFork >= SHANGHAI) warmAccount(account(context, CTX_COINBASE))
+  warmPrecompiles()
+}
+
+// A system call starts with only its target warm.
+export function warmSystemCall(target: number): void {
+  if (activeFork >= BERLIN) warmAccount(target)
+}
+
+function warmPrecompiles(): void {
+  if (activeFork < BERLIN) return
+  const last = lastPrecompile(activeFork)
+  for (let n = 1; n <= last; n++) warmAccount(accountNumber(n))
+  if (activeFork >= OSAKA) warmAccount(accountNumber(0x100))
+}
+
+function settle(left: number): void {
+  gasLeft = left
+  outputStart = outStart
+  outputSize = outSize
+}
+
+// Runs code number `own`, or the target's code when it is negative, as a
+// transaction from `caller` to `target`; the value is value[at..at+8). Returns
+// true for success and false for a REVERT. Like the baseline it does not move the
+// value or touch nonces: both belong to the caller of the EVM.
+export effect function execute(
+  own: number, gas: number, caller: number, target: number, value: Uint32Array, at: number, input: Uint8Array,
+): boolean!(Halt | IntrinsicGas | OutOfMemory | GasRange) {
+  if (!(gas >= 0 && gas <= MAX_GAS)) throw new GasRange({ gas })
+  if (gas < TX_GAS) {
+    endTransaction()
+    throw new IntrinsicGas({ gas })
+  }
+  warmTransaction(target)
+  const limit = gas - TX_GAS
+  const mark = journalLen
+  const refundMark = refund
+  reserveMemory(input.length)
+  memory.set(input, 0)
+  wordCopy(frameValue, 0, value, at)
+  const status = runFrame(own < 0 ? codeOf(target) : own, target, caller, 0, input.length, limit, false, 0, 0, input.length)
+  if (status === STOPPED) {
+    const used = TX_GAS + limit - outGas
+    const cap = Math.floor(used / (activeFork < LONDON ? 2 : 5))
+    settle(outGas + (refund < cap ? refund : cap))
+    endTransaction()
+    return true
+  }
+  revertTo(mark, refundMark)
+  endTransaction()
+  if (status === REVERTED) {
+    settle(outGas)
+    return false
+  }
+  if (status === OUT_OF_MEMORY) throw new OutOfMemory({ gas })
+  throw new Halt({ status })
+}

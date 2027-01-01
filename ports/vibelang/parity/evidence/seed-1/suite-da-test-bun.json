@@ -1,0 +1,51 @@
+{
+  "schema": "vibelang-parity-receipt-v1",
+  "id": "suite-da-test-bun",
+  "kind": "suite",
+  "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+  "pass": true,
+  "tests": [
+    "deposit transactions have zero DA footprint",
+    "small transaction uses the 100-byte minimum size",
+    "block DA footprint sums non-deposit transactions",
+    "block DA footprint limit",
+    "gasMetered is max of gas used and blob gas used",
+    "block saturation",
+    "flz_compress_len - empty input",
+    "flz_compress_len - short hex FACADE",
+    "flz_compress_len - thousand zeros",
+    "flz_compress_len - thousand forty twos",
+    "flz_compress_len - sample contract call",
+    "DA footprint floors the size before scaling",
+    "flz_compress_len - no repeats incremental",
+    "flz_compress_len - various sizes",
+    "flz_compress_len - boundary cases",
+    "seeded fuzz: flzCompressLen determinism and bounds"
+  ],
+  "failed": [],
+  "candidate": {
+    "name": "da-test",
+    "target": "bun",
+    "kind": "bun-standalone",
+    "sha256": "ee05b30571d91100f8141ad52403b160522d014d0a16add0eb088a780e8b3ca5",
+    "compiler": {
+      "version": "VibeLang 0.0.16 (TypeScript 7.1.0-dev)",
+      "revision": "1ac0a8445f6577b0d679a575c30fc0e1915e9347",
+      "sha256": "dc3c87c0fed979aefd4cfa5bb7c3f150217deba5231a0e269d41f3400e41f6f6"
+    },
+    "sources": [
+      {
+        "path": "ports/vibelang/parity/example/da_footprint.vibe",
+        "sha256": "1a7d1d00c24b53df1e78ab01b376a0a50d61531bb6dd85fff287fc97ef6a8c71",
+        "language": "vibelang",
+        "lines": 67
+      },
+      {
+        "path": "ports/vibelang/parity/example/da_test.vibe",
+        "sha256": "47862f50ba1f87a59da2c25e6e4e2f2155a5a261cdaa244cb89b7287f8634a3a",
+        "language": "vibelang",
+        "lines": 79
+      }
+    ]
+  }
+}

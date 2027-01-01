@@ -1,0 +1,40 @@
+; Three model checks for frames.vibe:applyApprove and interpreter.vibe:op/runFrame.
+; Scope values outside 0..2 and denied authority return before either state write.
+; Guard represents a depth-zero VERIFY at the target, with the sender restriction
+; satisfied whenever execution is requested. Payer assignment requires bit 1.
+(set-logic QF_BV)
+(declare-const old (_ BitVec 2))
+(declare-const scope (_ BitVec 2))
+(declare-const guard Bool)
+(define-fun bits () (_ BitVec 2) (bvadd scope #b01))
+(define-fun allowed () Bool
+  (and guard (bvule scope #b10) (= (bvand old bits) #b00)))
+(define-fun new () (_ BitVec 2) (ite allowed (bvor old bits) old))
+(define-fun pay () Bool (and allowed (= (bvand bits #b10) #b10)))
+(push)
+(assert (or (not (= (bvand old new) old))
+            (and (not guard) (or pay (not (= old new))))
+            (and allowed (= (bvand new bits) #b00))
+            (not (= pay (and (= (bvand old #b10) #b00) (= (bvand new #b10) #b10))))))
+(check-sat)
+(pop)
+; opInfo encodes gas in [0,255], need in [0,255] and span in [0,8192].
+(declare-const gas (_ BitVec 32))
+(declare-const need (_ BitVec 32))
+(declare-const span (_ BitVec 32))
+(define-fun info () (_ BitVec 32)
+  (bvor gas (bvshl need (_ bv8 32)) (bvshl span (_ bv16 32))))
+(push)
+(assert (bvule gas (_ bv255 32)))
+(assert (bvule need (_ bv255 32)))
+(assert (bvule span (_ bv8192 32)))
+(assert (or (not (= (bvand info (_ bv255 32)) gas))
+            (not (= (bvand (bvlshr info (_ bv8 32)) (_ bv255 32)) need))
+            (not (= (bvlshr info (_ bv16 32)) span))))
+(check-sat)
+(pop)
+; Unsigned span checks always refuse the sentinel on aligned stacks.
+(declare-const height (_ BitVec 32))
+(assert (= (bvand height (_ bv7 32)) (_ bv0 32)))
+(assert (bvule (bvsub height (_ bv255 32)) (_ bv0 32)))
+(check-sat)

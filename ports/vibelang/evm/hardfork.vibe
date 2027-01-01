@@ -1,0 +1,158 @@
+// Fork order and fork-dependent gas rules.
+//
+// Ports: lib/voltaire/src/primitives/hardfork.zig (order and comparison) and
+// src/frame/fork_gas.zig. A fork is its position in Zig's Hardfork enum, so
+// isAtLeast is >= and isBefore is <.
+
+export const FRONTIER = 0
+export const HOMESTEAD = 1
+export const DAO = 2
+export const TANGERINE_WHISTLE = 3
+export const SPURIOUS_DRAGON = 4
+export const BYZANTIUM = 5
+export const CONSTANTINOPLE = 6
+export const PETERSBURG = 7
+export const ISTANBUL = 8
+export const MUIR_GLACIER = 9
+export const BERLIN = 10
+export const LONDON = 11
+export const ARROW_GLACIER = 12
+export const GRAY_GLACIER = 13
+export const MERGE = 14
+export const SHANGHAI = 15
+export const CANCUN = 16
+export const PRAGUE = 17
+export const OSAKA = 18
+export const AMSTERDAM = 19
+export const BOGOTA = 20
+
+export const NEW_ACCOUNT_STATE_GAS = 183600
+export const NEW_SLOT_STATE_GAS = 97920
+export const STATE_BYTE_GAS = 1530
+
+// Results of sstoreCost, read before the next call.
+export let costGas = 0
+export let costRefund = 0
+export let costStateGas = 0
+export let costStateRefund = 0
+
+export function sstoreNoopGas(fork: number): number {
+  if (fork >= BERLIN) return 100
+  if (fork >= ISTANBUL) return 800
+  return 200
+}
+
+export function sstoreClearRefund(fork: number): number {
+  return fork >= LONDON ? 4800 : 15000
+}
+
+export function sstoreNetMetered(fork: number): boolean {
+  return fork >= ISTANBUL || fork === CONSTANTINOPLE
+}
+
+// Gas and refund of one SSTORE. The slot values enter only through their
+// equalities, so the caller compares the words and passes the outcome:
+// whether original, current and new are zero, and which of them are equal.
+export function sstoreCost(
+  fork: number, originalZero: boolean, currentZero: boolean, newZero: boolean,
+  currentIsNew: boolean, originalIsCurrent: boolean, originalIsNew: boolean,
+  isCold: boolean, coldCost: number,
+): void {
+  costGas = 0
+  costRefund = 0
+  costStateGas = 0
+  costStateRefund = 0
+  if (!sstoreNetMetered(fork)) {
+    costGas = currentZero && !newZero ? 20000 : 5000
+    costRefund = !currentZero && newZero ? 15000 : 0
+    return
+  }
+  const noop = sstoreNoopGas(fork)
+  const reset = fork >= BERLIN ? 2900 : 5000
+  const clear = sstoreClearRefund(fork)
+  if (fork >= BERLIN && isCold) costGas = coldCost
+  if (currentIsNew) {
+    costGas = costGas + noop
+    return
+  }
+  if (originalIsCurrent) {
+    if (originalZero) {
+      if (fork >= AMSTERDAM) {
+        costGas = costGas + reset
+        costStateGas = NEW_SLOT_STATE_GAS
+      } else {
+        costGas = costGas + 20000
+      }
+      return
+    }
+    costGas = costGas + reset
+    if (newZero) costRefund = clear
+    return
+  }
+  costGas = costGas + noop
+  if (!originalZero) {
+    if (currentZero) costRefund = costRefund - clear
+    else if (newZero) costRefund = costRefund + clear
+  }
+  if (originalIsNew) {
+    if (originalZero && fork < AMSTERDAM) {
+      costRefund = costRefund + 20000 - noop
+    } else {
+      costRefund = costRefund + reset - noop
+      if (originalZero) costStateRefund = NEW_SLOT_STATE_GAS
+    }
+  }
+}
+
+// Flat price of a state-access opcode before Berlin; `berlin` from Berlin on.
+export function staticGas(fork: number, op: number, berlin: number): number {
+  if (fork >= BERLIN) return berlin
+  const tangerine = fork >= TANGERINE_WHISTLE
+  const istanbul = fork >= ISTANBUL
+  if (op === 0x54) return istanbul ? 800 : (tangerine ? 200 : 50)
+  if (op === 0x31) return istanbul ? 700 : (tangerine ? 400 : 20)
+  if (op === 0x3b || op === 0x3c) return tangerine ? 700 : 20
+  if (op === 0x3f) return istanbul ? 700 : 400
+  if (op === 0xf1 || op === 0xf2 || op === 0xf4 || op === 0xfa) return tangerine ? 700 : 40
+  return berlin
+}
+
+// First fork that defines the opcode.
+export function introducedIn(op: number): number {
+  if (op === 0xf4) return HOMESTEAD
+  if (op === 0x3d || op === 0x3e || op === 0xfa || op === 0xfd) return BYZANTIUM
+  if (op === 0x1b || op === 0x1c || op === 0x1d || op === 0x3f || op === 0xf5) return CONSTANTINOPLE
+  if (op === 0x46 || op === 0x47) return ISTANBUL
+  if (op === 0x48) return LONDON
+  if (op === 0x5f) return SHANGHAI
+  if (op === 0x49 || op === 0x4a || op === 0x5c || op === 0x5d || op === 0x5e) return CANCUN
+  if (op === 0x1e) return OSAKA
+  if (op === 0x4b) return AMSTERDAM
+  if (op === 0xaa || (op >= 0xb0 && op <= 0xb5)) return BOGOTA
+  return FRONTIER
+}
+
+export function isOpcodeDefined(fork: number, op: number): boolean {
+  return fork >= introducedIn(op)
+}
+
+// Memory cost of w words, 3w + floor(w^2 / 512), exact for any w below 2^31:
+// w is split so that no product passes 2^53.
+export function memoryCost(w: number): number {
+  const l = w & 511
+  const h = (w - l) / 512
+  return 3 * w + 512 * h * h + 2 * h * l + ((l * l) >>> 9)
+}
+
+export function wordCount(bytes: number): number {
+  return Math.floor((bytes + 31) / 32)
+}
+
+// Highest precompile address of the contiguous range from 1.
+export function lastPrecompile(fork: number): number {
+  if (fork >= PRAGUE) return 0x11
+  if (fork >= CANCUN) return 0x0a
+  if (fork >= ISTANBUL) return 0x09
+  if (fork >= BYZANTIUM) return 0x08
+  return 0x04
+}

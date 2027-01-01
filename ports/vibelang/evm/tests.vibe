@@ -1,0 +1,1554 @@
+// The Zig unit tests of the ported modules, as a program both AOT targets build:
+// src/tracer/minimal_frame.zig, src/tracer/minimal_evm.zig, src/tx_runner.zig,
+// src/tracer/minimal_evm_precompile_test.zig, src/tracer/minimal_host.zig,
+// lib/voltaire/src/primitives/rlp.zig, src/storage/state_root.zig and src/eips_and_hardforks/validator_deposits.zig.
+// Each group names its source. Where a Zig test looks into the stack, the code here
+// returns the word instead. Prints every failed check; exits 1 when there is one.
+
+import {
+  BPO1, BPO2, GAS_PER_BLOB, beginBlock, blobBaseFee, blockGasUsed, deposits, depositsSize, fitBlock, mainnetBlobFork, maxBlobs,
+  nextExcessBlobGas, sealTransaction, setBlobFork, targetBlobs, updateFraction,
+} from "./block.vibe"
+import { hostExit, hostWrite } from "./backend.vibe"
+import { AMSTERDAM, BERLIN, BOGOTA, CANCUN, FRONTIER, ISTANBUL, LONDON, OSAKA, PETERSBURG, PRAGUE, SHANGHAI, TANGERINE_WHISTLE, memoryCost, wordCount } from "./hardfork.vibe"
+import {
+  CTX_BASEFEE, CTX_BLOBBASEFEE, CTX_CHAIN, CTX_COINBASE, CTX_GASLIMIT, INVALID_JUMP, INVALID_OPCODE, OUT_OF_BOUNDS, OUT_OF_GAS,
+  STACK_UNDERFLOW, STOPPED, WRITE_PROTECTION, blobHashes, context, frameValue, memory, outGas, outSize, outStart, resetStateGas,
+  isPrecompile, runFrame, setFork, setHashCounts,
+} from "./interpreter.vibe"
+import {
+  addFrame, applyApprove, beginFrame, endFrames, frameDataLength, frameNonceSlot, frameParams,
+  framePayer, frameStatus, readFrameNonce, resetFrames, setNonceKey,
+} from "./frames.vibe"
+import { keccakWord } from "./keccak.vibe"
+import {
+  account, accountNumber, addLog, clearLogs, acctBal, acctNonce, addCode, codeOf, codeSize, endTransaction, logCount, logData, logSize, logStart, logTopic,
+  isEmpty, logTopics, markCreated, refund, resetState, setBalance, setCode, setNonce, setSlot, slot, slotVal, warmAccount,
+} from "./state.vibe"
+import {
+  HostMemory, Rejected, TX_BLOB_CAP, TX_NONCE, TX_PRICE, TX_TIP, TX_VALUE, addAccess, beginTx, describeTx, runSystemCall,
+  endWithdrawals, runTransaction, simulateTransaction, withdraw, setTxBlobCap, setTxBlobs, setTxData, setTxNonce, setTxPrice, txCreated, txGasUsed, txRefund, txWords,
+} from "./transaction.vibe"
+import { GasRange, Halt, IntrinsicGas, OutOfMemory, configure, execute, gasLeft } from "./evm.vibe"
+import { proofAdd, proofCount, proofReset, proofSize, verifyProof } from "./proof.vibe"
+import { importBlock } from "./rawblock.vibe"
+import { itemIsList, itemNext, itemSize, itemStart, rlpCheck } from "./rlp.vibe"
+import { closeList, openList, writeReset, writeString, written, writtenSize } from "./rlpwrite.vibe"
+import { putHeader, stateRoot, trieAdd, trieProof, trieReset, trieRoot } from "./trie.vibe"
+import { wordLoad, wordSet, wordStore, wordU32 } from "./u256.vibe"
+
+
+const line = new Uint8Array(512)
+
+function print(text: string): void {
+  const n = Math.min(text.length, 511)
+  for (let i = 0; i < n; i++) line[i] = text.charCodeAt(i)
+  line[n] = 10
+  hostWrite(1, line.subarray(0, n + 1))
+}
+
+let checks = 0
+let failures = 0
+
+function expect(what: string, got: number, want: number): void {
+  checks++
+  if (got === want) return
+  failures++
+  print(`FAILED ${what}: got ${got}, want ${want}`)
+}
+
+function expectText(what: string, got: string, want: string): void {
+  checks++
+  if (got === want) return
+  failures++
+  print(`FAILED ${what}: got ${got}, want ${want}`)
+}
+
+function nibble(c: number): number { return c < 58 ? c - 48 : c - 87 }
+
+const hexBytes = new Uint8Array(4096)
+
+// Decodes hex to hexBytes, returns the length.
+function fromHex(text: string): number {
+  const n = Math.floor(text.length / 2)
+  for (let i = 0; i < n; i++) hexBytes[i] = nibble(text.charCodeAt(2 * i)) * 16 + nibble(text.charCodeAt(2 * i + 1))
+  return n
+}
+
+function codeFrom(text: string): number { return addCode(hexBytes, 0, fromHex(text)) }
+
+const num = new Uint32Array(16)
+
+// The accounts of the tests: every byte of the address is b.
+function repeated(b: number): number {
+  for (let i = 0; i < 5; i++) num[i] = b * 0x01010101
+  return account(num, 0)
+}
+
+function fund(acct: number, wei: number): void {
+  wordSet(num, 0, wei)
+  setBalance(acct, num, 0)
+}
+
+function store(acct: number, key: number, value: number): void {
+  wordSet(num, 0, key)
+  wordSet(num, 8, value)
+  setSlot(slot(acct, num, 0), num, 8)
+}
+
+function stored(acct: number, key: number): number {
+  wordSet(num, 0, key)
+  return wordU32(slotVal, slot(acct, num, 0) * 8)
+}
+
+function balance(acct: number): number { return acctBal[acct * 8] + acctBal[acct * 8 + 1] * 4294967296 }
+
+function world(rules: number): void {
+  resetState()
+  resetStateGas(0)
+  context.fill(0)
+  setHashCounts(0, 0)
+  configure(rules)
+}
+
+// Runs a frame as the Zig tests do: no intrinsic gas, no journal around it.
+function frame(text: string, gas: number, caller: number, acct: number, isStatic: boolean, inputLen: number): number {
+  return runFrame(codeFrom(text), acct, caller, 0, inputLen, gas, isStatic, 0, 0, wordCount(inputLen) * 32)
+}
+
+// The number the frame returned, or -1 when it is 2^32 or more or not a word.
+function returnedNumber(): number {
+  if (outSize !== 32) return -1
+  for (let i = 0; i < 28; i++) if (memory[outStart + i] !== 0) return -1
+  let v = 0
+  for (let i = 28; i < 32; i++) v = v * 256 + memory[outStart + i]
+  return v
+}
+
+// Returns the word on top of the stack.
+const RETURN_TOP = "5f5260205ff3"
+const BB20 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const FF32 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+const FF4 = "ffffffff"
+
+// minimal_frame.zig: "MinimalFrame JUMP and JUMPI validation"
+function testJumps(): void {
+  world(OSAKA)
+  const z = accountNumber(0)
+  expect("jump to a JUMPDEST", frame("600456fe5b00", 10000, z, z, false, 0), STOPPED)
+  expect("its gas", outGas, 10000 - 3 - 8 - 1)
+  expect("jump to INVALID", frame("600356fe5b00", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("taken JUMPI", frame("6001600657fe5b00", 10000, z, z, false, 0), STOPPED)
+  expect("its gas", outGas, 10000 - 6 - 10 - 1)
+  expect("JUMPI not taken", frame("600060065700" + "5b", 10000, z, z, false, 0), STOPPED)
+  expect("its gas", outGas, 10000 - 6 - 10)
+  expect("a bad jump without the gas for it", frame("600056", 10, z, z, false, 0), OUT_OF_GAS)
+  expect("and with it", frame("600056", 11, z, z, false, 0), INVALID_JUMP)
+  expect("JUMPI to INVALID", frame("6001600557fe5b", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("jump into push data", frame("600356605b00", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("jump to a 0x5b in push data", frame("600456605b00", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("jump past the end", frame("63" + FF4 + "56", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("jump beyond 32 bits", frame("7f" + FF32 + "56", 10000, z, z, false, 0), INVALID_JUMP)
+  expect("jump without a target", frame("56", 10000, z, z, false, 0), STACK_UNDERFLOW)
+}
+
+// minimal_frame.zig: "callMemoryExpansionCost". The helper has no counterpart: a
+// STATICCALL to a warm empty account costs 6 pushes, 100 and the expansion.
+function callCost(inOffset: string, inSize: string, outOffset: string, outBytes: string): number {
+  const z = accountNumber(0)
+  warmAccount(repeated(0xbb))
+  const status = frame("61" + outBytes + "61" + outOffset + "61" + inSize + "61" + inOffset + "73" + BB20 + "5f" + "fa", 1000000, z, z, false, 0)
+  if (status !== STOPPED) return -status
+  return 1000000 - outGas - 5 * 3 - 2 - 100
+}
+
+function testCallMemory(): void {
+  world(CANCUN)
+  expect("no regions", callCost("0000", "0000", "0000", "0000"), 0)
+  expect("input only", callCost("0000", "0020", "0000", "0000"), 3)
+  expect("return only", callCost("0000", "0000", "0000", "0020"), 3)
+  expect("the same region", callCost("0000", "0020", "0000", "0020"), 3)
+  expect("return extends further", callCost("0000", "0020", "0020", "0020"), 6)
+  expect("input extends further", callCost("0000", "0040", "0000", "0020"), 6)
+  expect("quadratic term", callCost("0000", "0400", "0000", "0000"), 98)
+  expect("both beyond", callCost("0040", "0020", "0080", "0020"), 15)
+  expect("large return", callCost("0000", "0000", "03e8", "0064"), 107)
+  expect("large input", callCost("07d0", "00c8", "0000", "0000"), 216)
+  expect("large offset, small size", callCost("2710", "0020", "0000", "0000"), 1134)
+  expect("return larger", callCost("0000", "0020", "0064", "00c8"), 30)
+  expect("input larger", callCost("0064", "00c8", "0000", "0020"), 30)
+  expect("31 bytes", callCost("0000", "001f", "0000", "0000"), 3)
+  expect("33 bytes", callCost("0000", "0021", "0000", "0000"), 6)
+  expect("an offset without a size", callCost("ffff", "0000", "ffff", "0000"), 0)
+  const z = accountNumber(0)
+  expect("input past 2^64", frame("5f5f601467" + "fffffffffffffff5" + "5f5ffa", 1000000, z, z, false, 0), OUT_OF_BOUNDS)
+  expect("return past 2^64", frame("601467" + "fffffffffffffff5" + "5f5f5f5ffa", 1000000, z, z, false, 0), OUT_OF_BOUNDS)
+  expect("memoryCost(2)", memoryCost(2), 6)
+  expect("wordCount(33)", wordCount(33), 2)
+}
+
+function accessGas(rules: number, text: string): number {
+  world(rules)
+  const z = accountNumber(0)
+  expect("storage access", frame(text, 100000, z, z, false, 0), STOPPED)
+  return 100000 - outGas
+}
+
+// minimal_frame.zig: "MinimalFrame SLOAD and SSTORE gas follow each fork's schedule"
+function testStorageGas(): void {
+  const load = "600054"
+  expect("SLOAD Frontier", accessGas(FRONTIER, load), 53)
+  expect("SLOAD Tangerine Whistle", accessGas(TANGERINE_WHISTLE, load), 203)
+  expect("SLOAD Petersburg", accessGas(PETERSBURG, load), 203)
+  expect("SLOAD Istanbul", accessGas(ISTANBUL, load), 803)
+  expect("SLOAD Berlin", accessGas(BERLIN, load), 2103)
+  expect("SLOAD Cancun", accessGas(CANCUN, load), 2103)
+  const write = "6001600055"
+  expect("SSTORE Frontier", accessGas(FRONTIER, write), 20006)
+  expect("SSTORE Petersburg", accessGas(PETERSBURG, write), 20006)
+  expect("SSTORE Istanbul", accessGas(ISTANBUL, write), 20006)
+  expect("SSTORE Berlin", accessGas(BERLIN, write), 22106)
+  expect("SSTORE London", accessGas(LONDON, write), 22106)
+  expect("SSTORE Cancun", accessGas(CANCUN, write), 22106)
+}
+
+// minimal_frame.zig: "MinimalFrame SSTORE applies the EIP-2200 sentry and fork refunds"
+function testRefunds(): void {
+  world(CANCUN)
+  const z = accountNumber(0)
+  expect("SSTORE with 2300 gas", frame("6000600055", 2306, z, z, false, 0), OUT_OF_GAS)
+  expect("SSTORE with 2301 gas", frame("6000600055", 2307, z, z, false, 0), STOPPED)
+  const back = "60016000556000600055"
+  accessGas(ISTANBUL, back)
+  expect("refund Istanbul", refund, 19200)
+  accessGas(BERLIN, back)
+  expect("refund Berlin", refund, 19900)
+  accessGas(CANCUN, back)
+  expect("refund Cancun", refund, 19900)
+  accessGas(PETERSBURG, back)
+  expect("refund Petersburg", refund, 15000)
+}
+
+// minimal_frame.zig: "MinimalFrame SELFDESTRUCT: self beneficiary, deadness, ..."
+function testSelfdestruct(): void {
+  const toOther = "73" + BB20 + "ff"
+  world(CANCUN)
+  const contract = repeated(0xaa)
+  const caller = repeated(1)
+  fund(contract, 1000)
+  expect("to itself", frame("30ff", 100000, caller, contract, false, 0), STOPPED)
+  expect("an old contract keeps its balance", balance(contract), 1000)
+  markCreated(contract)
+  expect("to itself, new", frame("30ff", 100000, caller, contract, false, 0), STOPPED)
+  expect("a new contract burns it", balance(contract), 0)
+
+  world(SHANGHAI)
+  fund(repeated(0xaa), 1000)
+  expect("before Cancun", frame("30ff", 100000, repeated(1), repeated(0xaa), false, 0), STOPPED)
+  expect("it always burns", balance(repeated(0xaa)), 0)
+
+  world(CANCUN)
+  fund(repeated(0xaa), 1000)
+  fund(repeated(0xbb), 5)
+  expect("in a static context", frame(toOther, 100000, repeated(1), repeated(0xaa), true, 0), WRITE_PROTECTION)
+  expect("nothing moved", balance(repeated(0xaa)), 1000)
+  endTransaction()
+  expect("to another", frame(toOther, 100000, repeated(1), repeated(0xaa), false, 0), STOPPED)
+  expect("the heir has it", balance(repeated(0xbb)), 1005)
+  expect("the contract does not", balance(repeated(0xaa)), 0)
+
+  for (let nonce = 0; nonce < 2; nonce++) {
+    world(CANCUN)
+    fund(repeated(0xaa), 1000)
+    setNonce(repeated(0xbb), 0, nonce)
+    expect("heir's nonce", frame(toOther, 100000, repeated(1), repeated(0xaa), false, 0), STOPPED)
+    expect("a nonce makes it alive", 100000 - outGas, 3 + 5000 + 2600 + (nonce === 0 ? 25000 : 0))
+  }
+
+  world(BERLIN)
+  frame(toOther, 100000, repeated(1), repeated(0xaa), false, 0)
+  frame(toOther, 100000, repeated(1), repeated(0xaa), false, 0)
+  expect("one refund before London", refund, 24000)
+}
+
+function staticRefusal(text: string): void {
+  world(CANCUN)
+  const contract = repeated(0xaa)
+  fund(contract, 10)
+  expect("allowed outside", frame(text, 1000000, repeated(1), contract, false, 0), STOPPED)
+  world(CANCUN)
+  fund(repeated(0xaa), 10)
+  expect("refused in a static context", frame(text, 1000000, repeated(1), repeated(0xaa), true, 0), WRITE_PROTECTION)
+  expect("no write", stored(repeated(0xaa), 0), 0)
+  expect("no transfer", balance(repeated(0xaa)), 10)
+}
+
+// minimal_frame.zig: "W3-13: MinimalFrame refuses SSTORE, TSTORE, LOG and value CALL ..."
+function testStatic(): void {
+  staticRefusal("6001600055")
+  staticRefusal("600160005d")
+  staticRefusal("60006000a0")
+  staticRefusal("5f5f5f5f60006000a4")
+  staticRefusal("60006000600060006001" + "73" + BB20 + "5af1")
+  world(CANCUN)
+  setCode(repeated(0xbb), codeFrom("6001600055"))
+  const call = "60006000600060006000" + "73" + BB20 + "5af1"
+  expect("a CALL without value", frame(call + RETURN_TOP, 1000000, repeated(1), repeated(0xaa), true, 0), STOPPED)
+  expect("its callee is static too", returnedNumber(), 0)
+  expect("and stored nothing", stored(repeated(0xbb), 0), 0)
+  frame("5f5f5f5f73" + BB20 + "620186a0fa" + RETURN_TOP, 1000000, repeated(1), repeated(0xaa), false, 0)
+  expect("a STATICCALL", returnedNumber(), 0)
+  expect("stored nothing", stored(repeated(0xbb), 0), 0)
+}
+
+// minimal_frame.zig: "W3-13: CALLCODE and DELEGATECALL run the target's code in the caller's context"
+function testBorrowedCode(): void {
+  for (let kind = 0; kind < 2; kind++) {
+    world(CANCUN)
+    const sender = repeated(1)
+    const contract = repeated(0xaa)
+    const lib = repeated(0xbb)
+    setCode(lib, codeFrom("306000553360015534" + "60025500"))
+    fund(contract, 10)
+    // The frame's own value is 7.
+    wordSet(num, 0, 7)
+    const delegate = kind === 0
+    const text = delegate ? "600060006000600073" + BB20 + "5af4" + RETURN_TOP : "60006000600060006003" + "73" + BB20 + "5af2" + RETURN_TOP
+    frameValue.set(num.subarray(0, 8), 0)
+    expect("borrowed code", frame(text, 1000000, sender, contract, false, 0), STOPPED)
+    expect("it succeeds", returnedNumber(), 1)
+    expect("ADDRESS is the contract", storedLow(contract, 0), 0xaaaaaaaa)
+    expect("CALLER", storedLow(contract, 1), delegate ? 0x01010101 : 0xaaaaaaaa)
+    expect("CALLVALUE", stored(contract, 2), delegate ? 7 : 3)
+    expect("the library stored nothing", stored(lib, 0) + stored(lib, 1), 0)
+    expect("no value left", balance(contract), 10)
+    expect("none arrived", balance(lib), 0)
+  }
+}
+
+function storedLow(acct: number, key: number): number {
+  wordSet(num, 0, key)
+  return slotVal[slot(acct, num, 0) * 8]
+}
+
+// minimal_frame.zig: "W3-13: a CALL or CALLCODE that sends value gives the callee the 2300 stipend"
+function testStipend(): void {
+  for (let kind = 0; kind < 2; kind++) {
+    world(CANCUN)
+    setCode(repeated(0xbb), codeFrom("5a60005260206000f3"))
+    fund(repeated(0xaa), 10)
+    const text = "602060006000600060" + "0173" + BB20 + "6000" + (kind === 0 ? "f1" : "f2") + "5060206000f3"
+    expect("a call with value", frame(text, 1000000, repeated(1), repeated(0xaa), false, 0), STOPPED)
+    expect("ran on the stipend", returnedNumber(), 2298)
+  }
+}
+
+function emptyCopy(text: string, gas: number): void {
+  const z = accountNumber(0)
+  expect("a copy of nothing", frame(text, 100000, z, z, false, 0), STOPPED)
+  expect("its gas", 100000 - outGas, gas)
+}
+
+function loadAt(offset: string, want: number): void {
+  const z = accountNumber(0)
+  memory[0] = 0x11
+  memory[1] = 0x22
+  memory[2] = 0x33
+  expect("CALLDATALOAD", frame("63" + offset + "3560f81c" + RETURN_TOP, 1000, z, z, false, 3), STOPPED)
+  expect("its first byte", returnedNumber(), want)
+}
+
+// minimal_frame.zig: "W3-13: MinimalFrame arithmetic on offsets, sizes and gas cannot overflow"
+function testOverflow(): void {
+  world(CANCUN)
+  loadAt("ffffffff", 0)
+  loadAt("ffffffe0", 0)
+  loadAt("fffffffe", 0)
+  loadAt("00000002", 0x33)
+  loadAt("00000003", 0)
+  const far = "60007f" + FF32 + "7f" + FF32
+  emptyCopy(far + "37", 12)
+  emptyCopy(far + "39", 12)
+  emptyCopy(far + "5e", 12)
+  emptyCopy(far + "60ee3c", 12 + 2600)
+  const z = accountNumber(0)
+  expect("one byte that far", frame("600160007f" + FF32 + "37", 100000, z, z, false, 0), OUT_OF_BOUNDS)
+}
+
+// minimal_frame.zig: "W3-13: EXTCODESIZE, EXTCODECOPY, EXTCODEHASH and BLOBHASH read real state"
+function testForeignCode(): void {
+  world(CANCUN)
+  const z = accountNumber(0)
+  setCode(repeated(0xbb), codeFrom("deadbeef00"))
+  frame("73" + BB20 + "3b" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("EXTCODESIZE", returnedNumber(), 5)
+  fromHex("deadbeef00")
+  keccakWord(hexBytes, 0, 5, num, 0)
+  const last = num[0]
+  frame("73" + BB20 + "3f63ffffffff16" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("EXTCODEHASH", returnedNumber(), last)
+  frame("73" + "cccccccccccccccccccccccccccccccccccccccc" + "3f" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("EXTCODEHASH of no account", returnedNumber(), 0)
+  frame("600860016000" + "73" + BB20 + "3c5f5160c01c" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("EXTCODECOPY", memory[outStart + 24] * 65536 + memory[outStart + 25] * 256 + memory[outStart + 26], 0xadbeef)
+  expect("pads with zeros", returnedLow(), 0)
+  for (let i = 0; i < 8; i++) {
+    blobHashes[i] = 0x01010101
+    blobHashes[8 + i] = 0x02020202
+  }
+  setHashCounts(0, 2)
+  frame("60014963ffffffff16" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("BLOBHASH(1)", returnedNumber(), 0x02020202)
+  frame("600249" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("BLOBHASH(2)", returnedNumber(), 0)
+  frame("7f" + FF32 + "49" + RETURN_TOP, 100000, z, z, false, 0)
+  expect("BLOBHASH(2^256 - 1)", returnedNumber(), 0)
+}
+
+function returnedLow(): number { return memory[outStart + 27] + memory[outStart + 28] + memory[outStart + 31] }
+
+// ---- minimal_evm.zig ----
+
+const none = new Uint8Array(0)
+
+function halted(status: number): number { return -status }
+
+effect function runCode(text: string, gas: number, target: number): number!(Halt | IntrinsicGas | OutOfMemory | GasRange) {
+  const ok = try execute(codeFrom(text), gas, repeated(1), target, txWords, TX_VALUE, none)
+  return ok ? 1 : 0
+}
+
+// 1 for success, 0 for a REVERT, the negated fault of a halt, else -100.
+effect function outcome(text: string, gas: number, target: number): number {
+  txWords.fill(0)
+  return runCode(text, gas, target) catch (e) => match (e) {
+    when Halt: halted(e.status);
+    when IntrinsicGas: -100;
+    when OutOfMemory: -101;
+    when GasRange: -102;
+  }
+}
+
+// "MinimalEvm: unbounded recursion on a 2 MiB thread fails the call instead of ..."
+effect function testRecursion(): void {
+  world(OSAKA)
+  const self = "60006000600060006000305af100"
+  setCode(accountNumber(0xc3), codeFrom(self))
+  expect("unbounded recursion ends", try outcome(self, 16000000, accountNumber(0xc3)), 1)
+}
+
+// "W3-13: a nested call that reverts or halts restores MinimalEvm storage and balances"
+effect function testNested(): void {
+  for (let i = 0; i < 3; i++) {
+    world(CANCUN)
+    const parent = repeated(0xaa)
+    const child = repeated(0xbb)
+    const text = "6005600155" + "60006000600060006005" + "73" + BB20 + "5af160025500"
+    setCode(parent, codeFrom(text))
+    setCode(child, codeFrom(i === 0 ? "602a60005560006000fd" : i === 1 ? "602a600055fe" : "602a60005500"))
+    fund(parent, 100)
+    store(child, 0, 9)
+    endTransaction()
+    const kept = i === 2
+    expect("the parent succeeds", try outcome(text, 1000000, parent), 1)
+    expect("its write stays", stored(parent, 1), 5)
+    expect("the call's result", stored(parent, 2), kept ? 1 : 0)
+    expect("the child's write", stored(child, 0), kept ? 0x2a : 9)
+    expect("the parent's balance", balance(parent), kept ? 95 : 100)
+    expect("the child's balance", balance(child), kept ? 5 : 0)
+  }
+}
+
+// "W3-13: a reused MinimalEvm meters SSTORE like a fresh one after every kind of exit"
+effect function testReuse(): void {
+  world(CANCUN)
+  const c = repeated(0xc3)
+  expect("a halt", try outcome("6007600055fe", 100000, c), -INVALID_OPCODE)
+  expect("undoes the write", stored(c, 0), 0)
+  expect("and the refund", refund, 0)
+  expect("0 to 1", try outcome("6001600055", 100000, c), 1)
+  expect("its gas", gasLeft, 100000 - 21000 - 6 - 22100)
+  expect("1 to 2", try outcome("6002600055", 100000, c), 1)
+  expect("its gas", gasLeft, 100000 - 21000 - 6 - 5000)
+  expect("2 to 0", try outcome("6000600055", 100000, c), 1)
+  expect("its gas and refund", gasLeft, 100000 - 21000 - 6 - 5000 + 4800)
+  expect("0 to 1 again", try outcome("6001600055", 100000, c), 1)
+  expect("its gas", gasLeft, 100000 - 21000 - 6 - 22100)
+  expect("less than the intrinsic gas", try outcome("00", 20999, c), -100)
+  expect("negative gas", try outcome("00", -1, c), -102)
+}
+
+effect function precompileAccess(rules: number, last: string, warm: boolean): void {
+  world(rules)
+  expect("BALANCE of a precompile", try outcome("61" + last + "31", 100000, repeated(0xc3)), 1)
+  expect("its access", 100000 - 21000 - 3 - gasLeft, warm ? 100 : 2600)
+}
+
+// "W3-13: the precompiles of the active fork start warm, ..."
+effect function testWarmPrecompiles(): void {
+  try precompileAccess(BERLIN, "0009", true)
+  try precompileAccess(BERLIN, "000a", false)
+  try precompileAccess(CANCUN, "000a", true)
+  try precompileAccess(CANCUN, "000b", false)
+  try precompileAccess(PRAGUE, "000b", true)
+  try precompileAccess(PRAGUE, "0011", true)
+  try precompileAccess(PRAGUE, "0012", false)
+  try precompileAccess(PRAGUE, "0100", false)
+  try precompileAccess(OSAKA, "0011", true)
+  try precompileAccess(OSAKA, "0100", true)
+  try precompileAccess(OSAKA, "0101", false)
+}
+
+// ---- tx_runner.zig ----
+
+let rejection = ""
+
+function rejectedFor(why: string): number {
+  rejection = why
+  return -1
+}
+
+effect function runDescribed(rules: number): number!(Rejected | HostMemory) {
+  const ok = try runTransaction(rules)
+  return ok ? 1 : 0
+}
+
+// 1 for success, 0 for a failed message, -1 with `rejection` set.
+effect function send(rules: number): number {
+  rejection = ""
+  return runDescribed(rules) catch (e) => match (e) {
+    when Rejected: rejectedFor(e.reason);
+    when HostMemory: -2;
+  }
+}
+
+effect function runEstimate(ignoreBalance: boolean): number!(Rejected | HostMemory) {
+  const ok = try simulateTransaction(OSAKA, ignoreBalance)
+  return ok ? 1 : 0
+}
+
+effect function simulate(ignoreBalance: boolean): number {
+  rejection = ""
+  return runEstimate(ignoreBalance) catch (e) => match (e) {
+    when Rejected: rejectedFor(e.reason);
+    when HostMemory: -2;
+  }
+}
+
+effect function runSystem(target: number): number!(Rejected | HostMemory) {
+  try runSystemCall(OSAKA, target, none, 0)
+  return 1
+}
+
+effect function system(target: number): number {
+  rejection = ""
+  return runSystem(target) catch (e) => match (e) {
+    when Rejected: rejectedFor(e.reason);
+    when HostMemory: -2;
+  }
+}
+
+// ---- minimal_evm_precompile_test.zig ----
+
+function precompile(what: string, rules: number, acct: number, want: number): void {
+  setFork(rules)
+  expect(what, isPrecompile(acct), want)
+}
+
+function testPrecompileSet(): void {
+  world(OSAKA)
+  for (let n = 1; n < 0x12; n++) precompile("a precompile", OSAKA, accountNumber(n), n)
+  precompile("P256VERIFY", OSAKA, accountNumber(0x100), 0x100)
+  precompile("P256VERIFY before Osaka", PRAGUE, accountNumber(0x100), 0)
+  precompile("the zero address", OSAKA, accountNumber(0), 0)
+  precompile("0x12", OSAKA, accountNumber(0x12), 0)
+  precompile("another address", OSAKA, repeated(0xde), 0)
+  precompile("the same last bytes", OSAKA, highAddress(1, 1), 0)
+  precompile("ECRECOVER in Frontier", FRONTIER, accountNumber(1), 1)
+  precompile("MODEXP in Homestead", 1, accountNumber(5), 0)
+  precompile("MODEXP in Byzantium", 5, accountNumber(5), 5)
+  precompile("BLAKE2F in Petersburg", PETERSBURG, accountNumber(9), 0)
+  precompile("BLAKE2F in Istanbul", ISTANBUL, accountNumber(9), 9)
+}
+
+// ---- minimal_host.zig: the state both hosts keep ----
+
+function highAddress(high: number, low: number): number {
+  for (let i = 0; i < 5; i++) num[i] = 0
+  num[0] = low
+  num[4] = high
+  return account(num, 0)
+}
+
+function testState(): void {
+  world(OSAKA)
+  const a = repeated(0xa1)
+  const b = repeated(0xb2)
+  expect("an unknown balance", balance(a), 0)
+  expect("unknown code", codeSize(codeOf(a)), 0)
+  expect("an unknown slot", stored(a, 7), 0)
+  expect("an unknown account is empty", isEmpty(a) ? 1 : 0, 1)
+  expect("an address keeps its account", repeated(0xa1), a)
+  fund(a, 1000)
+  fund(b, 2000)
+  expect("a's balance", balance(a), 1000)
+  expect("b's balance", balance(b), 2000)
+  fund(a, 9007199254740991)
+  expect("an update", balance(a), 9007199254740991)
+  store(a, 1, 100)
+  store(a, 2, 200)
+  store(b, 1, 300)
+  expect("a's slot 1", stored(a, 1), 100)
+  expect("a's slot 2", stored(a, 2), 200)
+  expect("b's slot 1", stored(b, 1), 300)
+  store(a, 1, 101)
+  expect("a slot's update", stored(a, 1), 101)
+  num.fill(0xffffffff, 0, 16)
+  setSlot(slot(a, num, 0), num, 8)
+  expect("the largest value at the largest key", slotVal[slot(a, num, 0) * 8 + 7], 0xffffffff)
+  setCode(a, codeFrom("6001"))
+  setCode(b, codeFrom("60026003"))
+  expect("a's code", codeSize(codeOf(a)), 2)
+  expect("b's code", codeSize(codeOf(b)), 4)
+  setCode(a, codeFrom("5b5b5b"))
+  expect("a code's update", codeSize(codeOf(a)), 3)
+  setCode(a, codeFrom(""))
+  expect("empty code", codeSize(codeOf(a)), 0)
+  // More accounts and slots than the tables start with.
+  for (let i = 0; i < 3000; i++) {
+    const id = highAddress(i, 0x5000)
+    fund(id, i + 1)
+    store(id, i, i + 2)
+  }
+  let wrong = 0
+  for (let i = 0; i < 3000; i++) {
+    const id = highAddress(i, 0x5000)
+    if (balance(id) !== i + 1) wrong++
+    if (stored(id, i) !== i + 2) wrong++
+  }
+  expect("3000 accounts", wrong, 0)
+  expect("and the first", balance(b), 2000)
+  resetState()
+  expect("a reset", balance(repeated(0xb2)), 0)
+}
+
+const NO_NONCE = -1
+
+// Describes a type 2 transaction, or with tip < 0 one with a gas price.
+function tx(type: number, sender: number, target: number, nonce: number, limit: number, price: number, tip: number, value: number): void {
+  beginTx()
+  describeTx(type, sender, target, limit)
+  wordSet(txWords, TX_PRICE, price)
+  wordSet(txWords, TX_VALUE, value)
+  if (tip >= 0) wordSet(txWords, TX_TIP, tip)
+  setTxPrice(tip >= 0)
+  if (nonce !== NO_NONCE) {
+    wordSet(txWords, TX_NONCE, nonce)
+    setTxNonce()
+  }
+}
+
+effect function reject(what: string, why: string): void {
+  expect(what, try send(OSAKA), -1)
+  expectText(what, rejection, why)
+}
+
+function chainWorld(): void {
+  world(OSAKA)
+  wordSet(context, CTX_CHAIN, 1)
+  wordSet(context, CTX_BASEFEE, 10)
+  wordSet(context, CTX_BLOBBASEFEE, 2)
+  wordSet(context, CTX_GASLIMIT, 30000000)
+  wordSet(context, CTX_COINBASE, 0x9999)
+  fund(repeated(0x11), 1000000000)
+  setCode(repeated(0x33), codeFrom("5f355f5500"))
+  setNonce(repeated(0x33), 0, 1)
+  setCode(repeated(0x44), codeFrom("61cafe60075500"))
+  setNonce(repeated(0x44), 0, 1)
+  endTransaction()
+}
+
+// src/frame/frame_tx_state.zig and src/tx_runner.zig. Check each authority,
+// visibility and rollback boundary separately from the generated oracle cases.
+effect function testFrames(): void {
+  chainWorld()
+  const sender = accountNumber(0x1111)
+  const receiver = accountNumber(0x2222)
+  const sponsor = accountNumber(0x3333)
+  const coinbase = accountNumber(0x9999)
+  fund(sender, 1000000000)
+  fund(sponsor, 1000000000)
+  setCode(sender, codeFrom("60025f5faa"))
+  setCode(sponsor, codeFrom("60015f5faa"))
+  setCode(receiver, codeFrom("61beef60015500"))
+  setNonce(receiver, 0, 1)
+  endTransaction()
+
+  resetFrames()
+  addFrame(1, sender, 10000, hexBytes, fromHex("1234"))
+  addFrame(1, sponsor, 10000, hexBytes, fromHex("56789a"))
+  addFrame(2, receiver, 200000, hexBytes, fromHex("bc"))
+  expect("read nonce", readFrameNonce(sender) ? 1 : 0, 1)
+  expect("first verify", beginFrame(0) ? 1 : 0, 1)
+  expect("own data", frameDataLength(0), 2)
+  expect("other verifier is masked", frameDataLength(1), 0)
+  expect("future call data", frameDataLength(2), 1)
+  expect("nested approval", applyApprove(2, sender, 1) ? 1 : 0, 0)
+  expect("wrong address", applyApprove(2, sponsor, 0) ? 1 : 0, 0)
+  expect("unknown scope", applyApprove(3, sender, 0) ? 1 : 0, 0)
+  expect("sender approves execution", applyApprove(0, sender, 0) ? 1 : 0, 1)
+  expect("cannot repeat execution", applyApprove(2, sender, 0) ? 1 : 0, 0)
+  expect("payment unchanged", framePayer, -1)
+  expect("second verify", beginFrame(1) ? 1 : 0, 1)
+  expect("sponsor cannot approve execution", applyApprove(0, sponsor, 0) ? 1 : 0, 0)
+  expect("sponsor pays", applyApprove(1, sponsor, 0) ? 1 : 0, 1)
+  expect("approved payer", framePayer, sponsor)
+  expect("sender frame admitted", beginFrame(2) ? 1 : 0, 1)
+  expect("VERIFY only", applyApprove(1, receiver, 0) ? 1 : 0, 0)
+  endFrames()
+  expect("no frame opcodes outside type 6", frame("5fb0", 1000, sender, receiver, false, 0), INVALID_OPCODE)
+
+  tx(6, sender, -1, 0, 800000, 20, 2, 0)
+  expect("pre-Bogota", try send(AMSTERDAM), -1)
+  expectText("fork gate", rejection, "InvalidTransactionType")
+  expect("no frames", try send(BOGOTA), -1)
+  expectText("missing frames", rejection, "InvalidFrameTransaction")
+  addFrame(2, receiver, 200000, none, 0)
+  expect("missing approval", try send(BOGOTA), -1)
+  expectText("sender gate", rejection, "NotApproved")
+  tx(6, sender, -1, 0, 800000, 20, 2, 0)
+  addFrame(1, sender, 10000, none, 0)
+  addFrame(2, receiver, 200000, none, 0)
+  addFrame(1, sponsor, 10000, none, 0)
+  expect("double payment", try send(BOGOTA), -1)
+  expectText("the whole envelope is rejected", rejection, "NotApproved")
+  expect("undo a prior write", stored(receiver, 1), 0)
+  expect("undo gas charge", balance(sender), 1000000000)
+  expect("undo nonce", acctNonce[sender * 2], 0)
+  expect("no fee", balance(coinbase), 0)
+
+  setCode(sender, codeFrom("5f5f5faa"))
+  endTransaction()
+  tx(6, sender, -1, 0, 800000, 20, 2, 0)
+  wordSet(num, 0, 5)
+  expect("192 bit key", setNonceKey(num, 0) ? 1 : 0, 1)
+  addFrame(1, sender, 10000, none, 0)
+  addFrame(1, sponsor, 10000, none, 0)
+  addFrame(2, receiver, 200000, none, 0)
+  expect("sponsored write", try send(BOGOTA), 1)
+  expect("persistent slot", stored(receiver, 1), 0xbeef)
+  expect("sponsor paid", balance(sponsor), 1000000000 - 12 * txGasUsed)
+  expect("sender balance intact", balance(sender), 1000000000)
+  expect("miner paid", balance(coinbase), 2 * txGasUsed)
+  expect("account nonce untouched", acctNonce[sender * 2], 0)
+  expect("lane nonce advanced", wordU32(slotVal, frameNonceSlot * 8), 1)
+  expect("replay", try send(BOGOTA), -1)
+  expectText("nonce checked before payment", rejection, "NonceMismatch")
+
+  setCode(sender, codeFrom("60025f5faa"))
+  setCode(receiver, codeFrom("60085f5500"))
+  const revert = accountNumber(0x4444)
+  setCode(revert, codeFrom("5f5ffd"))
+  endTransaction()
+  tx(6, sender, -1, 0, 800000, 20, 2, 0)
+  addFrame(1, sender, 10000, none, 0)
+  addFrame(2, receiver, 200000, none, 0)
+  addFrame(0, revert, 10000, none, 0)
+  expect("ordinary failed frame", try send(BOGOTA), 0)
+  expect("previous frame commits", stored(receiver, 0), 8)
+  expect("first success", frameStatus[1], 1)
+  expect("last failure", frameStatus[2], 0)
+  expect("nonce committed", acctNonce[sender * 2], 1)
+  expect("approval flags", frameParams[72], 3)
+  expect("frame table restored after execution", frame("5fb0", 1000, sender, receiver, false, 0), INVALID_OPCODE)
+  tx(6, sender, -1, NO_NONCE, 800000, 20, 2, 0)
+  addFrame(1, sender, 10000, none, 0)
+  expect("implicit nonce", try send(BOGOTA), 1)
+  expect("same description gets fresh approvals", try send(BOGOTA), 1)
+  expect("both implicit nonces committed", acctNonce[sender * 2], 3)
+  setNonce(sender, 0, 1)
+  endTransaction()
+
+  tx(6, sender, -1, 1, 6000000, 20, 2, 0)
+  addFrame(1, sender, 5000001, none, 0)
+  expect("verification gas ceiling", try send(BOGOTA), -1)
+  expectText("above 5 million", rejection, "InvalidFrameTransaction")
+  tx(6, sender, -1, 1, 6000000, 20, 2, 0)
+  addFrame(1, sender, 5000000, none, 0)
+  expect("exact verification ceiling", try send(BOGOTA), 1)
+  expect("gas floor", txGasUsed, 21000)
+  tx(6, sender, -1, 2, 800000, 20, 2, 0)
+  addFrame(1, sender, 10000, none, 0)
+  for (let i = 0; i < 64; i++) addFrame(0, receiver, 0, none, 0)
+  expect("65 frames", try send(BOGOTA), -1)
+  expectText("frame count ceiling", rejection, "InvalidFrameTransaction")
+}
+
+// "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settlement, and runSystemCall"
+effect function testTransactions(): void {
+  chainWorld()
+  const alice = repeated(0x11)
+  const bob = repeated(0x22)
+  const writer = repeated(0x33)
+  const coinbase = accountNumber(0x9999)
+  expect("a system call", try system(repeated(0x44)), 1)
+  expect("writes", stored(repeated(0x44), 7), 0xcafe)
+  expect("without the sender's nonce", acctNonce[alice * 2], 0)
+
+  wordSet(context, CTX_GASLIMIT, 50000)
+  tx(0, alice, bob, NO_NONCE, 50001, 10, -1, 0)
+  try reject("more than the block's gas", "GasLimitExceedsBlock")
+  wordSet(context, CTX_GASLIMIT, 30000000)
+  tx(2, alice, bob, 5, 21000, 20, 2, 0)
+  try reject("a nonce ahead", "NonceMismatch")
+  tx(2, alice, bob, 0, 20999, 20, 0, 0)
+  try reject("less than the intrinsic gas", "GasBelowIntrinsic")
+  tx(2, alice, bob, 0, 16777217, 20, 0, 0)
+  try reject("more than the EIP-7825 cap", "GasLimitExceedsCap")
+  tx(2, writer, bob, NO_NONCE, 21000, 20, 0, 0)
+  try reject("a contract as sender", "SenderHasCode")
+  tx(2, alice, bob, 0, 21000, 20, 0, 1000000001)
+  try reject("more value than funds", "InsufficientBalance")
+  expect("nothing was charged", balance(alice), 1000000000)
+
+  tx(0, alice, bob, 0, 21000, 15, -1, 5000)
+  expect("a transfer", try send(OSAKA), 1)
+  expect("its gas", txGasUsed, 21000)
+  expect("bob has it", balance(bob), 5000)
+  expect("the tip", balance(coinbase), 21000 * 5)
+  expect("alice paid", balance(alice), 1000000000 - 5000 - 21000 * 15)
+  tx(0, alice, writer, 0, 50000, 10, -1, 0)
+  try reject("a used nonce", "NonceMismatch")
+
+  hexBytes.fill(0, 0, 32)
+  hexBytes[31] = 1
+  tx(1, alice, writer, 1, 100000, 12, -1, 0)
+  setTxData(hexBytes, 32)
+  addAccess(writer, false, num, 0)
+  wordSet(num, 0, 0)
+  addAccess(writer, true, num, 0)
+  expect("a type 1 write", try send(OSAKA), 1)
+  expect("stored", stored(writer, 0), 1)
+  hexBytes[31] = 0
+  tx(2, alice, writer, 2, 100000, 20, 3, 0)
+  setTxData(hexBytes, 32)
+  expect("a type 2 clear", try send(OSAKA), 1)
+  expect("earns a refund", txRefund, 4800)
+  expect("cleared", stored(writer, 0), 0)
+
+  for (let i = 0; i < 8; i++) blobHashes[i] = i === 7 ? 0x01ababab : 0xabababab
+  tx(3, alice, bob, 3, 21000, 20, 0, 0)
+  setTxBlobs(1)
+  wordSet(txWords, TX_BLOB_CAP, 1)
+  setTxBlobCap()
+  try reject("a low blob fee cap", "MaxFeePerBlobGasBelowBlobBaseFee")
+  const before = balance(alice)
+  tx(3, alice, bob, 3, 21000, 20, 0, 0)
+  setTxBlobs(1)
+  wordSet(txWords, TX_BLOB_CAP, 5)
+  setTxBlobCap()
+  expect("a blob transaction", try send(OSAKA), 1)
+  expect("pays the base fees", before - balance(alice), 21000 * 10 + 131072 * 2)
+
+  tx(2, alice, -1, 4, 200000, 20, 0, 0)
+  setTxData(hexBytes, fromHex("5f5f5360015ff3"))
+  expect("a creation", try send(OSAKA), 1)
+  expect("creates an account", txCreated >= 0 ? 1 : 0, 1)
+  expect("with one byte of code", codeSize(codeOf(txCreated)), 1)
+
+  setCode(accountNumber(0x9003), codeFrom("60425f5260aa60bb60205fa200"))
+  tx(2, alice, accountNumber(0x9003), 5, 100000, 20, 0, 0)
+  expect("a LOG2", try send(OSAKA), 1)
+  expect("one log", logCount, 1)
+  expect("two topics", logTopics[0], 2)
+  expect("the first", wordU32(logTopic, 0), 0xbb)
+  expect("the second", wordU32(logTopic, 8), 0xaa)
+  expect("32 bytes", logSize[0], 32)
+  expect("the last", logData[logStart[0] + 31], 0x42)
+}
+
+// "tx_runner EIP-3607 matches Evm.senderHasCode ..."
+effect function delegated(rules: number, want: number): void {
+  chainWorld()
+  const alice = repeated(0x11)
+  setCode(alice, codeFrom("ef0100000000000000000000000000000000000000de1e"))
+  endTransaction()
+  tx(0, alice, repeated(0x22), NO_NONCE, 21000, 10, -1, 0)
+  expect("a delegated sender", try send(rules), want)
+  expectText("a delegated sender", rejection, want === 1 ? "" : "SenderHasCode")
+}
+
+function describeBlobs(n: number): void {
+  tx(3, repeated(0x11), repeated(0x22), NO_NONCE, 21000, 10, 0, 0)
+  for (let i = 0; i < 8 * n; i++) blobHashes[i] = i % 8 === 7 ? 0x01ababab : 0xabababab
+  setTxBlobs(n)
+  wordSet(txWords, TX_BLOB_CAP, 2)
+  setTxBlobCap()
+}
+
+// "tx_runner enforces the EIP-7594 six-blob transaction cap from Osaka only"
+effect function testSenders(): void {
+  try delegated(CANCUN, -1)
+  try delegated(PRAGUE, 1)
+  try delegated(OSAKA, 1)
+  chainWorld()
+  describeBlobs(7)
+  try reject("seven blobs", "InvalidBlobTransaction")
+  describeBlobs(7)
+  expect("seven in Prague", try send(PRAGUE), 1)
+  describeBlobs(6)
+  expect("six in Osaka", try send(OSAKA), 1)
+  // A system call after them has no blobs: this contract faults when it sees one.
+  setCode(repeated(0x66), codeFrom("5f49600657005bfe"))
+  setHashCounts(0, 6)
+  expect("a system call", try system(repeated(0x66)), 1)
+}
+
+effect function amsterdam(what: string, target: number, gas: number, value: number, want: number): void {
+  chainWorld()
+  setCode(repeated(0x55), codeFrom("6001600155fe"))
+  endTransaction()
+  tx(0, repeated(0x11), target, NO_NONCE, gas, 10, -1, value)
+  const ok = try send(AMSTERDAM)
+  expect(what, ok < 0 ? ok : txGasUsed, want)
+}
+
+// EIP-2780 and EIP-8037; oracle/chain.mjs compares more of both with the Zig engine.
+effect function testAmsterdam(): void {
+  try amsterdam("a transfer to oneself", repeated(0x11), 12000, 5, 12000)
+  try amsterdam("one short of it", repeated(0x11), 11999, 5, -1)
+  expectText("is refused", rejection, "GasBelowIntrinsic")
+  try amsterdam("an empty message", repeated(0x22), 15000, 0, 15000)
+  try amsterdam("a transfer", repeated(0x22), 21000, 5, 21000)
+  try amsterdam("one short of it", repeated(0x22), 20999, 5, -1)
+  // A fault burns what the frame had, not the gas set apart for state.
+  try amsterdam("a fault at the cap", repeated(0x55), 16777216, 0, 16777216)
+  try amsterdam("a fault above it", repeated(0x55), 16777216 + 97920, 0, 16777216)
+  // A new slot costs the same whichever gas pays for its state.
+  try amsterdam("a new slot", repeated(0x44), 200000, 0, 15000 + 6 + 97920 + 5000)
+  try amsterdam("paid apart", repeated(0x44), 16777216 + 97920, 0, 15000 + 6 + 97920 + 5000)
+}
+
+// "serial block gas admission uses the entire declared limit", and the blob gas
+effect function testAdmission(): void {
+  chainWorld()
+  beginBlock()
+  wordSet(context, CTX_GASLIMIT, 42000)
+  tx(0, repeated(0x11), repeated(0x22), NO_NONCE, 42000, 10, -1, 0)
+  expectText("the whole block", fitBlock(OSAKA), "")
+  expect("runs", try send(OSAKA), 1)
+  expectText("and seals", sealTransaction(OSAKA, true), "")
+  expect("the gas it used", blockGasUsed, 21000)
+  tx(0, repeated(0x11), repeated(0x22), NO_NONCE, 21001, 10, -1, 0)
+  expectText("more than is left", fitBlock(OSAKA), "GasLimitExceedsBlock")
+  tx(0, repeated(0x11), repeated(0x22), NO_NONCE, 21000, 10, -1, 0)
+  expectText("what is left", fitBlock(OSAKA), "")
+  wordSet(context, CTX_GASLIMIT, 30000000)
+  describeBlobs(6)
+  expectText("six blobs", fitBlock(OSAKA), "")
+  expect("run", try send(OSAKA), 1)
+  expectText("and seal", sealTransaction(OSAKA, true), "")
+  describeBlobs(3)
+  expectText("the block's nine", fitBlock(OSAKA), "")
+  describeBlobs(4)
+  expectText("a tenth", fitBlock(OSAKA), "BlobGasExceedsBlock")
+  describeBlobs(1)
+  expectText("a seventh in Cancun", fitBlock(CANCUN), "BlobGasExceedsBlock")
+}
+
+// "tx_runner computes effective EIP-1559 gas price", "... intrinsic gas and EIP-7623 floor"
+// and the rejections of "tx_runner fails closed on system calls, ..."
+effect function testRules(): void {
+  chainWorld()
+  const alice = repeated(0x11)
+  const bob = repeated(0x22)
+  let had = balance(alice)
+  tx(2, alice, bob, NO_NONCE, 21000, 20, 5, 0)
+  expect("base fee and tip", try send(OSAKA), 1)
+  expect("price 15", had - balance(alice), 21000 * 15)
+  had = balance(alice)
+  tx(2, alice, bob, NO_NONCE, 21000, 12, 5, 0)
+  expect("the cap", try send(OSAKA), 1)
+  expect("price 12", had - balance(alice), 21000 * 12)
+  tx(2, alice, bob, NO_NONCE, 21000, 9, 1, 0)
+  try reject("a cap below the base fee", "MaxFeeBelowBaseFee")
+  tx(2, alice, bob, NO_NONCE, 21000, 10, 11, 0)
+  try reject("a tip above the cap", "PriorityFeeExceedsMaxFee")
+
+  hexBytes.fill(0xab, 0, 100)
+  tx(0, alice, bob, NO_NONCE, 24999, 10, -1, 0)
+  setTxData(hexBytes, 100)
+  try reject("less than the EIP-7623 floor", "GasBelowIntrinsic")
+  tx(0, alice, bob, NO_NONCE, 25000, 10, -1, 0)
+  setTxData(hexBytes, 100)
+  expect("the floor", try send(OSAKA), 1)
+  expect("is what it pays", txGasUsed, 21000 + 400 * 10)
+
+  tx(0, alice, bob, NO_NONCE, 25000, 10, -1, 0)
+  addAccess(bob, false, num, 0)
+  try reject("a list in type 0", "AccessListNotAllowed")
+  tx(1, alice, bob, NO_NONCE, 25000, 10, -1, 0)
+  expect("type 1 in Istanbul", try send(ISTANBUL), -1)
+  expectText("type 1 in Istanbul", rejection, "InvalidTransactionType")
+  tx(2, alice, bob, NO_NONCE, 25000, 10, -1, 0)
+  try reject("type 2 without a cap", "InvalidTransactionType")
+  tx(6, alice, bob, NO_NONCE, 25000, 10, 0, 0)
+  try reject("type 6", "InvalidTransactionType")
+
+  expect("no system contract", try system(accountNumber(0x9991)), -1)
+  expectText("no system contract", rejection, "SystemContractMissing")
+  setCode(accountNumber(0x9992), codeFrom("5f5ffd"))
+  expect("a failing one", try system(accountNumber(0x9992)), -1)
+  expectText("a failing one", rejection, "SystemCallFailed")
+}
+
+// "tx_runner fails closed on system calls, ...": simulations and system call output
+effect function testSimulation(): void {
+  chainWorld()
+  const pauper = repeated(0x55)
+  const bob = repeated(0x22)
+  tx(0, pauper, bob, NO_NONCE, 21000, 10, -1, 5000)
+  try reject("no funds", "InsufficientBalance")
+  expect("nor in a simulation", try simulate(false), -1)
+  expectText("nor in a simulation", rejection, "InsufficientBalance")
+  expect("unless it ignores them", try simulate(true), 1)
+  expect("which moves nothing", balance(bob), 0)
+  const alice = repeated(0x11)
+  hexBytes.fill(0, 0, 32)
+  hexBytes[31] = 1
+  tx(0, alice, repeated(0x33), 0, 100000, 10, -1, 0)
+  setTxData(hexBytes, 32)
+  expect("a write", try simulate(false), 1)
+  expect("leaves no trace", stored(repeated(0x33), 0), 0)
+  expect("not even the nonce", acctNonce[alice * 2], 0)
+  tx(0, alice, bob, 0, 16777216, 10, -1, 0)
+  wordSet(context, CTX_GASLIMIT, 1000000)
+  try reject("more than the block's gas", "GasLimitExceedsBlock")
+  expect("a simulation may use it", try simulate(false), 1)
+
+  const answer = accountNumber(0x9993)
+  setCode(answer, codeFrom("607b60015560ab5f5360015ff3"))
+  expect("a system call", try system(answer), 1)
+  expect("has an output", outSize, 1)
+  expect("of one byte", memory[outStart], 0xab)
+  expect("and an effect", stored(answer, 1), 123)
+}
+
+// "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, and u256 overflow"
+function testWithdrawals(): void {
+  chainWorld()
+  const a = repeated(0x61)
+  const b = repeated(0x62)
+  wordSet(num, 0, 5)
+  expect("a new account", withdraw(a, num, 0) ? 1 : 0, 1)
+  expect("a second time", withdraw(a, num, 0) ? 1 : 0, 1)
+  wordSet(num, 0, 0)
+  expect("nothing", withdraw(b, num, 0) ? 1 : 0, 1)
+  endWithdrawals(true)
+  expect("adds up", balance(a), 10)
+  expect("creates no account", isEmpty(b) ? 1 : 0, 1)
+  wordSet(num, 0, 7)
+  withdraw(b, num, 0)
+  num.fill(0xffffffff, 0, 8)
+  expect("past 2^256", withdraw(a, num, 0) ? 1 : 0, 0)
+  endWithdrawals(false)
+  expect("undoes the batch", balance(b), 0)
+  expect("and keeps the last", balance(a), 10)
+}
+
+// ---- storage/state_root.zig ----
+
+const trieKey = new Uint8Array(32)
+
+function addEntry(key: number, last: number, value: string): void {
+  trieKey.fill(0)
+  trieKey[0] = key
+  trieKey[31] = last
+  const n = fromHex(value)
+  trieAdd(trieKey, 32, hexBytes, 0, n)
+}
+
+function rootStart(): number {
+  trieRoot(hashed, 0)
+  return hashed[7]
+}
+
+const FORTY = "11111111111111111111111111111111111111111111111111111111111111111111111111111111"
+
+function testTrie(): void {
+  trieReset()
+  expect("the empty root", rootStart(), 0x56e81f17)
+  expect("its end", hashed[0], 0xe363b421)
+  addEntry(0x10, 1, "01")
+  addEntry(0x20, 2, "02")
+  addEntry(0x11, 3, FORTY)
+  const inOrder = rootStart()
+  trieReset()
+  addEntry(0x11, 3, "05")
+  addEntry(0x20, 2, "02")
+  addEntry(0x10, 1, "01")
+  addEntry(0x11, 3, FORTY)
+  expect("order and repeats do not matter", rootStart(), inOrder)
+  trieReset()
+  addEntry(0x20, 2, "02")
+  addEntry(0x10, 1, "01")
+  expect("a missing entry does", rootStart() === inOrder ? 1 : 0, 0)
+
+  // One leaf of 70,000 zeros under the key 0x80: larger than the node buffer starts.
+  trieReset()
+  trieKey[0] = 0x80
+  trieAdd(trieKey, 1, new Uint8Array(70000), 0, 70000)
+  expect("a large leaf", rootStart(), 0xd035afeb)
+
+  // Leaves of 31, 32 and 33 bytes: a node of 32 bytes is hashed, a shorter one is not.
+  // The roots are those of @ethereumjs/mpt.
+  for (let n = 26; n < 29; n++) {
+    trieReset()
+    trieKey[0] = 0x12
+    trieKey[1] = 0x34
+    hexBytes.fill(0xee, 0, n)
+    trieAdd(trieKey, 2, hexBytes, 0, n)
+    trieKey[0] = 0x22
+    hexBytes[0] = 1
+    trieAdd(trieKey, 2, hexBytes, 0, 1)
+    expect("a leaf at the limit", rootStart(), n === 26 ? 0x422e405f : n === 27 ? 0xa7ee2921 : 0xb7688b41)
+  }
+
+  // A storage trie of short leaves holds inline nodes; the account trie wraps it.
+  chainWorld()
+  stateRoot(hashed, 0)
+  const before = hashed[7]
+  store(repeated(0x33), 9, 5)
+  stateRoot(hashed, 0)
+  expect("a slot changes the state root", hashed[7] === before ? 1 : 0, 0)
+  store(repeated(0x33), 9, 0)
+  stateRoot(hashed, 0)
+  expect("a zero slot counts for nothing", hashed[7], before)
+  setBalance(repeated(0x77), num, 8)
+  stateRoot(hashed, 0)
+  expect("neither does an empty account", hashed[7], before)
+}
+
+// ---- eips_and_hardforks/validator_deposits.zig and eips.zig ----
+
+const DEPOSIT_TOPIC = "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"
+const depositData = new Uint8Array(577)
+
+function depositWord(at: number, value: number): void {
+  depositData[at + 30] = value >>> 8
+  depositData[at + 31] = value & 255
+}
+
+function wellFormedDeposit(): void {
+  depositData.fill(0)
+  depositWord(0, 160)
+  depositWord(32, 256)
+  depositWord(64, 320)
+  depositWord(96, 384)
+  depositWord(128, 512)
+  depositWord(160, 48)
+  depositData.fill(0xaa, 192, 240)
+  depositWord(256, 32)
+  depositData.fill(0xbb, 288, 320)
+  depositWord(320, 8)
+  depositData[352] = 7
+  depositWord(384, 96)
+  depositData.fill(0xcc, 416, 512)
+  depositWord(512, 8)
+  depositData[544] = 9
+}
+
+// Seals a transaction whose one log has the deposit data's first n bytes.
+function sealDeposit(contract: string, topics: number, topic: string, n: number): string {
+  fromHex(contract)
+  wordLoad(num, 0, hexBytes, 0)
+  clearLogs()
+  const i = addLog(account(num, 0), topics, depositData, 0, n)
+  logTopic.fill(0, i * 32, i * 32 + 32)
+  fromHex(topic)
+  wordLoad(logTopic, i * 32 + (topics > 1 ? 8 : 0), hexBytes, 0)
+  return sealTransaction(PRAGUE, true)
+}
+
+const DEPOSIT_ADDRESS = "00000000000000000000000000000000219ab540356cbb839cbe05303d7705fa"
+
+function badDeposit(at: number, why: string): void {
+  wellFormedDeposit()
+  depositData[at] = 1
+  expectText(why, sealDeposit(DEPOSIT_ADDRESS, 1, DEPOSIT_TOPIC, 576), why)
+}
+
+// ---- lib/voltaire/src/primitives/rlp.zig ----
+
+function rlp(what: string, text: string, want: string): void {
+  expectText(what, rlpCheck(hexBytes, 0, fromHex(text), false), want)
+}
+
+// A string or list of n equal bytes behind the given header.
+function rlpFilled(what: string, header: string, n: number, want: string): void {
+  const at = fromHex(header)
+  hexBytes.fill(0xaa, at, at + n)
+  expectText(what, rlpCheck(hexBytes, 0, at + n, false), want)
+}
+
+// The string "a", or nothing, in so many lists of one item.
+function nestedLists(depth: number): string {
+  let at = 2000
+  hexBytes[at] = 0x61
+  for (let i = 0; i < depth; i++) {
+    const size = 2001 - at
+    at = at - (size < 56 ? 1 : 2)
+    putHeader(hexBytes, at, 0xc0, size)
+  }
+  return rlpCheck(hexBytes, at, 2001, false)
+}
+
+// The round trips of rlp.zig, and the size of each header.
+function testRlpWriting(): void {
+  // Nothing but headers, deeper than any reader follows.
+  writeReset()
+  openList()
+  const one = fromHex("01")
+  writeString(hexBytes, 0, one)
+  for (let i = 1; i < 2000; i++) openList()
+  let closed = 0
+  while (closeList()) closed++
+  expect("lists closed", closed, 2000)
+  expect("the size of their headers", writtenSize, 5789)
+  expect("the outermost", written[0] * 65536 + written[1] * 256 + written[2], 0xf90000 + 5789 - 3)
+  expect("its string", written[3], 1)
+  expect("the second", written[4] * 65536 + written[5] * 256 + written[6], 0xf90000 + 5785 - 3)
+  expect("the innermost", written[writtenSize - 1], 0xc0)
+  const many = new Uint8Array(70000)
+  many.fill(0x81)
+  for (let i = 0; i < 6; i++) {
+    const n = i === 0 ? 55 : i === 1 ? 56 : i === 2 ? 255 : i === 3 ? 256 : i === 4 ? 65535 : 65536
+    const header = n < 56 ? 1 : n < 256 ? 2 : n < 65536 ? 3 : 4
+    writeReset()
+    writeString(many, 0, n)
+    expect("a string's header", writtenSize - n, header)
+    expectText("is read back", rlpCheck(written, 0, writtenSize, false), "")
+    expect("with its size", itemSize, n)
+  }
+  writeReset()
+  expect("no list to close", closeList() ? 1 : 0, 0)
+  openList()
+  const cat = fromHex("636174")
+  writeString(hexBytes, 0, cat)
+  openList()
+  expect("the inner list", closeList() ? 1 : 0, 1)
+  const small = fromHex("7f80")
+  writeString(hexBytes, 0, small - 1)
+  writeString(hexBytes, 1, 1)
+  writeString(hexBytes, 0, 0)
+  expect("the outer list", closeList() ? 1 : 0, 1)
+  // [cat, [], 7f, 80, ""]
+  const want = fromHex("c983636174c07f818080")
+  expect("the size of all", writtenSize, want)
+  for (let i = 0; i < want; i++) expect("a byte of it", written[i], hexBytes[i])
+}
+
+// ---- Proofs: the tests of src/trie/proof.zig ----
+
+const provenBytes = new Uint8Array(64)
+const claimed = new Uint8Array(64)
+
+// Makes the node the root of the proof.
+function rootNode(text: string): void {
+  const n = fromHex(text)
+  proofAdd(hexBytes, 0, n)
+  keccakWord(hexBytes, 0, n, hashed, 0)
+}
+
+// Makes prefix, the hash of the current root and suffix the new one.
+function parentNode(prefix: string, suffix: string): void {
+  const n = fromHex(prefix)
+  provenBytes.set(hexBytes.subarray(0, n), 0)
+  wordStore(provenBytes, n, hashed, 0)
+  const m = fromHex(suffix)
+  provenBytes.set(hexBytes.subarray(0, m), n + 32)
+  proofAdd(provenBytes, 0, n + 32 + m)
+  keccakWord(provenBytes, 0, n + 32 + m, hashed, 0)
+}
+
+// `value` is text, or "none".
+function proves(what: string, key: string, value: string, want: string): void {
+  const absent = value === "none"
+  const size = value.length
+  for (let i = 0; i < size; i++) claimed[i] = value.charCodeAt(i)
+  const n = fromHex(key)
+  expectText(what, verifyProof(hashed, hexBytes, n, claimed, 0, absent ? -1 : size), want)
+}
+
+function testProofs(): void {
+  proofReset()
+  hashed.fill(0)
+  proves("no nodes", "1234", "none", "InvalidRootHash")
+  rootNode("cf832012348a746573745f76616c7565")
+  proves("a leaf", "1234", "test_value", "true")
+  proves("another value", "1234", "wrong_value", "false")
+  proves("a longer value", "1234", "test_values", "false")
+  proves("no value where one is", "1234", "none", "false")
+  proves("another key", "1235", "none", "true")
+  proves("a value for another key", "1235", "test_value", "false")
+  hashed[0] = hashed[0] ^ 1
+  proves("another root", "1234", "test_value", "InvalidRootHash")
+
+  proofReset()
+  rootNode("ce8234568a6c6561665f76616c7565")
+  const leaf = proofSize[0]
+  parentNode("e4821123a0", "")
+  expect("the leaf's size", leaf, 15)
+  expect("two nodes", proofCount, 2)
+  proves("an extension", "123456", "leaf_value", "true")
+  proves("another path", "223456", "none", "true")
+  proves("a key that ends in it", "12", "none", "true")
+  proofReset()
+  parentNode("e4821123a0", "")
+  proves("an extension without its leaf", "123456", "leaf_value", "MissingNode")
+
+  proofReset()
+  rootNode("dd808080808080808080808080808080808c6272616e63685f76616c7565")
+  proves("the value of a branch", "", "branch_value", "true")
+  proves("a key that leaves it", "10", "none", "true")
+  proofReset()
+  rootNode("d18080808080808080808080808080808080")
+  proves("a branch without a value", "", "none", "true")
+  proofReset()
+  rootNode("80")
+  proves("an empty node", "1234", "none", "true")
+  proves("no value in it", "1234", "x", "false")
+  proofReset()
+  rootNode("cf832012348a746573745f76616c")
+  proves("a node cut short", "1234", "test_value", "InputTooShort")
+
+  // A child below 32 bytes stands in the branch itself, a longer one must not.
+  proofReset()
+  rootNode("d580808080808080808080c43b826869808080808080")
+  proves("an embedded leaf", "ab", "hi", "true")
+  proves("another value", "ab", "no", "false")
+  proves("beside it", "ac", "none", "true")
+  proves("an empty child", "00", "none", "true")
+  proofReset()
+  rootNode("f380808080808080808080e23ba03031323334353637383961626364656630313233343536373839616263646566808080808080")
+  proves("a child too long to embed", "ab", "0123456789abcdef0123456789abcdef", "CorruptedNode")
+
+  // The hash of a missing child is not a value.
+  proofReset()
+  rootNode("f180a04242424242424242424242424242424242424242424242424242424242424242808080808080808080808080808080")
+  parentNode("e210a0", "")
+  proves("a missing child", "01", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "MissingNode")
+
+  // The proof of each key of a trie, and of one it lacks.
+  trieReset()
+  for (let i = 0; i < 40; i++) {
+    const n = fromHex("11223344")
+    trieKey[0] = i
+    trieKey[1] = 7 * i
+    trieAdd(trieKey, 2, hexBytes, 0, n - i % 3)
+  }
+  for (let i = 0; i < 41; i++) {
+    const n = fromHex("11223344")
+    claimed.set(hexBytes.subarray(0, n), 0)
+    trieKey[0] = i
+    trieKey[1] = 7 * i
+    trieProof(trieKey, 2, hashed, 0)
+    expectText("a proof of the trie", verifyProof(hashed, trieKey, 2, claimed, 0, i < 40 ? n - i % 3 : -1), "true")
+    expectText("proves nothing else", verifyProof(hashed, trieKey, 2, claimed, 0, 1), "false")
+  }
+}
+
+function testRlp(): void {
+  for (let b = 0; b < 128; b++) {
+    hexBytes[0] = b
+    expectText("a single byte", rlpCheck(hexBytes, 0, 1, false), "")
+  }
+  expect("is its own payload", itemStart, 0)
+  expect("of one byte", itemSize, 1)
+  rlp("an empty string", "80", "")
+  expect("has no bytes", itemSize, 0)
+  rlp("dog", "83646f67", "")
+  expect("begins after the header", itemStart, 1)
+  expect("has three bytes", itemSize, 3)
+  expect("and is no list", itemIsList ? 1 : 0, 0)
+  rlp("an empty list", "c0", "")
+  expect("is a list", itemIsList ? 1 : 0, 1)
+  rlp("cat and dog", "c88363617483646f67", "")
+  rlp("nested lists", "c6c20102c20304", "")
+  rlp("empty nested lists", "c2c0c0", "")
+  rlp("three levels", "c8c5c20102c103c104", "")
+  rlp("one beyond", "c8c5c20102c103c10405", "InvalidRemainder")
+  expectText("allowed in a stream", rlpCheck(hexBytes, 0, 10, true), "")
+  expect("where the next item is", itemNext, 9)
+  rlpFilled("55 bytes", "b7", 55, "")
+  rlpFilled("56 bytes", "b838", 56, "")
+  expect("begin after two", itemStart, 2)
+  rlpFilled("256 bytes", "b90100", 256, "")
+  rlpFilled("55 in the long form", "b837", 55, "NonCanonicalSize")
+  rlp("a truncated string", "85616263", "InputTooShort")
+  rlp("a truncated list", "ca83646f67", "InputTooShort")
+  rlp("a truncated length", "b9", "InputTooShort")
+  rlp("a string that leaves its list", "c283646f67", "InputTooShort")
+  rlp("a length with a zero in front", "b8000568656c6c6f", "LeadingZeros")
+  rlp("a small byte as a string", "8150", "NonCanonicalSize")
+  rlp("a large byte as a string", "8180", "")
+  rlp("the long form of five bytes", "b80568656c6c6f", "NonCanonicalSize")
+  rlp("a length near 2^64", "bfffffffffffffffff00", "InputTooShort")
+  expectText("the deepest string", nestedLists(31), "")
+  expectText("a level more", nestedLists(32), "RecursionDepthExceeded")
+  expectText("100 levels", nestedLists(100), "RecursionDepthExceeded")
+}
+
+effect function runImport(n: number): number!(Rejected | HostMemory) {
+  try importBlock(OSAKA, new Uint8Array(n), n)
+  return 1
+}
+
+effect function importZeros(n: number): number {
+  rejection = ""
+  return runImport(n) catch (e) => match (e) {
+    when Rejected: rejectedFor(e.reason);
+    when HostMemory: -2;
+  }
+}
+
+// EIP-7934; oracle/headers.mjs has the other rules of a raw block.
+effect function testBlockSize(): void {
+  expect("a block of 8 MiB", try importZeros(8388608), -1)
+  expectText("is read", rejection, "InvalidStructure")
+  expect("a byte more", try importZeros(8388609), -1)
+  expectText("is not", rejection, "BlockTooLarge")
+}
+
+function testDeposits(): void {
+  chainWorld()
+  beginBlock()
+  wellFormedDeposit()
+  expectText("a deposit", sealDeposit(DEPOSIT_ADDRESS, 1, DEPOSIT_TOPIC, 576), "")
+  expect("its request", depositsSize, 192)
+  expect("begins with the key", deposits[0], 0xaa)
+  expect("then the credentials", deposits[48], 0xbb)
+  expect("the amount", deposits[80], 7)
+  expect("the signature", deposits[88], 0xcc)
+  expect("and the index", deposits[184], 9)
+  expectText("short data", sealDeposit(DEPOSIT_ADDRESS, 1, DEPOSIT_TOPIC, 575), "InvalidDepositEventLength")
+  expectText("long data", sealDeposit(DEPOSIT_ADDRESS, 1, DEPOSIT_TOPIC, 577), "InvalidDepositEventLength")
+  badDeposit(0, "InvalidPubkeyOffset")
+  badDeposit(32, "InvalidWithdrawalCredentialsOffset")
+  badDeposit(64, "InvalidAmountOffset")
+  badDeposit(96, "InvalidSignatureOffset")
+  badDeposit(128, "InvalidIndexOffset")
+  badDeposit(160, "InvalidPubkeySize")
+  badDeposit(256, "InvalidWithdrawalCredentialsSize")
+  badDeposit(320, "InvalidAmountSize")
+  badDeposit(384, "InvalidSignatureSize")
+  badDeposit(512, "InvalidIndexSize")
+  // Logs that are no deposits may have any data.
+  expectText("no topic", sealDeposit(DEPOSIT_ADDRESS, 0, DEPOSIT_TOPIC, 3), "")
+  expectText("the topic second", sealDeposit(DEPOSIT_ADDRESS, 2, DEPOSIT_TOPIC, 3), "")
+  expectText("another contract", sealDeposit(DEPOSIT_TOPIC, 1, DEPOSIT_TOPIC, 3), "")
+  expect("and add none", depositsSize, 192)
+  clearLogs()
+}
+
+function excess(what: string, fork: number, before: number, used: number, fee: number, want: number): void {
+  wordSet(num, 0, fee)
+  expect(what, nextExcessBlobGas(fork, before, used, num, 0), want)
+}
+
+function schedule(what: string, fork: number, bpo: number, target: number, max: number, fraction: number): void {
+  setBlobFork(bpo)
+  expect(what, targetBlobs(fork), target)
+  expect("its maximum", maxBlobs(fork), max)
+  expect("its update fraction", updateFraction(fork), fraction)
+  setBlobFork(0)
+}
+
+// "EIP-7892 blob schedule values and lookups"
+function testBlobSchedule(): void {
+  schedule("the target of Cancun", CANCUN, 0, 3, 6, 3338477)
+  schedule("the target of Prague", PRAGUE, 0, 6, 9, 5007716)
+  schedule("the target of Osaka", OSAKA, 0, 6, 9, 5007716)
+  schedule("the target of BPO1", OSAKA, BPO1, 10, 15, 8346193)
+  schedule("the target of BPO2", OSAKA, BPO2, 14, 21, 11684671)
+  schedule("the target of Amsterdam", AMSTERDAM, 0, 14, 21, 11684671)
+  expect("Osaka on mainnet", mainnetBlobFork(1765290070), 0)
+  expect("its first blob fork", mainnetBlobFork(1765290071), BPO1)
+  expect("until", mainnetBlobFork(1767747670), BPO1)
+  expect("its second", mainnetBlobFork(1767747671), BPO2)
+}
+
+function testBlobGas(): void {
+  const target = 6 * GAS_PER_BLOB
+  const most = 9 * GAS_PER_BLOB
+  const many = 8 * GAS_PER_BLOB
+  excess("below the target", OSAKA, 0, target - 1, 1000000000, 0)
+  excess("a fee under the reserve price", OSAKA, 0, many, 16, many - target)
+  excess("a fee over it", OSAKA, 0, many, 17, 349525)
+  excess("a blob fee above it", OSAKA, 104000000, most, 1000000000, 104000000 + most - target)
+  excess("Prague has no reserve price", PRAGUE, 0, most, 1000000000, most - target)
+  excess("Cancun's target", CANCUN, 0, target, 7, target / 2)
+  blobBaseFee(hashed, 0, CANCUN, 0)
+  expect("the least fee", hashed[0], 1)
+  blobBaseFee(hashed, 0, CANCUN, 10000000)
+  expect("a fee", hashed[0], 19)
+  blobBaseFee(hashed, 0, CANCUN, 9007199254740991)
+  expect("the highest fee", hashed[7], 0xffffffff)
+}
+
+const hashed = new Uint32Array(8)
+
+// The hash library is wired up right: Keccak-256 of nothing.
+function testKeccak(): void {
+  keccakWord(none, 0, 0, hashed, 0)
+  expect("keccak256 of nothing, first limb", hashed[7], 0xc5d24601)
+  expect("last limb", hashed[0], 0x5d85a470)
+}
+
+export effect function main(): void {
+  testKeccak()
+  testJumps()
+  testCallMemory()
+  testStorageGas()
+  testRefunds()
+  testSelfdestruct()
+  testStatic()
+  testBorrowedCode()
+  testStipend()
+  testOverflow()
+  testForeignCode()
+  try testRecursion()
+  try testNested()
+  try testReuse()
+  try testWarmPrecompiles()
+  try testTransactions()
+  try testFrames()
+  world(OSAKA)
+  expect("PUSH ADD", frame("600a6005015f5260205ff3", 100, 0, 0, false, 0), STOPPED)
+  expect("add immediate", returnedNumber(), 15)
+  expect("PUSH AND", frame("61f0f060ff165f5260205ff3", 100, 0, 0, false, 0), STOPPED)
+  expect("mask", returnedNumber(), 0xf0)
+  expect("PUSH SWAP1 SUB", frame("610100600190035f5260205ff3", 100, 0, 0, false, 0), STOPPED)
+  expect("subtract immediate", returnedNumber(), 255)
+  expect("PUSH ADD needs a second operand", frame("600101", 6, 0, 0, false, 0), STACK_UNDERFLOW)
+  expect("PUSH ADD needs six gas", frame("600101", 5, 0, 0, false, 0), OUT_OF_GAS)
+  try testRules()
+  try testSenders()
+  try testAdmission()
+  try testSimulation()
+  testWithdrawals()
+  testTrie()
+  testPrecompileSet()
+  testState()
+  testRlp()
+  testRlpWriting()
+  testProofs()
+  try testBlockSize()
+  testDeposits()
+  testBlobSchedule()
+  try testAmsterdam()
+  testBlobGas()
+  print(`${checks} checks, ${failures} failed`)
+  if (failures > 0) hostExit(1)
+}
+await runPromise(main())

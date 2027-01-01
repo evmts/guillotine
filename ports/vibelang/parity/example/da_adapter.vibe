@@ -1,0 +1,44 @@
+// Protocol v1 adapter for da_footprint.vibe.
+import { DaFootprintExceedsGasLimit, blockDaFootprint, flzCompressLen, flzMatch, gasMetered, literals, txDaFootprint, validateBlockDaFootprint } from "./da_footprint.vibe"
+import { readLines, writeLines } from "../adapters/host.ts"
+
+function int(word: string): bigint { return BigInt("0x" + word) }
+function small(word: string): number { return parseInt(word, 16) }
+function hex(value: bigint, digits: number): string { return value.toString(16).padStart(digits, "0") }
+function bytes(word: string): Uint8Array {
+  const out = new Uint8Array(word === "-" ? 0 : word.length / 2)
+  for (let i = 0; i < out.length; i += 1) out[i] = parseInt(word.slice(2 * i, 2 * i + 2), 16)
+  return out
+}
+
+effect function checked(w: string[]): string!DaFootprintExceedsGasLimit {
+  try validateBlockDaFootprint(int(w[2]), int(w[3]))
+  return "ok -"
+}
+
+function plain(w: string[]): string {
+  if (w[1] === "opda.tx") return "ok " + hex(txDaFootprint(bytes(w[2]), int(w[3])), 16)
+  if (w[1] === "opda.block") return "ok " + hex(blockDaFootprint(w.slice(3, w.length - 1).map(bytes), int(w[w.length - 1])), 16)
+  if (w[1] === "opda.metered") return "ok " + hex(gasMetered(int(w[2]), int(w[3])), 16)
+  if (w[1] === "flz.len") return "ok " + hex(BigInt(flzCompressLen(bytes(w[2]))), 8)
+  if (w[1] === "flz.literals") return "ok " + hex(BigInt(literals(small(w[2]), small(w[3]))), 8)
+  // The baseline traps here: a match is never empty.
+  if (small(w[2]) === 0) return "err EMPTY_MATCH"
+  return "ok " + hex(BigInt(flzMatch(small(w[2]), small(w[3]))), 8)
+}
+
+effect function main(): void {
+  const out = ["vibelang-parity 1 opda-bun opda.tx,opda.block,opda.validate,opda.metered,flz.len,flz.literals,flz.match"]
+  const lines = readLines()
+  for (const line of lines) {
+    const w = line.split(" ")
+    if (w[1] === "opda.validate") {
+      const reply = checked(w) catch (e) => match (e) { when DaFootprintExceedsGasLimit: "err DA_FOOTPRINT_EXCEEDS_GAS_LIMIT"; }
+      out.push(`${w[0]} ${reply}`)
+    } else { out.push(`${w[0]} ${plain(w)}`) }
+  }
+  out.push(`end ${lines.length}`)
+  writeLines(out)
+}
+
+runSync(main())

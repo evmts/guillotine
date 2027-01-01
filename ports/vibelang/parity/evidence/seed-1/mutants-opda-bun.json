@@ -1,0 +1,101 @@
+{
+  "schema": "vibelang-parity-receipt-v1",
+  "id": "mutants-opda-bun",
+  "kind": "mutants",
+  "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+  "pass": true,
+  "suite": {
+    "file": "ports/vibelang/parity/example/da_test.vibe",
+    "sha256": "47862f50ba1f87a59da2c25e6e4e2f2155a5a261cdaa244cb89b7287f8634a3a"
+  },
+  "killed": 100,
+  "invalid": 1,
+  "equivalent": [
+    {
+      "change": "13 -> 14 in if (b.length < 13) return literals(b.length, 0)",
+      "why": "For exactly 13 bytes end is zero and the loop is skipped. Both paths return literals(13, 0)."
+    },
+    {
+      "change": "8192 -> 8193 in const seen = new Uint32Array(8192)",
+      "why": "The unsigned 19-bit shift restricts hash indices to 0 through 8191."
+    },
+    {
+      "change": "< -> <= in while (at < end) {",
+      "why": "An extra iteration at end always hits the at >= end break before emitting a match. The local table is never consulted again."
+    },
+    {
+      "change": "42585600n -> 42585601n in const estimate = BigInt(flzCompressLen(tx)) * 836500n - 42585600n",
+      "why": "The estimate is always 400 modulo 500, so subtracting one cannot cross a multiple of one million. The minimum still applies to small values."
+    },
+    {
+      "change": "> -> >= in return total > U64 ? U64 : total",
+      "why": "At equality both arms return the same bigint."
+    },
+    {
+      "change": "1 -> 2 in let found = -1",
+      "why": "The sentinel is only tested for negativity and must be overwritten with a valid offset before use."
+    },
+    {
+      "change": "> -> >= in if (at > anchor) size = literals(at - anchor, size)",
+      "why": "literals(0, size) returns size for every reachable size."
+    },
+    {
+      "change": "> -> >= in return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar",
+      "why": "At equality both arms return the same bigint."
+    },
+    {
+      "change": "< -> <= in while (at < end && found < 0) {",
+      "why": "An extra iteration at end always hits the at >= end break before emitting a match. The local table is never consulted again."
+    },
+    {
+      "change": "100000000n -> 100000001n in return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar",
+      "why": "The division floors both minimum estimates to 100 before applying the scalar."
+    },
+    {
+      "change": "> -> >= in export function gasMetered(used: bigint, blob: bigint): bigint { return used > blob ? used : blob }",
+      "why": "At equality both arms return the same bigint."
+    },
+    {
+      "change": "< -> <= in if (b.length < 13) return literals(b.length, 0)",
+      "why": "For exactly 13 bytes end is zero and the loop is skipped. Both paths return literals(13, 0)."
+    },
+    {
+      "change": "> -> >= in if (tx.length > 0 && tx[0] === 0x7e) return 0n",
+      "why": "On an empty Uint8Array the first byte is undefined and cannot equal the deposit byte."
+    },
+    {
+      "change": "100000000n -> 100000001n in return (estimate > 100000000n ? estimate : 100000000n) / 1000000n * scalar",
+      "why": "The division floors both minimum estimates to 100 before applying the scalar."
+    }
+  ],
+  "open": [],
+  "untried": 0,
+  "count": 400,
+  "seed": 1,
+  "oracle": {
+    "schema": "vibelang-parity-oracle-v1",
+    "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+    "zig": "0.17.1",
+    "digest": "9f365a5ff17a31e5afe5ec104e7b4b8a8a986e61b64eaf02e2edbb245bce75ae",
+    "optimize": "ReleaseSafe",
+    "functions": {
+      "opda.tx": "src/layer2/optimism/da_footprint.zig::txDaFootprint",
+      "opda.block": "src/layer2/optimism/da_footprint.zig::blockDaFootprint",
+      "opda.validate": "src/layer2/optimism/da_footprint.zig::validateBlockDaFootprint",
+      "opda.metered": "src/layer2/optimism/da_footprint.zig::gasMetered",
+      "flz.len": "src/layer2/optimism/fast_lz.zig::flzCompressLen",
+      "flz.literals": "src/layer2/optimism/fast_lz.zig::literals",
+      "flz.match": "src/layer2/optimism/fast_lz.zig::flzMatch"
+    },
+    "command": [
+      "zig",
+      "build-exe",
+      "-OReleaseSafe",
+      "-lc",
+      "..."
+    ],
+    "sha256": "532776f89143ca0cffbb6e0c5232f4e2cd084d28ed384150b00434302ba69200"
+  },
+  "file": "ports/vibelang/parity/example/da_footprint.vibe",
+  "fileSha256": "1a7d1d00c24b53df1e78ab01b376a0a50d61531bb6dd85fff287fc97ef6a8c71"
+}

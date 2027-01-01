@@ -1,0 +1,14 @@
+{
+  "flare.nominal": "src/chains/flare/fees.zig::NOMINAL",
+  "flare.submission_start": "src/chains/flare/fees.zig::SUBMISSION_START",
+  "flare.prefix_start": "src/chains/flare/fees.zig::PREFIX_START",
+  "flare.settle": "src/chains/flare/fees.zig::settle",
+  "flare.prioritised": "src/chains/flare/fees.zig::prioritised",
+  "opda.tx": "src/layer2/optimism/da_footprint.zig::txDaFootprint",
+  "opda.block": "src/layer2/optimism/da_footprint.zig::blockDaFootprint",
+  "opda.validate": "src/layer2/optimism/da_footprint.zig::validateBlockDaFootprint",
+  "flz.len": "src/layer2/optimism/fast_lz.zig::flzCompressLen",
+  "flz.literals": "src/layer2/optimism/fast_lz.zig::literals",
+  "flz.match": "src/layer2/optimism/fast_lz.zig::flzMatch",
+  "opda.metered": "src/layer2/optimism/da_footprint.zig::gasMetered"
+}

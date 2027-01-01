@@ -1,0 +1,27 @@
+{
+  "schema": "vibelang-parity-claim-v1",
+  "id": "example-flare-fees",
+  "owner": "parity harness",
+  "target": "bun",
+  "notes": "Worked example. It stays partial: Bun is JavaScript on a JIT, and the module has no block workload.",
+  "implementation": ["ports/vibelang/parity/example/flare_fees.vibe"],
+  "suites": [{ "id": "flare", "file": "ports/vibelang/parity/example/flare_test.vibe" }],
+  "modules": [
+    {
+      "path": "src/chains/flare/fees.zig",
+      "blob": "40dbd7c9bef3d4aceb8a0202d18224747558c79f",
+      "api": { "const NOMINAL": "NOMINAL", "const SUBMISSION_START": "SUBMISSION_START", "const PREFIX_START": "PREFIX_START", "fn prioritised": "prioritised", "const Settlement": "Settlement", "fn settle": "settle" },
+      "tests": { "Flare nominal fee requires valid target, gas, prefix and positive return": "suite-flare-bun#a submission with a known selector and output is eligible" }
+    }
+  ],
+  "obligations": {
+    "positive": { "evidence": ["suite-flare-bun#wei is split without loss"] },
+    "negative": { "evidence": ["suite-flare-bun#reports overflow of the purchase", "suite-flare-bun#rejects a price below the base fee"] },
+    "e2e": { "gap": "no Flare block fixture" },
+    "fuzz": { "evidence": ["diff-flare-bun"] },
+    "differential": { "evidence": ["diff-flare-bun"] },
+    "formal": { "gap": "the baseline has no model of this module" },
+    "fixtures": { "gap": "no official Flare fixture" },
+    "benchmark": { "gap": "no workload calls this module through the C ABI" }
+  }
+}

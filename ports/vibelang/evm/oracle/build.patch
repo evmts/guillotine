@@ -1,0 +1,39 @@
+diff --git a/build.zig b/build.zig
+index aae73e9d..4dc58ada 100644
+--- a/build.zig
++++ b/build.zig
+@@ -612,6 +612,21 @@ pub fn build(b: *std.Build) void {
+         .use_llvm = true,
+     });
+     jit_bench.root_module.addImport("jit", jit_bench_mod);
++    const vibe_oracle = b.addExecutable(.{
++        .name = "vibe-oracle",
++        .root_module = b.createModule(.{
++            .root_source_file = b.path("bench/vibe_oracle.zig"),
++            .target = target,
++            .optimize = optimize,
++        }),
++        .use_llvm = true,
++    });
++    vibe_oracle.root_module.addImport("evm", modules.evm_mod);
++    vibe_oracle.root_module.addImport("voltaire", modules.primitives_mod);
++    if (bn254_lib) |bn254| vibe_oracle.root_module.linkLibrary(bn254);
++    vibe_oracle.root_module.link_libc = true;
++    if (target.result.os.tag == .linux) vibe_oracle.root_module.linkSystemLibrary("unwind", .{});
++    b.step("vibe-oracle", "Build the VibeLang differential oracle").dependOn(&b.addInstallArtifact(vibe_oracle, .{}).step);
+     const jit_bench_step = b.step("bench-jit", "Run the JIT compile-side benchmark (ReleaseFast by default)");
+     const jit_bench_run = b.addRunArtifact(jit_bench);
+     // `zig build bench-jit -- --code-hex <file> --seconds 5` times one real contract.
+diff --git a/lib/foundry.zig b/lib/foundry.zig
+index 48057883..e19b5a8c 100644
+--- a/lib/foundry.zig
++++ b/lib/foundry.zig
+@@ -88,7 +88,7 @@ pub fn createCargoBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std
+     if (package) |pkg| {
+         cargo_build.addArgs(&.{ "-p", pkg });
+     } else {
+-        cargo_build.addArg("--workspace");
++        cargo_build.addArgs(&.{ "-p", "bn254_wrapper" });
+     }
+     cargo_build.addArg("--locked");
+     // The workspace and its `target/` outputs (read back through `b.path`) live in

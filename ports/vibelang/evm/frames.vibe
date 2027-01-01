@@ -1,0 +1,216 @@
+// Transaction-scoped state for EIP-8141 and EIP-8250.
+// See src/frame/frame_tx_state.zig and src/tx_runner.zig. Indexes are account
+// rows for addresses, byte offsets for payloads and limb offsets for EVM words.
+import { accountNumber, acctNonce, addressBytes, addressToWord, slot, slotVal } from "./state.vibe"
+import { wordByteLen, wordClear, wordCopy, wordIsZero, wordSet, wordSmall, wordStore } from "./u256.vibe"
+import { closeList, openList, writeReset, writeString, written, writtenSize } from "./rlpwrite.vibe"
+import { keccakWord } from "./keccak.vibe"
+
+export const MAX_FRAMES = 64
+export const MAX_VERIFY_GAS = 5000000
+export const VERIFY_FRAME = 1
+export const SENDER_FRAME = 2
+export const ENTRY_POINT_ADDRESS = 0xaa
+export const frameMode = new Uint8Array(64)
+export const frameTarget = new Uint32Array(64)
+export const frameStatus = new Uint8Array(64)
+const frameLimitLow = new Uint32Array(64)
+const frameLimitHigh = new Uint32Array(64)
+export const frameStart = new Uint32Array(65)
+export let frameData = new Uint8Array(4096)
+export let frameCount = 0
+export let frameTokens = 0
+export let frameIndex = -1
+export let framePayer = -1
+export let frameSender = -1
+export let frameApproved = false
+export let frameNonceSlot = -1
+// Scalar parameters, including the keyed nonce at word 1 and the signing hash at 8.
+export const frameParams = new Uint32Array(88)
+export const frameBytes = new Uint8Array(32)
+const noncePreimage = new Uint8Array(44)
+const frameTemp = new Uint32Array(8)
+const framePrefix = new Uint8Array([6])
+
+export function resetFrames(): void {
+  frameCount = 0
+  frameTokens = 0
+  frameIndex = -1
+  framePayer = -1
+  frameSender = -1
+  frameNonceSlot = -1
+  frameApproved = false
+  frameParams.fill(0)
+}
+
+// The upper 192 bits of the keyed nonce, in little-endian limbs.
+export function setNonceKey(s: Uint32Array, o: number): boolean {
+  if (s[o + 6] !== 0 || s[o + 7] !== 0) return false
+  for (let i = 0; i < 6; i++) frameParams[10 + i] = s[o + i]
+  return true
+}
+
+// Record one frame. The 65th sets a rejection sentinel without growing the arrays.
+export function addFrame(mode: number, target: number, gas: number, bytes: Uint8Array, n: number): void {
+  const i = frameCount
+  if (i >= MAX_FRAMES || mode < 0 || mode > SENDER_FRAME || gas < 0 || gas > 4503599627370496 || n < 0 || n > bytes.length) {
+    frameCount = MAX_FRAMES + 1
+    return
+  }
+  const start = frameStart[i]
+  if (start + n > frameData.length) {
+    const next = new Uint8Array((start + n) * 2)
+    next.set(frameData, 0)
+    frameData = next
+  }
+  frameData.set(bytes.subarray(0, n), start)
+  for (let j = 0; j < n; j++) frameTokens = frameTokens + (bytes[j] === 0 ? 1 : 4)
+  frameMode[i] = mode
+  frameTarget[i] = target
+  frameStatus[i] = 0
+  frameLimitLow[i] = gas
+  frameLimitHigh[i] = Math.floor(gas / 4294967296)
+  frameStart[i + 1] = start + n
+  frameCount++
+}
+
+export function frameGas(i: number): number { return frameLimitHigh[i] * 4294967296 + frameLimitLow[i] }
+
+// The key is fixed-width, with no RLP or ABI padding.
+export function keyedNonceSlot(sender: number): number {
+  wordStore(noncePreimage, 12, frameParams, 8)
+  // wordStore wrote the key at [12,36). Move it after the 20-byte address.
+  noncePreimage.copyWithin(20, 12, 36)
+  addressBytes(sender, noncePreimage, 0)
+  keccakWord(noncePreimage, 0, 44, frameTemp, 0)
+  return slot(accountNumber(0x8250), frameTemp, 0)
+}
+
+export function readFrameNonce(sender: number): boolean {
+  // Reusing a description after a simulation must start with no approvals.
+  framePayer = -1
+  frameNonceSlot = -1
+  frameParams[72] = 0
+  frameStatus.fill(0)
+  frameSender = sender
+  frameParams[8] = 0
+  frameParams[9] = 0
+  if (wordIsZero(frameParams, 8)) {
+    frameParams[8] = acctNonce[sender * 2]
+    frameParams[9] = acctNonce[sender * 2 + 1]
+    return true
+  }
+  frameNonceSlot = keyedNonceSlot(sender)
+  const o = frameNonceSlot * 8
+  if (wordByteLen(slotVal, o) > 8) return false
+  frameParams[8] = slotVal[o]
+  frameParams[9] = slotVal[o + 1]
+  return true
+}
+
+export function beginFrame(i: number): boolean {
+  frameIndex = i
+  frameApproved = false
+  if (frameMode[i] === VERIFY_FRAME) return true
+  if (frameMode[i] === SENDER_FRAME) return frameParams[72] === 3
+  return (frameParams[72] & 2) !== 0
+}
+
+export function endFrames(): void { frameIndex = -1 }
+
+// Scope 0 grants execution, 1 grants payment, and 2 grants both. An invalid
+// transition must leave every flag and the payer intact.
+export function applyApprove(scope: number, acct: number, depth: number): boolean {
+  if (depth !== 0 || frameIndex < 0 || frameMode[frameIndex] !== VERIFY_FRAME || frameTarget[frameIndex] !== acct) return false
+  if (scope < 0 || scope > 2 || (scope !== 1 && acct !== frameSender)) return false
+  const bits = scope + 1
+  if ((frameParams[72] & bits) !== 0) return false
+  frameParams[72] = frameParams[72] | bits
+  if ((bits & 2) !== 0) framePayer = acct
+  frameApproved = true
+  return true
+}
+
+export function readTxParam(id: number, s: Uint32Array, o: number): void {
+  if (id < 0 || id > 10) wordClear(s, o)
+  else if (id === 7) wordSmall(s, o, frameIndex)
+  else wordCopy(s, o, frameParams, id * 8)
+}
+
+export function readFrameParam(i: number, field: number, s: Uint32Array, o: number): void {
+  if (i < 0 || i >= frameCount || field < 0 || field > 3) wordClear(s, o)
+  else if (field === 1) addressToWord(frameTarget[i], s, o)
+  else if (field === 2) wordSet(s, o, frameGas(i))
+  else wordSmall(s, o, field === 0 ? frameMode[i] : frameStatus[i])
+}
+
+export function frameDataLength(i: number): number {
+  if (i < 0 || i >= frameCount || (frameMode[i] === VERIFY_FRAME && i !== frameIndex)) return 0
+  return frameStart[i + 1] - frameStart[i]
+}
+
+function frameInteger(s: Uint32Array, o: number): void {
+  const n = wordByteLen(s, o)
+  wordStore(frameBytes, 0, s, o)
+  writeString(frameBytes, 32 - n, n)
+}
+
+function frameNumber(n: number): void {
+  wordSet(frameTemp, 0, n)
+  frameInteger(frameTemp, 0)
+}
+
+function frameAddress(id: number): void {
+  addressBytes(id, frameBytes, 0)
+  writeString(frameBytes, 0, 20)
+}
+
+// keccak256(0x06 || rlp([chain, nonce, sender, tip, cap, gas, access, frames, claims])).
+// VERIFY data is always empty here, including the signing frame's own data.
+// Only the empty claims list is admitted without an external proof verifier.
+export function computeFrameSigningHash(
+  chain: Uint32Array, at: number, limit: number, count: number, accts: Uint32Array, keys: Uint32Array, isKey: Uint8Array,
+): void {
+  frameParams[0] = 6
+  addressToWord(frameSender, frameParams, 16)
+  frameParams[48] = frameCount
+  writeReset()
+  writeString(framePrefix, 0, 1)
+  openList()
+  frameInteger(chain, at)
+  frameInteger(frameParams, 8)
+  frameAddress(frameSender)
+  frameInteger(frameParams, 24)
+  frameInteger(frameParams, 32)
+  frameNumber(limit)
+  openList()
+  let j = 0
+  while (j < count) {
+    openList()
+    frameAddress(accts[j])
+    openList()
+    j++
+    while (j < count && isKey[j] !== 0) {
+      wordStore(frameBytes, 0, keys, j * 8)
+      writeString(frameBytes, 0, 32)
+      j++
+    }
+    closeList()
+    closeList()
+  }
+  closeList()
+  openList()
+  for (let i = 0; i < frameCount; i++) {
+    openList()
+    frameNumber(frameMode[i])
+    frameAddress(frameTarget[i])
+    frameNumber(frameGas(i))
+    writeString(frameData, frameStart[i], frameMode[i] === VERIFY_FRAME ? 0 : frameStart[i + 1] - frameStart[i])
+    closeList()
+  }
+  closeList()
+  openList()
+  closeList()
+  closeList()
+  keccakWord(written, 0, writtenSize, frameParams, 64)
+}

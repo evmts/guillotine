@@ -1,0 +1,705 @@
+// 256-bit EVM words as eight little-endian 32-bit limbs inside a Uint32Array.
+//
+// Every operation takes the array and limb offsets, so the interpreter works on
+// its stack in place and allocates nothing. Intermediate values stay below 2^53,
+// the range where a JavaScript number is an exact integer. The file uses only
+// numbers, typed arrays and plain functions.
+//
+// Ports: the u256/i256/u512 arithmetic that src/tracer/minimal_frame.zig gets
+// from Zig's integer types.
+
+export const LIMB = 4294967296
+
+// Scratch space. No function here calls another that uses the same scratch.
+const mulOut = new Uint32Array(8)
+const wide = new Uint32Array(17)
+const divU = new Uint32Array(36)
+const divV = new Uint32Array(20)
+const divQ = new Uint32Array(36)
+const expW = new Uint32Array(24)
+
+// These touch a word's first and last limb first. That is enough for the native
+// target's C compiler to drop the bounds checks of the limbs between.
+
+export function wordClear(s: Uint32Array, d: number): void {
+  s[d] = 0
+  s[d + 7] = 0
+  s[d + 1] = 0
+  s[d + 2] = 0
+  s[d + 3] = 0
+  s[d + 4] = 0
+  s[d + 5] = 0
+  s[d + 6] = 0
+}
+
+export function wordCopy(d: Uint32Array, di: number, s: Uint32Array, si: number): void {
+  const v0 = s[si]
+  const v7 = s[si + 7]
+  const v1 = s[si + 1]
+  const v2 = s[si + 2]
+  const v3 = s[si + 3]
+  const v4 = s[si + 4]
+  const v5 = s[si + 5]
+  const v6 = s[si + 6]
+  d[di] = v0
+  d[di + 7] = v7
+  d[di + 1] = v1
+  d[di + 2] = v2
+  d[di + 3] = v3
+  d[di + 4] = v4
+  d[di + 5] = v5
+  d[di + 6] = v6
+}
+
+// Sets a word to a number below 2^32.
+export function wordSmall(s: Uint32Array, d: number, v: number): void {
+  s[d] = v
+  s[d + 7] = 0
+  s[d + 1] = 0
+  s[d + 2] = 0
+  s[d + 3] = 0
+  s[d + 4] = 0
+  s[d + 5] = 0
+  s[d + 6] = 0
+}
+
+export function wordSwap(s: Uint32Array, a: number, b: number): void {
+  const a0 = s[a]
+  const a7 = s[a + 7]
+  const a1 = s[a + 1]
+  const a2 = s[a + 2]
+  const a3 = s[a + 3]
+  const a4 = s[a + 4]
+  const a5 = s[a + 5]
+  const a6 = s[a + 6]
+  wordCopy(s, a, s, b)
+  s[b] = a0
+  s[b + 7] = a7
+  s[b + 1] = a1
+  s[b + 2] = a2
+  s[b + 3] = a3
+  s[b + 4] = a4
+  s[b + 5] = a5
+  s[b + 6] = a6
+}
+
+// Stores an exact non-negative integer below 2^53.
+export function wordSet(s: Uint32Array, d: number, v: number): void {
+  const lo = v >>> 0
+  s[d] = lo
+  s[d + 7] = 0
+  s[d + 1] = (v - lo) / LIMB
+  s[d + 2] = 0
+  s[d + 3] = 0
+  s[d + 4] = 0
+  s[d + 5] = 0
+  s[d + 6] = 0
+}
+
+export function wordIsZero(s: Uint32Array, a: number): boolean {
+  return (s[a] | s[a + 7] | s[a + 1] | s[a + 2] | s[a + 3] | s[a + 4] | s[a + 5] | s[a + 6]) === 0
+}
+
+export function wordEq(s: Uint32Array, a: number, t: Uint32Array, b: number): boolean {
+  return ((s[a] ^ t[b]) | (s[a + 7] ^ t[b + 7]) | (s[a + 1] ^ t[b + 1]) | (s[a + 2] ^ t[b + 2]) |
+    (s[a + 3] ^ t[b + 3]) | (s[a + 4] ^ t[b + 4]) | (s[a + 5] ^ t[b + 5]) | (s[a + 6] ^ t[b + 6])) === 0
+}
+
+// The word as a number when it is below 2^32, else -1.
+export function wordU32(s: Uint32Array, a: number): number {
+  const v = s[a]
+  if ((s[a + 7] | s[a + 1] | s[a + 2] | s[a + 3] | s[a + 4] | s[a + 5] | s[a + 6]) !== 0) return -1
+  return v
+}
+
+// d := d + a (mod 2^256)
+export function wordAdd(s: Uint32Array, d: number, a: number): void {
+  const x0 = s[d]
+  const x7 = s[d + 7]
+  const y0 = s[a]
+  const y7 = s[a + 7]
+  const t0 = x0 + y0
+  const t1 = s[d + 1] + s[a + 1] + (t0 >= LIMB ? 1 : 0)
+  const t2 = s[d + 2] + s[a + 2] + (t1 >= LIMB ? 1 : 0)
+  const t3 = s[d + 3] + s[a + 3] + (t2 >= LIMB ? 1 : 0)
+  const t4 = s[d + 4] + s[a + 4] + (t3 >= LIMB ? 1 : 0)
+  const t5 = s[d + 5] + s[a + 5] + (t4 >= LIMB ? 1 : 0)
+  const t6 = s[d + 6] + s[a + 6] + (t5 >= LIMB ? 1 : 0)
+  s[d] = t0
+  s[d + 1] = t1
+  s[d + 2] = t2
+  s[d + 3] = t3
+  s[d + 4] = t4
+  s[d + 5] = t5
+  s[d + 6] = t6
+  s[d + 7] = x7 + y7 + (t6 >= LIMB ? 1 : 0)
+}
+
+// d := a - b (mod 2^256). Returns 1 when a < b.
+export function wordSub(s: Uint32Array, d: number, a: number, b: number): number {
+  const x0 = s[a]
+  const x7 = s[a + 7]
+  const y0 = s[b]
+  const y7 = s[b + 7]
+  const t0 = x0 - y0
+  const t1 = s[a + 1] - s[b + 1] - (t0 < 0 ? 1 : 0)
+  const t2 = s[a + 2] - s[b + 2] - (t1 < 0 ? 1 : 0)
+  const t3 = s[a + 3] - s[b + 3] - (t2 < 0 ? 1 : 0)
+  const t4 = s[a + 4] - s[b + 4] - (t3 < 0 ? 1 : 0)
+  const t5 = s[a + 5] - s[b + 5] - (t4 < 0 ? 1 : 0)
+  const t6 = s[a + 6] - s[b + 6] - (t5 < 0 ? 1 : 0)
+  const t7 = x7 - y7 - (t6 < 0 ? 1 : 0)
+  s[d] = t0
+  s[d + 7] = t7
+  s[d + 1] = t1
+  s[d + 2] = t2
+  s[d + 3] = t3
+  s[d + 4] = t4
+  s[d + 5] = t5
+  s[d + 6] = t6
+  return t7 < 0 ? 1 : 0
+}
+
+// d := -d (mod 2^256)
+export function wordNeg(s: Uint32Array, d: number): void {
+  let c = 1
+  for (let i = 0; i < 8; i++) {
+    const t = (~s[d + i] >>> 0) + c
+    s[d + i] = t
+    c = t >= LIMB ? 1 : 0
+  }
+}
+
+// Unsigned a < b, across two arrays.
+export function wordLtX(s: Uint32Array, a: number, t: Uint32Array, b: number): boolean {
+  let i = 7
+  while (i > 0) {
+    if (s[a + i] !== t[b + i]) return s[a + i] < t[b + i]
+    i = i - 1
+  }
+  return s[a] < t[b]
+}
+
+export function wordLt(s: Uint32Array, a: number, b: number): boolean {
+  return wordLtX(s, a, s, b)
+}
+
+export function wordSlt(s: Uint32Array, a: number, b: number): boolean {
+  const x = s[a + 7] >>> 31
+  const y = s[b + 7] >>> 31
+  if (x !== y) return x === 1
+  return wordLtX(s, a, s, b)
+}
+
+// Number of significant 32-bit limbs.
+function limbs(s: Uint32Array, a: number): number {
+  let n = 8
+  while (n > 0) {
+    if (s[a + n - 1] !== 0) return n
+    n = n - 1
+  }
+  return 0
+}
+
+// d := a * b (mod 2^256). d may alias a or b.
+//
+// Each column sums 32x16-bit products and a carry below 2^36, so it stays below 2^52.
+export function wordMul(s: Uint32Array, d: number, a: number, b: number): void {
+  const na = limbs(s, a)
+  const nb = limbs(s, b)
+  if (na < 2 && nb < 2) {
+    const x = s[a]
+    const y = s[b]
+    const p = x * (y & 65535)
+    const q = x * (y >>> 16)
+    const t = p + (q & 65535) * 65536
+    const lo = t >>> 0
+    s[d] = lo
+    s[d + 1] = (t - lo) / LIMB + (q - (q & 65535)) / 65536
+    s[d + 2] = 0
+    s[d + 3] = 0
+    s[d + 4] = 0
+    s[d + 5] = 0
+    s[d + 6] = 0
+    s[d + 7] = 0
+    return
+  }
+  let c = 0
+  for (let k = 0; k < 8; k++) {
+    let p = c
+    let q = 0
+    const from = k < nb ? 0 : k - nb + 1
+    const to = k < na ? k : na - 1
+    for (let i = from; i <= to; i++) {
+      const x = s[a + i]
+      const y = s[b + k - i]
+      p = p + x * (y & 65535)
+      q = q + x * (y >>> 16)
+    }
+    const low = q & 65535
+    p = p + low * 65536
+    mulOut[k] = p
+    c = Math.floor(p / LIMB) + (q - low) / 65536
+  }
+  wordCopy(s, d, mulOut, 0)
+}
+
+// wide[0..16) := a * b, the full 512-bit product.
+function mulWide(s: Uint32Array, a: number, b: number): void {
+  let c = 0
+  for (let k = 0; k < 16; k++) {
+    let p = c
+    let q = 0
+    const from = k < 8 ? 0 : k - 7
+    const to = k < 8 ? k : 7
+    for (let i = from; i <= to; i++) {
+      const x = s[a + i]
+      const y = s[b + k - i]
+      p = p + x * (y & 65535)
+      q = q + x * (y >>> 16)
+    }
+    const low = q & 65535
+    p = p + low * 65536
+    wide[k] = p
+    c = Math.floor(p / LIMB) + (q - low) / 65536
+  }
+}
+
+// Loads n limbs into 16-bit digits and returns the number of significant digits.
+function loadDigits(d: Uint32Array, s: Uint32Array, a: number, n: number): number {
+  for (let i = 0; i < n; i++) {
+    d[2 * i] = s[a + i] & 65535
+    d[2 * i + 1] = s[a + i] >>> 16
+  }
+  let k = 2 * n
+  while (k > 0) {
+    if (d[k - 1] !== 0) return k
+    k = k - 1
+  }
+  return 0
+}
+
+function storeDigits(s: Uint32Array, d: number, v: Uint32Array): void {
+  for (let i = 0; i < 8; i++) s[d + i] = v[2 * i] + v[2 * i + 1] * 65536
+}
+
+// Knuth's algorithm D in base 2^16 on divU (m digits) and divV (n digits, the
+// top one not zero). Leaves the remainder in divU[0..n), zero up to digit 16,
+// and, when wantQ, the quotient in divQ[0..16).
+function divide(m: number, n: number, wantQ: boolean): void {
+  if (wantQ) {
+    for (let i = 0; i < 34; i++) divQ[i] = 0
+  }
+  if (m < n) {
+    for (let i = m; i < 16; i++) divU[i] = 0
+    return
+  }
+  if (n === 1) {
+    const v = divV[0]
+    let r = 0
+    let i = m - 1
+    while (i >= 0) {
+      const t = r * 65536 + divU[i]
+      const q = Math.floor(t / v)
+      if (wantQ) divQ[i] = q
+      r = t - q * v
+      divU[i] = 0
+      i = i - 1
+    }
+    divU[0] = r
+    return
+  }
+  // Normalize so that the top divisor digit has its high bit set.
+  let f = 1
+  let top = divV[n - 1]
+  while (top < 32768) {
+    top = top * 2
+    f = f * 2
+  }
+  let c = 0
+  for (let i = 0; i < n; i++) {
+    const t = divV[i] * f + c
+    divV[i] = t & 65535
+    c = t >>> 16
+  }
+  c = 0
+  for (let i = 0; i < m; i++) {
+    const t = divU[i] * f + c
+    divU[i] = t & 65535
+    c = t >>> 16
+  }
+  divU[m] = c
+  const v1 = divV[n - 1]
+  const v2 = divV[n - 2]
+  let j = m - n
+  while (j >= 0) {
+    const num = divU[j + n] * 65536 + divU[j + n - 1]
+    let q = Math.floor(num / v1)
+    let r = num - q * v1
+    if (q > 65535) {
+      r = r + (q - 65535) * v1
+      q = 65535
+    }
+    const low = divU[j + n - 2]
+    while (r < 65536 && q * v2 > r * 65536 + low) {
+      q = q - 1
+      r = r + v1
+    }
+    if (q !== 0) {
+      let borrow = 0
+      for (let i = 0; i < n; i++) {
+        const t = divU[i + j] - q * divV[i] - borrow
+        const w = t & 65535
+        divU[i + j] = w
+        borrow = (w - t) / 65536
+      }
+      const t = divU[j + n] - borrow
+      divU[j + n] = t & 65535
+      if (t < 0) {
+        // The estimate was one too high: add the divisor back.
+        q = q - 1
+        let k = 0
+        for (let i = 0; i < n; i++) {
+          const u = divU[i + j] + divV[i] + k
+          divU[i + j] = u & 65535
+          k = u >>> 16
+        }
+        divU[j + n] = (divU[j + n] + k) & 65535
+      }
+    }
+    if (wantQ) divQ[j] = q
+    j = j - 1
+  }
+  // Undo the normalization of the remainder.
+  let r = 0
+  let i = n - 1
+  while (i >= 0) {
+    const t = r * 65536 + divU[i]
+    const q = Math.floor(t / f)
+    divU[i] = q
+    r = t - q * f
+    i = i - 1
+  }
+  for (let k = n; k < 16; k++) divU[k] = 0
+}
+
+// Whether the word is below 2^53.
+function isExact(s: Uint32Array, a: number): boolean {
+  return ((s[a + 1] >>> 21) | s[a + 2] | s[a + 3] | s[a + 4] | s[a + 5] | s[a + 6] | s[a + 7]) === 0
+}
+
+// The exponent of the word of n limbs when it is a power of two, or -1.
+function powerOf(s: Uint32Array, a: number, n: number): number {
+  const top = s[a + n - 1]
+  if ((top & (top - 1)) !== 0) return -1
+  for (let i = 0; i < n - 1; i++) if (s[a + i] !== 0) return -1
+  return 32 * n - 1 - Math.clz32(top)
+}
+
+// d := a / v for 0 < v < 2^21, limb by limb: no step passes 2^53.
+function divSmall(s: Uint32Array, d: number, a: number, v: number): void {
+  let r = 0
+  for (let i = 7; i >= 0; i--) {
+    const t = r * LIMB + s[a + i]
+    const q = Math.floor(t / v)
+    s[d + i] = q
+    r = t - q * v
+  }
+}
+
+// d := a / b, or 0 when b is 0. d may alias a or b.
+export function wordDiv(s: Uint32Array, d: number, a: number, b: number): void {
+  const nb = limbs(s, b)
+  if (nb === 0) {
+    wordClear(s, d)
+    return
+  }
+  if (nb < 3 && isExact(s, a) && isExact(s, b)) {
+    wordSet(s, d, Math.floor((s[a] + s[a + 1] * LIMB) / (s[b] + s[b + 1] * LIMB)))
+    return
+  }
+  const e = powerOf(s, b, nb)
+  if (e >= 0) {
+    const w = e >>> 5
+    const k = e & 31
+    for (let i = 0; i < 8; i++) {
+      const lo = i + w < 8 ? s[a + i + w] : 0
+      const hi = i + w < 7 ? s[a + i + w + 1] : 0
+      s[d + i] = k === 0 ? lo : (lo >>> k) | (hi << (32 - k))
+    }
+    return
+  }
+  if (nb === 1 && s[b] < 2097152) {
+    divSmall(s, d, a, s[b])
+    return
+  }
+  const n = loadDigits(divV, s, b, nb)
+  const m = loadDigits(divU, s, a, 8)
+  divide(m, n, true)
+  storeDigits(s, d, divQ)
+}
+
+// d := a % b, or 0 when b is 0. d may alias a or b.
+export function wordMod(s: Uint32Array, d: number, a: number, b: number): void {
+  const nb = limbs(s, b)
+  if (nb === 0) {
+    wordClear(s, d)
+    return
+  }
+  if (nb < 3 && isExact(s, a) && isExact(s, b)) {
+    wordSet(s, d, (s[a] + s[a + 1] * LIMB) % (s[b] + s[b + 1] * LIMB))
+    return
+  }
+  const e = powerOf(s, b, nb)
+  if (e >= 0) {
+    const w = e >>> 5
+    const low = (1 << (e & 31)) - 1
+    for (let i = 0; i < 8; i++) s[d + i] = i < w ? s[a + i] : i === w ? s[a + i] & low : 0
+    return
+  }
+  if (nb === 1 && s[b] < 2097152) {
+    const v = s[b]
+    let r = 0
+    for (let i = 7; i >= 0; i--) r = (r * LIMB + s[a + i]) % v
+    wordSet(s, d, r)
+    return
+  }
+  const n = loadDigits(divV, s, b, nb)
+  const m = loadDigits(divU, s, a, 8)
+  divide(m, n, false)
+  storeDigits(s, d, divU)
+}
+
+// b := a / b signed, truncated toward zero (EVM SDIV). Overwrites a.
+// MIN / -1 wraps to MIN because negation wraps.
+export function wordSdiv(s: Uint32Array, a: number, b: number): void {
+  const x = s[a + 7] >>> 31
+  const y = s[b + 7] >>> 31
+  if (x === 1) wordNeg(s, a)
+  if (y === 1) wordNeg(s, b)
+  wordDiv(s, b, a, b)
+  if (x !== y) wordNeg(s, b)
+}
+
+// b := a % b with the sign of a (EVM SMOD). Overwrites a.
+export function wordSmod(s: Uint32Array, a: number, b: number): void {
+  const x = s[a + 7] >>> 31
+  if (x === 1) wordNeg(s, a)
+  if (s[b + 7] >>> 31 === 1) wordNeg(s, b)
+  wordMod(s, b, a, b)
+  if (x === 1) wordNeg(s, b)
+}
+
+// n := (a + b) % n, or 0 when n is 0.
+export function wordAddmod(s: Uint32Array, a: number, b: number, n: number): void {
+  const k = limbs(s, n)
+  if (k === 0) return
+  let c = 0
+  for (let i = 0; i < 8; i++) {
+    const t = s[a + i] + s[b + i] + c
+    wide[i] = t
+    c = t >= LIMB ? 1 : 0
+  }
+  wide[8] = c
+  const v = loadDigits(divV, s, n, k)
+  const m = loadDigits(divU, wide, 0, 9)
+  divide(m, v, false)
+  storeDigits(s, n, divU)
+}
+
+function isMax(s: Uint32Array, a: number): boolean {
+  return (s[a] & s[a + 1] & s[a + 2] & s[a + 3] & s[a + 4] & s[a + 5] & s[a + 6] & s[a + 7]) === -1
+}
+
+// n := (a * b) % n, or 0 when n is 0.
+export function wordMulmod(s: Uint32Array, a: number, b: number, n: number): void {
+  const k = limbs(s, n)
+  if (k === 0) return
+  mulWide(s, a, b)
+  if (k === 8 && isMax(s, n)) {
+    // 2^256 is 1 here, so the halves of the product add up, and a carry with them.
+    let c = 0
+    for (let i = 0; i < 8; i++) {
+      const t = wide[i] + wide[i + 8] + c
+      s[n + i] = t
+      c = t >= LIMB ? 1 : 0
+    }
+    // Neither this nor the carry can carry again: the product is at most (2^256 - 1)^2.
+    for (let i = 0; c === 1 && i < 8; i++) {
+      const t = s[n + i] + 1
+      s[n + i] = t
+      c = t >= LIMB ? 1 : 0
+    }
+    if (isMax(s, n)) wordClear(s, n)
+    return
+  }
+  const v = loadDigits(divV, s, n, k)
+  const m = loadDigits(divU, wide, 0, 16)
+  divide(m, v, false)
+  storeDigits(s, n, divU)
+}
+
+// Significant bytes of the word, 0 for zero: the EXP gas factor.
+export function wordByteLen(s: Uint32Array, a: number): number {
+  const n = limbs(s, a)
+  if (n === 0) return 0
+  const t = s[a + n - 1]
+  let k = 1
+  if (t >= 16777216) k = 4
+  else if (t >= 65536) k = 3
+  else if (t >= 256) k = 2
+  return 4 * (n - 1) + k
+}
+
+// e := base ^ e (mod 2^256)
+export function wordExp(s: Uint32Array, base: number, e: number): void {
+  wordCopy(expW, 0, s, base)
+  wordSet(expW, 8, 1)
+  const n = limbs(s, e)
+  for (let i = 0; i < n; i++) {
+    let w = s[e + i]
+    let k = 0
+    while (k < 32 && (w !== 0 || i < n - 1)) {
+      if ((w & 1) === 1) wordMul(expW, 8, 8, 0)
+      wordMul(expW, 0, 0, 0)
+      w = w >>> 1
+      k = k + 1
+    }
+  }
+  wordCopy(s, e, expW, 8)
+}
+
+// x := sign extension of x from byte b (EVM SIGNEXTEND).
+export function wordSignextend(s: Uint32Array, b: number, x: number): void {
+  const n = wordU32(s, b)
+  if (n < 0 || n >= 31) return
+  const limb = n >>> 2
+  const shift = 24 - 8 * (n & 3)
+  const v = (s[x + limb] << shift) >> shift
+  s[x + limb] = v
+  const fill = v >> 31
+  for (let i = limb + 1; i < 8; i++) s[x + i] = fill
+}
+
+// x := byte i of x, counted from the most significant (EVM BYTE).
+export function wordByte(s: Uint32Array, i: number, x: number): void {
+  const n = wordU32(s, i)
+  let r = 0
+  if (n >= 0 && n < 32) {
+    const k = 31 - n
+    r = (s[x + (k >>> 2)] >>> (8 * (k & 3))) & 255
+  }
+  wordSet(s, x, r)
+}
+
+// x := x << n, where n is the word at `by`.
+export function wordShl(s: Uint32Array, by: number, x: number): void {
+  const n = wordU32(s, by)
+  if (n < 0 || n > 255) {
+    wordClear(s, x)
+    return
+  }
+  const w = n >>> 5
+  const b = n & 31
+  let i = 7
+  while (i >= w) {
+    let v = s[x + i - w] << b
+    if (b !== 0 && i > w) v = v | (s[x + i - w - 1] >>> (32 - b))
+    s[x + i] = v
+    i = i - 1
+  }
+  while (i >= 0) {
+    s[x + i] = 0
+    i = i - 1
+  }
+}
+
+// x := x >> n, filling with `fill`: 0 for SHR, the sign for SAR.
+function shiftRight(s: Uint32Array, by: number, x: number, fill: number): void {
+  const n = wordU32(s, by)
+  if (n < 0 || n > 255) {
+    for (let i = 0; i < 8; i++) s[x + i] = fill
+    return
+  }
+  const w = n >>> 5
+  const b = n & 31
+  let i = 0
+  while (i + w < 8) {
+    let v = s[x + i + w] >>> b
+    if (b !== 0) {
+      const hi = i + w < 7 ? s[x + i + w + 1] : fill
+      v = v | (hi << (32 - b))
+    }
+    s[x + i] = v
+    i = i + 1
+  }
+  while (i < 8) {
+    s[x + i] = fill
+    i = i + 1
+  }
+}
+
+export function wordShr(s: Uint32Array, by: number, x: number): void {
+  shiftRight(s, by, x, 0)
+}
+
+export function wordSar(s: Uint32Array, by: number, x: number): void {
+  shiftRight(s, by, x, s[x + 7] >> 31)
+}
+
+// Leading zero bits, 256 for zero (EIP-7939).
+export function wordClz(s: Uint32Array, a: number): number {
+  const n = limbs(s, a)
+  if (n === 0) return 256
+  let t = s[a + n - 1]
+  let k = 0
+  while (t < 2147483648) {
+    t = t * 2
+    k = k + 1
+  }
+  return 32 * (8 - n) + k
+}
+
+function bigEndian(m: Uint8Array, o: number): number {
+  return (m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]
+}
+
+function putBigEndian(m: Uint8Array, o: number, v: number): void {
+  m[o] = v >>> 24
+  m[o + 1] = v >>> 16
+  m[o + 2] = v >>> 8
+  m[o + 3] = v
+}
+
+// Reads 32 big-endian bytes.
+export function wordLoad(s: Uint32Array, d: number, m: Uint8Array, o: number): void {
+  const v7 = bigEndian(m, o)
+  const v0 = bigEndian(m, o + 28)
+  const v1 = bigEndian(m, o + 24)
+  const v2 = bigEndian(m, o + 20)
+  const v3 = bigEndian(m, o + 16)
+  const v4 = bigEndian(m, o + 12)
+  const v5 = bigEndian(m, o + 8)
+  const v6 = bigEndian(m, o + 4)
+  s[d] = v0
+  s[d + 7] = v7
+  s[d + 1] = v1
+  s[d + 2] = v2
+  s[d + 3] = v3
+  s[d + 4] = v4
+  s[d + 5] = v5
+  s[d + 6] = v6
+}
+
+// Writes 32 big-endian bytes.
+export function wordStore(m: Uint8Array, o: number, s: Uint32Array, a: number): void {
+  const v0 = s[a]
+  putBigEndian(m, o, s[a + 7])
+  putBigEndian(m, o + 28, v0)
+  putBigEndian(m, o + 4, s[a + 6])
+  putBigEndian(m, o + 8, s[a + 5])
+  putBigEndian(m, o + 12, s[a + 4])
+  putBigEndian(m, o + 16, s[a + 3])
+  putBigEndian(m, o + 20, s[a + 2])
+  putBigEndian(m, o + 24, s[a + 1])
+}

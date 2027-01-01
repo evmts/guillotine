@@ -1,0 +1,1485 @@
+// The bytecode interpreter: frames, stack, memory, gas, calls and creations.
+//
+// Ports: src/tracer/minimal_frame.zig and the call, create and codeDeposit
+// functions of src/tracer/minimal_evm.zig. The order in which an instruction
+// checks its fork, charges gas and pops operands follows the Zig source, so a
+// frame that violates two rules at once reports the same fault.
+//
+// All frames share one stack arena and one memory arena. A callee's stack starts
+// at its caller's top and its memory after its caller's end; its calldata is read
+// from the caller's memory, which cannot change while the callee runs.
+
+import {
+  wordAdd, wordAddmod, wordByte, wordByteLen, wordClear, wordClz, wordCopy, wordDiv, wordEq, wordExp,
+  wordIsZero, wordLoad, wordLt, wordMod, wordMul, wordMulmod, wordSar, wordSdiv, wordSet, wordShl,
+  wordShr, wordSignextend, wordSlt, wordSmall, wordSmod, wordStore, wordSub, wordSwap, wordU32,
+} from "./u256.vibe"
+import {
+  AMSTERDAM, BERLIN, CANCUN, HOMESTEAD, ISTANBUL, LONDON, MERGE, NEW_ACCOUNT_STATE_GAS, OSAKA, PRAGUE, SHANGHAI,
+  SPURIOUS_DRAGON, STATE_BYTE_GAS, TANGERINE_WHISTLE, costGas, costRefund, costStateGas, costStateRefund,
+  isOpcodeDefined, lastPrecompile, memoryCost, sstoreCost, staticGas, wordCount,
+} from "./hardfork.vibe"
+import {
+  account, accountExists, addBalance, addressBytes, acctNonce, addLog, acctBal, addCode, addRefund, addressToWord,  balanceBelow,
+  balanceIsZero, bumpNonce, clearBalance, codeBytes, codeJump, codeOf, codeSize, codeStart, dropCode, isJumpDest,
+  creditWraps, delegateOf, begin, hasStorage, inState, isEmpty, journalLen, loadOriginal, loadTransient, logTopic, markCreated, markDestroyed, moveBalance,
+  nonceIsMax, nonceIsZero, precompileOf, refund, revertTo, setCode, setNonce, slot, slotOrig, slotTemp,
+  slotVal, warmAccount, warmSlot, wasCreated, writeSlot, writeTransient,
+} from "./state.vibe"
+import {
+  VERIFY_FRAME, applyApprove, frameBytes, frameData, frameDataLength, frameIndex, frameMode, frameStart, readFrameParam, readTxParam,
+} from "./frames.vibe"
+import { keccakWord } from "./keccak.vibe"
+import { precompileGas, precompileOut, precompileSize, runPrecompile } from "./precompiles.vibe"
+
+// How a frame ended. Anything above REVERTED is an exceptional halt and names the
+// member of MinimalEvm.Error the Zig frame returns.
+export const STOPPED = 0
+export const REVERTED = 1
+export const OUT_OF_GAS = 2
+export const STACK_UNDERFLOW = 3
+export const STACK_OVERFLOW = 4
+export const INVALID_JUMP = 5
+export const INVALID_OPCODE = 6
+export const OUT_OF_BOUNDS = 7
+export const WRITE_PROTECTION = 8
+export const INITCODE_TOO_LARGE = 9
+export const OUT_OF_MEMORY = 10
+
+const CALL = 0
+const CALLCODE = 1
+const DELEGATECALL = 2
+const STATICCALL = 3
+
+const STACK_LIMBS = 8192
+// Frames that may run at once: 1025, as Ethereum's call depth limit of 1024 does not
+// count the first. MinimalEvm stops one short of it.
+let maxFrames = 1024
+const HUGE = 4503599627370496
+
+let stack = new Uint32Array(262144)
+export let memory = new Uint8Array(1048576)
+// Value of the frame at each depth.
+export const frameValue = new Uint32Array(8208)
+// Return data of the last call of the running frame.
+let returned = new Uint8Array(4096)
+let returnedLen = 0
+
+// Block and transaction context, one word each.
+export const context = new Uint32Array(96)
+export const CTX_CHAIN = 0
+export const CTX_NUMBER = 8
+export const CTX_TIMESTAMP = 16
+export const CTX_DIFFICULTY = 24
+export const CTX_PREVRANDAO = 32
+export const CTX_COINBASE = 40
+export const CTX_GASLIMIT = 48
+export const CTX_BASEFEE = 56
+export const CTX_BLOBBASEFEE = 64
+export const CTX_GASPRICE = 72
+export const CTX_ORIGIN = 80
+export const CTX_SLOTNUM = 88
+
+export const blockHashes = new Uint32Array(2048)
+let blockHashCount = 0
+export const blobHashes = new Uint32Array(2048)
+let blobHashCount = 0
+
+let fork = 18
+// The fork the opcode tables are for.
+let tableFork = -1
+// Guillotine's main Evm, which transactions (transaction.vibe) port, has rules that
+// MinimalEvm lacks: calls follow EIP-7702 delegations, a credit past 2^256 fails the
+// frame instead of wrapping, and EIP-7610 refuses to create over storage. setFork
+// selects MinimalEvm's rules, useMainRules the others.
+let mainRules = false
+// Whether calls and selfdestructs bring empty accounts into the state.
+let emptiesCount = false
+let delegations = false
+export function useMainRules(): void {
+  mainRules = true
+  maxFrames = 1025
+  delegations = fork >= PRAGUE
+  emptiesCount = fork < SPURIOUS_DRAGON
+}
+
+// Whether reaching the account must pay for its creation.
+function isMissing(id: number): boolean { return emptiesCount ? !inState(id) : !accountExists(id) }
+
+// Whether value moves out of accounts that lack it, leaving them empty: a
+// simulation that ignores balances.
+let unfunded = false
+export function ignoreFunds(on: boolean): void { unfunded = on }
+
+function cannotPay(acct: number, s: Uint32Array, o: number): boolean {
+  return !unfunded && balanceBelow(acct, s, o)
+}
+
+function transfer(from: number, to: number, s: Uint32Array, o: number): void {
+  if (unfunded && balanceBelow(from, s, o)) {
+    clearBalance(from)
+    addBalance(to, s, o)
+  } else moveBalance(from, to, s, o)
+}
+
+// Round-trip properties for the packed fields are in oracle/check-frames.smt2.
+// One table read gives the gas (8 bits), consumed limbs (8) and stack span (16).
+// The invalid sentinel requires a height of exactly 255 limbs. A stack always
+// holds whole words, so its height can never be 255.
+const opInfo = new Uint32Array(256)
+const UNDEFINED = 255
+
+// Amsterdam state gas (EIP-8037).
+let stateReservoir = 0
+let stateFromGas = 0
+
+// Results of the helpers below, read right after they return.
+export let outGas = 0
+export let outStart = 0
+export let outSize = 0
+let outMem = 0
+
+const scratch = new Uint32Array(16)
+const bytes = new Uint8Array(96)
+
+// A system call has no blobs.
+export function hideBlobs(): void { blobHashCount = 0 }
+
+export function setHashCounts(blocks: number, blobs: number): void {
+  blockHashCount = blocks
+  blobHashCount = blobs
+}
+
+function op(code: number, gas: number, pops: number, pushes: number): void {
+  const need = pops * 8
+  const span = STACK_LIMBS - need - pushes * 8
+  opInfo[code] = gas | (need << 8) | (span << 16)
+}
+
+// Install frame handlers only while a type 6 envelope is being executed. This
+// keeps invalid opcodes invalid before stack/gas checks on all other calls.
+export function setFrameOpcodes(active: boolean): void {
+  if (!active) {
+    opInfo[0xaa] = UNDEFINED << 8
+    opInfo.fill(UNDEFINED << 8, 0xb0, 0xb6)
+    return
+  }
+  op(0xaa, 0, 3, 0)
+  op(0xb0, 2, 1, 0)
+  op(0xb1, 2, 1, 0)
+  op(0xb2, 3, 4, 0)
+  op(0xb3, 3, 2, 0)
+  op(0xb4, 3, 4, 0)
+  op(0xb5, 2, 2, 0)
+}
+
+// Builds the instruction tables of a fork.
+export function setFork(f: number): void {
+  fork = f
+  mainRules = false
+  emptiesCount = false
+  maxFrames = 1024
+  delegations = false
+  if (tableFork === f) return
+  tableFork = f
+  for (let i = 0; i < 256; i++) op(i, 0, 0, 0)
+  for (let i = 0x01; i < 0x08; i++) op(i, 5, 2, 0)
+  op(0x01, 3, 2, 0)
+  op(0x03, 3, 2, 0)
+  op(0x08, 8, 3, 0)
+  op(0x09, 8, 3, 0)
+  op(0x0a, 0, 2, 0)
+  op(0x0b, 5, 2, 0)
+  for (let i = 0x10; i < 0x1e; i++) op(i, 3, 2, 0)
+  op(0x15, 3, 1, 0)
+  op(0x19, 3, 1, 0)
+  op(0x1e, 0, 1, 0)
+  op(0x20, 0, 2, 0)
+  op(0x30, 2, 0, 1)
+  op(0x31, 0, 1, 0)
+  for (let i = 0x32; i < 0x35; i++) op(i, 2, 0, 1)
+  op(0x35, 3, 1, 0)
+  op(0x36, 2, 0, 1)
+  op(0x37, 0, 3, 0)
+  op(0x38, 2, 0, 1)
+  op(0x39, 0, 3, 0)
+  op(0x3a, 2, 0, 1)
+  op(0x3b, 0, 1, 0)
+  op(0x3c, 0, 4, 0)
+  op(0x3d, 2, 0, 1)
+  op(0x3e, 0, 3, 0)
+  op(0x3f, 0, 1, 0)
+  op(0x40, 20, 1, 0)
+  for (let i = 0x41; i < 0x47; i++) op(i, 2, 0, 1)
+  op(0x47, 5, 0, 1)
+  op(0x48, 2, 0, 1)
+  op(0x49, 3, 1, 0)
+  op(0x4a, 2, 0, 1)
+  op(0x4b, 2, 0, 1)
+  op(0x50, 2, 1, 0)
+  op(0x51, 0, 1, 0)
+  op(0x52, 0, 2, 0)
+  op(0x53, 0, 2, 0)
+  op(0x54, 0, 1, 0)
+  op(0x55, 0, 2, 0)
+  op(0x56, 8, 1, 0)
+  op(0x57, 10, 2, 0)
+  op(0x58, 2, 0, 1)
+  op(0x59, 2, 0, 1)
+  op(0x5a, 2, 0, 1)
+  op(0x5b, 1, 0, 0)
+  op(0x5c, 100, 1, 0)
+  op(0x5d, 100, 2, 0)
+  op(0x5e, 0, 3, 0)
+  op(0x5f, 2, 0, 1)
+  for (let i = 0x60; i < 0x80; i++) op(i, 3, 0, 1)
+  for (let i = 0; i < 16; i++) {
+    op(0x80 + i, 3, i + 1, 1)
+    op(0x90 + i, 3, i + 2, 0)
+  }
+  for (let i = 0; i < 5; i++) op(0xa0 + i, 0, 2 + i, 0)
+  op(0xf0, 0, 3, 0)
+  op(0xf1, 0, 7, 0)
+  op(0xf2, 0, 7, 0)
+  op(0xf3, 0, 2, 0)
+  op(0xf4, 0, 6, 0)
+  op(0xf5, 0, 4, 0)
+  op(0xfa, 0, 6, 0)
+  op(0xfd, 0, 2, 0)
+  op(0xff, 0, 1, 0)
+  for (let i = 0; i < 256; i++) {
+    const known = i < 0x0c || (i >= 0x10 && i < 0x1f) || i === 0x20 || (i >= 0x30 && i < 0x4c) ||
+      (i >= 0x50 && i < 0xa5) || (i >= 0xf0 && i < 0xf6) || i === 0xfa || i === 0xfd || i === 0xff
+    if (!known || !isOpcodeDefined(f, i)) opInfo[i] = UNDEFINED << 8
+  }
+}
+
+// Clears the state gas counters, which a MinimalEvm keeps for its lifetime.
+export function resetStateGas(reservoir: number): void {
+  stateReservoir = reservoir
+  stateFromGas = 0
+}
+
+// What is left of the reservoir.
+export function stateGasLeft(): number { return stateReservoir }
+
+export function isPrecompile(acct: number): number {
+  return precompileOf(acct, lastPrecompile(fork), fork >= OSAKA)
+}
+
+// ---- memory ----
+
+export function reserveMemory(end: number): void {
+  let cap = memory.length
+  if (end <= cap) return
+  while (cap < end) cap = cap * 2
+  const next = new Uint8Array(cap)
+  next.set(memory, 0)
+  memory = next
+}
+
+function reserveStack(end: number): void {
+  let cap = stack.length
+  if (end <= cap) return
+  while (cap < end) cap = cap * 2
+  const next = new Uint32Array(cap)
+  next.set(stack, 0)
+  stack = next
+}
+
+// Charges `cost` plus the expansion of memory to `end` bytes and performs it.
+// Returns 0 or a fault; leaves the gas in outGas and the memory size in outMem.
+function expand(base: number, size: number, end: number, gas: number, cost: number): number {
+  let left = gas - cost
+  outMem = size
+  if (end > size) {
+    // 2^30 words cost 2^51 gas, more than setGas accepts.
+    if (end > 34359738368) return OUT_OF_GAS
+    left = left - memoryCost(wordCount(end)) + memoryCost(size / 32)
+    if (left < 0) return OUT_OF_GAS
+    const next = wordCount(end) * 32
+    if (next >= 4294967296) return OUT_OF_BOUNDS
+    if (base + next > 2147483648) return OUT_OF_MEMORY
+    reserveMemory(base + next)
+    memory.fill(0, base + size, base + next)
+    outMem = next
+  }
+  outGas = left
+  return left < 0 ? OUT_OF_GAS : 0
+}
+
+// End of the memory region (offset, size) of a call, both words below 2^64: 0 for
+// an empty region, -1 when it passes 2^64, HUGE for one no gas can pay for.
+function regionEnd(s: Uint32Array, o: number, n: number): number {
+  if ((s[n + 2] | s[n + 3] | s[n + 4] | s[n + 5] | s[n + 6] | s[n + 7]) !== 0) return -1
+  if (s[n] === 0 && s[n + 1] === 0) return 0
+  if ((s[o + 2] | s[o + 3] | s[o + 4] | s[o + 5] | s[o + 6] | s[o + 7]) !== 0) return -1
+  const lo = s[o] + s[n]
+  const hi = s[o + 1] + s[n + 1] + (lo > 4294967295 ? 1 : 0)
+  if (hi > 4294967295) return -1
+  if (hi >= 1048576) return HUGE
+  return hi * 4294967296 + (lo >>> 0)
+}
+
+// The word as a gas amount, HUGE when it is larger than any gas left.
+function gasAmount(s: Uint32Array, o: number): number {
+  if ((s[o + 2] | s[o + 3] | s[o + 4] | s[o + 5] | s[o + 6] | s[o + 7]) !== 0 || s[o + 1] >= 1048576) return HUGE
+  return s[o + 1] * 4294967296 + s[o]
+}
+
+const FROM_INPUT = 0
+const FROM_CODE = 1
+const FROM_RETURN = 2
+
+// CALLDATACOPY, CODECOPY, RETURNDATACOPY and EXTCODECOPY. The operands are the
+// words at t (destination), t - 8 (source offset) and t - 16 (length); the source
+// is bytes start..start+size of the arena `from`. Bytes past its end read as zero.
+function copyToMemory(from: number, start: number, size: number, t: number, base: number, mem: number, gas: number, cost: number): number {
+  const s = stack
+  const n = wordU32(s, t - 16)
+  if (n < 0) return OUT_OF_BOUNDS
+  if (n === 0) {
+    outMem = mem
+    outGas = gas - cost
+    return gas < cost ? OUT_OF_GAS : 0
+  }
+  const d = wordU32(s, t)
+  if (d < 0) return OUT_OF_BOUNDS
+  const fault = expand(base, mem, d + n, gas, cost + 3 * wordCount(n))
+  if (fault !== 0) return fault
+  const o = wordU32(s, t - 8)
+  let k = 0
+  if (o >= 0 && o < size) k = n < size - o ? n : size - o
+  if (k > 0) {
+    const src = from === FROM_INPUT ? memory : (from === FROM_CODE ? codeBytes : returned)
+    copyBytes(src, start + o, base + d, k)
+  }
+  if (k < n) memory.fill(0, base + d + k, base + d + n)
+  return 0
+}
+
+// Copies k bytes into memory at d. The regions may overlap.
+function copyBytes(src: Uint8Array, o: number, d: number, k: number): void {
+  const m = memory
+  m.set(src.subarray(o, o + k), d)
+}
+
+function saveReturn(o: number, n: number): void {
+  if (n > returned.length) {
+    let cap = returned.length
+    while (cap < n) cap = cap * 2
+    returned = new Uint8Array(cap)
+  }
+  if (n > 0) returned.set(memory.subarray(o, o + n), 0)
+  returnedLen = n
+}
+
+// ---- state gas (EIP-8037) ----
+
+// Takes `amount` from the reservoir first, then from `gas`. Returns the gas left
+// or -1 when both together cannot pay.
+function chargeStateGas(amount: number, gas: number): number {
+  if (fork < AMSTERDAM || amount === 0) return gas
+  if (stateReservoir >= amount) {
+    stateReservoir = stateReservoir - amount
+    return gas
+  }
+  const spill = amount - stateReservoir
+  if (gas < spill) return -1
+  stateReservoir = 0
+  stateFromGas = stateFromGas + spill
+  return gas - spill
+}
+
+function refundStateGas(amount: number, gas: number): number {
+  const back = amount < stateFromGas ? amount : stateFromGas
+  stateFromGas = stateFromGas - back
+  stateReservoir = stateReservoir + amount - back
+  return gas + back
+}
+
+// The size of the output of the last creation that succeeded; its bytes are in `returned`.
+let createdSize = 0
+
+// Puts the counters back after a failed frame. One that reverted gets the state gas it
+// paid from its own gas back in outGas. The main engine undoes refunds as well.
+function undoStateGas(reservoir: number, fromGas: number, reverted: boolean): void {
+  if (fork < AMSTERDAM) return
+  const spill = stateFromGas - fromGas
+  if (reverted && (mainRules || spill > 0)) outGas = Math.max(0, outGas + spill)
+  if (mainRules || stateReservoir < reservoir) stateReservoir = reservoir
+  stateFromGas = fromGas
+}
+
+// ---- calls ----
+
+// Runs a frame as a callee and undoes its changes unless it stopped. Sets outGas
+// to the gas it hands back and saves its output as the caller's return data.
+function runCallee(
+  code: number, acct: number, caller: number, input: number, inputLen: number, gas: number,
+  isStatic: boolean, depth: number, sbase: number, mbase: number, mark: number, refundMark: number,
+): number {
+  const reservoir = stateReservoir
+  const fromGas = stateFromGas
+  const status = runFrame(code, acct, caller, input, inputLen, gas, isStatic, depth, sbase, mbase)
+  if (status === STOPPED) {
+    saveReturn(outStart, outSize)
+    return status
+  }
+  if (status === OUT_OF_MEMORY) return status
+  revertTo(mark, refundMark)
+  if (status === REVERTED) saveReturn(outStart, outSize)
+  else {
+    outGas = 0
+    returnedLen = 0
+  }
+  undoStateGas(reservoir, fromGas, status === REVERTED)
+  return status
+}
+
+// CALL, CALLCODE, DELEGATECALL and STATICCALL. `sp` is the caller's stack end
+// with the operands still on it. Returns 0 or a fault of the calling frame, and
+// leaves its gas, its memory size and the pushed flag in outGas, outMem, outSize.
+function opCall(
+  code: number, kind: number, acct: number, caller: number, isStatic: boolean, depth: number,
+  sp: number, mbase: number, mem: number, gas: number,
+): number {
+  const s = stack
+  const hasValue = kind === CALL || kind === CALLCODE
+  const t = sp - 8
+  const target = account(s, t - 8)
+  const v = t - 16
+  const r = hasValue ? t - 24 : t - 16
+  const pays = hasValue && !wordIsZero(s, v)
+
+  let access = 700
+  if (fork >= BERLIN) access = warmAccount(target) ? 2600 : 100
+  let cost = staticGas(fork, code, access)
+  let codeAcct = target
+  if (delegations) {
+    const d = delegateOf(target)
+    if (d >= 0) {
+      cost = cost + (warmAccount(d) ? 2600 : 100)
+      codeAcct = d
+    }
+  }
+  if (pays) cost = cost + 9000
+  let stateGas = 0
+  if (kind === CALL) {
+    const creates = fork >= SPURIOUS_DRAGON ? pays && isEmpty(target) : isMissing(target)
+    if (creates) {
+      if (fork >= AMSTERDAM) stateGas = NEW_ACCOUNT_STATE_GAS
+      else cost = cost + 25000
+    }
+  }
+  const inEnd = regionEnd(s, r, r - 8)
+  const retEnd = regionEnd(s, r - 16, r - 24)
+  if (inEnd < 0 || retEnd < 0) return OUT_OF_BOUNDS
+  const fault = expand(mbase, mem, inEnd > retEnd ? inEnd : retEnd, gas, cost)
+  if (fault !== 0) return fault
+  const newMem = outMem
+  let left = chargeStateGas(stateGas, outGas)
+  if (left < 0) return OUT_OF_GAS
+  if (kind === CALL && pays && isStatic) return WRITE_PROTECTION
+
+  let forwarded = gasAmount(s, t)
+  if (fork >= TANGERINE_WHISTLE) {
+    const limit = left - Math.floor(left / 64)
+    if (forwarded > limit) forwarded = limit
+  } else if (forwarded > left) return OUT_OF_GAS
+  left = left - forwarded
+  if (pays) forwarded = forwarded + 2300
+
+  const inLen = s[r - 8]
+  const input = inLen === 0 ? 0 : mbase + s[r]
+  const retLen = s[r - 24]
+  const retOff = retLen === 0 ? 0 : s[r - 16]
+
+  let ok = 0
+  let back = forwarded
+  returnedLen = 0
+  if (depth + 1 < maxFrames && !(pays && cannotPay(acct, s, v))) {
+    const mark = journalLen
+    const refundMark = refund
+    const moves = kind === CALL && pays && acct !== target
+    const refused = moves && mainRules && creditWraps(target, s, v)
+    if (kind === CALL && emptiesCount) begin(target)
+    if (moves && !refused) transfer(acct, target, s, v)
+    const pre = isPrecompile(target)
+    // A delegation to a precompile address runs the code stored there, normally none.
+    const callee = codeOf(codeAcct)
+    if (refused) back = 0
+    else if (pre !== 0) {
+      if (runPrecompile(pre, memory, input, inLen, forwarded, fork)) {
+        ok = 1
+        back = forwarded - precompileGas
+        returnedLen = precompileSize
+        if (precompileSize > returned.length) returned = new Uint8Array(precompileSize * 2)
+        returned.set(precompileOut.subarray(0, precompileSize), 0)
+      } else {
+        back = 0
+        revertTo(mark, refundMark)
+      }
+    } else if (codeSize(callee) === 0) {
+      ok = 1
+    } else {
+      const next = (depth + 1) * 8
+      if (hasValue) wordCopy(frameValue, next, s, v)
+      else if (kind === DELEGATECALL) wordCopy(frameValue, next, frameValue, depth * 8)
+      else wordClear(frameValue, next)
+      const status = runCallee(
+        callee, kind === CALL || kind === STATICCALL ? target : acct, kind === DELEGATECALL ? caller : acct,
+        input, inLen, forwarded, isStatic || kind === STATICCALL, depth + 1, sp, mbase + newMem, mark, refundMark,
+      )
+      if (status === OUT_OF_MEMORY) return status
+      ok = status === STOPPED ? 1 : 0
+      back = outGas
+    }
+  }
+  const n = retLen < returnedLen ? retLen : returnedLen
+  if (n > 0) copyBytes(returned, 0, mbase + retOff, n)
+  outGas = left + back
+  outMem = newMem
+  outSize = ok
+  return 0
+}
+
+// Leaves keccak256(rlp([sender, nonce])) in scratch[0..8).
+function createAddress(sender: number): void {
+  addressBytes(sender, bytes, 2)
+  bytes[1] = 0x94
+  const lo = acctNonce[sender * 2]
+  const hi = acctNonce[sender * 2 + 1]
+  let n = 22
+  if (hi === 0 && lo < 128) {
+    bytes[n] = lo === 0 ? 128 : lo
+    n = n + 1
+  } else {
+    let k = 0
+    for (let i = 7; i >= 0; i--) {
+      const b = i > 3 ? (hi >>> (8 * (i - 4))) & 255 : (lo >>> (8 * i)) & 255
+      if (k > 0 || b !== 0) {
+        k = k + 1
+        bytes[n + k] = b
+      }
+    }
+    bytes[n] = 128 + k
+    n = n + 1 + k
+  }
+  bytes[0] = 192 + n - 1
+  keccakWord(bytes, 0, n, scratch, 0)
+}
+
+// Leaves keccak256(0xff ++ sender ++ salt ++ keccak256(init)) in scratch[0..8).
+function create2Address(sender: number, s: Uint32Array, salt: number, init: number, n: number): void {
+  keccakWord(memory, init, n, scratch, 8)
+  bytes[0] = 255
+  addressBytes(sender, bytes, 1)
+  wordStore(bytes, 21, s, salt)
+  wordStore(bytes, 53, scratch, 8)
+  keccakWord(bytes, 0, 85, scratch, 0)
+}
+
+// CREATE and CREATE2. Same conventions as opCall; outSize is the new account's
+// row plus one, or 0 when the creation failed.
+function opCreate(two: boolean, acct: number, isStatic: boolean, depth: number, sp: number, mbase: number, mem: number, gas: number): number {
+  const s = stack
+  const v = sp - 8
+  const n = wordU32(s, sp - 24)
+  if (n < 0) return OUT_OF_BOUNDS
+  const o = n === 0 ? 0 : wordU32(s, sp - 16)
+  if (o < 0) return OUT_OF_BOUNDS
+  const words = wordCount(n)
+  let cost = 32000
+  if (two) cost = cost + 6 * words
+  if (fork >= SHANGHAI) cost = cost + 2 * words
+  const fault = expand(mbase, mem, n === 0 ? 0 : o + n, gas, cost)
+  if (fault !== 0) return fault
+  if (isStatic) return WRITE_PROTECTION
+  if (fork >= SHANGHAI && n > 49152) return INITCODE_TOO_LARGE
+  const newMem = outMem
+  const all = outGas
+  const forwarded = fork >= TANGERINE_WHISTLE ? all - Math.floor(all / 64) : all
+  returnedLen = 0
+  const made = create(two, s, v, sp - 32, acct, mbase + o, n, forwarded, depth, sp, mbase + newMem)
+  if (made < 0) return OUT_OF_MEMORY
+  outGas = all - forwarded + outGas
+  outMem = newMem
+  outSize = made
+  return 0
+}
+
+// Runs a creation. Returns the new account's row plus one, 0 when it failed, or
+// -1 when memory ran out. Leaves the gas handed back in outGas.
+function create(
+  two: boolean, s: Uint32Array, v: number, salt: number, sender: number, init: number, n: number,
+  gas: number, depth: number, sbase: number, mbase: number,
+): number {
+  outGas = gas
+  if (depth + 1 >= maxFrames) return 0
+  if (cannotPay(sender, s, v)) return 0
+  if (nonceIsMax(sender)) return 0
+  if (two) create2Address(sender, s, salt, init, n)
+  else createAddress(sender)
+  bumpNonce(sender)
+  const made = account(scratch, 0)
+  if (fork >= BERLIN) warmAccount(made)
+  outGas = 0
+  if (!nonceIsZero(made) || codeSize(codeOf(made)) !== 0 || (mainRules && hasStorage(made))) return 0
+  if (mainRules && sender !== made && creditWraps(made, s, v)) return 0
+
+  const mark = journalLen
+  const refundMark = refund
+  markCreated(made)
+  if (emptiesCount) begin(made)
+  if (fork >= SPURIOUS_DRAGON) setNonce(made, 0, 1)
+  if (!wordIsZero(s, v) && sender !== made) transfer(sender, made, s, v)
+  const reservoir = stateReservoir
+  const fromGas = stateFromGas
+  const left = chargeStateGas(NEW_ACCOUNT_STATE_GAS, gas)
+  if (left < 0) {
+    revertTo(mark, refundMark)
+    return 0
+  }
+  wordCopy(frameValue, (depth + 1) * 8, s, v)
+  const code = addCode(memory, init, n)
+  const status = runCallee(code, made, sender, 0, 0, left, false, depth + 1, sbase, mbase, mark, refundMark)
+  dropCode(code)
+  if (status === OUT_OF_MEMORY) return -1
+  if (status !== STOPPED) {
+    undoStateGas(reservoir, fromGas, mainRules && status === REVERTED)
+    return 0
+  }
+  const size = returnedLen
+  createdSize = size
+  returnedLen = 0
+  // EIP-170, EIP-3541 and the price of the deployed bytes.
+  let rest = outGas
+  let keep = !(fork >= SPURIOUS_DRAGON && size > 24576) && !(fork >= LONDON && size > 0 && returned[0] === 0xef)
+  let deposit = size
+  if (keep) {
+    if (fork >= AMSTERDAM) {
+      rest = chargeStateGas(STATE_BYTE_GAS * size, rest)
+      keep = rest >= 0
+    } else if (rest >= 200 * size) rest = rest - 200 * size
+    else if (fork >= HOMESTEAD) keep = false
+    else deposit = 0
+  }
+  if (!keep) {
+    revertTo(mark, refundMark)
+    undoStateGas(reservoir, fromGas, false)
+    outGas = 0
+    return 0
+  }
+  setCode(made, addCode(returned, 0, deposit))
+  outGas = rest
+  return made + 1
+}
+
+// ---- transactions ----
+
+// Runs the outermost call of a transaction: memory[0..inputLen) is the input and
+// value[at..at+8) the value, which `caller` can pay. Returns the status and leaves
+// the gas and the output in outGas, outStart and outSize.
+export function runMessage(target: number, caller: number, value: Uint32Array, at: number, inputLen: number, gas: number): number {
+  const mark = journalLen
+  const refundMark = refund
+  if (emptiesCount) begin(target)
+  if (!wordIsZero(value, at) && caller !== target) {
+    if (mainRules && creditWraps(target, value, at)) return finish(OUT_OF_GAS, 0, 0, 0)
+    transfer(caller, target, value, at)
+  }
+  const pre = isPrecompile(target)
+  if (pre !== 0) {
+    if (!runPrecompile(pre, memory, 0, inputLen, gas, fork)) {
+      revertTo(mark, refundMark)
+      return finish(OUT_OF_GAS, 0, 0, 0)
+    }
+    reserveMemory(precompileSize)
+    memory.set(precompileOut.subarray(0, precompileSize), 0)
+    return finish(STOPPED, gas - precompileGas, 0, precompileSize)
+  }
+  const d = delegations ? delegateOf(target) : -1
+  const code = codeOf(d < 0 ? target : d)
+  if (codeSize(code) === 0) return finish(STOPPED, gas, 0, 0)
+  wordCopy(frameValue, 0, value, at)
+  const reservoir = stateReservoir
+  const fromGas = stateFromGas
+  const verify = frameIndex >= 0 && frameMode[frameIndex] === VERIFY_FRAME
+  const status = settleTop(runFrame(code, target, caller, 0, inputLen, gas, verify, 0, 0, wordCount(inputLen) * 32), mark, refundMark)
+  if (mainRules && status !== STOPPED) undoStateGas(reservoir, fromGas, status === REVERTED)
+  return status
+}
+
+function settleTop(status: number, mark: number, refundMark: number): number {
+  if (status === STOPPED) return status
+  revertTo(mark, refundMark)
+  return status === REVERTED ? status : finish(status, 0, 0, 0)
+}
+
+// Runs the contract creation of a transaction, whose init code is
+// memory[0..n). Returns the new account's row, or -1 when the creation failed. The
+// output of a REVERT is left like runMessage's.
+export function runCreation(sender: number, value: Uint32Array, at: number, n: number, gas: number): number {
+  returnedLen = 0
+  const made = create(false, value, at, 0, sender, 0, n, gas, -1, 0, wordCount(n) * 32)
+  outStart = 0
+  if (made > 0) {
+    // What the init code returned, even where Frontier could not pay to keep it.
+    outSize = createdSize
+    reserveMemory(outSize)
+    memory.set(returned.subarray(0, outSize), 0)
+    return made - 1
+  }
+  reserveMemory(returnedLen)
+  memory.set(returned.subarray(0, returnedLen), 0)
+  outSize = returnedLen
+  return made === 0 ? -1 : -2
+}
+
+// ---- state instructions ----
+
+// Price of touching an account with BALANCE, EXTCODESIZE, EXTCODECOPY or
+// EXTCODEHASH. Warms it from Berlin on.
+function accountGas(code: number, acct: number): number {
+  if (fork >= BERLIN) return warmAccount(acct) ? 2600 : 100
+  return staticGas(fork, code, 100)
+}
+
+// SSTORE of the word at sp - 16 to the key at sp - 8.
+function opSstore(acct: number, isStatic: boolean, sp: number, gas: number): number {
+  if (fork >= ISTANBUL && gas <= 2300) return OUT_OF_GAS
+  const s = stack
+  const id = slot(acct, s, sp - 8)
+  const w = id * 8
+  loadOriginal(id)
+  let cold = false
+  if (fork >= BERLIN) cold = warmSlot(id)
+  sstoreCost(
+    fork, wordIsZero(slotOrig, w), wordIsZero(slotVal, w), wordIsZero(s, sp - 16),
+    wordEq(slotVal, w, s, sp - 16), wordEq(slotOrig, w, slotVal, w), wordEq(slotOrig, w, s, sp - 16),
+    cold, 2100,
+  )
+  let left = gas - costGas
+  if (left < 0) return OUT_OF_GAS
+  left = chargeStateGas(costStateGas, left)
+  if (left < 0) return OUT_OF_GAS
+  if (isStatic) return WRITE_PROTECTION
+  if (costStateRefund > 0) left = refundStateGas(costStateRefund, left)
+  if (refund + costRefund < 0) return INVALID_OPCODE
+  addRefund(costRefund)
+  writeSlot(id, s, sp - 16)
+  outGas = left
+  return 0
+}
+
+// SELFDESTRUCT to the address in the word at o.
+function opSelfdestruct(acct: number, isStatic: boolean, o: number, gas: number): number {
+  const heir = account(stack, o)
+  const rich = !balanceIsZero(acct)
+  let cost = fork >= TANGERINE_WHISTLE ? 5000 : 0
+  if (fork >= BERLIN && warmAccount(heir)) cost = cost + 2600
+  let stateGas = 0
+  if (fork >= TANGERINE_WHISTLE && (fork < SPURIOUS_DRAGON ? emptiesCount ? isMissing(heir) : isEmpty(heir) : rich && isEmpty(heir))) {
+    if (fork >= AMSTERDAM) stateGas = NEW_ACCOUNT_STATE_GAS
+    else cost = cost + 25000
+  }
+  let left = gas - cost
+  if (left < 0) return OUT_OF_GAS
+  left = chargeStateGas(stateGas, left)
+  if (left < 0) return OUT_OF_GAS
+  if (isStatic) return WRITE_PROTECTION
+  if (emptiesCount) begin(heir)
+  if (heir !== acct) {
+    if (rich) {
+      wordCopy(scratch, 0, acctBal, acct * 8)
+      if (mainRules && creditWraps(heir, scratch, 0)) return INVALID_OPCODE
+      moveBalance(acct, heir, scratch, 0)
+    }
+  } else if (fork < CANCUN || wasCreated(acct)) clearBalance(acct)
+  if (markDestroyed(acct) && fork < LONDON) addRefund(24000)
+  outGas = left
+  return 0
+}
+
+// BLOCKHASH: the word at o becomes the hash of that block when it is one of the
+// 256 before the current one and known, else 0.
+function opBlockhash(s: Uint32Array, o: number): void {
+  wordCopy(scratch, 0, context, CTX_NUMBER)
+  wordCopy(scratch, 8, s, o)
+  const under = wordSub(scratch, 0, 0, 8)
+  const age = wordU32(scratch, 0)
+  if (under === 0 && age >= 1 && age <= 256 && age <= blockHashCount) wordCopy(s, o, blockHashes, (age - 1) * 8)
+  else wordClear(s, o)
+}
+
+function opCalldataload(s: Uint32Array, d: number, input: number, inputLen: number): void {
+  const o = wordU32(s, d)
+  if (o < 0 || o >= inputLen) {
+    wordClear(s, d)
+    return
+  }
+  if (o + 32 <= inputLen) {
+    wordLoad(s, d, memory, input + o)
+    return
+  }
+  const m = memory
+  for (let i = 0; i < 32; i++) bytes[i] = o + i < inputLen ? m[input + o + i] : 0
+  wordLoad(s, d, bytes, 0)
+}
+
+// PUSH1..PUSH32: the n bytes at p, zero-padded on the right past the code's end.
+function opPushBytes(s: Uint32Array, d: number, c: Uint8Array, p: number, n: number, end: number): void {
+  let b = c
+  let o = p
+  if (p + n > end) {
+    for (let i = 0; i < n; i++) bytes[i] = p + i < end ? c[p + i] : 0
+    b = bytes
+    o = 0
+  }
+  const k = n >>> 2
+  let q = o + n
+  for (let i = 0; i < k; i++) {
+    q = q - 4
+    s[d + i] = (b[q] << 24) | (b[q + 1] << 16) | (b[q + 2] << 8) | b[q + 3]
+  }
+  let v = 0
+  while (o < q) {
+    v = v * 256 + b[o]
+    o = o + 1
+  }
+  if (k < 8) s[d + k] = v
+  for (let i = k + 1; i < 8; i++) s[d + i] = 0
+}
+
+function finish(status: number, gas: number, start: number, size: number): number {
+  outGas = gas
+  outStart = start
+  outSize = size
+  return status
+}
+
+// Instructions the main loop leaves out: they read or write account state, hash,
+// copy, or run on a rare path. `sp` still includes the operands. Returns 0 or a
+// fault; leaves gas and memory size in outGas and outMem.
+function slowOp(
+  code: number, acct: number, isStatic: boolean, input: number, inputLen: number, start: number, len: number,
+  sp: number, mbase: number, mem: number, gas: number,
+): number {
+  const s = stack
+  const t = sp - 8
+  outMem = mem
+  outGas = gas
+  switch (code) {
+    case 0x0a: {
+      const cost = 10 + (fork >= SPURIOUS_DRAGON ? 50 : 10) * wordByteLen(s, t - 8)
+      outGas = gas - cost
+      if (outGas < 0) return OUT_OF_GAS
+      wordExp(s, t, t - 8)
+      return 0
+    }
+    case 0x20: {
+      const n = wordU32(s, t - 8)
+      if (n < 0) return OUT_OF_BOUNDS
+      const cost = 30 + 6 * wordCount(n)
+      if (gas < cost) return OUT_OF_GAS
+      const o = n === 0 ? 0 : wordU32(s, t)
+      if (o < 0) return OUT_OF_BOUNDS
+      const fault = expand(mbase, mem, n === 0 ? 0 : o + n, gas, cost)
+      if (fault !== 0) return fault
+      keccakWord(memory, mbase + o, n, s, t - 8)
+      return 0
+    }
+    case 0x31: {
+      const a = account(s, t)
+      outGas = gas - accountGas(code, a)
+      if (outGas < 0) return OUT_OF_GAS
+      wordCopy(s, t, acctBal, a * 8)
+      return 0
+    }
+    case 0x37:
+      return copyToMemory(FROM_INPUT, input, inputLen, t, mbase, mem, gas, 3)
+    case 0x39:
+      return copyToMemory(FROM_CODE, start, len, t, mbase, mem, gas, 3)
+    case 0x3b: {
+      const a = account(s, t)
+      outGas = gas - accountGas(code, a)
+      if (outGas < 0) return OUT_OF_GAS
+      wordSet(s, t, codeSize(codeOf(a)))
+      return 0
+    }
+    case 0x3c: {
+      const a = account(s, t)
+      const c = codeOf(a)
+      return copyToMemory(FROM_CODE, codeStart(c), codeSize(c), t - 8, mbase, mem, gas, accountGas(code, a))
+    }
+    case 0x3e: {
+      const o = regionEndExact(s, t - 8, t - 16)
+      if (o < 0 || o > returnedLen) return OUT_OF_BOUNDS
+      return copyToMemory(FROM_RETURN, 0, returnedLen, t, mbase, mem, gas, 3)
+    }
+    case 0x3f: {
+      const a = account(s, t)
+      outGas = gas - accountGas(code, a)
+      if (outGas < 0) return OUT_OF_GAS
+      const c = codeOf(a)
+      if (isEmpty(a)) wordClear(s, t)
+      else keccakWord(codeBytes, codeStart(c), codeSize(c), s, t)
+      return 0
+    }
+    case 0x54: {
+      const id = slot(acct, s, t)
+      let cost = 0
+      if (fork >= BERLIN) cost = warmSlot(id) ? 2100 : 100
+      else cost = staticGas(fork, 0x54, 100)
+      outGas = gas - cost
+      if (outGas < 0) return OUT_OF_GAS
+      wordCopy(s, t, slotVal, id * 8)
+      return 0
+    }
+    case 0x55:
+      return opSstore(acct, isStatic, sp, gas)
+    case 0x5c: {
+      const id = slot(acct, s, t)
+      loadTransient(id)
+      wordCopy(s, t, slotTemp, id * 8)
+      return 0
+    }
+    case 0x5d: {
+      if (isStatic) return WRITE_PROTECTION
+      writeTransient(slot(acct, s, t), s, t - 8)
+      return 0
+    }
+    case 0x5e: {
+      if (wordIsZero(s, t - 16)) {
+        outGas = gas - 3
+        return outGas < 0 ? OUT_OF_GAS : 0
+      }
+      const d = wordU32(s, t)
+      const o = wordU32(s, t - 8)
+      const n = wordU32(s, t - 16)
+      if (d < 0 || o < 0 || n < 0) return OUT_OF_BOUNDS
+      const fault = expand(mbase, mem, (d > o ? d : o) + n, gas, 3 + 3 * wordCount(n))
+      if (fault !== 0) return fault
+      memory.copyWithin(mbase + d, mbase + o, mbase + o + n)
+      return 0
+    }
+  }
+  // LOG0..LOG4.
+  const n = wordU32(s, t - 8)
+  if (n < 0) return OUT_OF_BOUNDS
+  const o = n === 0 ? 0 : wordU32(s, t)
+  if (o < 0) return OUT_OF_BOUNDS
+  const fault = expand(mbase, mem, n === 0 ? 0 : o + n, gas, 375 + 375 * (code - 0xa0) + 8 * n)
+  if (fault !== 0) return fault
+  if (isStatic) return WRITE_PROTECTION
+  const topics = code - 0xa0
+  const log = addLog(acct, topics, memory, mbase + o, n)
+  for (let i = 0; i < topics; i++) wordCopy(logTopic, log * 32 + i * 8, s, t - 16 - i * 8)
+  return 0
+}
+
+// offset + length of RETURNDATACOPY, HUGE when either passes 32 bits.
+function regionEndExact(s: Uint32Array, o: number, n: number): number {
+  const a = wordU32(s, o)
+  const b = wordU32(s, n)
+  return a < 0 || b < 0 ? HUGE : a + b
+}
+
+// Runs one frame to its end. Returns STOPPED, REVERTED or a fault, and leaves the
+// gas left in outGas and the output's place in `memory` in outStart and outSize.
+export function runFrame(
+  code: number, acct: number, caller: number, input: number, inputLen: number, gasLimit: number,
+  isStatic: boolean, depth: number, sbase: number, mbase: number,
+): number {
+  reserveStack(sbase + STACK_LIMBS + 8)
+  returnedLen = 0
+  let s = stack
+  let c = codeBytes
+  let j = codeJump
+  const start = codeStart(code)
+  const len = codeSize(code)
+  const end = start + len
+  let pc = start
+  let sp = sbase
+  let gas = gasLimit
+  let mem = 0
+  while (pc < end) {
+    const o = c[pc]
+    pc = pc + 1
+    const info = opInfo[o]
+    gas = gas - (info & 255)
+    const need = (info >>> 8) & 255
+    if (gas < 0 || (sp - sbase - need) >>> 0 > (info >>> 16)) {
+      if (need === UNDEFINED) return finish(INVALID_OPCODE, 0, 0, 0)
+      if (gas < 0) return finish(OUT_OF_GAS, 0, 0, 0)
+      return finish(sp - sbase < need ? STACK_UNDERFLOW : STACK_OVERFLOW, 0, 0, 0)
+    }
+    if (o >= 0x60 && o < 0xa0) {
+      if (o < 0x62 && pc + 1 < end) {
+        let v = c[pc]
+        pc = pc + 1
+        if (o === 0x61) {
+          v = v * 256 + c[pc]
+          pc = pc + 1
+        }
+        // A jump right behind takes its destination from here, not from the stack.
+        const next = pc < end ? c[pc] : 0
+        const plain = next === 0x56 && gas >= 8
+        if (plain || (next === 0x57 && gas >= 10 && sp - sbase >= 8)) {
+          gas = gas - (plain ? 8 : 10)
+          pc = pc + 1
+          if (!plain) {
+            sp = sp - 8
+            if (wordIsZero(s, sp)) continue
+          }
+          if (v >= len || (j[start + v] !== 1 && !isJumpDest(code, start + v))) return finish(INVALID_JUMP, 0, 0, 0)
+          pc = start + v
+          if (gas > 0) {
+            // The JUMPDEST itself.
+            gas = gas - 1
+            pc = pc + 1
+          }
+          continue
+        }
+        // Synthetic handlers for small immediates. The PUSH has already paid
+        // its gas and passed the stack overflow check. Leave an instruction
+        // unfused if it needs memory growth or would fault.
+        if (next === 0x51 && gas >= 3 && v + 32 <= mem) {
+          wordLoad(s, sp, memory, mbase + v)
+          gas = gas - 3
+          pc++
+          sp = sp + 8
+          continue
+        }
+        if (sp > sbase && gas >= 3) {
+          const a = sp - 8
+          if (next === 0x52 && v + 32 <= mem) {
+            wordStore(memory, mbase + v, s, a)
+            sp = a
+          } else if (next === 0x53 && v < mem) {
+            memory[mbase + v] = s[a]
+            sp = a
+          } else if (next === 0x16) wordSmall(s, a, s[a] & v)
+          else if (next === 0x17) s[a] = s[a] | v
+          else if (next === 0x18) s[a] = s[a] ^ v
+          else if (next === 0x14) wordSmall(s, a, wordU32(s, a) === v ? 1 : 0)
+          else if (next === 0x01 && s[a] + v <= 4294967295) s[a] = s[a] + v
+          else if (next === 0x90 && gas >= 6 && pc + 1 < end && c[pc + 1] === 0x03 && s[a] >= v) {
+            // PUSH v, SWAP1, SUB. With no borrow, the high limbs stay unchanged.
+            s[a] = s[a] - v
+            gas = gas - 3
+            pc++
+          } else {
+            wordSmall(s, sp, v)
+            sp = sp + 8
+            continue
+          }
+          gas = gas - 3
+          pc++
+          continue
+        }
+        wordSmall(s, sp, v)
+        sp = sp + 8
+      } else if (o < 0x80) {
+        const n = o - 0x5f
+        opPushBytes(s, sp, c, pc, n, end)
+        sp = sp + 8
+        pc = pc + n
+      } else if (o < 0x90) {
+        wordCopy(s, sp, s, sp - 8 * (o - 0x7f))
+        sp = sp + 8
+      } else {
+        const x = sp - 8
+        const y = x - 8 * (o - 0x8f)
+        wordSwap(s, x, y)
+      }
+      continue
+    }
+    const t = sp - 8
+    switch (o) {
+      case 0x00:
+        return finish(STOPPED, gas, 0, 0)
+      case 0x01:
+        wordAdd(s, t - 8, t)
+        sp = t
+        break
+      case 0x02:
+        wordMul(s, t - 8, t, t - 8)
+        sp = t
+        break
+      case 0x03:
+        wordSub(s, t - 8, t, t - 8)
+        sp = t
+        break
+      case 0x04:
+        wordDiv(s, t - 8, t, t - 8)
+        sp = t
+        break
+      case 0x05:
+        wordSdiv(s, t, t - 8)
+        sp = t
+        break
+      case 0x06:
+        wordMod(s, t - 8, t, t - 8)
+        sp = t
+        break
+      case 0x07:
+        wordSmod(s, t, t - 8)
+        sp = t
+        break
+      case 0x08:
+        wordAddmod(s, t, t - 8, t - 16)
+        sp = t - 8
+        break
+      case 0x09:
+        wordMulmod(s, t, t - 8, t - 16)
+        sp = t - 8
+        break
+      case 0x0b:
+        wordSignextend(s, t, t - 8)
+        sp = t
+        break
+      case 0x10:
+        wordSet(s, t - 8, wordLt(s, t, t - 8) ? 1 : 0)
+        sp = t
+        break
+      case 0x11:
+        wordSet(s, t - 8, wordLt(s, t - 8, t) ? 1 : 0)
+        sp = t
+        break
+      case 0x12:
+        wordSet(s, t - 8, wordSlt(s, t, t - 8) ? 1 : 0)
+        sp = t
+        break
+      case 0x13:
+        wordSet(s, t - 8, wordSlt(s, t - 8, t) ? 1 : 0)
+        sp = t
+        break
+      case 0x14:
+        wordSet(s, t - 8, wordEq(s, t, s, t - 8) ? 1 : 0)
+        sp = t
+        break
+      case 0x15:
+        wordSet(s, t, wordIsZero(s, t) ? 1 : 0)
+        break
+      case 0x16:
+        for (let i = 0; i < 8; i++) s[t - 8 + i] = s[t - 8 + i] & s[t + i]
+        sp = t
+        break
+      case 0x17:
+        for (let i = 0; i < 8; i++) s[t - 8 + i] = s[t - 8 + i] | s[t + i]
+        sp = t
+        break
+      case 0x18:
+        for (let i = 0; i < 8; i++) s[t - 8 + i] = s[t - 8 + i] ^ s[t + i]
+        sp = t
+        break
+      case 0x19:
+        for (let i = 0; i < 8; i++) s[t + i] = ~s[t + i]
+        break
+      case 0x1a:
+        wordByte(s, t, t - 8)
+        sp = t
+        break
+      case 0x1b:
+        wordShl(s, t, t - 8)
+        sp = t
+        break
+      case 0x1c:
+        wordShr(s, t, t - 8)
+        sp = t
+        break
+      case 0x1d:
+        wordSar(s, t, t - 8)
+        sp = t
+        break
+      case 0x1e:
+        gas = gas - 5
+        if (gas < 0) return finish(OUT_OF_GAS, 0, 0, 0)
+        wordSet(s, t, wordClz(s, t))
+        break
+      case 0x30:
+        addressToWord(acct, s, sp)
+        sp = sp + 8
+        break
+      case 0x32:
+        wordCopy(s, sp, context, CTX_ORIGIN)
+        sp = sp + 8
+        break
+      case 0x33:
+        addressToWord(caller, s, sp)
+        sp = sp + 8
+        break
+      case 0x34:
+        wordCopy(s, sp, frameValue, depth * 8)
+        sp = sp + 8
+        break
+      case 0x35:
+        opCalldataload(s, t, input, inputLen)
+        break
+      case 0x36:
+        wordSet(s, sp, inputLen)
+        sp = sp + 8
+        break
+      case 0x38:
+        wordSet(s, sp, len)
+        sp = sp + 8
+        break
+      case 0x3a:
+        wordCopy(s, sp, context, CTX_GASPRICE)
+        sp = sp + 8
+        break
+      case 0x3d:
+        wordSet(s, sp, returnedLen)
+        sp = sp + 8
+        break
+      case 0x40:
+        opBlockhash(s, t)
+        break
+      case 0x41:
+        wordCopy(s, sp, context, CTX_COINBASE)
+        sp = sp + 8
+        break
+      case 0x42:
+        wordCopy(s, sp, context, CTX_TIMESTAMP)
+        sp = sp + 8
+        break
+      case 0x43:
+        wordCopy(s, sp, context, CTX_NUMBER)
+        sp = sp + 8
+        break
+      case 0x44:
+        wordCopy(s, sp, context, fork >= MERGE ? CTX_PREVRANDAO : CTX_DIFFICULTY)
+        sp = sp + 8
+        break
+      case 0x45:
+        wordCopy(s, sp, context, CTX_GASLIMIT)
+        sp = sp + 8
+        break
+      case 0x46:
+        wordCopy(s, sp, context, CTX_CHAIN)
+        sp = sp + 8
+        break
+      case 0x47:
+        wordCopy(s, sp, acctBal, acct * 8)
+        sp = sp + 8
+        break
+      case 0x48:
+        wordCopy(s, sp, context, CTX_BASEFEE)
+        sp = sp + 8
+        break
+      case 0x49: {
+        const i = wordU32(s, t)
+        if (i >= 0 && i < blobHashCount) wordCopy(s, t, blobHashes, i * 8)
+        else wordClear(s, t)
+        break
+      }
+      case 0x4a:
+        wordCopy(s, sp, context, CTX_BLOBBASEFEE)
+        sp = sp + 8
+        break
+      case 0x4b:
+        wordCopy(s, sp, context, CTX_SLOTNUM)
+        sp = sp + 8
+        break
+      case 0x50:
+        sp = t
+        break
+      case 0x51: {
+        const a = wordU32(s, t)
+        if (a < 0) return finish(OUT_OF_BOUNDS, 0, 0, 0)
+        if (a + 32 <= mem) {
+          gas = gas - 3
+          if (gas < 0) return finish(OUT_OF_GAS, 0, 0, 0)
+        } else {
+          const fault = expand(mbase, mem, a + 32, gas, 3)
+          if (fault !== 0) return finish(fault, 0, 0, 0)
+          gas = outGas
+          mem = outMem
+        }
+        wordLoad(s, t, memory, mbase + a)
+        break
+      }
+      case 0x52: {
+        const a = wordU32(s, t)
+        if (a < 0) return finish(OUT_OF_BOUNDS, 0, 0, 0)
+        if (a + 32 <= mem) {
+          gas = gas - 3
+          if (gas < 0) return finish(OUT_OF_GAS, 0, 0, 0)
+        } else {
+          const fault = expand(mbase, mem, a + 32, gas, 3)
+          if (fault !== 0) return finish(fault, 0, 0, 0)
+          gas = outGas
+          mem = outMem
+        }
+        wordStore(memory, mbase + a, s, t - 8)
+        sp = t - 8
+        break
+      }
+      case 0x53: {
+        const a = wordU32(s, t)
+        if (a < 0) return finish(OUT_OF_BOUNDS, 0, 0, 0)
+        const fault = expand(mbase, mem, a + 1, gas, 3)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        gas = outGas
+        mem = outMem
+        memory[mbase + a] = s[t - 8]
+        sp = t - 8
+        break
+      }
+      case 0x56: {
+        const d = wordU32(s, t)
+        if (d < 0 || d >= len || (j[start + d] !== 1 && !isJumpDest(code, start + d))) return finish(INVALID_JUMP, 0, 0, 0)
+        pc = start + d
+        sp = t
+        break
+      }
+      case 0x57: {
+        if (!wordIsZero(s, t - 8)) {
+          const d = wordU32(s, t)
+          if (d < 0 || d >= len || (j[start + d] !== 1 && !isJumpDest(code, start + d))) return finish(INVALID_JUMP, 0, 0, 0)
+          pc = start + d
+        }
+        sp = t - 8
+        break
+      }
+      case 0x58:
+        wordSet(s, sp, pc - start - 1)
+        sp = sp + 8
+        break
+      case 0x59:
+        wordSet(s, sp, mem)
+        sp = sp + 8
+        break
+      case 0x5a:
+        wordSet(s, sp, gas)
+        sp = sp + 8
+        break
+      case 0x5b:
+        break
+      case 0x5f:
+        wordClear(s, sp)
+        sp = sp + 8
+        break
+      case 0xaa: {
+        const scope = wordU32(s, t - 16)
+        const n = wordU32(s, t - 8)
+        const offset = n === 0 ? 0 : wordU32(s, t)
+        if (scope < 0 || scope > 2) return finish(INVALID_OPCODE, 0, 0, 0)
+        if (n < 0 || offset < 0 || offset + n > 4294967295) return finish(OUT_OF_GAS, 0, 0, 0)
+        const fault = expand(mbase, mem, offset + n, gas, 0)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        if (!applyApprove(scope, acct, depth)) return finish(INVALID_OPCODE, 0, 0, 0)
+        return finish(STOPPED, outGas, mbase + offset, n)
+      }
+      case 0xb0:
+        readTxParam(wordU32(s, t), s, t)
+        break
+      case 0xb1: {
+        const id = wordU32(s, t)
+        wordSmall(s, t, id >= 0 && id <= 10 ? 32 : 0)
+        break
+      }
+      case 0xb2:
+      case 0xb4: {
+        const id = wordU32(s, t)
+        const n = wordU32(s, t - 24)
+        const dest = n === 0 ? 0 : wordU32(s, t - 8)
+        if (n < 0 || dest < 0 || dest + n > 4294967295) return finish(OUT_OF_GAS, 0, 0, 0)
+        const fault = expand(mbase, mem, dest + n, gas, 3 * wordCount(n))
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        const offset = wordU32(s, t - 16)
+        const size = o === 0xb2 ? 32 : frameDataLength(id)
+        const k = offset < 0 || offset >= size ? 0 : Math.min(n, size - offset)
+        if (k > 0) {
+          if (o === 0xb2) {
+            readTxParam(id, s, t)
+            wordStore(frameBytes, 0, s, t)
+            copyBytes(frameBytes, offset, mbase + dest, k)
+          } else copyBytes(frameData, frameStart[id] + offset, mbase + dest, k)
+        }
+        if (k < n) memory.fill(0, mbase + dest + k, mbase + dest + n)
+        gas = outGas
+        mem = outMem
+        sp = sp - 32
+        break
+      }
+      case 0xb3: {
+        const id = wordU32(s, t)
+        const offset = wordU32(s, t - 8)
+        const size = frameDataLength(id)
+        frameBytes.fill(0)
+        if (offset >= 0 && offset < size) {
+          const at = frameStart[id] + offset
+          frameBytes.set(frameData.subarray(at, at + Math.min(32, size - offset)), 0)
+        }
+        wordLoad(s, t - 8, frameBytes, 0)
+        sp = t
+        break
+      }
+      case 0xb5:
+        readFrameParam(wordU32(s, t), wordU32(s, t - 8), s, t - 8)
+        sp = t
+        break
+      case 0xf0:
+      case 0xf5: {
+        const fault = opCreate(o === 0xf5, acct, isStatic, depth, sp, mbase, mem, gas)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        gas = outGas
+        mem = outMem
+        s = stack
+        c = codeBytes
+        j = codeJump
+        sp = sp - need
+        if (outSize === 0) wordClear(s, sp)
+        else addressToWord(outSize - 1, s, sp)
+        sp = sp + 8
+        break
+      }
+      case 0xf1:
+      case 0xf2:
+      case 0xf4:
+      case 0xfa: {
+        const kind = o === 0xf1 ? CALL : (o === 0xf2 ? CALLCODE : (o === 0xf4 ? DELEGATECALL : STATICCALL))
+        const fault = opCall(o, kind, acct, caller, isStatic, depth, sp, mbase, mem, gas)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        gas = outGas
+        mem = outMem
+        s = stack
+        c = codeBytes
+        j = codeJump
+        sp = sp - need
+        wordSet(s, sp, outSize)
+        sp = sp + 8
+        break
+      }
+      case 0xf3:
+      case 0xfd: {
+        const status = o === 0xf3 ? STOPPED : REVERTED
+        if (wordIsZero(s, t - 8)) return finish(status, gas, 0, 0)
+        const a = wordU32(s, t)
+        const n = wordU32(s, t - 8)
+        if (a < 0 || n < 0) return finish(OUT_OF_BOUNDS, 0, 0, 0)
+        const fault = expand(mbase, mem, a + n, gas, 0)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        return finish(status, outGas, mbase + a, n)
+      }
+      case 0xff: {
+        const fault = opSelfdestruct(acct, isStatic, t, gas)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        return finish(STOPPED, outGas, 0, 0)
+      }
+      default: {
+        const fault = slowOp(o, acct, isStatic, input, inputLen, start, len, sp, mbase, mem, gas)
+        if (fault !== 0) return finish(fault, 0, 0, 0)
+        gas = outGas
+        mem = outMem
+        // Operands off, one result on: only the copies, stores and logs push none.
+        const pushes = o === 0x0a || o === 0x20 || o === 0x31 || o === 0x3b || o === 0x3f || o === 0x54 || o === 0x5c
+        sp = sp - need + (pushes ? 8 : 0)
+      }
+    }
+  }
+  return finish(STOPPED, gas, 0, 0)
+}

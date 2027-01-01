@@ -1,0 +1,38 @@
+// Shows that adapters/evm_codec.vibe loses nothing. `codec.*` reads a request or an answer and writes
+// it again; the other operations go through the real adapter loop with an EVM that executes nothing.
+import { type WireAccount, type WireBlock, type WireCall, type WireLog, type WireOutcome, type WireReader, type WireResult, type WireTransaction, answerEvm, hexBytes, hexNumber, hexWord, readWireAccount, readWireBlock, readWireCall, wireBytes, wireInt, wireList, wireNext, writeWireOutcome, writeWireResult } from "../adapters/evm_codec.vibe"
+import { readLines, writeLines } from "../adapters/host.ts"
+
+function listed<T>(items: T[], write: (item: T) => string[]): string[] { return [items.length.toString(16), ...items.flatMap(write)] }
+function account(a: WireAccount): string[] { return [a.address, hexWord(a.balance), hexNumber(a.nonce), hexBytes(a.code), ...listed(a.storage, (s) => [hexWord(s.key), hexWord(s.value)])] }
+function transaction(t: WireTransaction): string[] {
+  return [t.type.toString(16), t.sender, t.to ?? "-", hexNumber(t.nonce), hexNumber(t.gasLimit), hexWord(t.value), hexWord(t.gasPrice), t.maxFee === null ? "-" : hexWord(t.maxFee), hexWord(t.maxPriorityFee), hexBytes(t.data),
+    ...listed(t.accessList, (a) => [a.address, ...listed(a.keys, (k) => [hexWord(k)])]), ...listed(t.blobHashes, (h) => [hexWord(h)]), hexWord(t.maxBlobFee),
+    ...listed(t.authorizations, (a) => [hexNumber(a.chainId), a.address, hexNumber(a.nonce), hexNumber(a.yParity), hexWord(a.r), hexWord(a.s)])]
+}
+function blockAgain(b: WireBlock): string {
+  return [b.fork.toString(16), hexNumber(b.number), hexNumber(b.timestamp), hexNumber(b.gasLimit), b.coinbase, hexNumber(b.baseFee), hexNumber(b.chainId), hexWord(b.prevRandao), hexWord(b.blobBaseFee),
+    ...listed(b.blockHashes, (h) => [hexWord(h)]), ...listed(b.accounts, account), ...listed(b.transactions, transaction)].join(" ")
+}
+function callAgain(c: WireCall): string { return [c.fork.toString(16), hexNumber(c.gas), hexWord(c.value), hexBytes(c.calldata), hexBytes(c.code)].join(" ") }
+
+function readLog(r: WireReader): WireLog { return { address: wireNext(r), topics: wireList(r, wireInt), data: wireBytes(r) } }
+function readResult(r: WireReader): WireResult { return { status: Number(wireInt(r)), gasUsed: wireInt(r), output: wireBytes(r), logs: wireList(r, readLog) } }
+/** Reversed, because writing must bring the accounts into order. */
+function readOutcome(r: WireReader): WireOutcome { return { results: wireList(r, readResult), accounts: wireList(r, readWireAccount).reverse() } }
+
+function reply(line: string): string {
+  const words = line.split(" ")
+  const r = { words, at: 2 }
+  if (words[1] === "codec.call") return `${words[0]} ok ${callAgain(readWireCall(r))}`
+  if (words[1] === "codec.block") return `${words[0]} ok ${blockAgain(readWireBlock(r))}`
+  if (words[1] === "codec.result") return `${words[0]} ok ${writeWireResult(readResult(r))}`
+  if (words[1] === "codec.outcome") return `${words[0]} ok ${writeWireOutcome(readOutcome(r))}`
+  return answerEvm(line, (c) => () => ({ status: 1, gasUsed: c.gas, output: c.calldata, logs: [] }), (b) => () => ({ results: [], accounts: b.accounts }))
+}
+
+effect function main(): void {
+  const lines = readLines()
+  writeLines(["vibelang-parity 1 codec codec.call,codec.block,codec.result,codec.outcome,evm.call,block.run,bench", ...lines.map(reply), `end ${lines.length}`])
+}
+runSync(main())

@@ -1,0 +1,287 @@
+// Port of lib/voltaire/src/precompiles: gas schedules, length rules and
+// padding. The cryptography itself comes from vetted libraries (backend.vibe).
+
+import { library } from "./backend.vibe"
+import { BERLIN, ISTANBUL, OSAKA, wordCount } from "./hardfork.vibe"
+import { wordAdd, wordCopy, wordDiv, wordIsZero, wordLtX, wordMul, wordSet, wordStore, wordSub } from "./u256.vibe"
+
+export const P256 = 0x100
+
+// Results of the last runPrecompile that returned true: the gas it costs and its
+// output, precompileOut[0..precompileSize).
+export let precompileGas = 0
+export let precompileOut = new Uint8Array(1024)
+export let precompileSize = 0
+
+const G1_DISCOUNT = new Uint32Array([
+  1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677,
+  673, 669, 665, 661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627,
+  625, 623, 621, 619, 617, 615, 613, 611, 609, 608, 606, 604, 603, 601, 599, 598,
+  596, 595, 593, 592, 591, 589, 588, 586, 585, 584, 582, 581, 580, 579, 577, 576,
+  575, 574, 573, 572, 570, 569, 568, 567, 566, 565, 564, 563, 562, 561, 560, 559,
+  558, 557, 556, 555, 554, 553, 552, 551, 550, 549, 548, 547, 547, 546, 545, 544,
+  543, 542, 541, 540, 540, 539, 538, 537, 536, 536, 535, 534, 533, 532, 532, 531,
+  530, 529, 528, 528, 527, 526, 525, 525, 524, 523, 522, 522, 521, 520, 520, 519,
+])
+const G2_DISCOUNT = new Uint32Array([
+  1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717,
+  711, 704, 699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646,
+  643, 640, 637, 634, 632, 629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607,
+  606, 604, 602, 600, 598, 597, 595, 593, 592, 590, 589, 587, 586, 584, 583, 582,
+  580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568, 567, 566, 565, 563, 562,
+  561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549, 548, 547,
+  546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535,
+  534, 533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524,
+])
+
+// Input bytes, padded with zeros.
+let work = new Uint8Array(1024)
+
+function msmGas(k: number, each: number, table: Uint32Array): number {
+  return Math.floor(k * each * table[(k < 128 ? k : 128) - 1] / 1000)
+}
+
+// The first n bytes of `input` in work[0..n), padded with zeros on the right.
+function pad(input: Uint8Array, n: number): Uint8Array {
+  if (work.length < n) work = new Uint8Array(n * 2)
+  const have = input.length < n ? input.length : n
+  work.set(input.subarray(0, have), 0)
+  work.fill(0, have, n)
+  return work.subarray(0, n)
+}
+
+// Makes the output n zero bytes.
+function output(n: number): void {
+  if (precompileOut.length < n) precompileOut = new Uint8Array(n * 2)
+  precompileOut.fill(0, 0, n)
+  precompileSize = n
+}
+
+function charge(cost: number, gas: number): boolean {
+  if (cost > gas) return false
+  precompileGas = cost
+  return true
+}
+
+// Delivers what the library writes for `input`, n bytes at most. False when it
+// refuses the input.
+function answer(op: number, input: Uint8Array, n: number): boolean {
+  output(n)
+  const got = library(op, input, precompileOut.subarray(0, n))
+  if (got < 0) return false
+  precompileSize = got
+  return true
+}
+
+function recover(input: Uint8Array): boolean {
+  output(0)
+  if (input.length <= 63) return true
+  const p = pad(input, 128)
+  for (let i = 32; i < 63; i++) if (p[i] !== 0) return true
+  if (p[63] !== 27 && p[63] !== 28) return true
+  // An invalid signature is not a failure: the call succeeds without output.
+  if (!answer(1, p, 32)) precompileSize = 0
+  return true
+}
+
+// Scratch words of the MODEXP gas formula.
+const SQUARE = 0
+const ROUNDS = 8
+const T = 16
+const U = 24
+const w = new Uint32Array(32)
+const LIMIT = 9007199254740991
+
+// An operand length of MODEXP, or -1 when it is 2^53 or more.
+function operandLength(input: Uint8Array, at: number): number {
+  const p = pad(input, 96)
+  for (let i = 0; i < 25; i++) if (p[at + i] !== 0) return -1
+  if (p[at + 25] > 31) return -1
+  let n = 0
+  for (let i = 25; i < 32; i++) n = n * 256 + p[at + i]
+  return n
+}
+
+function byteAt(input: Uint8Array, o: number): number { return o < input.length ? input[o] : 0 }
+
+// The bit length of the n big-endian bytes at o.
+function bitLength(input: Uint8Array, o: number, n: number): number {
+  for (let i = 0; i < n; i++) {
+    const b = byteAt(input, o + i)
+    if (b !== 0) return (n - i) * 8 - (Math.clz32(b) - 24)
+  }
+  return 0
+}
+
+// w[d] = floor(w[a] * n / by), n below 2^53. Uses w[T] and w[U]; a is not T.
+function scale(d: number, a: number, n: number, by: number): void {
+  wordSet(w, T, n)
+  wordMul(w, U, a, T)
+  wordSet(w, T, by)
+  wordDiv(w, d, U, T)
+}
+
+// Leaves the gas of MODEXP in w[SQUARE]. Exact for every operand length, so it
+// counts in 256-bit words.
+function modexpGas(max: number, expLen: number, headBits: number, fork: number): void {
+  wordSet(w, ROUNDS, headBits === 0 ? 0 : headBits - 1)
+  if (expLen > 32) {
+    wordSet(w, U, expLen - 32)
+    wordSet(w, T, fork >= OSAKA ? 16 : 8)
+    wordMul(w, SQUARE, U, T)
+    wordAdd(w, ROUNDS, SQUARE)
+  }
+  if (wordIsZero(w, ROUNDS)) wordSet(w, ROUNDS, 1)
+  const words = Math.floor((max + 7) / 8)
+  if (fork >= BERLIN) {
+    wordSet(w, SQUARE, words)
+    scale(SQUARE, SQUARE, words, 1)
+    if (fork >= OSAKA) {
+      if (max <= 32) wordSet(w, SQUARE, 16)
+      else scale(SQUARE, SQUARE, 2, 1)
+    }
+  } else {
+    wordSet(w, SQUARE, max)
+    scale(SQUARE, SQUARE, max, max <= 64 ? 1 : max <= 1024 ? 4 : 16)
+    if (max > 64) {
+      // + 96 max - 3072, or + 480 max - 199680
+      wordSet(w, T, max)
+      wordSet(w, U, max <= 1024 ? 96 : 480)
+      wordMul(w, T, T, U)
+      wordAdd(w, SQUARE, T)
+      wordSet(w, T, max <= 1024 ? 3072 : 199680)
+      wordSub(w, SQUARE, SQUARE, T)
+    }
+  }
+  wordMul(w, U, SQUARE, ROUNDS)
+  wordSet(w, T, fork >= OSAKA ? 1 : fork >= BERLIN ? 3 : 20)
+  wordDiv(w, SQUARE, U, T)
+  wordSet(w, T, fork >= OSAKA ? 500 : fork >= BERLIN ? 200 : 0)
+  if (wordLtX(w, SQUARE, w, T)) wordCopy(w, SQUARE, w, T)
+}
+
+function modexp(input: Uint8Array, gas: number, fork: number): boolean {
+  const baseLen = operandLength(input, 0)
+  const expLen = operandLength(input, 32)
+  const modLen = operandLength(input, 64)
+  if (fork < OSAKA && baseLen === 0 && modLen === 0) {
+    output(0)
+    return charge(fork >= BERLIN ? 200 : 0, gas)
+  }
+  if (baseLen < 0 || expLen < 0 || modLen < 0) return false
+  if (fork >= OSAKA && (baseLen > 1024 || expLen > 1024 || modLen > 1024)) return false
+  // Past the end of the input every byte is zero, so only the sum's exactness matters.
+  if (baseLen > LIMIT - 96 - expLen) return false
+  const expStart = 96 + baseLen
+  const headLen = expLen < 32 ? expLen : 32
+  modexpGas(baseLen > modLen ? baseLen : modLen, expLen, bitLength(input, expStart, headLen), fork)
+  wordSet(w, T, gas)
+  if (wordLtX(w, T, w, SQUARE)) return false
+  precompileGas = w[SQUARE] + w[SQUARE + 1] * 4294967296
+  // An operand that lies past the input is zero, and so is a power modulo zero.
+  const modStart = expStart + expLen
+  let zero = true
+  for (let i = modStart; i < input.length && i < modStart + modLen; i++) if (input[i] !== 0) zero = false
+  if (zero) {
+    output(modLen)
+    return true
+  }
+  return answer(5, pad(input, modStart + modLen), modLen)
+}
+
+// Every 64-byte field element carries 16 zero bytes on top. `size` is the
+// length of one item and `points` the part of it that holds field elements.
+function fieldsPadded(input: Uint8Array, size: number, points: number): boolean {
+  for (let item = 0; item < input.length; item += size)
+    for (let f = 0; f < points; f += 64)
+      for (let i = 0; i < 16; i++) if (input[item + f + i] !== 0) return false
+  return true
+}
+
+// An operation on one item of a fixed size.
+function blsFixed(n: number, input: Uint8Array, gas: number, cost: number, size: number, out: number): boolean {
+  if (!charge(cost, gas)) return false
+  if (input.length !== size || !fieldsPadded(input, size, size)) return false
+  return answer(n, input, out)
+}
+
+function bls(n: number, input: Uint8Array, gas: number): boolean {
+  const len = input.length
+  if (n === 0x0b) return blsFixed(n, input, gas, 375, 256, 128)
+  if (n === 0x0d) return blsFixed(n, input, gas, 600, 512, 256)
+  if (n === 0x10) return blsFixed(n, input, gas, 5500, 64, 128)
+  if (n === 0x11) return blsFixed(n, input, gas, 23800, 128, 256)
+  const size = n === 0x0c ? 160 : n === 0x0e ? 288 : 384
+  if (len === 0 || len % size !== 0) return false
+  const k = Math.floor(len / size)
+  if (n === 0x0c) return charge(msmGas(k, 12000, G1_DISCOUNT), gas) && fieldsPadded(input, size, 128) && answer(n, input, 128)
+  if (n === 0x0e) return charge(msmGas(k, 22500, G2_DISCOUNT), gas) && fieldsPadded(input, size, 256) && answer(n, input, 256)
+  return charge(37700 + 32600 * k, gas) && fieldsPadded(input, size, 384) && answer(n, input, 32)
+}
+
+// 4096, the number of field elements in a blob, and the BLS12-381 scalar modulus.
+const KZG_ANSWER = new Uint32Array([
+  4096, 0, 0, 0, 0, 0, 0, 0,
+  0x00000001, 0xffffffff, 0xfffe5bfe, 0x53bda402, 0x09a1d805, 0x3339d808, 0x299d7d48, 0x73eda753,
+])
+
+function pointEvaluation(input: Uint8Array, gas: number): boolean {
+  if (!charge(50000, gas)) return false
+  if (input.length !== 192) return false
+  if (!answer(2, input.subarray(96, 144), 32)) return false
+  if (input[0] !== 1) return false
+  for (let i = 1; i < 32; i++) if (precompileOut[i] !== input[i]) return false
+  if (!answer(10, input, 1) || precompileSize === 0) return false
+  output(64)
+  wordStore(precompileOut, 0, KZG_ANSWER, 0)
+  wordStore(precompileOut, 32, KZG_ANSWER, 8)
+  return true
+}
+
+function blake2(input: Uint8Array, gas: number): boolean {
+  if (input.length !== 213) return false
+  const rounds = ((input[0] << 24) | (input[1] << 16) | (input[2] << 8) | input[3]) >>> 0
+  return charge(rounds, gas) && input[212] <= 1 && answer(9, input, 64)
+}
+
+function checkSignature(input: Uint8Array, gas: number): boolean {
+  if (!charge(6900, gas)) return false
+  output(0)
+  if (input.length !== 160 || !answer(P256, input, 1) || precompileSize === 0) {
+    precompileSize = 0
+    return true
+  }
+  output(32)
+  precompileOut[31] = 1
+  return true
+}
+
+function pairing(input: Uint8Array, gas: number, fork: number): boolean {
+  if (input.length % 192 !== 0) return false
+  const k = Math.floor(input.length / 192)
+  return charge(fork >= ISTANBUL ? 45000 + 34000 * k : 100000 + 80000 * k, gas) && answer(8, input, 32)
+}
+
+function copyInput(input: Uint8Array): boolean {
+  output(input.length)
+  precompileOut.set(input, 0)
+  return true
+}
+
+// Runs precompile n, one that isPrecompile reported, on m[o..o+len). False means
+// the call fails and consumes all the gas it was given.
+export function runPrecompile(n: number, m: Uint8Array, o: number, len: number, gas: number, fork: number): boolean {
+  const input = m.subarray(o, o + len)
+  if (n === 1) return charge(3000, gas) && recover(input)
+  if (n === 2) return charge(60 + 12 * wordCount(len), gas) && answer(2, input, 32)
+  if (n === 3) return charge(600 + 120 * wordCount(len), gas) && answer(3, input, 32)
+  if (n === 4) return charge(15 + 3 * wordCount(len), gas) && copyInput(input)
+  if (n === 5) return modexp(input, gas, fork)
+  if (n === 6) return charge(fork >= ISTANBUL ? 150 : 500, gas) && answer(6, pad(input, 128), 64)
+  if (n === 7) return charge(fork >= ISTANBUL ? 6000 : 40000, gas) && answer(7, pad(input, 96), 64)
+  if (n === 8) return pairing(input, gas, fork)
+  if (n === 9) return blake2(input, gas)
+  if (n === 10) return pointEvaluation(input, gas)
+  if (n === P256) return checkSignature(input, gas)
+  return bls(n, input, gas)
+}

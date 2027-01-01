@@ -1,0 +1,650 @@
+// Port of src/tx_runner.zig: whole Ethereum transactions of types 0 to 4 and 6. Checks
+// the envelope, charges the sender, applies EIP-7702 authorizations, runs the
+// message, refunds gas and pays the fee recipient. Also the system calls and the
+// withdrawals around a block's transactions.
+//
+// Forks from Frontier to Bogota. Type 6 supports unaggregated transactions.
+//
+// A transaction is described in this module's state: beginTx, describeTx, the setters,
+// then runTransaction.
+
+import { library } from "./backend.vibe"
+import { MAX_GAS, configure, warmSystemCall, warmTransaction } from "./evm.vibe"
+import {
+  AMSTERDAM, BERLIN, BOGOTA, CANCUN, HOMESTEAD, ISTANBUL, LONDON, OSAKA, PRAGUE, SHANGHAI, SPURIOUS_DRAGON, wordCount,
+} from "./hardfork.vibe"
+import {
+  CTX_BASEFEE, CTX_BLOBBASEFEE, CTX_CHAIN, CTX_COINBASE, CTX_GASLIMIT, CTX_GASPRICE, CTX_ORIGIN, OUT_OF_MEMORY,
+  STOPPED, blobHashes, context, hideBlobs, memory, outGas, outSize, outStart, ignoreFunds, reserveMemory, resetStateGas, runCreation, runMessage, setFrameOpcodes, stateGasLeft, useMainRules,
+} from "./interpreter.vibe"
+import {
+  ENTRY_POINT_ADDRESS, MAX_FRAMES, MAX_VERIFY_GAS, SENDER_FRAME, VERIFY_FRAME,
+  beginFrame, computeFrameSigningHash, endFrames, frameApproved, frameCount, frameData, frameGas, frameMode, frameNonceSlot,
+  frameParams, framePayer, frameStart, frameStatus, frameTarget, frameTokens, readFrameNonce, resetFrames,
+} from "./frames.vibe"
+import { keccakWord } from "./keccak.vibe"
+import {
+  account, accountNumber, acctBal, acctNonce, addCode, addressToWord, balanceBelow, begin, bumpNonce, clearLogs, codeOf, codeSize, delegateOf,
+  deleteDestroyed, endTransaction, forgetChanges, isEmpty, isZeroAddress, journalLen, moveBalance, nonceIsMax, refund, revertTo,
+  setBalance, setCode, setNonce, setSlot, slot, warmAccount, warmSlot,
+} from "./state.vibe"
+import {
+  wordAdd, wordByteLen, wordClear, wordCopy, wordDiv, wordEq, wordIsZero, wordLt, wordLtX, wordLoad, wordMul, wordSet,
+  wordStore, wordSub, wordU32,
+} from "./u256.vibe"
+
+// Why a transaction may not run, by the name tx_runner.zig gives the error. The
+// state is unchanged.
+export error Rejected { reason: string }
+// The host cannot hold the memory the transaction paid for. The state is unchanged.
+export error HostMemory { gas: number }
+
+// ---- the transaction ----
+
+let kind = 0
+let from = 0
+// The called account's row, or -1 for a creation.
+let to = 0
+let gasLimit = 0
+let hasNonce = false
+let hasFeeCap = false
+let hasBlobCap = false
+let blobCount = 0
+
+// The transaction's words, then those of the computation.
+export const TX_PRICE = 0
+export const TX_TIP = 8
+export const TX_VALUE = 16
+export const TX_BLOB_CAP = 24
+export const TX_NONCE = 32
+const EFFECTIVE = 40
+const UPFRONT = 48
+const CHARGE = 56
+const A = 64
+const B = 72
+const C = 80
+export const txWords = new Uint32Array(88)
+
+let txData = new Uint8Array(4096)
+let txDataLen = 0
+
+let accessAccts = 0
+let accessKeys = 0
+// One entry per address and per key: the account, then the key's words.
+let accessAcct = new Uint32Array(64)
+let accessKey = new Uint32Array(512)
+let accessIsKey = new Uint8Array(64)
+
+let authCount = 0
+// Each authorization's chain id, address, nonce, r and s, and its y parity.
+const AUTH_WORDS = 40
+let auths = new Uint32Array(640)
+let authParity = new Uint32Array(16)
+
+// Whether the running transaction is a simulation, and one that ignores what the
+// sender can pay.
+let simulated = false
+let feeless = false
+
+// Outcome of the last transaction that ran. The output is
+// memory[outStart..outStart+outSize) and the logs are state.vibe's.
+export let txGasUsed = 0
+export let txRefund = 0
+// The created account's row, or -1.
+export let txCreated = -1
+
+// Starts a new description. The lists may be filled in before describeTx.
+export function beginTx(): void {
+  resetFrames()
+  hasNonce = false
+  hasFeeCap = false
+  hasBlobCap = false
+  blobCount = 0
+  txDataLen = 0
+  accessAccts = 0
+  accessKeys = 0
+  authCount = 0
+  txWords.fill(0)
+}
+
+// The type, the sender, the called account or -1 for a creation, and the gas limit.
+export function describeTx(type: number, sender: number, target: number, limit: number): void {
+  kind = type
+  from = sender
+  to = target
+  gasLimit = limit
+}
+
+export function txType(): number { return kind }
+export function txGasLimit(): number { return gasLimit }
+export function txBlobs(): number { return kind === 3 ? blobCount : 0 }
+
+// Fees: TX_PRICE is the gas price, or the fee cap when `capped`.
+export function setTxPrice(capped: boolean): void { hasFeeCap = capped }
+export function setTxNonce(): void { hasNonce = true }
+export function setTxBlobCap(): void { hasBlobCap = true }
+export function setTxBlobs(n: number): void { blobCount = n }
+
+export function setTxData(m: Uint8Array, n: number): void {
+  if (txData.length < n) txData = new Uint8Array(n * 2)
+  txData.set(m.subarray(0, n), 0)
+  txDataLen = n
+}
+
+// Adds an address, or with `key` a storage key of one, to the access list.
+export function addAccess(acct: number, key: boolean, s: Uint32Array, o: number): void {
+  const i = accessAccts + accessKeys
+  if (i === accessAcct.length) {
+    const nextAcct = new Uint32Array(i * 2)
+    nextAcct.set(accessAcct, 0)
+    accessAcct = nextAcct
+    const nextKey = new Uint32Array(i * 16)
+    nextKey.set(accessKey, 0)
+    accessKey = nextKey
+    const nextIsKey = new Uint8Array(i * 2)
+    nextIsKey.set(accessIsKey, 0)
+    accessIsKey = nextIsKey
+  }
+  accessAcct[i] = acct
+  accessIsKey[i] = key ? 1 : 0
+  if (key) {
+    wordCopy(accessKey, i * 8, s, o)
+    accessKeys = accessKeys + 1
+  } else accessAccts = accessAccts + 1
+}
+
+// Adds the authorization whose five words, chain id, address, nonce, r and s, are at s[0].
+export function addAuthorization(s: Uint32Array, parity: number): void {
+  if (authCount === authParity.length) {
+    const nextAuths = new Uint32Array(auths.length * 2)
+    nextAuths.set(auths, 0)
+    auths = nextAuths
+    const nextParity = new Uint32Array(authCount * 2)
+    nextParity.set(authParity, 0)
+    authParity = nextParity
+  }
+  for (let i = 0; i < AUTH_WORDS; i++) auths[authCount * AUTH_WORDS + i] = s[i]
+  authParity[authCount] = parity
+  authCount = authCount + 1
+}
+
+// ---- checks ----
+
+const BLOB_GAS = 131072
+const MAX_TX_GAS = 16777216
+
+function checkBlobs(fork: number): string {
+  if (to < 0 || blobCount === 0) return "InvalidBlobTransaction"
+  if (blobCount > (fork >= PRAGUE ? 9 : 6) || (fork >= OSAKA && blobCount > 6)) return "InvalidBlobTransaction"
+  if (hasBlobCap && wordLtX(txWords, TX_BLOB_CAP, context, CTX_BLOBBASEFEE)) return "MaxFeePerBlobGasBelowBlobBaseFee"
+  for (let i = 0; i < blobCount; i++) if (blobHashes[i * 8 + 7] >>> 24 !== 1) return "InvalidBlobTransaction"
+  return ""
+}
+
+// The rules of the transaction's type under the fork. "" when it obeys them.
+function checkEnvelope(fork: number): string {
+  if (kind > 4) return "InvalidTransactionType"
+  const lists = accessAccts > 0
+  const blobs = blobCount > 0 || hasBlobCap
+  if (kind === 0) {
+    if (lists) return "AccessListNotAllowed"
+    if (hasFeeCap) return "InvalidTransactionType"
+  } else if (kind === 1) {
+    if (fork < BERLIN || hasFeeCap) return "InvalidTransactionType"
+  } else if (kind === 2) {
+    if (fork < LONDON || !hasFeeCap) return "InvalidTransactionType"
+  } else if (kind === 3) {
+    if (fork < CANCUN) return "InvalidBlobTransaction"
+    if (!hasFeeCap) return "InvalidTransactionType"
+    if (authCount > 0) return "InvalidAuthorizationTransaction"
+    const wrong = checkBlobs(fork)
+    if (wrong !== "") return wrong
+  } else {
+    if (fork < PRAGUE) return "InvalidAuthorizationTransaction"
+    if (!hasFeeCap) return "InvalidTransactionType"
+  }
+  if (kind !== 3 && blobs) return "InvalidBlobTransaction"
+  if (kind < 3 && authCount > 0) return "InvalidAuthorizationTransaction"
+  if (kind === 4 && (to < 0 || authCount === 0)) return "InvalidAuthorizationTransaction"
+  // EIP-8037 lifts the cap again.
+  if (fork === OSAKA && gasLimit > MAX_TX_GAS) return "GasLimitExceedsCap"
+  if (to < 0 && fork >= SHANGHAI && txDataLen > 49152) return "InitcodeTooLarge"
+  return ""
+}
+
+// Computes the effective gas price from the fee cap and the tip.
+function checkPrice(fork: number): string {
+  if (fork >= LONDON) wordCopy(txWords, A, context, CTX_BASEFEE)
+  else wordClear(txWords, A)
+  if (!hasFeeCap) {
+    if (wordLt(txWords, TX_PRICE, A)) return "MaxFeeBelowBaseFee"
+    wordCopy(txWords, EFFECTIVE, txWords, TX_PRICE)
+    return ""
+  }
+  if (wordLt(txWords, TX_PRICE, TX_TIP)) return "PriorityFeeExceedsMaxFee"
+  if (wordLt(txWords, TX_PRICE, A)) return "MaxFeeBelowBaseFee"
+  wordCopy(txWords, EFFECTIVE, txWords, A)
+  wordAdd(txWords, EFFECTIVE, TX_TIP)
+  // Below the base fee: the sum wrapped.
+  if (wordLt(txWords, EFFECTIVE, A) || wordLt(txWords, TX_PRICE, EFFECTIVE)) wordCopy(txWords, EFFECTIVE, txWords, TX_PRICE)
+  return ""
+}
+
+let intrinsic = 0
+let floor = 0
+
+function gasSchedule(fork: number): void {
+  let zeros = 0
+  for (let i = 0; i < txDataLen; i++) if (txData[i] === 0) zeros++
+  const tokens = zeros + (txDataLen - zeros) * (fork >= ISTANBUL ? 4 : 17)
+  const creation = (fork >= HOMESTEAD ? 32000 : 0) + (fork >= SHANGHAI ? 2 * wordCount(txDataLen) : 0)
+  // EIP-2780 splits the base cost by what the transaction touches.
+  const base = fork < AMSTERDAM ? 21000 : to < 0 || to === from ? 12000 : wordIsZero(txWords, TX_VALUE) ? 15000 : 21000
+  intrinsic = base + (to < 0 ? creation : 0) + 4 * tokens + 2400 * accessAccts + 1900 * accessKeys + 25000 * authCount
+  floor = fork >= PRAGUE ? base + 10 * tokens : 0
+}
+
+// txWords[d] = txWords[a] * n, or false when the product passes 2^256. Uses C.
+function multiply(d: number, a: number, n: number): boolean {
+  const wide = wordByteLen(txWords, a) > 25 && n > 0
+  if (wide) wordCopy(txWords, B, txWords, a)
+  wordSet(txWords, C, n)
+  wordMul(txWords, d, a, C)
+  if (!wide) return true
+  const back = d === B ? A : d
+  wordDiv(txWords, C, back, C)
+  return wordEq(txWords, C, txWords, B)
+}
+
+// txWords[d] += txWords[a], or false when the sum passes 2^256.
+function accumulate(d: number, a: number): boolean {
+  wordAdd(txWords, d, a)
+  return !wordLt(txWords, d, a)
+}
+
+// Computes what the sender must hold and what it is charged up front.
+function checkFunds(): string {
+  if (hasBlobCap && wordLtX(txWords, TX_BLOB_CAP, context, CTX_BLOBBASEFEE)) return "MaxFeePerBlobGasBelowBlobBaseFee"
+  if (!multiply(CHARGE, EFFECTIVE, gasLimit) || !multiply(UPFRONT, TX_PRICE, gasLimit)) return "InsufficientBalance"
+  if (blobCount > 0) {
+    wordCopy(txWords, A, context, CTX_BLOBBASEFEE)
+    if (!multiply(A, A, blobCount * BLOB_GAS) || !accumulate(CHARGE, A)) return "InsufficientBalance"
+    if (hasBlobCap && !multiply(A, TX_BLOB_CAP, blobCount * BLOB_GAS)) return "InsufficientBalance"
+    if (!accumulate(UPFRONT, A)) return "InsufficientBalance"
+  }
+  if (!accumulate(UPFRONT, TX_VALUE)) return "InsufficientBalance"
+  return !feeless && balanceBelow(from, txWords, UPFRONT) ? "InsufficientBalance" : ""
+}
+
+function check(fork: number): string {
+  const envelope = checkEnvelope(fork)
+  if (envelope !== "") return envelope
+  wordSet(txWords, A, gasLimit)
+  if (!simulated && wordLtX(context, CTX_GASLIMIT, txWords, A)) return "GasLimitExceedsBlock"
+  if (gasLimit > MAX_GAS) return "GasRange"
+  const price = checkPrice(fork)
+  if (price !== "") return price
+  gasSchedule(fork)
+  if (gasLimit < intrinsic || gasLimit < floor) return "GasBelowIntrinsic"
+  // EIP-3607, relaxed by EIP-7702 for a delegated sender.
+  if (codeSize(codeOf(from)) > 0 && !(fork >= PRAGUE && delegateOf(from) >= 0)) return "SenderHasCode"
+  if (hasNonce && (acctNonce[from * 2] !== txWords[TX_NONCE] || acctNonce[from * 2 + 1] !== txWords[TX_NONCE + 1])) return "NonceMismatch"
+  if (nonceIsMax(from)) return "NonceOverflow"
+  return checkFunds()
+}
+
+// ---- EIP-7702 authorizations ----
+
+// The secp256k1 group order, then half of it.
+const ORDER = new Uint32Array([
+  0xd0364141, 0xbfd25e8c, 0xaf48a03b, 0xbaaedce6, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff,
+  0x681b20a0, 0xdfe92f46, 0x57a4501d, 0x5d576e73, 0xffffffff, 0xffffffff, 0xffffffff, 0x7fffffff,
+])
+const preimage = new Uint8Array(128)
+const recovered = new Uint8Array(32)
+const authWord = new Uint32Array(8)
+
+// Appends the word s[a..a+8) to `signed` at p as an RLP integer, returns the end.
+function putInteger(s: Uint32Array, a: number, p: number): number {
+  const n = wordByteLen(s, a)
+  if (n === 0) {
+    preimage[p] = 0x80
+    return p + 1
+  }
+  let q = p
+  if (n > 1 || s[a] > 127) {
+    preimage[q] = 0x80 + n
+    q++
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    preimage[q] = s[a + (i >> 2)] >>> (8 * (i & 3))
+    q++
+  }
+  return q
+}
+
+// The account that signed authorization words s[a..a+40), or -1: the signature
+// covers keccak256(0x05 || rlp([chain id, address, nonce])).
+function authority(s: Uint32Array, a: number, parity: number): number {
+  let p = putInteger(s, a, 2)
+  preimage[p] = 0x94
+  for (let i = 0; i < 20; i++) preimage[p + 1 + i] = s[a + 8 + ((19 - i) >> 2)] >>> (8 * ((19 - i) & 3))
+  p = putInteger(s, a + 16, p + 21)
+  preimage[0] = 5
+  preimage[1] = 0xc0 + p - 2
+  keccakWord(preimage, 0, p, signedHash, 0)
+  return recoverSigner(s, a + 24, parity, false)
+}
+
+// The hash that recoverSigner takes a signature of.
+export const signedHash = new Uint32Array(8)
+
+// The account whose signature of signedHash has r and then s at s[r..r+16), or -1.
+// EIP-2 refuses an s above half the order, unless `highS`.
+export function recoverSigner(s: Uint32Array, r: number, parity: number, highS: boolean): number {
+  const sig = r + 8
+  if (parity > 1 || wordIsZero(s, r) || !wordLtX(s, r, ORDER, 0)) return -1
+  if (wordIsZero(s, sig) || (highS ? !wordLtX(s, sig, ORDER, 0) : wordLtX(ORDER, 8, s, sig))) return -1
+  preimage.fill(0, 32, 64)
+  wordStore(preimage, 0, signedHash, 0)
+  preimage[63] = 27 + parity
+  wordStore(preimage, 64, s, r)
+  wordStore(preimage, 96, s, sig)
+  if (library(1, preimage, recovered) !== 32) return -1
+  wordLoad(authWord, 0, recovered, 0)
+  return account(authWord, 0)
+}
+
+const designator = new Uint8Array(23)
+
+// Applies authorization i. Returns its refund.
+function authorize(i: number): number {
+  const a = i * AUTH_WORDS
+  if (!wordIsZero(auths, a) && !wordEq(auths, a, context, CTX_CHAIN)) return 0
+  if (auths[a + 16] === 0xffffffff && auths[a + 17] === 0xffffffff) return 0
+  const signer = authority(auths, a, authParity[i])
+  if (signer < 0) return 0
+  warmAccount(signer)
+  if (codeSize(codeOf(signer)) > 0 && delegateOf(signer) < 0) return 0
+  if (acctNonce[signer * 2] !== auths[a + 16] || acctNonce[signer * 2 + 1] !== auths[a + 17]) return 0
+  const existed = !isEmpty(signer)
+  const target = account(auths, a + 8)
+  if (isZeroAddress(target)) setCode(signer, 0)
+  else {
+    designator[0] = 0xef
+    designator[1] = 1
+    designator[2] = 0
+    addressToWord(target, authWord, 0)
+    for (let k = 0; k < 20; k++) designator[22 - k] = authWord[k >> 2] >>> (8 * (k & 3))
+    setCode(signer, addCode(designator, 0, 23))
+  }
+  bumpNonce(signer)
+  return existed ? 12500 : 0
+}
+
+// ---- execution ----
+
+function warmLists(): void {
+  for (let i = 0; i < accessAccts + accessKeys; i++) {
+    if (accessIsKey[i] === 0) warmAccount(accessAcct[i])
+    else warmSlot(slot(accessAcct[i], accessKey, i * 8))
+  }
+}
+
+// Adds txWords[a] to an account's balance.
+function credit(acct: number, a: number): boolean {
+  wordCopy(txWords, B, acctBal, acct * 8)
+  wordAdd(txWords, B, a)
+  if (wordLt(txWords, B, a)) return false
+  setBalance(acct, txWords, B)
+  return true
+}
+
+// Refunds the sender and pays the fee recipient. False when a balance would pass
+// 2^256, which the supply of ether rules out.
+function settleGas(fork: number, left: number, refunds: number, payer: number): boolean {
+  const raw = gasLimit - left
+  const cap = Math.floor(raw / (fork >= LONDON ? 5 : 2))
+  txRefund = refunds < cap ? refunds : cap
+  const net = raw - txRefund
+  txGasUsed = net > floor ? net : floor
+  if (feeless) return true
+  if (!multiply(A, EFFECTIVE, gasLimit - txGasUsed) || !credit(payer, A)) return false
+  wordCopy(txWords, A, txWords, EFFECTIVE)
+  if (fork >= LONDON) {
+    wordCopy(txWords, B, context, CTX_BASEFEE)
+    wordSub(txWords, A, A, B)
+  }
+  if (!multiply(A, A, txGasUsed)) return false
+  const coinbase = account(context, CTX_COINBASE)
+  if (fork < SPURIOUS_DRAGON) begin(coinbase)
+  return wordIsZero(txWords, A) || credit(coinbase, A)
+}
+
+// Checks and runs the transaction described since beginTx, under fork `rules`. Returns
+// whether its message succeeded; a transaction whose message fails still pays.
+export effect function runTransaction(rules: number): boolean!(Rejected | HostMemory) {
+  simulated = false
+  feeless = false
+  return try perform(rules)
+}
+
+// The same without lasting effect, for eth_call and gas estimation. The gas limit may
+// pass the block's and, with `ignoreBalance`, the costs may pass the sender's balance.
+export effect function simulateTransaction(rules: number, ignoreBalance: boolean): boolean!(Rejected | HostMemory) {
+  simulated = true
+  feeless = ignoreBalance
+  return try perform(rules)
+}
+
+effect function perform(rules: number): boolean!(Rejected | HostMemory) {
+  if (rules > BOGOTA) throw new Rejected({ reason: "UnsupportedFork" })
+  configure(rules)
+  useMainRules()
+  clearLogs()
+  txCreated = -1
+  if (kind === 6) return try executeFrameTx(rules)
+  const wrong = check(rules)
+  if (wrong !== "") throw new Rejected({ reason: wrong })
+
+  ignoreFunds(feeless)
+  if (!feeless) {
+    wordCopy(txWords, A, acctBal, from * 8)
+    wordSub(txWords, A, A, CHARGE)
+    setBalance(from, txWords, A)
+  }
+  // A creation raises the nonce itself, after deriving the address from it.
+  if (to >= 0) bumpNonce(from)
+  addressToWord(from, context, CTX_ORIGIN)
+  wordCopy(context, CTX_GASPRICE, txWords, EFFECTIVE)
+  warmTransaction(to)
+  warmLists()
+  let authRefund = 0
+  for (let i = 0; i < authCount; i++) authRefund = authRefund + authorize(i)
+
+  reserveMemory(txDataLen)
+  memory.set(txData.subarray(0, txDataLen), 0)
+  // EIP-8037: gas above what one transaction may use elsewhere pays for new state only.
+  const most = Math.max(0, MAX_TX_GAS - intrinsic)
+  const gas = rules >= AMSTERDAM ? Math.min(gasLimit - intrinsic, most) : gasLimit - intrinsic
+  resetStateGas(gasLimit - intrinsic - gas)
+  let ok = false
+  let exhausted = false
+  if (to < 0) {
+    txCreated = runCreation(from, txWords, TX_VALUE, txDataLen, gas)
+    ok = txCreated >= 0
+    exhausted = txCreated === -2
+    if (exhausted) txCreated = -1
+  } else {
+    const d = rules >= PRAGUE ? delegateOf(to) : -1
+    if (d >= 0) warmAccount(d)
+    const status = runMessage(to, from, txWords, TX_VALUE, txDataLen, gas)
+    ok = status === STOPPED
+    exhausted = status === OUT_OF_MEMORY
+  }
+  ignoreFunds(false)
+  if (exhausted) {
+    revertTo(0, 0)
+    endTransaction()
+    throw new HostMemory({ gas: gasLimit })
+  }
+  if (!settleGas(rules, Math.min(gasLimit, outGas + stateGasLeft()), authRefund + refund, from)) {
+    revertTo(0, 0)
+    endTransaction()
+    throw new Rejected({ reason: "HostFailure" })
+  }
+  if (simulated) forgetChanges()
+  else if (ok) deleteDestroyed(rules >= CANCUN)
+  endTransaction()
+  return ok
+}
+
+// ---- EIP-8141 frame transactions ----
+
+function checkFrames(rules: number): string {
+  if (rules < BOGOTA) return "InvalidTransactionType"
+  if (frameCount < 1 || frameCount > MAX_FRAMES || to >= 0 || !wordIsZero(txWords, TX_VALUE) ||
+      txDataLen !== 0 || authCount > 0 || blobCount > 0) return "InvalidFrameTransaction"
+  wordSet(txWords, A, gasLimit)
+  if (!simulated && wordLtX(context, CTX_GASLIMIT, txWords, A)) return "GasLimitExceedsBlock"
+  if (gasLimit > MAX_GAS) return "GasRange"
+  if (!hasFeeCap) return "InvalidFrameTransaction"
+  const price = checkPrice(rules)
+  if (price !== "") return price
+  intrinsic = 15000 + frameCount * 2000 + frameTokens * 4 + 2400 * accessAccts + 1900 * accessKeys
+  floor = 21000 + frameTokens * 10
+  let budget = gasLimit - intrinsic
+  for (let i = 0; i < frameCount; i++) {
+    const gas = frameGas(i)
+    if (frameMode[i] === VERIFY_FRAME && gas > MAX_VERIFY_GAS) return "InvalidFrameTransaction"
+    if (budget >= 0) budget = budget - gas
+  }
+  if (gasLimit < intrinsic || gasLimit < floor) return "GasBelowIntrinsic"
+  if (budget < 0) return "InvalidFrameTransaction"
+  if (!readFrameNonce(from)) return "NonceOverflow"
+  if (hasNonce && (frameParams[8] !== txWords[TX_NONCE] || frameParams[9] !== txWords[TX_NONCE + 1])) return "NonceMismatch"
+  if (frameParams[8] === 0xffffffff && frameParams[9] === 0xffffffff) return "NonceOverflow"
+  if (!multiply(CHARGE, EFFECTIVE, gasLimit) || !multiply(UPFRONT, TX_PRICE, gasLimit)) return "InsufficientBalance"
+  return ""
+}
+
+// Debit exactly the first approved payer and advance only the selected nonce lane.
+// Both effects are journalled until the last frame has passed its admission checks.
+function collectPayment(): boolean {
+  if (!feeless) {
+    if (balanceBelow(framePayer, txWords, UPFRONT)) return false
+    wordCopy(txWords, A, acctBal, framePayer * 8)
+    wordSub(txWords, A, A, CHARGE)
+    setBalance(framePayer, txWords, A)
+  }
+  if (frameNonceSlot < 0) bumpNonce(from)
+  else {
+    wordClear(txWords, A)
+    txWords[A] = frameParams[8] + 1
+    txWords[A + 1] = frameParams[9] + (frameParams[8] === 0xffffffff ? 1 : 0)
+    setSlot(frameNonceSlot, txWords, A)
+  }
+  return true
+}
+
+let allFramesOk = false
+
+function playFrames(rules: number): string {
+  addressToWord(from, context, CTX_ORIGIN)
+  wordCopy(context, CTX_GASPRICE, txWords, EFFECTIVE)
+  wordCopy(frameParams, 24, txWords, TX_TIP)
+  wordCopy(frameParams, 32, txWords, TX_PRICE)
+  wordCopy(frameParams, 40, txWords, TX_BLOB_CAP)
+  computeFrameSigningHash(context, CTX_CHAIN, gasLimit, accessAccts + accessKeys, accessAcct, accessKey, accessIsKey)
+  warmTransaction(-1)
+  warmLists()
+  resetStateGas(0)
+  const entry = accountNumber(ENTRY_POINT_ADDRESS)
+  let left = gasLimit - intrinsic
+  let collected = false
+  allFramesOk = true
+  for (let i = 0; i < frameCount; i++) {
+    if (!beginFrame(i)) return "NotApproved"
+    const caller = frameMode[i] === SENDER_FRAME ? from : entry
+    const n = frameStart[i + 1] - frameStart[i]
+    reserveMemory(n)
+    memory.set(frameData.subarray(frameStart[i], frameStart[i + 1]), 0)
+    const gas = frameGas(i)
+    const status = runMessage(frameTarget[i], caller, txWords, TX_VALUE, n, gas)
+    if (status === OUT_OF_MEMORY) return "HostMemory"
+    if (frameMode[i] === VERIFY_FRAME) {
+      if (status !== STOPPED || !frameApproved) return "NotApproved"
+      if (framePayer >= 0 && !collected) {
+        if (!collectPayment()) return "InsufficientBalance"
+        collected = true
+      }
+    }
+    if (status !== STOPPED) allFramesOk = false
+    frameStatus[i] = status === STOPPED ? 1 : 0
+    left = left - Math.max(0, gas - outGas)
+  }
+  if (!collected) return "NotApproved"
+  if (!settleGas(rules, left, refund, framePayer)) return "HostFailure"
+  return ""
+}
+
+effect function executeFrameTx(rules: number): boolean!(Rejected | HostMemory) {
+  const envelope = checkFrames(rules)
+  if (envelope !== "") throw new Rejected({ reason: envelope })
+  ignoreFunds(feeless)
+  setFrameOpcodes(true)
+  const wrong = playFrames(rules)
+  setFrameOpcodes(false)
+  endFrames()
+  ignoreFunds(false)
+  if (wrong !== "") {
+    revertTo(0, 0)
+    endTransaction()
+    if (wrong === "HostMemory") throw new HostMemory({ gas: gasLimit })
+    throw new Rejected({ reason: wrong })
+  }
+  if (simulated) forgetChanges()
+  else deleteDestroyed(true)
+  endTransaction()
+  return allFramesOk
+}
+
+// ---- around the transactions ----
+
+const SYSTEM_GAS = 30000000
+const SYSTEM_ADDRESS = new Uint32Array([0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff])
+const nothing = new Uint32Array(8)
+
+// Runs a protocol system call: EIP-4788, EIP-2935, EIP-7002 or EIP-7251. Leaves its
+// output in memory[outStart..outStart+outSize).
+export effect function runSystemCall(rules: number, target: number, m: Uint8Array, n: number): void!(Rejected | HostMemory) {
+  if (codeSize(codeOf(target)) === 0) throw new Rejected({ reason: "SystemContractMissing" })
+  configure(rules)
+  useMainRules()
+  clearLogs()
+  const caller = account(SYSTEM_ADDRESS, 0)
+  addressToWord(caller, context, CTX_ORIGIN)
+  wordClear(context, CTX_GASPRICE)
+  warmSystemCall(target)
+  reserveMemory(n)
+  memory.set(m.subarray(0, n), 0)
+  resetStateGas(0)
+  hideBlobs()
+  const status = runMessage(target, caller, nothing, 0, n, SYSTEM_GAS)
+  endTransaction()
+  if (status === OUT_OF_MEMORY) throw new HostMemory({ gas: SYSTEM_GAS })
+  if (status !== STOPPED) throw new Rejected({ reason: "SystemCallFailed" })
+}
+
+// Credits an EIP-4895 withdrawal of s[o..o+8) wei. False when the balance would
+// pass 2^256. The caller ends a batch with endWithdrawals.
+export function withdraw(acct: number, s: Uint32Array, o: number): boolean {
+  wordCopy(txWords, A, s, o)
+  return credit(acct, A)
+}
+
+// Keeps the withdrawals since the last batch, or undoes them all.
+export function endWithdrawals(keep: boolean): void {
+  if (!keep) revertTo(0, 0)
+  endTransaction()
+}

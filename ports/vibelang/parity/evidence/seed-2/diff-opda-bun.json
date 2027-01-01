@@ -1,0 +1,150 @@
+{
+  "schema": "vibelang-parity-receipt-v1",
+  "id": "diff-opda-bun",
+  "kind": "differential",
+  "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+  "pass": true,
+  "cases": 2736,
+  "failed": 0,
+  "perOp": {
+    "opda.tx": {
+      "edge": 57,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 423
+      },
+      "unit": "src/layer2/optimism/da_footprint.zig::txDaFootprint",
+      "everyInput": false
+    },
+    "opda.block": {
+      "edge": 34,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 400
+      },
+      "unit": "src/layer2/optimism/da_footprint.zig::blockDaFootprint",
+      "everyInput": false
+    },
+    "opda.validate": {
+      "edge": 34,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 212,
+        "err DA_FOOTPRINT_EXCEEDS_GAS_LIMIT": 188
+      },
+      "unit": "src/layer2/optimism/da_footprint.zig::validateBlockDaFootprint",
+      "everyInput": false
+    },
+    "opda.metered": {
+      "edge": 34,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 400
+      },
+      "unit": "src/layer2/optimism/da_footprint.zig::gasMetered",
+      "everyInput": false
+    },
+    "flz.len": {
+      "edge": 59,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 425
+      },
+      "unit": "src/layer2/optimism/fast_lz.zig::flzCompressLen",
+      "everyInput": false
+    },
+    "flz.literals": {
+      "edge": 34,
+      "random": 366,
+      "mismatches": 0,
+      "outside": 0,
+      "answers": {
+        "ok": 400
+      },
+      "unit": "src/layer2/optimism/fast_lz.zig::literals",
+      "everyInput": false
+    },
+    "flz.match": {
+      "edge": 26,
+      "random": 262,
+      "mismatches": 0,
+      "outside": 113,
+      "answers": {
+        "ok": 288
+      },
+      "unit": "src/layer2/optimism/fast_lz.zig::flzMatch",
+      "everyInput": false
+    }
+  },
+  "mismatches": [],
+  "corpusSha256": "3614d428eed2a7abd9c368d357f7755b30f1ccd3d382e5d892b91ba91c78aab1",
+  "baselineSha256": "841602cc8deb8d5a3da1706d9e2bbdb69dc671100007089d31309b54d23de9b8",
+  "seed": 2,
+  "count": 400,
+  "referenced": 0,
+  "oracle": {
+    "schema": "vibelang-parity-oracle-v1",
+    "baseline": "b3ceefa75f953820689e2cd2aa8bbbe917d2c387",
+    "zig": "0.17.1",
+    "digest": "6ce542c37a101dad9a689cd3d3194b6b7f0d43bd48aa02e16a4080a531d1d6ca",
+    "optimize": "ReleaseSafe",
+    "functions": {
+      "opda.tx": "src/layer2/optimism/da_footprint.zig::txDaFootprint",
+      "opda.block": "src/layer2/optimism/da_footprint.zig::blockDaFootprint",
+      "opda.validate": "src/layer2/optimism/da_footprint.zig::validateBlockDaFootprint",
+      "opda.metered": "src/layer2/optimism/da_footprint.zig::gasMetered",
+      "flz.len": "src/layer2/optimism/fast_lz.zig::flzCompressLen",
+      "flz.literals": "src/layer2/optimism/fast_lz.zig::literals",
+      "flz.match": "src/layer2/optimism/fast_lz.zig::flzMatch"
+    },
+    "command": [
+      "zig",
+      "build-exe",
+      "-OReleaseSafe",
+      "-lc",
+      "..."
+    ],
+    "sha256": "e7444d1fbe2d4abc3e68391c2a0dd43242291d281a0a70c539464ce5d5678321"
+  },
+  "candidate": {
+    "name": "opda-bun",
+    "target": "bun",
+    "kind": "bun-standalone",
+    "sha256": "9f737bb3792772732bb9a074995643d55f2b963c7aba4edb8799eeb00f917c1e",
+    "compiler": {
+      "version": "VibeLang 0.0.16 (TypeScript 7.1.0-dev)",
+      "revision": "1ac0a8445f6577b0d679a575c30fc0e1915e9347",
+      "sha256": "dc3c87c0fed979aefd4cfa5bb7c3f150217deba5231a0e269d41f3400e41f6f6"
+    },
+    "sources": [
+      {
+        "path": "ports/vibelang/parity/adapters/host.ts",
+        "sha256": "303ea9f7501a6c1397bb35666b91ca9af1cb78d4fc75d76c40d0b6ba6d2e3e7c",
+        "language": "typescript-host",
+        "lines": 11
+      },
+      {
+        "path": "ports/vibelang/parity/example/da_adapter.vibe",
+        "sha256": "303ebadcebdab10b40cf95dc9b50156d55adfacfd1a880c951bad24c836112c8",
+        "language": "vibelang",
+        "lines": 37
+      },
+      {
+        "path": "ports/vibelang/parity/example/da_footprint.vibe",
+        "sha256": "1a7d1d00c24b53df1e78ab01b376a0a50d61531bb6dd85fff287fc97ef6a8c71",
+        "language": "vibelang",
+        "lines": 67
+      }
+    ]
+  }
+}

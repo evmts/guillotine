@@ -1,0 +1,197 @@
+hardfork.vibe@@? 4800 : 15000@@? 4801 : 15000
+hardfork.vibe@@if (fork >= ISTANBUL) return 800@@if (fork >= ISTANBUL) return 801
+hardfork.vibe@@costRefund - clear@@costRefund
+hardfork.vibe@@costRefund + 20000 - noop@@costRefund + 20000
+hardfork.vibe@@costStateRefund = NEW_SLOT_STATE_GAS@@costStateRefund = 0
+hardfork.vibe@@>>> 9)@@>>> 8)
+hardfork.vibe@@fork >= ISTANBUL || fork === CONSTANTINOPLE@@fork >= ISTANBUL
+interpreter.vibe@@fork >= TANGERINE_WHISTLE ? 5000 : 0@@5000
+hardfork.vibe@@if (op === 0x5f) return SHANGHAI@@if (op === 0x5f) return MERGE
+hardfork.vibe@@if (fork >= CANCUN) return 0x0a@@if (fork >= CANCUN) return 0x09
+interpreter.vibe@@forwarded = forwarded + 2300@@forwarded = forwarded + 2299
+interpreter.vibe@@left - Math.floor(left / 64)@@left - Math.floor(left / 63)
+interpreter.vibe@@  maxFrames = 1024@@  maxFrames = 1023
+interpreter.vibe@@n > 49152@@n > 49153
+interpreter.vibe@@size > 24576@@size > 24577
+interpreter.vibe@@=== 0xef@@=== 0xee
+interpreter.vibe@@gas <= 2300@@gas < 2300
+interpreter.vibe@@warmSlot(id) ? 2100 : 100@@warmSlot(id) ? 2100 : 101
+interpreter.vibe@@if (fork >= BERLIN) warmAccount(made)@@
+interpreter.vibe@@warmAccount(heir)) cost = cost + 2600@@warmAccount(heir)) cost = cost + 2500
+u256.vibe@@const LIMB = 4294967296@@const LIMB = 4294967295
+state.vibe@@if (op === 0x5b) codeJump[p] = 1@@codeJump[p] = 1
+state.vibe@@if (op >= 0x60 && op <= 0x7f)@@if (op >= 0x60 && op < 0x7f)
+evm.vibe@@activeFork < LONDON ? 2 : 5@@activeFork < BERLIN ? 2 : 5
+evm.vibe@@activeFork >= SHANGHAI@@activeFork >= CANCUN
+evm.vibe@@const TX_GAS = 21000@@const TX_GAS = 21001
+evm.vibe@@revertTo(mark, refundMark)@@
+precompiles.vibe@@charge(60 + 12@@charge(60 + 11
+precompiles.vibe@@45000 + 34000 * k@@45000 + 34001 * k
+precompiles.vibe@@37700 + 32600@@37700 + 32601
+precompiles.vibe@@wordSet(w, T, fork >= OSAKA ? 16 : 8)@@wordSet(w, T, 8)
+precompiles.vibe@@input[212] <= 1@@input[212] <= 2
+precompiles.vibe@@  4096, 0,@@  4095, 0,
+precompiles.vibe@@  if (input[0] !== 1) return false@@
+precompiles.vibe@@max <= 1024 ? 3072 : 199680@@3072
+precompiles.vibe@@headBits === 0 ? 0 : headBits - 1@@headBits
+precompiles.vibe@@BERLIN ? 200 : 0)@@BERLIN ? 199 : 0)
+interpreter.vibe@@mainRules && hasStorage(made)@@false
+interpreter.vibe@@moves && mainRules && creditWraps(target, s, v)@@false
+interpreter.vibe@@if (mainRules && creditWraps(target, value, at)) return finish(OUT_OF_GAS, 0, 0, 0)@@
+interpreter.vibe@@if (mainRules && creditWraps(heir, scratch, 0)) return INVALID_OPCODE@@
+state.vibe@@if (acctDead[id] !== txNumber || (createdOnly && acctMade[id] !== txNumber)) continue@@if (acctDead[id] !== txNumber) continue
+state.vibe@@    delegate[i] =@@    small[i] =
+transaction.vibe@@if (fork < LONDON || !hasFeeCap)@@if (fork < BERLIN || !hasFeeCap)
+transaction.vibe@@if (kind !== 3 && blobs) return "InvalidBlobTransaction"@@
+transaction.vibe@@(to < 0 || authCount === 0)@@(to < 0)
+transaction.vibe@@gasLimit > MAX_TX_GAS@@gasLimit >= MAX_TX_GAS
+transaction.vibe@@fork >= SHANGHAI && txDataLen > 49152@@fork >= SHANGHAI && txDataLen > 49153
+transaction.vibe@@if (wordLt(txWords, TX_PRICE, TX_TIP)) return "PriorityFeeExceedsMaxFee"@@
+transaction.vibe@@(fork >= ISTANBUL ? 4 : 17)@@4
+transaction.vibe@@(fork >= SHANGHAI ? 2 * wordCount(txDataLen) : 0)@@0
+transaction.vibe@@2400 * accessAccts@@2401 * accessAccts
+transaction.vibe@@1900 * accessKeys@@1901 * accessKeys
+transaction.vibe@@base + 10 * tokens@@base + 9 * tokens
+transaction.vibe@@|| gasLimit < floor@@
+transaction.vibe@@ && !(fork >= PRAGUE && delegateOf(from) >= 0)@@
+transaction.vibe@@  if (nonceIsMax(from)) return "NonceOverflow"@@
+transaction.vibe@@  return !wordLt(txWords, d, a)@@  return true
+transaction.vibe@@  return wordEq(txWords, C, txWords, B)@@  return true
+transaction.vibe@@blobCount * BLOB_GAS) || !accumulate(CHARGE, A)@@blobCount) || !accumulate(CHARGE, A)
+transaction.vibe@@: wordLtX(ORDER, 8, s, sig)@@: false
+transaction.vibe@@  warmAccount(signer)@@
+transaction.vibe@@if (codeSize(codeOf(signer)) > 0 && delegateOf(signer) < 0) return 0@@
+transaction.vibe@@return existed ? 12500 : 0@@return 12500
+transaction.vibe@@if (isZeroAddress(target)) setCode(signer, 0)@@if (false) setCode(signer, 0)
+transaction.vibe@@(fork >= LONDON ? 5 : 2)@@5
+transaction.vibe@@net > floor ? net : floor@@net
+transaction.vibe@@    if (d >= 0) warmAccount(d)@@
+transaction.vibe@@  else if (ok) deleteDestroyed(rules >= CANCUN)@@
+transaction.vibe@@  warmLists()@@
+interpreter.vibe@@const code = codeOf(d < 0 ? target : d)@@const code = codeOf(target)
+interpreter.vibe@@delegations = fork >= PRAGUE@@delegations = true
+evm.vibe@@  if (activeFork >= BERLIN) warmAccount(target)@@
+interpreter.vibe@@  maxFrames = 1025@@  maxFrames = 1024
+interpreter.vibe@@    if (kind === CALL && emptiesCount) begin(target)@@
+interpreter.vibe@@  if (emptiesCount) begin(target)@@
+interpreter.vibe@@  if (emptiesCount) begin(heir)@@
+interpreter.vibe@@  if (emptiesCount) begin(made)@@
+interpreter.vibe@@  emptiesCount = fork < SPURIOUS_DRAGON@@  emptiesCount = fork < HOMESTEAD
+transaction.vibe@@  if (fork < SPURIOUS_DRAGON) begin(coinbase)@@
+transaction.vibe@@  ignoreFunds(feeless)@@
+transaction.vibe@@  if (feeless) return true@@
+transaction.vibe@@  if (!simulated && wordLtX@@  if (wordLtX
+transaction.vibe@@  if (!feeless) {@@  {
+transaction.vibe@@  if (simulated) forgetChanges()@@  if (simulated) deleteDestroyed(rules >= CANCUN)
+transaction.vibe@@  if (!keep) revertTo(0, 0)@@
+state.vibe@@    acctBegun[id] = 0@@
+state.vibe@@        acctBegun[row] = 0@@
+state.vibe@@  logCount = logs@@
+trie.vibe@@if (d !== 0) return d@@if (d > 0) return d
+trie.vibe@@(leaf ? 0x20 : 0)@@(leaf ? 0x10 : 0)
+trie.vibe@@  if (end - p < 32) return end@@  if (end - p < 33) return end
+trie.vibe@@  if (size < 56) {@@  if (size < 55) {
+trie.vibe@@      if (wordIsZero(slotVal, at)) continue@@
+trie.vibe@@    if (!again) unique++@@    unique++
+block.vibe@@LIMB_SIZE - blockGasUsed)@@LIMB_SIZE - blockGasUsed + 1)
+block.vibe@@  if (blockBlobs + txBlobs() > maxBlobs(rules))@@  if (blockBlobs + txBlobs() > maxBlobs(rules) + 1)
+block.vibe@@  blockBlobs = blockBlobs + txBlobs()@@
+block.vibe@@  setBloomBit((hashWord[6] >>> 16) & 2047)@@  setBloomBit((hashWord[6] >>> 15) & 2047)
+block.vibe@@  if (txType() > 0) {@@  if (txType() > 1) {
+block.vibe@@  const rooted = rules < BYZANTIUM@@  const rooted = rules < 1
+block.vibe@@  if (n !== 576) return "InvalidDepositEventLength"@@  if (n < 576) return "InvalidDepositEventLength"
+block.vibe@@  if (!holds(o, 160)) return "InvalidPubkeyOffset"@@
+block.vibe@@  if (!holds(o + 32, 256)) return "InvalidWithdrawalCredentialsOffset"@@
+block.vibe@@  if (!holds(o + 64, 320)) return "InvalidAmountOffset"@@
+block.vibe@@  if (!holds(o + 96, 384)) return "InvalidSignatureOffset"@@
+block.vibe@@  if (!holds(o + 128, 512)) return "InvalidIndexOffset"@@
+block.vibe@@  if (!holds(o + 160, 48)) return "InvalidPubkeySize"@@
+block.vibe@@  if (!holds(o + 256, 32)) return "InvalidWithdrawalCredentialsSize"@@
+block.vibe@@  if (!holds(o + 320, 8)) return "InvalidAmountSize"@@
+block.vibe@@  if (!holds(o + 384, 96)) return "InvalidSignatureSize"@@
+block.vibe@@  if (!holds(o + 512, 8)) return "InvalidIndexSize"@@
+block.vibe@@  copyDeposit(o + 352, 8)@@  copyDeposit(o + 351, 8)
+block.vibe@@  hashRequests(1, memory, outStart, outSize)@@  hashRequests(2, memory, outStart, outSize)
+block.vibe@@  if (n === 0) return@@
+block.vibe@@  if (excess + used < target) return 0@@  if (excess + used <= target) return 0
+block.vibe@@  if (rules >= OSAKA) {@@  if (rules >= PRAGUE) {
+block.vibe@@    if (feeWord[7] < 268435456) {@@    if (feeWord[7] < 0) {
+block.vibe@@    more = divideSmall(seriesTerm, fraction * i)@@    more = divideSmall(seriesTerm, fraction * (i + 1))
+block.vibe@@pick(rules, 3338477, 5007716@@pick(rules, 3338477, 3338477
+u256.vibe@@  return ((s[a + 1] >>> 21) | s@@  return ((s[a + 1] >>> 22) | s
+interpreter.vibe@@  if (tableFork === f) return@@  if (tableFork >= f) return
+rlp.vibe@@if (direct === 1 && prefix < 0xc0 && m[at + 1] < 0x80)@@if (direct === 1 && m[at + 1] < 0x80)
+rlp.vibe@@  if (direct < 56) {@@  if (direct < 55) {
+rlp.vibe@@    if (m[at + 1] === 0) return "LeadingZeros"@@
+rlp.vibe@@    if (size < 56) return "NonCanonicalSize"@@    if (size < 55) return "NonCanonicalSize"
+rlp.vibe@@depth >= MAX_DEPTH_RLP@@depth > MAX_DEPTH_RLP
+rlp.vibe@@itemNext < end && !more@@false
+rlp.vibe@@    if (end - at - 1 - digits < size)@@    if (end - at - digits < size)
+rawblock.vibe@@  requireRule(sender >= 0, "InvalidSignature")@@
+rawblock.vibe@@parity, rules < HOMESTEAD)@@parity, true)
+rawblock.vibe@@requireRule(wordEq(txWord, 0, context, CTX_CHAIN), "InvalidChainId")@@{}
+rawblock.vibe@@itemSize > 0 && raw[itemStart] === 0@@false
+rawblock.vibe@@  requireRule(headNumber === lastNumber + 1, "InvalidNumber")@@
+rawblock.vibe@@  requireRule(wordLtX(head, HEAD_WORDS + HEAD_TIME, head, HEAD_TIME), "InvalidTimestamp")@@
+rawblock.vibe@@return wordLt(limits, 8, 16)@@return !wordLt(limits, 16, 8)
+rawblock.vibe@@if (wordLt(limits, 8, 16)) return false@@if (!wordLt(limits, 16, 8)) return false
+rawblock.vibe@@if (wordLt(limits, 8, 0)) wordSub(limits, 8, 0, 8)@@
+rawblock.vibe@@    if (wordIsZero(feeSum, 8)) wordSet(feeSum, 8, 1)@@
+rawblock.vibe@@    requireRule(wordEq(head, HEAD_BASEFEE, feeSum, 0), "InvalidBaseFee")@@
+rawblock.vibe@@  requireRule(headExtra <= 32, "InvalidExtraData")@@
+rawblock.vibe@@  requireRule(same, "InvalidLogsBloom")@@
+rawblock.vibe@@HEAD_RECEIPTS), "InvalidReceiptsRoot")@@HEAD_RECEIPTS) || true, "InvalidReceiptsRoot")
+rawblock.vibe@@HEAD_STATE), "InvalidStateRoot")@@HEAD_STATE) || true, "InvalidStateRoot")
+rawblock.vibe@@  requireRule(blockGasUsed === headGasUsed, "InvalidGasUsed")@@
+rawblock.vibe@@HEAD_REQUESTS), "InvalidRequestsHash")@@HEAD_REQUESTS) || true, "InvalidRequestsHash")
+rawblock.vibe@@ headBlobGas, "InvalidBlobGasUsed")@@ headBlobGas || true, "InvalidBlobGasUsed")
+rawblock.vibe@@  if (rules >= MERGE) requireRule(unclesAt === unclesEnd, "InvalidUncles")@@
+rawblock.vibe@@rules >= OSAKA && n > MAX_BLOCK_BYTES@@false
+rawblock.vibe@@  requireRule(wordEq(rootWord, 0, head, want), why)@@
+rawblock.vibe@@  hashCount = Math.min(hashCount + 1, 256)@@  hashCount = 1
+rawblock.vibe@@  if (rules >= LONDON && !lastHasBaseFee) wordAdd(limits, 0, 0)@@
+rawblock.vibe@@requireRule(wordEq(head, HEAD_PARENT, head, HEAD_WORDS + HEAD_HASH), "InvalidParentHash")@@
+u256.vibe@@  return 32 * n - 1 - Math.clz32(top)@@  return 32 * n - Math.clz32(top)
+u256.vibe@@if (s[a + i] !== 0) return -1@@{}
+u256.vibe@@const hi = i + w < 7@@const hi = i + w < 6
+u256.vibe@@i === w ? s[a + i] & low@@i === w ? s[a + i]
+u256.vibe@@  if (k === 8 && isMax(s, n)) {@@  if (k === 8 && s[n + 7] === 4294967295) {
+u256.vibe@@    if (isMax(s, n)) wordClear(s, n)@@
+u256.vibe@@for (let i = 0; c === 1 && i < 8; i++)@@for (let i = 0; c === 2 && i < 8; i++)
+interpreter.vibe@@(next === 0x57 && gas >= 10@@(next === 0x57 && gas >= 9
+interpreter.vibe@@next === 0x56 && gas >= 8@@next === 0x56 && gas >= 7
+interpreter.vibe@@gas >= 10 && sp - sbase >= 8@@gas >= 10
+interpreter.vibe@@          if (gas > 0) {@@          if (gas >= 0) {
+interpreter.vibe@@if (v >= len || (j[start + v] !== 1 && !isJumpDest(code, start + v)))@@if (v >= len)
+interpreter.vibe@@if (v >= len || (j@@if ((j
+state.vibe@@  while (p <= at) {@@  while (p < at) {
+state.vibe@@  codeSeen[id] = codeEnd@@
+transaction.vibe@@to < 0 || to === from ? 12000@@to < 0 ? 12000
+transaction.vibe@@wordIsZero(txWords, TX_VALUE) ? 15000 : 21000@@21000
+transaction.vibe@@floor = fork >= PRAGUE ? base@@floor = fork >= PRAGUE ? 21000
+transaction.vibe@@resetStateGas(gasLimit - intrinsic - gas)@@resetStateGas(0)
+transaction.vibe@@outGas + stateGasLeft()@@outGas
+transaction.vibe@@Math.max(0, MAX_TX_GAS - intrinsic)@@MAX_TX_GAS
+transaction.vibe@@if (fork === OSAKA && gasLimit > MAX_TX_GAS)@@if (fork >= OSAKA && gasLimit > MAX_TX_GAS)
+block.vibe@@time >= 1765290071@@time > 1765290071
+block.vibe@@  if (blobFork === BPO1) return bpo1@@  if (blobFork === BPO1) return prague
+transaction.vibe@@  hideBlobs()@@
+transaction.vibe@@  resetStateGas(0)@@
+interpreter.vibe@@if (mainRules || stateReservoir < reservoir) stateReservoir = reservoir@@if (stateReservoir < reservoir) stateReservoir = reservoir
+interpreter.vibe@@  if (reverted && (mainRules || spill > 0))@@  if (reverted && spill > 0)
+interpreter.vibe@@undoStateGas(reservoir, fromGas, mainRules && status === REVERTED)@@undoStateGas(reservoir, fromGas, false)
+interpreter.vibe@@    outSize = createdSize@@    outSize = codeSize(codeOf(made - 1))
+proof.vibe@@if (next - child >= 32 || @@if (next - child > 32 || 
+proof.vibe@@const MAX_NESTING = 8@@const MAX_NESTING = 9
+proof.vibe@@step < 2 * kn + 2@@step < 2 * kn + 1
+proof.vibe@@let same = leaf ? nibbles === 2 * kn - used : nibbles <= 2 * kn - used@@let same = nibbles <= 2 * kn - used
+proof.vibe@@if (itemIsList || itemSize === 0) return "CorruptedNode"@@if (itemIsList) return "CorruptedNode"
+proof.vibe@@if (items === 17 && itemSize === 0)@@if (itemSize === 0)
+proof.vibe@@if (itemSize !== 32) return "CorruptedNode"@@
+proof.vibe@@return verdict(itemSize === 0 ? absent : @@return verdict(
+trie.vibe@@  keepNode(entryOrder[0], 0, 0, end)@@
+trie.vibe@@if (provenNibbles < depth) return@@if (provenNibbles <= depth) return
+rlpwrite.vibe@@if (n !== 1 || b[o] >= 0x80)@@if (n !== 1 || b[o] > 0x80)
+rlpwrite.vibe@@  reserveWritten(header)@@
+rlpwrite.vibe@@    wider.set(openLists, 0)@@
+rlpwrite.vibe@@written.copyWithin(at + header, at, writtenSize)@@written.copyWithin(at + 1, at, writtenSize)

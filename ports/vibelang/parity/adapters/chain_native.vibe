@@ -1,0 +1,190 @@
+// Dependent-chain kernels for the native target: x = a, then n times x = op(x, b) ^ a, on sixteen
+// 16-bit limbs. The preview cannot return a record, so a kernel measures and prints its own answer.
+
+function digit(v: number): string { return "0123456789abcdef".slice(v & 15, (v & 15) + 1) }
+function hex4(v: number): string { return `${digit(v >> 12)}${digit(v >> 8)}${digit(v >> 4)}${digit(v)}` }
+function hex8(v: number): string { return `${hex4(v >> 16)}${hex4(v)}` }
+
+export effect function add(id: number, timed: number, repeat: number, n: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let x0 = a0
+  let x1 = a1
+  let x2 = a2
+  let x3 = a3
+  let x4 = a4
+  let x5 = a5
+  let x6 = a6
+  let x7 = a7
+  let x8 = a8
+  let x9 = a9
+  let x10 = a10
+  let x11 = a11
+  let x12 = a12
+  let x13 = a13
+  let x14 = a14
+  let x15 = a15
+  const start = performance.now()
+  for (let r = 0; r < repeat; r++) {
+    x0 = a0
+    x1 = a1
+    x2 = a2
+    x3 = a3
+    x4 = a4
+    x5 = a5
+    x6 = a6
+    x7 = a7
+    x8 = a8
+    x9 = a9
+    x10 = a10
+    x11 = a11
+    x12 = a12
+    x13 = a13
+    x14 = a14
+    x15 = a15
+    for (let k = 0; k < n; k++) {
+      const c0 = 0
+      const s0 = x0 + b0 + c0
+      const c1 = s0 >> 16
+      const s1 = x1 + b1 + c1
+      const c2 = s1 >> 16
+      const s2 = x2 + b2 + c2
+      const c3 = s2 >> 16
+      const s3 = x3 + b3 + c3
+      const c4 = s3 >> 16
+      const s4 = x4 + b4 + c4
+      const c5 = s4 >> 16
+      const s5 = x5 + b5 + c5
+      const c6 = s5 >> 16
+      const s6 = x6 + b6 + c6
+      const c7 = s6 >> 16
+      const s7 = x7 + b7 + c7
+      const c8 = s7 >> 16
+      const s8 = x8 + b8 + c8
+      const c9 = s8 >> 16
+      const s9 = x9 + b9 + c9
+      const c10 = s9 >> 16
+      const s10 = x10 + b10 + c10
+      const c11 = s10 >> 16
+      const s11 = x11 + b11 + c11
+      const c12 = s11 >> 16
+      const s12 = x12 + b12 + c12
+      const c13 = s12 >> 16
+      const s13 = x13 + b13 + c13
+      const c14 = s13 >> 16
+      const s14 = x14 + b14 + c14
+      const c15 = s14 >> 16
+      const s15 = x15 + b15 + c15
+      const c16 = s15 >> 16
+      x0 = (s0 & 65535) ^ a0
+      x1 = (s1 & 65535) ^ a1
+      x2 = (s2 & 65535) ^ a2
+      x3 = (s3 & 65535) ^ a3
+      x4 = (s4 & 65535) ^ a4
+      x5 = (s5 & 65535) ^ a5
+      x6 = (s6 & 65535) ^ a6
+      x7 = (s7 & 65535) ^ a7
+      x8 = (s8 & 65535) ^ a8
+      x9 = (s9 & 65535) ^ a9
+      x10 = (s10 & 65535) ^ a10
+      x11 = (s11 & 65535) ^ a11
+      x12 = (s12 & 65535) ^ a12
+      x13 = (s13 & 65535) ^ a13
+      x14 = (s14 & 65535) ^ a14
+      x15 = (s15 & 65535) ^ a15
+    }
+  }
+  const ns = ((performance.now() - start) * 1000000) | 0
+  const word = `${hex4(x15)}${hex4(x14)}${hex4(x13)}${hex4(x12)}${hex4(x11)}${hex4(x10)}${hex4(x9)}${hex4(x8)}${hex4(x7)}${hex4(x6)}${hex4(x5)}${hex4(x4)}${hex4(x3)}${hex4(x2)}${hex4(x1)}${hex4(x0)}`
+  if (timed === 1) { console.log(`${id} ok ${hex8(ns)} ${word}`) } else { console.log(`${id} ok ${word}`) }
+}
+
+export effect function sub(id: number, timed: number, repeat: number, n: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let x0 = a0
+  let x1 = a1
+  let x2 = a2
+  let x3 = a3
+  let x4 = a4
+  let x5 = a5
+  let x6 = a6
+  let x7 = a7
+  let x8 = a8
+  let x9 = a9
+  let x10 = a10
+  let x11 = a11
+  let x12 = a12
+  let x13 = a13
+  let x14 = a14
+  let x15 = a15
+  const start = performance.now()
+  for (let r = 0; r < repeat; r++) {
+    x0 = a0
+    x1 = a1
+    x2 = a2
+    x3 = a3
+    x4 = a4
+    x5 = a5
+    x6 = a6
+    x7 = a7
+    x8 = a8
+    x9 = a9
+    x10 = a10
+    x11 = a11
+    x12 = a12
+    x13 = a13
+    x14 = a14
+    x15 = a15
+    for (let k = 0; k < n; k++) {
+      const c0 = 0
+      const s0 = x0 - b0 - c0 + 65536
+      const c1 = s0 > 65535 ? 0 : 1
+      const s1 = x1 - b1 - c1 + 65536
+      const c2 = s1 > 65535 ? 0 : 1
+      const s2 = x2 - b2 - c2 + 65536
+      const c3 = s2 > 65535 ? 0 : 1
+      const s3 = x3 - b3 - c3 + 65536
+      const c4 = s3 > 65535 ? 0 : 1
+      const s4 = x4 - b4 - c4 + 65536
+      const c5 = s4 > 65535 ? 0 : 1
+      const s5 = x5 - b5 - c5 + 65536
+      const c6 = s5 > 65535 ? 0 : 1
+      const s6 = x6 - b6 - c6 + 65536
+      const c7 = s6 > 65535 ? 0 : 1
+      const s7 = x7 - b7 - c7 + 65536
+      const c8 = s7 > 65535 ? 0 : 1
+      const s8 = x8 - b8 - c8 + 65536
+      const c9 = s8 > 65535 ? 0 : 1
+      const s9 = x9 - b9 - c9 + 65536
+      const c10 = s9 > 65535 ? 0 : 1
+      const s10 = x10 - b10 - c10 + 65536
+      const c11 = s10 > 65535 ? 0 : 1
+      const s11 = x11 - b11 - c11 + 65536
+      const c12 = s11 > 65535 ? 0 : 1
+      const s12 = x12 - b12 - c12 + 65536
+      const c13 = s12 > 65535 ? 0 : 1
+      const s13 = x13 - b13 - c13 + 65536
+      const c14 = s13 > 65535 ? 0 : 1
+      const s14 = x14 - b14 - c14 + 65536
+      const c15 = s14 > 65535 ? 0 : 1
+      const s15 = x15 - b15 - c15 + 65536
+      const c16 = s15 > 65535 ? 0 : 1
+      x0 = (s0 & 65535) ^ a0
+      x1 = (s1 & 65535) ^ a1
+      x2 = (s2 & 65535) ^ a2
+      x3 = (s3 & 65535) ^ a3
+      x4 = (s4 & 65535) ^ a4
+      x5 = (s5 & 65535) ^ a5
+      x6 = (s6 & 65535) ^ a6
+      x7 = (s7 & 65535) ^ a7
+      x8 = (s8 & 65535) ^ a8
+      x9 = (s9 & 65535) ^ a9
+      x10 = (s10 & 65535) ^ a10
+      x11 = (s11 & 65535) ^ a11
+      x12 = (s12 & 65535) ^ a12
+      x13 = (s13 & 65535) ^ a13
+      x14 = (s14 & 65535) ^ a14
+      x15 = (s15 & 65535) ^ a15
+    }
+  }
+  const ns = ((performance.now() - start) * 1000000) | 0
+  const word = `${hex4(x15)}${hex4(x14)}${hex4(x13)}${hex4(x12)}${hex4(x11)}${hex4(x10)}${hex4(x9)}${hex4(x8)}${hex4(x7)}${hex4(x6)}${hex4(x5)}${hex4(x4)}${hex4(x3)}${hex4(x2)}${hex4(x1)}${hex4(x0)}`
+  if (timed === 1) { console.log(`${id} ok ${hex8(ns)} ${word}`) } else { console.log(`${id} ok ${word}`) }
+}

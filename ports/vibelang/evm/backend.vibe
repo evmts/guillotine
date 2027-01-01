@@ -1,0 +1,24 @@
+// What the port takes from outside VibeLang, for the Bun target: cryptography from
+// vetted libraries and the process. native/backend.vibe is the same interface for
+// the native target; native/build.sh puts it in this file's place.
+
+import { argument, clock, leave, openFile, readFile, writeTo } from "./host.ts"
+import { keccakOf, runLibrary } from "./vetted.ts"
+
+// Writes the Keccak-256 of `input` to out[0..32).
+export function keccak(input: Uint8Array, out: Uint8Array): void { keccakOf(input, out) }
+
+// Runs the library operation of precompile `op` on `input`, writes the answer to
+// `out` and returns its length, or -1 when the library refuses the input. KZG and
+// P-256 verification answer one byte for valid and none for invalid.
+export function library(op: number, input: Uint8Array, out: Uint8Array): number { return runLibrary(op, input, out) }
+
+// Copies command line argument i to `out` and returns its length, or -1.
+export function hostArgument(i: number, out: Uint8Array): number { return argument(i, out) }
+// Opens the file and returns its size, or -1; hostRead then copies it to `out`.
+export function hostOpen(path: Uint8Array): number { return openFile(path) }
+export function hostRead(out: Uint8Array): void { readFile(out) }
+export function hostWrite(fd: number, bytes: Uint8Array): void { writeTo(fd, bytes) }
+// Nanoseconds on a monotonic clock.
+export function hostClock(): number { return clock() }
+export function hostExit(code: number): void { leave(code) }

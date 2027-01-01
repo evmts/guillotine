@@ -1,0 +1,10 @@
+// The form of a port's test program: one line per test, then the count. See README, Port tests.
+// It stays inside what the native preview compiles, so the same file runs on both targets.
+import { add, sub } from "./sample.vibe"
+
+effect function main(): void {
+  if (add(2, 3) === 5) { console.log("ok adds") } else { console.log("not ok adds") }
+  if (sub(2, 3) === 0 - 1) { console.log("ok subtracts below zero") } else { console.log("not ok subtracts below zero") }
+  console.log("end 2")
+}
+runSync(main())

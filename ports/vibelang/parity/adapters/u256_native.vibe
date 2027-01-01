@@ -1,0 +1,206 @@
+// EVM 256-bit words for the native target. The preview has no arrays, bigint or records, so a word is
+// sixteen 16-bit limbs, least significant first, and each kernel writes its own response line.
+
+function digit(v: number): string { return "0123456789abcdef".slice(v & 15, (v & 15) + 1) }
+function hex4(v: number): string { return `${digit(v >> 12)}${digit(v >> 8)}${digit(v >> 4)}${digit(v)}` }
+function flag(id: number, v: number): void { console.log(`${id} ok 000000000000000000000000000000000000000000000000000000000000000${v}`) }
+
+export effect function add(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let c = 0
+  const s0 = a0 + b0 + c
+  c = s0 >> 16
+  const s1 = a1 + b1 + c
+  c = s1 >> 16
+  const s2 = a2 + b2 + c
+  c = s2 >> 16
+  const s3 = a3 + b3 + c
+  c = s3 >> 16
+  const s4 = a4 + b4 + c
+  c = s4 >> 16
+  const s5 = a5 + b5 + c
+  c = s5 >> 16
+  const s6 = a6 + b6 + c
+  c = s6 >> 16
+  const s7 = a7 + b7 + c
+  c = s7 >> 16
+  const s8 = a8 + b8 + c
+  c = s8 >> 16
+  const s9 = a9 + b9 + c
+  c = s9 >> 16
+  const s10 = a10 + b10 + c
+  c = s10 >> 16
+  const s11 = a11 + b11 + c
+  c = s11 >> 16
+  const s12 = a12 + b12 + c
+  c = s12 >> 16
+  const s13 = a13 + b13 + c
+  c = s13 >> 16
+  const s14 = a14 + b14 + c
+  c = s14 >> 16
+  const s15 = a15 + b15 + c
+  c = s15 >> 16
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}
+
+export effect function sub(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let c = 0
+  const s0 = a0 - b0 - c + 65536
+  c = s0 > 65535 ? 0 : 1
+  const s1 = a1 - b1 - c + 65536
+  c = s1 > 65535 ? 0 : 1
+  const s2 = a2 - b2 - c + 65536
+  c = s2 > 65535 ? 0 : 1
+  const s3 = a3 - b3 - c + 65536
+  c = s3 > 65535 ? 0 : 1
+  const s4 = a4 - b4 - c + 65536
+  c = s4 > 65535 ? 0 : 1
+  const s5 = a5 - b5 - c + 65536
+  c = s5 > 65535 ? 0 : 1
+  const s6 = a6 - b6 - c + 65536
+  c = s6 > 65535 ? 0 : 1
+  const s7 = a7 - b7 - c + 65536
+  c = s7 > 65535 ? 0 : 1
+  const s8 = a8 - b8 - c + 65536
+  c = s8 > 65535 ? 0 : 1
+  const s9 = a9 - b9 - c + 65536
+  c = s9 > 65535 ? 0 : 1
+  const s10 = a10 - b10 - c + 65536
+  c = s10 > 65535 ? 0 : 1
+  const s11 = a11 - b11 - c + 65536
+  c = s11 > 65535 ? 0 : 1
+  const s12 = a12 - b12 - c + 65536
+  c = s12 > 65535 ? 0 : 1
+  const s13 = a13 - b13 - c + 65536
+  c = s13 > 65535 ? 0 : 1
+  const s14 = a14 - b14 - c + 65536
+  c = s14 > 65535 ? 0 : 1
+  const s15 = a15 - b15 - c + 65536
+  c = s15 > 65535 ? 0 : 1
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}
+
+export effect function lt(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let c = 0
+  c = a0 - b0 - c < 0 ? 1 : 0
+  c = a1 - b1 - c < 0 ? 1 : 0
+  c = a2 - b2 - c < 0 ? 1 : 0
+  c = a3 - b3 - c < 0 ? 1 : 0
+  c = a4 - b4 - c < 0 ? 1 : 0
+  c = a5 - b5 - c < 0 ? 1 : 0
+  c = a6 - b6 - c < 0 ? 1 : 0
+  c = a7 - b7 - c < 0 ? 1 : 0
+  c = a8 - b8 - c < 0 ? 1 : 0
+  c = a9 - b9 - c < 0 ? 1 : 0
+  c = a10 - b10 - c < 0 ? 1 : 0
+  c = a11 - b11 - c < 0 ? 1 : 0
+  c = a12 - b12 - c < 0 ? 1 : 0
+  c = a13 - b13 - c < 0 ? 1 : 0
+  c = a14 - b14 - c < 0 ? 1 : 0
+  c = a15 - b15 - c < 0 ? 1 : 0
+  flag(id, c)
+}
+
+export effect function eq(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  let d = 0
+  d = d | (a0 ^ b0)
+  d = d | (a1 ^ b1)
+  d = d | (a2 ^ b2)
+  d = d | (a3 ^ b3)
+  d = d | (a4 ^ b4)
+  d = d | (a5 ^ b5)
+  d = d | (a6 ^ b6)
+  d = d | (a7 ^ b7)
+  d = d | (a8 ^ b8)
+  d = d | (a9 ^ b9)
+  d = d | (a10 ^ b10)
+  d = d | (a11 ^ b11)
+  d = d | (a12 ^ b12)
+  d = d | (a13 ^ b13)
+  d = d | (a14 ^ b14)
+  d = d | (a15 ^ b15)
+  flag(id, d === 0 ? 1 : 0)
+}
+
+export effect function iszero(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number): void {
+  flag(id, (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7 | a8 | a9 | a10 | a11 | a12 | a13 | a14 | a15) === 0 ? 1 : 0)
+}
+
+export effect function and(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  const s0 = a0 & b0
+  const s1 = a1 & b1
+  const s2 = a2 & b2
+  const s3 = a3 & b3
+  const s4 = a4 & b4
+  const s5 = a5 & b5
+  const s6 = a6 & b6
+  const s7 = a7 & b7
+  const s8 = a8 & b8
+  const s9 = a9 & b9
+  const s10 = a10 & b10
+  const s11 = a11 & b11
+  const s12 = a12 & b12
+  const s13 = a13 & b13
+  const s14 = a14 & b14
+  const s15 = a15 & b15
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}
+
+export effect function or(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  const s0 = a0 | b0
+  const s1 = a1 | b1
+  const s2 = a2 | b2
+  const s3 = a3 | b3
+  const s4 = a4 | b4
+  const s5 = a5 | b5
+  const s6 = a6 | b6
+  const s7 = a7 | b7
+  const s8 = a8 | b8
+  const s9 = a9 | b9
+  const s10 = a10 | b10
+  const s11 = a11 | b11
+  const s12 = a12 | b12
+  const s13 = a13 | b13
+  const s14 = a14 | b14
+  const s15 = a15 | b15
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}
+
+export effect function xor(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number, b0: number, b1: number, b2: number, b3: number, b4: number, b5: number, b6: number, b7: number, b8: number, b9: number, b10: number, b11: number, b12: number, b13: number, b14: number, b15: number): void {
+  const s0 = a0 ^ b0
+  const s1 = a1 ^ b1
+  const s2 = a2 ^ b2
+  const s3 = a3 ^ b3
+  const s4 = a4 ^ b4
+  const s5 = a5 ^ b5
+  const s6 = a6 ^ b6
+  const s7 = a7 ^ b7
+  const s8 = a8 ^ b8
+  const s9 = a9 ^ b9
+  const s10 = a10 ^ b10
+  const s11 = a11 ^ b11
+  const s12 = a12 ^ b12
+  const s13 = a13 ^ b13
+  const s14 = a14 ^ b14
+  const s15 = a15 ^ b15
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}
+
+export effect function not(id: number, a0: number, a1: number, a2: number, a3: number, a4: number, a5: number, a6: number, a7: number, a8: number, a9: number, a10: number, a11: number, a12: number, a13: number, a14: number, a15: number): void {
+  const s0 = 65535 - a0
+  const s1 = 65535 - a1
+  const s2 = 65535 - a2
+  const s3 = 65535 - a3
+  const s4 = 65535 - a4
+  const s5 = 65535 - a5
+  const s6 = 65535 - a6
+  const s7 = 65535 - a7
+  const s8 = 65535 - a8
+  const s9 = 65535 - a9
+  const s10 = 65535 - a10
+  const s11 = 65535 - a11
+  const s12 = 65535 - a12
+  const s13 = 65535 - a13
+  const s14 = 65535 - a14
+  const s15 = 65535 - a15
+  console.log(`${id} ok ${hex4(s15)}${hex4(s14)}${hex4(s13)}${hex4(s12)}${hex4(s11)}${hex4(s10)}${hex4(s9)}${hex4(s8)}${hex4(s7)}${hex4(s6)}${hex4(s5)}${hex4(s4)}${hex4(s3)}${hex4(s2)}${hex4(s1)}${hex4(s0)}`)
+}

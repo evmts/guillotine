@@ -1,0 +1,43 @@
+// Protocol v1 adapter for the example port.
+import { InvalidPrice, InvalidUsage, NOMINAL, Overflow, PREFIX_START, SUBMISSION_START, prioritised, settle } from "./flare_fees.vibe"
+import { readLines, writeLines } from "../adapters/host.ts"
+
+function int(word: string): bigint { return BigInt("0x" + word) }
+function word(value: bigint): string { return value.toString(16).padStart(64, "0") }
+function bytes(word: string): string { return word === "-" ? "" : word }
+
+effect function settled(w: string[]): string!InvalidUsage | InvalidPrice | Overflow {
+  const s = try settle(int(w[2]), int(w[3]), int(w[4]), int(w[5]), w[6] === "1")
+  return `ok ${word(s.base)} ${word(s.tip)} ${word(s.refund)}`
+}
+
+function plain(w: string[]): string {
+  if (w[1] === "flare.nominal") return "ok " + word(NOMINAL)
+  if (w[1] === "flare.submission_start") return "ok " + word(SUBMISSION_START)
+  if (w[1] === "flare.prefix_start") return "ok " + word(PREFIX_START)
+  const known = w[3] === "1"
+  const rest = known ? w.slice(5) : w.slice(4)
+  return prioritised(int(w[2]), known ? w[4] : null, int(rest[0]), bytes(rest[1]), bytes(rest[2])) ? "ok 1" : "ok 0"
+}
+
+effect function main(): void {
+  const out = ["vibelang-parity 1 flare-bun flare.settle,flare.prioritised,flare.nominal,flare.submission_start,flare.prefix_start"]
+  const lines = readLines()
+  for (const line of lines) {
+    const w = line.split(" ")
+    if (w[1] === "flare.settle") {
+      const reply = settled(w) catch (e) => match (e) {
+        when InvalidUsage: "err INVALID_USAGE";
+        when InvalidPrice: "err INVALID_PRICE";
+        when Overflow: "err OVERFLOW";
+      }
+      out.push(`${w[0]} ${reply}`)
+    } else {
+      out.push(`${w[0]} ${plain(w)}`)
+    }
+  }
+  out.push(`end ${lines.length}`)
+  writeLines(out)
+}
+
+runSync(main())
